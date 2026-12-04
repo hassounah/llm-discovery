@@ -1,1 +1,7 @@
+# Local working directories (not source controlled)
 .rix/
+.serena/
+docs/
+
+# Rust
+/target/
