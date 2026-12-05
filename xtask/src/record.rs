@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,7 +14,7 @@ use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
 use crate::manifest::{Entry, Headers, Manifest};
-use crate::scrub::{Report, Scrubber};
+use crate::scrub::{Report, Scrubber, encode_segment, redaction_diff};
 
 /// The most bytes read from one response before scrubbing.
 const MAX_READ_BYTES: usize = 1024 * 1024;
@@ -24,20 +25,22 @@ const MAX_PER_MODEL: usize = 3;
 /// until the docs generator (step 0.3b) derives it from the definitions.
 pub const PROBE_PATHS: &[&str] = &[
     "/",
-    "/.well-known/serviceinfo",
     "/.well-known/localai.json",
-    "/api/extra/version",
+    "/.well-known/serviceinfo",
     "/api/extra/true_max_context_length",
-    "/api/tags",
+    "/api/extra/version",
     "/api/ps",
-    "/api/version",
+    "/api/tags",
     "/api/v0/models",
+    "/api/v1/model",
     "/api/v1/models",
+    "/api/version",
     "/get_model_info",
     "/get_server_info",
     "/health",
     "/health/liveliness",
     "/health/readiness",
+    "/healthz",
     "/info",
     "/model/info",
     "/model_info",
@@ -47,14 +50,58 @@ pub const PROBE_PATHS: &[&str] = &[
     "/server_info",
     "/v1/cluster/auth",
     "/v1/cluster/version",
+    "/v1/health",
     "/v1/model",
+    "/v1/model/list",
     "/v1/models",
+    "/v1/models/capabilities",
     "/version",
 ];
 
-/// Requests made once per listed model (at most three models): list path, JSON pointer to the
-/// model array, the field holding the name, then the POST path and its body template.
-const PER_MODEL: &[(&str, &str, &str, &str)] = &[("/api/tags", "/models", "name", "/api/show")];
+/// One request made per listed model, for at most three models.
+struct PerModel {
+    /// The list path whose response names the models.
+    list_path: &'static str,
+    /// JSON pointer to the array of models in that response.
+    pointer: &'static str,
+    /// The field of each item holding the model id.
+    field: &'static str,
+    /// `GET` or `POST`.
+    method: &'static str,
+    /// The request path, with `{model}` replaced by the percent-encoded id.
+    path: &'static str,
+    /// For `POST`, the JSON body has this field set to the model id.
+    body_field: Option<&'static str>,
+}
+
+/// The per-model requests of TRD 3.4: Ollama `POST /api/show`, LM Studio `GET /api/v0/models/{m}`
+/// and Xinference `GET /v1/models/{uid}`.
+const PER_MODEL: &[PerModel] = &[
+    PerModel {
+        list_path: "/api/tags",
+        pointer: "/models",
+        field: "name",
+        method: "POST",
+        path: "/api/show",
+        body_field: Some("model"),
+    },
+    PerModel {
+        list_path: "/api/v0/models",
+        pointer: "/data",
+        field: "id",
+        method: "GET",
+        path: "/api/v0/models/{model}",
+        body_field: None,
+    },
+    PerModel {
+        list_path: "/v1/models",
+        pointer: "/data",
+        field: "id",
+        method: "GET",
+        path: "/v1/models/{model}",
+        body_field: None,
+    },
+];
 
 /// What to record.
 #[derive(Clone)]
@@ -71,6 +118,8 @@ pub struct Options {
     pub confidence: String,
     /// The fixtures directory, `crates/llm-discovery/tests/fixtures`.
     pub fixtures_root: PathBuf,
+    /// Send the token to an origin that is not loopback or private (`--allow-remote-token`).
+    pub allow_remote_token: bool,
 }
 
 impl fmt::Debug for Options {
@@ -82,6 +131,7 @@ impl fmt::Debug for Options {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("confidence", &self.confidence)
             .field("fixtures_root", &self.fixtures_root)
+            .field("allow_remote_token", &self.allow_remote_token)
             .finish()
     }
 }
@@ -97,6 +147,8 @@ pub struct Outcome {
     pub report: Report,
     /// A review aid: every placeholder with a little context. Contains no redacted value.
     pub preview: String,
+    /// What the scrub changed, field by field: originals masked, scrubbed text in clear.
+    pub diff: Vec<String>,
 }
 
 struct Origin {
@@ -149,7 +201,32 @@ fn validate(opts: &Options) -> Result<Origin, String> {
     if !valid_name(&opts.label, true) {
         return Err("--label must be lowercase letters, digits, `-`, `_` or `.`".into());
     }
-    parse_origin(&opts.url)
+    let origin = parse_origin(&opts.url)?;
+    if opts.token.is_some() && !opts.allow_remote_token && !is_private_host(&origin.host) {
+        return Err(
+            "refusing to send the token to an origin that is not loopback or private; pass \
+             --allow-remote-token to override"
+                .into(),
+        );
+    }
+    Ok(origin)
+}
+
+/// True for `localhost`, loopback, RFC 1918 and IPv6 unique-local or link-local addresses. A host
+/// name other than `localhost` cannot be checked and is not private.
+#[must_use]
+pub fn is_private_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+        Err(_) => false,
+    }
 }
 
 /// A response, reduced to what the manifest keeps.
@@ -295,36 +372,54 @@ fn build_client() -> Result<reqwest::Client, String> {
         .map_err(|_| "could not build the http client".to_owned())
 }
 
+/// Collects the masked diff of one field under a `METHOD path field` label.
+fn note(diff: &mut Vec<String>, label: &str, before: &str, after: &str) {
+    for line in redaction_diff(before, after) {
+        diff.push(format!("{label} {line}"));
+    }
+}
+
 fn scrub_entry(
     scrubber: &Scrubber,
-    method: &str,
-    path: &str,
-    req_body: Option<&str>,
+    (method, path, req_body): (&str, &str, Option<&str>),
     raw: Raw,
     report: &mut Report,
+    diff: &mut Vec<String>,
 ) -> Entry {
-    let headers = Headers {
-        server: raw
-            .headers
-            .server
-            .map(|v| scrubber.scrub_header(&v, report)),
-        content_type: raw
-            .headers
-            .content_type
-            .map(|v| scrubber.scrub_header(&v, report)),
-        www_authenticate: raw
-            .headers
-            .www_authenticate
-            .map(|v| scrubber.scrub_header(&v, report)),
+    let label = format!("{method} {path}");
+    let mut header = |name: &str, value: Option<String>| {
+        value.map(|v| {
+            let out = scrubber.scrub_header(&v, report);
+            note(diff, &format!("{label} [{name}]"), &v, &out);
+            out
+        })
     };
+    let headers = Headers {
+        server: header("server", raw.headers.server),
+        content_type: header("content-type", raw.headers.content_type),
+        www_authenticate: header("www-authenticate", raw.headers.www_authenticate),
+    };
+    let body = scrubber.scrub_body(&raw.body, report);
+    note(diff, &format!("{label} [body]"), &raw.body, &body);
     Entry {
         method: method.to_owned(),
         path: scrubber.scrub_request(path, report),
         req_body: req_body.map(|b| scrubber.scrub_request(b, report)),
         status: raw.status,
         headers,
-        body: scrubber.scrub_body(&raw.body, report),
+        body,
     }
+}
+
+/// The requests to make for each model named by a list response.
+fn per_model_requests(list_path: &str, list_body: &str) -> Vec<(&'static PerModel, String)> {
+    let mut out = Vec::new();
+    for spec in PER_MODEL.iter().filter(|s| s.list_path == list_path) {
+        for name in model_names(list_body, spec.pointer, spec.field) {
+            out.push((spec, name));
+        }
+    }
+    out
 }
 
 /// Records, scrubs, self-checks and writes the manifest.
@@ -353,36 +448,30 @@ pub async fn record(opts: &Options) -> Result<Outcome, String> {
     let token = opts.token.as_deref();
     let mut report = Report::default();
     let mut entries = Vec::new();
-    let mut per_model_inputs: Vec<(usize, String)> = Vec::new();
+    let mut diff = Vec::new();
+    let mut per_model_inputs: Vec<(&PerModel, String)> = Vec::new();
     let mut skipped = Vec::new();
 
     for path in PROBE_PATHS {
         match fetch(&client, &origin, "GET", path, None, token).await {
             Ok(raw) => {
-                for (idx, (list, pointer, field, _)) in PER_MODEL.iter().enumerate() {
-                    if path == list {
-                        for name in model_names(&raw.body, pointer, field) {
-                            per_model_inputs.push((idx, name));
-                        }
-                    }
-                }
-                entries.push(scrub_entry(&scrubber, "GET", path, None, raw, &mut report));
+                per_model_inputs.extend(per_model_requests(path, &raw.body));
+                let request = ("GET", *path, None);
+                entries.push(scrub_entry(&scrubber, request, raw, &mut report, &mut diff));
             }
             Err(e) => skipped.push(e),
         }
     }
-    for (idx, name) in per_model_inputs {
-        let (_, _, _, post_path) = PER_MODEL[idx];
-        let body = json!({ "model": name }).to_string();
-        match fetch(&client, &origin, "POST", post_path, Some(&body), token).await {
-            Ok(raw) => entries.push(scrub_entry(
-                &scrubber,
-                "POST",
-                post_path,
-                Some(&body),
-                raw,
-                &mut report,
-            )),
+    for (spec, name) in per_model_inputs {
+        let path = spec.path.replace("{model}", &encode_segment(&name));
+        let body = spec
+            .body_field
+            .map(|field| json!({ field: name }).to_string());
+        match fetch(&client, &origin, spec.method, &path, body.as_deref(), token).await {
+            Ok(raw) => {
+                let request = (spec.method, path.as_str(), body.as_deref());
+                entries.push(scrub_entry(&scrubber, request, raw, &mut report, &mut diff));
+            }
             Err(e) => skipped.push(e),
         }
     }
@@ -402,12 +491,15 @@ pub async fn record(opts: &Options) -> Result<Outcome, String> {
     };
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|_| "could not serialize the manifest".to_owned())?;
-    scrubber.self_check(&text).map_err(|e| e.to_string())?;
+    scrubber
+        .self_check_manifest(&manifest, &text)
+        .map_err(|e| e.to_string())?;
     write_manifest(&dir, &manifest_path, &text)?;
     Ok(Outcome {
         manifest_path,
         entries: manifest.entries.len(),
         preview: preview(&manifest),
+        diff,
         report,
     })
 }
@@ -489,8 +581,13 @@ pub fn run(args: &[String], fixtures_root: &Path) -> Result<Vec<String>, String>
     let mut label = None;
     let mut token_env = None;
     let mut confidence = "Confirmed".to_owned();
+    let mut allow_remote_token = false;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
+        if flag == "--allow-remote-token" {
+            allow_remote_token = true;
+            continue;
+        }
         let value = iter
             .next()
             .ok_or_else(|| format!("{flag} needs a value"))?
@@ -517,6 +614,7 @@ pub fn run(args: &[String], fixtures_root: &Path) -> Result<Vec<String>, String>
         token,
         confidence,
         fixtures_root: fixtures_root.to_path_buf(),
+        allow_remote_token,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -531,6 +629,8 @@ pub fn run(args: &[String], fixtures_root: &Path) -> Result<Vec<String>, String>
         ),
         "redaction summary:".to_owned(),
         outcome.report.render(),
+        "redaction diff (originals masked after two characters):".to_owned(),
+        outcome.diff.join("\n"),
         "placeholders in the manifest (review the whole file before committing):".to_owned(),
         outcome.preview,
         format!(
@@ -589,6 +689,7 @@ mod tests {
             token: Some("super-secret-token".into()),
             confidence: "Confirmed".into(),
             fixtures_root: PathBuf::from("x"),
+            allow_remote_token: false,
         };
         assert!(!format!("{opts:?}").contains("super-secret"));
     }
