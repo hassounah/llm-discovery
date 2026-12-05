@@ -1,0 +1,6 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+_negative/nginx-default @ unclaimed
+none/Unidentified/Unknown ended=NotIdentified

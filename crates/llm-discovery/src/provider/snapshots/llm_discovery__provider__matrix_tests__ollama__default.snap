@@ -1,0 +1,10 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+ollama/default @ affine:ollama
+ollama/Probable/NotRequired/root_text+api_version
+base_url: http://10.0.0.5:7777/
+version: Some("0.13.1")
+model: llama3.2:latest [Unknown]
+model: nomic-embed-text:latest [Unknown]

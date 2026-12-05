@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+tgi/auth-ok @ affine:tgi
+tgi/Confirmed/NotRequired/info_router
+base_url: http://10.0.0.5:7777/
+version: Some("2.4.0")
+model: mistralai/Mistral-7B-Instruct-v0.3 [Loaded]

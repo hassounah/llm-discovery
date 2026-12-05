@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+ollama/auth-required @ affine:ollama
+ollama/PortGuess/Required
+base_url: http://10.0.0.5:7777/
+version: None

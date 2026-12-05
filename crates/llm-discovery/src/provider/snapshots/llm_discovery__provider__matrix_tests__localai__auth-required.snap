@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+localai/auth-required @ affine:localai
+localai/Confirmed/Required/well_known_localai
+base_url: http://10.0.0.5:7777/
+version: Some("v2.25.0")

@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+llama_cpp/auth-ok @ affine:llama_cpp
+llama_cpp/Confirmed/NotRequired/health_server_header
+base_url: http://10.0.0.5:7777/
+version: Some("b4321-aabbcc1")
+model: llama-3.2-1b-instruct-q8_0.gguf [Loaded]

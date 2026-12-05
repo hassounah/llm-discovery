@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+koboldcpp/trap-ollama-emulation-api-version @ affine:koboldcpp
+koboldcpp/Confirmed/NotRequired/serviceinfo_name
+base_url: http://10.0.0.5:7777/
+version: Some("1.80.3")
+model: koboldcpp/mistral-7b-instruct [Unknown]

@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+llama_cpp/auth-required @ affine:llama_cpp
+llama_cpp/Probable+ambiguous/Required/health_server_header
+base_url: http://10.0.0.5:7777/
+version: None

@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+vllm/default @ affine:vllm
+vllm/Confirmed/NotRequired/models_owned_by
+base_url: http://10.0.0.5:7777/
+version: Some("0.6.4")
+model: Qwen/Qwen2.5-7B-Instruct [Loaded]

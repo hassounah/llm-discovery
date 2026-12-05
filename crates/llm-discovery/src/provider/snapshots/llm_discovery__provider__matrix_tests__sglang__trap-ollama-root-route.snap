@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+sglang/trap-ollama-root-route @ affine:sglang
+sglang/Confirmed/NotRequired/models_owned_by
+base_url: http://10.0.0.5:7777/
+version: None
+model: Qwen/Qwen2.5-7B-Instruct [Loaded]

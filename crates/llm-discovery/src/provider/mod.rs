@@ -13,6 +13,8 @@ pub mod dsl;
 #[cfg(not(feature = "unstable-provider-dsl"))]
 pub(crate) mod dsl;
 pub(crate) mod eval;
+#[cfg(test)]
+mod matrix_tests;
 pub(crate) mod order;
 
 use std::borrow::Cow;

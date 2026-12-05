@@ -1,6 +1,6 @@
 {
   "expected_provider": "koboldcpp",
-  "expected_confidence": "Confirmed",
+  "expected_confidence": "Probable",
   "synthetic": true,
   "recorded_at": "2026-12-05T00:00:00Z",
   "entries": [

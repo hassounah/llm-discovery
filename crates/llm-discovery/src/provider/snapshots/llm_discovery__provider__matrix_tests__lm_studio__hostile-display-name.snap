@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+lm_studio/hostile-display-name @ affine:lm_studio
+lm_studio/Confirmed/NotRequired/api_v1_models_shape
+base_url: http://10.0.0.5:7777/
+version: None
+model: model-a [NotLoaded]

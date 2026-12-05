@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+vllm/auth-required @ affine:vllm
+vllm/Probable/Required/version_keys+health_status+health_empty
+base_url: http://10.0.0.5:7777/
+version: Some("0.6.4")

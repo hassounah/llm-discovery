@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+tgi/auth-required @ affine:tgi
+tgi/PortGuess/Required
+base_url: http://10.0.0.5:7777/
+version: None

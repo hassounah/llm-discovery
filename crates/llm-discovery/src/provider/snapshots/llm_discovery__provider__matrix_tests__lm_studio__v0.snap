@@ -1,0 +1,11 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+lm_studio/v0 @ affine:lm_studio
+lm_studio/Confirmed/NotRequired/api_v0_models_shape
+base_url: http://10.0.0.5:7777/
+version: None
+model: qwen2.5-7b-instruct [Loaded]
+model: llava-v1.5-7b [NotLoaded]
+model: text-embedding-nomic-embed-text-v1.5 [NotLoaded]

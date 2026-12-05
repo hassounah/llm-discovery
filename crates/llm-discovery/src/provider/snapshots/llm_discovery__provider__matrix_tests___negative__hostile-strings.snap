@@ -1,0 +1,10 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+_negative/hostile-strings @ affine:ollama
+ollama/Probable/NotRequired/root_text+api_version
+base_url: http://10.0.0.5:7777/
+version: Some("0.1.[31m2]0;pwned9")
+model: good:latest [Unknown]
+warning: ModelsDropped { url: Url { scheme: "http", cannot_be_a_base: false, username: "", password: None, host: Some(Ipv4(10.0.0.5)), port: Some(7777), path: "/", query: None, fragment: None }, count: 3, reason: "invalid model id" }

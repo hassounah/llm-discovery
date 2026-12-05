@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+tabby_api/auth-required @ affine:tabby_api
+tabby_api/Confirmed/Required/serviceinfo_name
+base_url: http://10.0.0.5:7777/
+version: None

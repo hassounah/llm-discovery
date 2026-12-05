@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+tabby_api/default @ affine:tabby_api
+tabby_api/Confirmed/NotRequired/serviceinfo_name
+base_url: http://10.0.0.5:7777/
+version: None
+model: Qwen2.5-7B-Instruct-exl2 [Unknown]

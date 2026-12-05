@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+llama_cpp/trap-impostor-props @ unclaimed
+openai_compatible/Probable/NotRequired/v1_models_ids
+base_url: http://10.0.0.5:9999/
+version: None
+model: gateway-model [Unknown]
