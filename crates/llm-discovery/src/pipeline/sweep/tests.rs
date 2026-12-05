@@ -198,8 +198,11 @@ async fn open_and_refused_ports_on_real_loopback_listeners_are_classified() {
     let stats = rig.stats();
     assert_eq!(stats.items_in, 2);
     assert_eq!(stats.items_out, 1);
-    assert_eq!(stats.timed_out, 0);
     assert_eq!(stats.errors, 0);
+    // Windows takes about a second to refuse a loopback connect, so the closed port may time out
+    // there instead (see the classifier table in the Gate 0 notes); elsewhere it is refused fast.
+    #[cfg(not(windows))]
+    assert_eq!(stats.timed_out, 0);
     let events = rig.events();
     assert!(
         matches!(events.as_slice(), [ScanEvent::PortOpen { open }] if open.port == open_port),
@@ -216,10 +219,22 @@ async fn the_real_connector_reports_open_and_refused() {
         ConnectResult::Open { .. }
     ));
     drop(l);
-    assert!(matches!(
-        TcpConnector.connect(open_addr, ms(1000)).await,
-        ConnectResult::Refused { .. }
-    ));
+    let closed = TcpConnector.connect(open_addr, ms(1000)).await;
+    // Windows may take longer than the timeout to refuse a loopback connect.
+    if cfg!(windows) {
+        assert!(
+            matches!(
+                closed,
+                ConnectResult::Refused { .. } | ConnectResult::TimedOut
+            ),
+            "{closed:?}"
+        );
+    } else {
+        assert!(
+            matches!(closed, ConnectResult::Refused { .. }),
+            "{closed:?}"
+        );
+    }
 }
 
 // ---- outcomes through the seam ----
