@@ -34,7 +34,7 @@ pub fn parse_tree(text: &str) -> BTreeMap<String, BTreeSet<String>> {
             continue;
         };
         let source: Vec<&str> = parts
-            .filter(|p| *p != "(*)" && *p != "(proc-macro)")
+            .filter(|p| *p != "(*)" && *p != "(proc-macro)" && !p.contains('\u{1b}'))
             .collect();
         let key = if source.is_empty() {
             version.to_owned()
@@ -90,6 +90,9 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
             "--all-features",
             "--target",
             "all",
+            // CI sets CARGO_TERM_COLOR=always; escape codes would end up in the parsed keys.
+            "--color",
+            "never",
             "--edges",
             "all",
             "--prefix",
@@ -171,6 +174,12 @@ mod tests {
         let crates = parse_tree(text);
         assert_eq!(crates["hyper"].len(), 1);
         assert_eq!(crates["rustls"].len(), 1);
+    }
+
+    #[test]
+    fn colored_markers_are_not_sources() {
+        let text = "hyper v1.13.0\nhyper v1.13.0 \u{1b}[33m\u{1b}[2m(*)\u{1b}[39m\u{1b}[22m\n";
+        assert_eq!(parse_tree(text)["hyper"].len(), 1);
     }
 
     #[test]
