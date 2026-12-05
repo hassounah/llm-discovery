@@ -145,11 +145,7 @@ pub(crate) async fn run_alive(ctx: StageCtx<IpAddr, HostRef>) {
     unimplemented!("the HostAlive stage lands in plan step 3.4")
 }
 
-/// T2: sweeps ports on live hosts.
-pub(crate) async fn run_sweep(ctx: StageCtx<HostRef, OpenPort>) {
-    let _ = ctx;
-    unimplemented!("the PortSweep stage lands in plan step 2.6")
-}
+// T2, the port sweep, lives in `pipeline::sweep` (`run_sweep`).
 
 /// T3: fingerprints the provider behind each open port.
 pub(crate) async fn run_identify(ctx: StageCtx<OpenPort, EndpointCtx>) {

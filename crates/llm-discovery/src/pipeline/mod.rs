@@ -8,6 +8,7 @@
 pub(crate) mod limits;
 pub(crate) mod rtt;
 pub(crate) mod stage;
+pub(crate) mod sweep;
 
 use std::sync::{Mutex, PoisonError};
 
