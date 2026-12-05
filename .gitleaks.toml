@@ -45,7 +45,10 @@ keywords = [".lan", ".local", ".internal", ".corp", ".home.arpa"]
 id = "fixture-home-path"
 description = "A user home directory path in a fixture"
 path = '''tests/fixtures/'''
-regex = '''(?:/home|/Users)/[A-Za-z0-9._-]+/'''
+# Only the user name is the secret. With the default rules extended, gitleaks' default stopwords
+# drop a match whose secret contains "home", so the whole `/home/<user>/` text never fired.
+regex = '''(?:/home|/Users)/([A-Za-z0-9._-]+)/'''
+secretGroup = 1
 keywords = ["/home/", "/users/"]
 
 [[rules]]
