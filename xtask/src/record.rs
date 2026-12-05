@@ -5,6 +5,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -269,8 +270,22 @@ fn now_rfc3339() -> String {
     rfc3339(secs)
 }
 
+/// A TLS config with no trust roots and the ring provider. Never used (the recorder refuses https
+/// URLs); it exists so the client builds whether or not the rustls feature is unified on.
+fn tls_config() -> Result<rustls::ClientConfig, String> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "could not build the TLS config".to_owned())?;
+    Ok(builder
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth())
+}
+
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .tls_backend_preconfigured(tls_config()?)
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(5))

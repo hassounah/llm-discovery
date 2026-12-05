@@ -1728,6 +1728,7 @@ version = "0.0.0"
 dependencies = [
  "regex",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
