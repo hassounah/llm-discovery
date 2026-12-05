@@ -13,6 +13,14 @@ useDefault = true
 description = "The scrubber's literal placeholder"
 regexes = ['''^<redacted>$''']
 
+# The scrubber tests plant canary secrets on purpose. Only these exact literals, only in the xtask
+# tests; nothing else under that path is exempt.
+[[allowlists]]
+description = "Scrubber test canaries"
+condition = "AND"
+paths = ['''^xtask/tests/''']
+regexes = ['''^(?:sk-ABCDEFGH12345678|tok-Zq81xYvPq7TnK2|rec-token-Q7xP2mVd91)$''']
+
 # Step 0.3a value patterns: things the recorder's scrubber replaces, searched for again in committed
 # fixtures. The one allowed address is the synthetic LiteLLM `api_base` placeholder.
 
