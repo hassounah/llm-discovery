@@ -639,3 +639,63 @@ fn the_diff_shows_scrubbed_text_and_masks_originals() {
     let text = redaction_diff("a\nsk-ABCDEFGH12345\nb", "a\n<redacted>\nb");
     assert_eq!(text, ["- line 2: sk-*************", "+ line 2: <redacted>"]);
 }
+
+// ---- scan findings: truncated keys, api-key spelling, fail-closed self_check -------------------
+
+#[test]
+fn nested_secret_keys_inside_truncated_fields_are_redacted() {
+    let s = scrubber();
+    let body = r#"{"parameters":{"inner":{"api_key":"CANARYNEST1","x-api-key":"CANARYNEST2"}},"system":["a",{"password":"CANARYNEST3"}]}"#;
+    let (out, report) = run(&s, body);
+    assert!(fired(&report, "secret-key"), "{:?}", report.hits());
+    assert!(!out.contains("CANARYNEST"), "{out}");
+}
+
+#[test]
+fn hyphenated_api_key_spellings_are_redacted_everywhere() {
+    let s = scrubber();
+    expect(
+        &s,
+        r#"{"x-api-key":"CANARYHY1"}"#,
+        "secret-key",
+        &["CANARYHY1"],
+    );
+    expect(
+        &s,
+        "x-api-key: CANARYHY2",
+        "secret-key-in-text",
+        &["CANARYHY2"],
+    );
+    expect(
+        &s,
+        "/v1?api-key=CANARYHY3&a=1",
+        "secret-key-in-text",
+        &["CANARYHY3"],
+    );
+    expect(&s, "/v1?a=1&key=CANARYHY4", "query-secret", &["CANARYHY4"]);
+}
+
+#[test]
+fn self_check_fails_closed_on_origin_and_unredacted_json_keys() {
+    let s = scrubber();
+    for text in ["see BOX.INTERNAL:11434", "box.internal"] {
+        assert!(
+            leak_rules(s.self_check(text)).contains(&"origin-host"),
+            "{text}"
+        );
+    }
+    for text in [
+        r#"{"x-api-key":"CANARYSC1"}"#,
+        r#"{"a":{"Authorization":["CANARYSC2"]}}"#,
+        r#"{"client_secret":{"k":"v"}}"#,
+    ] {
+        assert!(
+            leak_rules(s.self_check(text)).contains(&"secret-key"),
+            "{text}"
+        );
+    }
+    assert!(
+        s.self_check(r#"{"api_key":"<redacted>","max_total_tokens":4096}"#)
+            .is_ok()
+    );
+}

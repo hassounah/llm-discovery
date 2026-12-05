@@ -261,9 +261,7 @@ impl Patterns {
             userinfo: Regex::new(
                 r#"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@"'<>]+(?::[^/\s@"'<>]*)?@"#,
             )?,
-            query: Regex::new(
-                r#"(?i)([?&](?:key|token|api_key|apikey|access_token)=)[^&\s"'#<>]+"#,
-            )?,
+            query: Regex::new(r#"(?i)([?&](?:key|token|api[_-]?key|access_token)=)[^&\s"'#<>]+"#)?,
             home_path: Regex::new(r#"(?:/home|/Users|/root|/mnt)/[^"'<>\r\n]*"#)?,
             tilde_path: Regex::new(r#"(?m)(^|[\s"'(=,\[{:])~/[^\s"'<>]*"#)?,
             abs_path: Regex::new(r#"(?m)(^|[\s"'(=,\[{:])(/[A-Za-z0-9._~-]+(?:/[^\s"'<>]*)?)"#)?,
@@ -405,6 +403,18 @@ impl Scrubber {
         {
             leaks.push(R_SEPARATED);
         }
+        if self
+            .origin_re
+            .as_ref()
+            .is_some_and(|re| re.is_match(serialized))
+        {
+            leaks.push(R_ORIGIN);
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(serialized)
+            && self.has_unredacted_secret_key(&value)
+        {
+            leaks.push(R_KEY);
+        }
         // The two synthetic LiteLLM placeholders are allowed to contain an IP and a host name.
         let text = serialized
             .replace(LOCAL_PLACEHOLDER, "")
@@ -454,6 +464,25 @@ impl Scrubber {
         finish_check(leaks.into_iter().collect())
     }
 
+    /// True when a JSON key matching the secret regex holds anything but the placeholder (or a
+    /// number, boolean or null the scrub keeps).
+    fn has_unredacted_secret_key(&self, value: &Value) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(|v| self.has_unredacted_secret_key(v)),
+            Value::Object(map) => map.iter().any(|(k, v)| {
+                if self.patterns.secret_key.is_match(k) {
+                    let kept = v.as_str() == Some(REDACTED)
+                        || matches!(v, Value::Null | Value::Bool(_))
+                        || (v.is_number() && number_key_is_count(k));
+                    !kept
+                } else {
+                    self.has_unredacted_secret_key(v)
+                }
+            }),
+            _ => false,
+        }
+    }
+
     /// Walks parsed JSON, scrubbing strings and keys.
     fn walk(&self, value: Value, report: &mut Report) -> Value {
         match value {
@@ -498,8 +527,9 @@ impl Scrubber {
             return litellm_placeholder(&value);
         }
         if TRUNCATED_KEYS.contains(&key) {
-            let text = match &value {
-                Value::String(s) => s.clone(),
+            // Walk first so nested secret keys are redacted, then serialise and cut.
+            let text = match self.walk(value, report) {
+                Value::String(s) => s,
                 other => other.to_string(),
             };
             let scrubbed = self.scrub_value_text(&text, report);
@@ -520,8 +550,10 @@ impl Scrubber {
             .text_secret
             .replace_all(&text, |caps: &Captures<'_>| {
                 let inner = caps[3].trim_matches(['"', '\'']);
-                let is_count =
-                    inner.bytes().all(|b| b.is_ascii_digit()) && number_key_is_count(&caps[1]);
+                let digits = inner.trim_end_matches(['}', ']', ')']);
+                let is_count = !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && number_key_is_count(&caps[1]);
                 if inner.starts_with('<') || is_count {
                     return caps[0].to_owned();
                 }
