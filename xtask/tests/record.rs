@@ -274,6 +274,61 @@ async fn invalid_inputs_are_rejected_before_any_request() {
 }
 
 #[tokio::test]
+async fn a_401_that_echoes_the_token_is_recorded_scrubbed() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &Request| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("none")
+                .to_owned();
+            ResponseTemplate::new(401)
+                .insert_header(
+                    "www-authenticate",
+                    format!("Bearer realm=\"api\", error_description=\"bad {auth}\""),
+                )
+                .set_body_string(format!("{{\"error\":\"unauthorized\",\"got\":\"{auth}\"}}"))
+        })
+        .mount(&server)
+        .await;
+    let root = temp_dir("status-401");
+    let outcome = record(&opts(&server, "run1", &root, Some(TOKEN)))
+        .await
+        .unwrap();
+    let (text, manifest) = read_manifest(&outcome.manifest_path);
+    assert!(!text.contains(TOKEN), "token leaked into the manifest");
+    assert!(manifest.entries.iter().all(|e| e.status == 401));
+    let challenge = manifest
+        .entries
+        .iter()
+        .find_map(|e| e.headers.www_authenticate.clone())
+        .expect("a www-authenticate header was recorded");
+    assert!(challenge.starts_with("Bearer"), "{challenge}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn windows_reserved_names_and_unknown_confidence_are_rejected() {
+    let server = start(false).await;
+    let root = temp_dir("reserved");
+    for label in ["con", "nul.v1", "com1", "lpt9", "aux"] {
+        let mut bad = opts(&server, label, &root, None);
+        bad.label = label.into();
+        assert!(
+            record(&bad).await.unwrap_err().contains("--label"),
+            "{label} accepted"
+        );
+    }
+    let mut bad = opts(&server, "run1", &root, None);
+    bad.confidence = "Certain".into();
+    assert!(record(&bad).await.unwrap_err().contains("--confidence"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
 async fn the_token_is_refused_for_a_remote_origin_before_any_request() {
     let root = temp_dir("remote-token");
     let mut remote = Options {
@@ -365,48 +420,36 @@ async fn per_model_get_paths_are_recorded_with_percent_encoded_ids() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// Every GET path TRD 3.4 names for a built-in provider. `PROBE_PATHS` must cover them all; the
-/// per-model paths are covered by the `PER_MODEL` table, tested above.
-const TRD_GET_PATHS: &[&str] = &[
-    "/",
-    "/.well-known/localai.json",
-    "/.well-known/serviceinfo",
-    "/api/extra/true_max_context_length",
-    "/api/extra/version",
-    "/api/ps",
-    "/api/tags",
-    "/api/v0/models",
-    "/api/v1/model",
-    "/api/v1/models",
-    "/api/version",
-    "/get_model_info",
-    "/get_server_info",
-    "/health",
-    "/health/liveliness",
-    "/health/readiness",
-    "/healthz",
-    "/info",
-    "/model/info",
-    "/model_info",
-    "/models",
-    "/props",
-    "/readyz",
-    "/server_info",
-    "/v1/cluster/auth",
-    "/v1/cluster/version",
-    "/v1/health",
-    "/v1/model",
-    "/v1/model/list",
-    "/v1/models",
-    "/v1/models/capabilities",
-    "/version",
-];
+/// Every GET path the built-in provider definitions (TRD 3.4, implemented in `builtin.rs`) request:
+/// the first argument of `Check::get`, `Request::get`, `ValueSource::get` and the SGLang
+/// `model_info` helper, and the `ModelListSpec::openai` path. Read from the source so the list
+/// cannot drift from the definitions; the per-model POST paths are covered by `PER_MODEL`.
+fn builtin_get_paths() -> std::collections::BTreeSet<String> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../crates/llm-discovery/src/provider/builtin.rs");
+    let text = fs::read_to_string(&source).unwrap();
+    let re = regex::Regex::new(
+        r#"(?s)(?:(?:Check|Request|ValueSource)::get|ModelListSpec::openai|model_info)\(\s*(?:[A-Za-z_:]+,\s*)?"(/[^"]*)""#,
+    )
+    .unwrap();
+    re.captures_iter(&text).map(|c| c[1].to_owned()).collect()
+}
 
 #[test]
-fn probe_paths_cover_every_trd_path() {
-    for path in TRD_GET_PATHS {
+fn probe_paths_cover_every_builtin_get_path() {
+    let paths = builtin_get_paths();
+    // Guards the extraction itself: a regex that stops matching must not pass vacuously.
+    assert!(
+        paths.len() >= 25,
+        "only {} paths extracted: {paths:?}",
+        paths.len()
+    );
+    for must in ["/api/tags", "/get_model_info", "/.well-known/serviceinfo"] {
+        assert!(paths.contains(must), "{must} not extracted: {paths:?}");
+    }
+    for path in &paths {
         assert!(
-            PROBE_PATHS.contains(path),
+            PROBE_PATHS.contains(&path.as_str()),
             "{path} missing from PROBE_PATHS"
         );
     }

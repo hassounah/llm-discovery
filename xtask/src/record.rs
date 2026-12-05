@@ -180,10 +180,24 @@ fn parse_origin(url: &str) -> Result<Origin, String> {
     })
 }
 
+/// Device names Windows refuses as a file or directory name, with or without an extension.
+fn is_windows_reserved(value: &str) -> bool {
+    let stem = value.split('.').next().unwrap_or_default();
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit() && n != "0")
+        })
+}
+
+/// The values `--confidence` accepts: the `Confidence` variants a fixture can expect.
+const CONFIDENCES: [&str; 4] = ["Confirmed", "Probable", "PortGuess", "Unidentified"];
+
 fn valid_name(value: &str, allow_dot: bool) -> bool {
     !value.is_empty()
         && value.len() <= 64
         && !value.starts_with('.')
+        && !is_windows_reserved(value)
         && value.bytes().all(|b| {
             b.is_ascii_lowercase()
                 || b.is_ascii_digit()
@@ -200,6 +214,12 @@ fn validate(opts: &Options) -> Result<Origin, String> {
     }
     if !valid_name(&opts.label, true) {
         return Err("--label must be lowercase letters, digits, `-`, `_` or `.`".into());
+    }
+    if !CONFIDENCES.contains(&opts.confidence.as_str()) {
+        return Err(format!(
+            "--confidence must be one of {}",
+            CONFIDENCES.join(", ")
+        ));
     }
     let origin = parse_origin(&opts.url)?;
     if opts.token.is_some() && !opts.allow_remote_token && !is_private_host(&origin.host) {

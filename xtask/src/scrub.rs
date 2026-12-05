@@ -318,7 +318,7 @@ impl Scrubber {
     pub fn new(token: Option<&str>, origin_hosts: &[&str]) -> Result<Self, ScrubError> {
         let patterns = Patterns::new()?;
         let (token_re, token_alnum) = match token {
-            Some(t) if t.len() < MIN_TOKEN_LEN => return Err(ScrubError::TokenTooShort),
+            Some(t) if t.chars().count() < MIN_TOKEN_LEN => return Err(ScrubError::TokenTooShort),
             Some(t) => {
                 let alnum = alnum_lower(t);
                 (
