@@ -54,6 +54,9 @@ impl FieldMap {
 }
 
 /// Maps a server state string to a [`LoadState`].
+///
+/// A boolean value (or the boolean a `NonEmpty` transform yields) is read as the string `"true"` or
+/// `"false"`, so `is_sleeping` and "has loaded instances" fit the same shape.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

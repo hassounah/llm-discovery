@@ -1,15 +1,18 @@
 //! Provider identifiers, definitions and the provider registry.
 //!
-//! The built-in table lands in plan step 2.2; candidate ordering and guards in 2.2 and 2.3.
+//! The built-in table is in [`builtin`] (TRD 3.4); candidate ordering and guard resolution are in
+//! [`order`].
 
 #![deny(clippy::indexing_slicing)]
 
+mod builtin;
 mod def;
 #[cfg(feature = "unstable-provider-dsl")]
 pub mod dsl;
 #[cfg(not(feature = "unstable-provider-dsl"))]
 pub(crate) mod dsl;
 pub(crate) mod eval;
+mod order;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -203,7 +206,7 @@ impl Providers {
     /// All built-in providers and the OpenAI-compatible fallback, all enabled.
     #[must_use]
     pub fn builtin() -> Self {
-        unimplemented!("the built-in provider table lands in plan step 2.2")
+        Self::from_defs(builtin::definitions())
     }
 
     /// Enables only `ids`. The others are kept, disabled, so they still act as guards.
