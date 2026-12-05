@@ -288,45 +288,80 @@ async fn p1b_concurrent_scans_do_not_share_connections() {
     assert_eq!(transport.pin_entries(), 0, "pin map empty after both scans");
 }
 
-/// Negative control: one client whose pin changes between requests reuses the pooled connection to
-/// the old address, because the pool is keyed by name and port. That is why every scan has its own
-/// client.
+/// Within one scan a name has one pin set. The pool is keyed by name and port, so a re-pin to a
+/// different address would reuse the warmed connection to the old one. The transport refuses the
+/// conflicting request before any connection, and the pinned set keeps working.
 #[tokio::test]
-async fn p1b_negative_control_shared_client_leaks_pool() {
+async fn a_conflicting_re_pin_in_one_scan_fails_closed_without_connecting() {
     let Some((l4, l6)) = dual_listeners().await else {
-        eprintln!("SKIP p1b: no IPv6 loopback");
+        eprintln!("SKIP re-pin: no IPv6 loopback");
         return;
     };
     let port = l4.local_addr().expect("addr").port();
     let s4 = RawServer::start_on(l4, Behaviour::Static(ok_response()));
     let s6 = RawServer::start_on(l6, Behaviour::Static(ok_response()));
     let scan = plain_scan();
+    let first = origin(false, "gpu1.test", port, &[LOCAL4]);
+    let other = origin(false, "gpu1.test", port, &[LOCAL6]);
 
-    fetch(
-        &scan,
-        &origin(false, "gpu1.test", port, &[LOCAL4]),
-        "/",
-        None,
-        5 * SECOND,
-    )
-    .await
-    .expect("first");
+    // Warm the pool on the first listener.
+    fetch(&scan, &first, "/", None, 5 * SECOND)
+        .await
+        .expect("first");
     settle().await;
-    fetch(
-        &scan,
-        &origin(false, "gpu1.test", port, &[LOCAL6]),
-        "/",
-        None,
-        5 * SECOND,
-    )
-    .await
-    .expect("second");
-    assert_eq!(
-        s4.requests().len(),
-        2,
-        "pool reused the connection to the stale pin"
-    );
+    // The conflicting pin errors, and so does a superset or a subset of the pinned set.
+    let both = origin(false, "gpu1.test", port, &[LOCAL4, LOCAL6]);
+    for conflicting in [&other, &both] {
+        let err = fetch(&scan, conflicting, "/", None, 5 * SECOND)
+            .await
+            .expect_err("conflicting pin");
+        assert_eq!(err.kind(), "other");
+    }
     assert_eq!(s6.accepts().len(), 0, "the new pin was never contacted");
+    assert_eq!(s4.requests().len(), 1, "the refused requests sent nothing");
+    // The original pin still works, and so does the same set in a different spelling.
+    fetch(&scan, &first, "/", None, 5 * SECOND)
+        .await
+        .expect("same pin again");
+    assert_eq!(s4.requests().len(), 2);
+    assert_eq!(s6.requests().len(), 0);
+}
+
+#[tokio::test]
+async fn the_same_pin_set_in_any_order_is_accepted() {
+    let scan = plain_scan();
+    assert!(scan.pins.insert("gpu1.test", &[LOCAL4, LOCAL6]));
+    assert!(scan.pins.insert("GPU1.test", &[LOCAL6, LOCAL4, LOCAL6]));
+    assert!(!scan.pins.insert("gpu1.test", &[LOCAL4]));
+    assert!(scan.pins.insert("gpu2.test", &[LOCAL4]));
+}
+
+/// Two concurrent requests that pin one name to different sets: exactly one wins and the other
+/// errors, whichever runs first, and no request reaches the loser's address.
+#[tokio::test]
+async fn concurrent_conflicting_pins_let_exactly_one_through() {
+    let Some((l4, l6)) = dual_listeners().await else {
+        eprintln!("SKIP re-pin: no IPv6 loopback");
+        return;
+    };
+    let port = l4.local_addr().expect("addr").port();
+    let s4 = RawServer::start_on(l4, Behaviour::Static(ok_response()));
+    let s6 = RawServer::start_on(l6, Behaviour::Static(ok_response()));
+    let scan = plain_scan();
+    let oa = origin(false, "gpu1.test", port, &[LOCAL4]);
+    let ob = origin(false, "gpu1.test", port, &[LOCAL6]);
+    let (ra, rb) = tokio::join!(
+        fetch(&scan, &oa, "/", None, 5 * SECOND),
+        fetch(&scan, &ob, "/", None, 5 * SECOND)
+    );
+    assert_eq!(ra.is_ok() as u8 + rb.is_ok() as u8, 1, "exactly one wins");
+    let landed = s4.requests().len() + s6.requests().len();
+    assert_eq!(landed, 1, "only the winner sent a request");
+    if ra.is_ok() {
+        assert_eq!(s6.requests().len(), 0);
+    } else {
+        assert_eq!(s4.requests().len(), 0);
+    }
 }
 
 // ---- Property 2: connect + response <= request timeout ----

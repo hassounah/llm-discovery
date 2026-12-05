@@ -31,7 +31,9 @@ pub(crate) struct Origin {
     /// The hostname or IP literal, used for SNI and certificate verification.
     pub(crate) host: String,
     pub(crate) port: u16,
-    /// The scanned, in-scope addresses this origin may connect to.
+    /// The scanned, in-scope addresses this origin may connect to. Within one scan a hostname has
+    /// exactly one pin set: the real transport refuses a request that pins a name to a different
+    /// set, so callers must pin a name by its full resolved set.
     pub(crate) pin: Vec<IpAddr>,
 }
 

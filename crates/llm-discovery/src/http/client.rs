@@ -8,6 +8,7 @@
 //! when the scan ends, and a gauge counts live entries.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -48,14 +49,27 @@ impl PinMap {
         self.map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Pins `host` to `ips`. Re-pinning the same name replaces its addresses.
-    pub(crate) fn insert(&self, host: &str, ips: &[IpAddr]) {
+    /// Pins `host` to `ips` for the rest of the scan. Repeating the same address set (in any order)
+    /// is a no-op. Pinning a name to a *different* set is refused and returns `false`: the pool is
+    /// keyed by name, not address, so a re-pin could reuse a connection to the old address.
+    #[must_use]
+    pub(crate) fn insert(&self, host: &str, ips: &[IpAddr]) -> bool {
+        let mut wanted = ips.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
         let mut map = self.lock();
-        if map
-            .insert(host.to_ascii_lowercase(), ips.to_vec())
-            .is_none()
-        {
-            self.gauge.fetch_add(1, Ordering::SeqCst);
+        match map.entry(host.to_ascii_lowercase()) {
+            Entry::Occupied(existing) => {
+                let mut have = existing.get().clone();
+                have.sort_unstable();
+                have.dedup();
+                have == wanted
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(ips.to_vec());
+                self.gauge.fetch_add(1, Ordering::SeqCst);
+                true
+            }
         }
     }
 

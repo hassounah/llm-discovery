@@ -109,10 +109,20 @@ impl ScanTransport {
 
     /// Pins a hostname origin to its scanned addresses. IP literals need no resolution. An origin
     /// with a name and no addresses stays unpinned, so its connect fails closed.
-    fn pin(&self, origin: &Origin) {
-        if origin.host.parse::<IpAddr>().is_err() && !origin.pin.is_empty() {
-            self.pins.insert(&origin.host, &origin.pin);
+    ///
+    /// One name has one pin set per scan. A request that pins a name already pinned to a different
+    /// set fails closed with no connection, because the pool would otherwise reuse a connection to
+    /// the old address (it is keyed by name, not IP).
+    fn pin(&self, origin: &Origin) -> Result<(), FetchError> {
+        if origin.host.parse::<IpAddr>().is_err()
+            && !origin.pin.is_empty()
+            && !self.pins.insert(&origin.host, &origin.pin)
+        {
+            return Err(FetchError::Other(
+                "conflicting address pin for one host name".into(),
+            ));
         }
+        Ok(())
     }
 
     /// GETs or POSTs one path. `timeout` bounds connect, TLS handshake, response and body together.
@@ -137,7 +147,7 @@ impl ScanTransport {
             ),
             None => None,
         };
-        self.pin(origin);
+        self.pin(origin)?;
         let cap = self.cap(class);
         let deadline = Instant::now() + timeout;
         let mut url = url_for(origin, &req.path)?;
