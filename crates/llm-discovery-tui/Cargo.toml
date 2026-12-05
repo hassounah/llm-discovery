@@ -1,0 +1,22 @@
+[package]
+name = "llm-discovery-tui"
+version = "0.1.0"
+description = "Terminal UI demo for the llm-discovery crate: scan for self-hosted LLM providers and browse their models."
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["llm", "tui", "discovery", "ollama"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "llm-discovery-tui"
+path = "src/main.rs"
+
+[dependencies]
+llm-discovery = { path = "../llm-discovery", version = "0.1.0" }
+
+[lints]
+workspace = true

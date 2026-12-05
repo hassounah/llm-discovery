@@ -1,0 +1,48 @@
+[package]
+name = "llm-discovery"
+version = "0.1.0"
+description = "Discover self-hosted LLM providers (Ollama, vLLM, SGLang, llama.cpp, LM Studio and more) on localhost or a network range and list their models."
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/llm-discovery"
+readme = "README.md"
+keywords = ["llm", "discovery", "ollama", "vllm", "network"]
+categories = ["network-programming"]
+
+[features]
+default = ["ping", "local-subnets"]
+ping = ["dep:surge-ping"]
+local-subnets = ["dep:if-addrs"]
+blocking = []
+unstable-provider-dsl = []
+
+[dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+tokio-util = { version = "0.7", default-features = false }
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { workspace = true }
+rustls-pki-types = "1"
+rustls-platform-verifier = "0.7"
+webpki-roots = "1.0"
+hyper = "1"
+url = "2.5"
+ipnet = "2.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+secrecy = "0.10"
+tracing = "0.1"
+strsim = "0.11"
+surge-ping = { version = "0.9.1", optional = true }
+if-addrs = { version = "0.15", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rlimit = "0.12"
+
+[lints]
+workspace = true
