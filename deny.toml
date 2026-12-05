@@ -71,6 +71,7 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
-    # foldhash, a ratatui dependency (permissive, OSI approved).
-    "Zlib",
 ]
+# foldhash is Zlib-licensed (permissive, OSI approved). It reaches the library through reqwest, h2,
+# indexmap and hashbrown, and the TUI through ratatui. Allowed for that one crate only.
+exceptions = [{ allow = ["Zlib"], crate = "foldhash" }]
