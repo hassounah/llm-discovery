@@ -346,7 +346,7 @@ impl FromStr for Hint {
             format!("http://{s}")
         };
         let url = Url::parse(&text).map_err(|e| TargetParseError::InvalidHint {
-            input: redact_userinfo(s),
+            input: parse::redact(s),
             reason: e.to_string(),
         })?;
         Self::new(url)
@@ -398,6 +398,22 @@ mod tests {
         let shown = format!("{err} {err:?}");
         assert!(!shown.contains("canary-pass"), "{shown}");
         assert!(shown.contains("***"), "{shown}");
+    }
+
+    #[test]
+    fn userinfo_is_redacted_when_the_input_has_no_scheme() {
+        // `host:port` form with userinfo and an unparsable port: the URL parser fails, and the raw
+        // input must not reach the error.
+        for input in ["user:canary-pass@host:99999", "canary-pass@10.0.0.1:99999"] {
+            let err = hint(input).unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(
+                matches!(err, TargetParseError::InvalidHint { .. }),
+                "{shown}"
+            );
+            assert!(!shown.contains("canary-pass"), "{input}: {shown}");
+            assert!(shown.contains("***@"), "{input}: {shown}");
+        }
     }
 
     #[test]
