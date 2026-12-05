@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod api_scan;
+mod check_actions;
+mod check_deps;
+mod check_package;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <command>\n\ncommands:\n  api-scan   fail when a public item exposes a foreign type outside the allow-list";
+const USAGE: &str = "usage: cargo xtask <command>\n\ncommands:\n  api-scan        fail when a public item exposes a foreign type outside the allow-list\n  check-deps      dependency-graph invariants (no aws-lc, one hyper 1.x, one rustls 0.23)\n  check-actions   every workflow `uses:` is SHA-pinned and matches its tag comment\n  check-package   the packaged file list is the expected one";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -16,25 +19,38 @@ fn workspace_root() -> PathBuf {
         .unwrap_or_default()
 }
 
+fn report(name: &str, result: Result<Vec<String>, String>) -> ExitCode {
+    match result {
+        Ok(problems) if problems.is_empty() => {
+            println!("{name}: clean");
+            ExitCode::SUCCESS
+        }
+        Ok(problems) => {
+            for problem in &problems {
+                eprintln!("{name}: {problem}");
+            }
+            ExitCode::FAILURE
+        }
+        Err(message) => {
+            eprintln!("{name}: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("api-scan") => match api_scan::run(&workspace_root()) {
-            Ok(violations) if violations.is_empty() => {
-                println!("api-scan: clean");
-                ExitCode::SUCCESS
-            }
-            Ok(violations) => {
-                for violation in &violations {
-                    eprintln!("api-scan: {violation}");
-                }
-                ExitCode::FAILURE
-            }
-            Err(message) => {
-                eprintln!("api-scan: {message}");
-                ExitCode::FAILURE
-            }
-        },
+    let root = workspace_root();
+    match std::env::args().nth(1).as_deref() {
+        Some("api-scan") => report(
+            "api-scan",
+            api_scan::run(&root).map(|v| v.iter().map(ToString::to_string).collect()),
+        ),
+        Some("check-deps") => report("check-deps", check_deps::run(&root)),
+        Some("check-actions") => report(
+            "check-actions",
+            check_actions::run(&root, &check_actions::GitLsRemote),
+        ),
+        Some("check-package") => report("check-package", check_package::run(&root)),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

@@ -1,0 +1,74 @@
+# cargo-deny policy (plan step 0.2b).
+#
+# `bans`, `sources` and `licenses` block every PR. `advisories` is non-blocking on PRs and blocking
+# in nightly.yml and the release workflow.
+
+[graph]
+all-features = true
+exclude-dev = false
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = [
+    # The project uses ring, never aws-lc (user decision), and no system TLS stack.
+    { crate = "aws-lc-rs" },
+    { crate = "aws-lc-sys" },
+    { crate = "aws-lc-fips-sys" },
+    { crate = "openssl" },
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
+]
+
+# reqwest must stay minimal: no default TLS, no decompression, no HTTP/2, no system proxy.
+[[bans.features]]
+crate = "reqwest"
+deny = [
+    "default-tls",
+    "rustls",
+    "native-tls",
+    "native-tls-no-alpn",
+    "native-tls-vendored",
+    "native-tls-vendored-no-alpn",
+    "__native-tls",
+    "__native-tls-alpn",
+    "__rustls-aws-lc-rs",
+    "gzip",
+    "brotli",
+    "zstd",
+    "deflate",
+    "http2",
+    "http3",
+    "system-proxy",
+]
+
+[[bans.features]]
+crate = "rustls"
+deny = ["aws-lc-rs", "aws_lc_rs", "fips"]
+
+[[bans.features]]
+crate = "serde_json"
+deny = ["unbounded_depth"]
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]

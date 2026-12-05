@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 // The skeleton declares crate-private interfaces ahead of their users. Removed once the pipeline
 // (plan steps 2.3 to 3.4) consumes them.
 #![allow(dead_code)]

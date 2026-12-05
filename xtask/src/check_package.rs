@@ -1,0 +1,125 @@
+//! `cargo xtask check-package`: asserts what `cargo package -p llm-discovery` would publish.
+//!
+//! Fixtures, snapshots, recorded TUI data, spikes and anything unexpected must never be packaged.
+
+use std::path::Path;
+use std::process::Command;
+
+/// Path prefixes that must never be packaged.
+const FORBIDDEN_PREFIXES: &[&str] = &[
+    "tests/fixtures/",
+    "tests/snapshots/",
+    "tests/data/",
+    "spikes/",
+    "../",
+];
+
+/// Exact files that may be packaged.
+const ALLOWED_FILES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.toml.orig",
+    "Cargo.lock",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    ".cargo_vcs_info.json",
+];
+
+/// Prefixes under which files may be packaged.
+const ALLOWED_PREFIXES: &[&str] = &["src/", "docs/", "examples/", "tests/"];
+
+/// Checks a file list (one path per line, as printed by `cargo package --list`).
+pub fn check_list(list: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut has_manifest = false;
+    let mut has_lib = false;
+    for path in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let path = path.replace('\\', "/");
+        if path == "Cargo.toml" {
+            has_manifest = true;
+        }
+        if path == "src/lib.rs" {
+            has_lib = true;
+        }
+        if FORBIDDEN_PREFIXES.iter().any(|p| path.starts_with(p)) {
+            problems.push(format!("`{path}` must not be packaged"));
+            continue;
+        }
+        let allowed = ALLOWED_FILES.contains(&path.as_str())
+            || ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p));
+        if !allowed {
+            problems.push(format!("`{path}` is not in the expected package file list"));
+        }
+    }
+    if !has_manifest {
+        problems.push("Cargo.toml is missing from the package".to_owned());
+    }
+    if !has_lib {
+        problems.push("src/lib.rs is missing from the package".to_owned());
+    }
+    problems
+}
+
+/// Lists the files of the `llm-discovery` package and checks them.
+///
+/// # Errors
+///
+/// Returns a message when `cargo package --list` fails.
+pub fn run(root: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new("cargo")
+        .current_dir(root)
+        .args(["package", "-p", "llm-discovery", "--locked", "--list"])
+        .output()
+        .map_err(|e| format!("failed to run cargo package: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo package --list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(check_list(&String::from_utf8_lossy(&output.stdout)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = "Cargo.toml\nCargo.toml.orig\nREADME.md\nsrc/lib.rs\nsrc/error.rs\ndocs/troubleshooting.md\nexamples/probe.rs\ntests/api_traits.rs\ntests/support/mod.rs\n";
+
+    #[test]
+    fn expected_list_passes() {
+        assert!(check_list(GOOD).is_empty());
+    }
+
+    #[test]
+    fn fixtures_snapshots_data_and_spikes_are_rejected() {
+        for bad in [
+            "tests/fixtures/ollama/a/manifest.json",
+            "tests/snapshots/x.snap",
+            "tests/data/run.ndjson",
+            "spikes/transport-spike/Cargo.toml",
+        ] {
+            let problems = check_list(&format!("{GOOD}{bad}\n"));
+            assert_eq!(problems.len(), 1, "{bad}: {problems:?}");
+            assert!(problems[0].contains("must not be packaged"));
+        }
+    }
+
+    #[test]
+    fn unexpected_files_are_rejected() {
+        let problems = check_list(&format!("{GOOD}.env\nscripts/x.sh\n"));
+        assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn missing_manifest_or_lib_is_reported() {
+        let problems = check_list("README.md\n");
+        assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn windows_separators_are_normalised() {
+        let problems = check_list(&format!("{GOOD}tests\\fixtures\\a.json\n"));
+        assert_eq!(problems.len(), 1);
+    }
+}
