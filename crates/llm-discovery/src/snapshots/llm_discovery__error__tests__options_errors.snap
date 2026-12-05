@@ -1,0 +1,11 @@
+---
+source: crates/llm-discovery/src/error.rs
+expression: "table.join(\"\\n\")"
+---
+Enrich requires Identify; enable Capability::Identify or remove Capability::Enrich
+no capabilities selected; use Capabilities::STANDARD or another preset
+max_hosts must be at least 1 (use 1 for serial execution)
+invalid ping_timeout: too short (valid range: 200ms..=10s)
+failed to read CA file ca.pem: no such file
+CA file ca.pem contains no valid PEM certificates
+invalid hint: invalid hint 'http://***@10.0.0.1:8000': put credentials in Credentials, not the URL

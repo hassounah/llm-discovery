@@ -42,11 +42,14 @@ surge-ping = { version = "0.9.1", optional = true }
 if-addrs = { version = "0.15", optional = true }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rlimit = "0.12"
 
 [dev-dependencies]
 static_assertions = "1.1"
 unicode-general-category = "1"
+insta = "1"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [lints]
 workspace = true

@@ -492,4 +492,166 @@ mod tests {
         assert_eq!(UnreachableKind::NoRoute.to_string(), "no route to host");
         assert_eq!(ProbeError::Cancelled.to_string(), "probe cancelled");
     }
+
+    /// Fails to compile when a `ScanError` variant is added without a snapshot row.
+    fn scan_error_row(e: &ScanError) -> String {
+        match e {
+            ScanError::Options(_)
+            | ScanError::Target(_)
+            | ScanError::NoHosts { .. }
+            | ScanError::OutOfScope { .. }
+            | ScanError::TooManyHosts { .. }
+            | ScanError::IdentifyRequired
+            | ScanError::HttpClient(_)
+            | ScanError::Cancelled { .. }
+            | ScanError::DeadlineExceeded { .. }
+            | ScanError::NoRuntime => format!("{:<18} {e}", e.code()),
+        }
+    }
+
+    #[test]
+    fn snapshot_scan_error_messages_and_code_table() {
+        let errors = vec![
+            ScanError::Options(OptionsError::NoCapabilities),
+            ScanError::Target(TargetParseError::UseTargetsForLists {
+                input: "a,b".into(),
+            }),
+            ScanError::NoHosts {
+                reason: NoHostsReason::EmptyTargets,
+            },
+            ScanError::NoHosts {
+                reason: NoHostsReason::AllDnsFailed {
+                    names: vec!["gpu1".into(), "gpu2".into()],
+                },
+            },
+            ScanError::NoHosts {
+                reason: NoHostsReason::NoLocalInterfaces,
+            },
+            ScanError::OutOfScope {
+                example: "8.8.8.8".into(),
+            },
+            ScanError::TooManyHosts {
+                requested: 5000,
+                max: 4096,
+            },
+            ScanError::TooManyHosts {
+                requested: 1u128 << 64,
+                max: 4096,
+            },
+            ScanError::IdentifyRequired,
+            ScanError::HttpClient("root store unavailable".into()),
+            ScanError::Cancelled {
+                models: vec![],
+                warnings: vec![],
+            },
+            ScanError::DeadlineExceeded {
+                models: vec![],
+                warnings: vec![],
+            },
+            ScanError::NoRuntime,
+        ];
+        let table: Vec<String> = errors.iter().map(scan_error_row).collect();
+        insta::assert_snapshot!("scan_errors", table.join("\n"));
+    }
+
+    #[test]
+    fn snapshot_options_error_messages() {
+        let errors = vec![
+            OptionsError::EnrichRequiresIdentify,
+            OptionsError::NoCapabilities,
+            OptionsError::ZeroLimit { name: "max_hosts" },
+            OptionsError::InvalidTimeout {
+                name: "ping_timeout",
+                reason: "too short",
+                valid: "200ms..=10s",
+            },
+            OptionsError::CaFile {
+                path: "ca.pem".into(),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
+            },
+            OptionsError::CaInvalid {
+                path: "ca.pem".into(),
+            },
+            OptionsError::Hint(TargetParseError::InvalidHint {
+                input: "http://***@10.0.0.1:8000".into(),
+                reason: "put credentials in Credentials, not the URL".into(),
+            }),
+        ];
+        // Exhaustiveness guard: a new variant must get a row above.
+        for e in &errors {
+            match e {
+                OptionsError::EnrichRequiresIdentify
+                | OptionsError::NoCapabilities
+                | OptionsError::ZeroLimit { .. }
+                | OptionsError::InvalidTimeout { .. }
+                | OptionsError::CaFile { .. }
+                | OptionsError::CaInvalid { .. }
+                | OptionsError::Hint(_) => {}
+            }
+        }
+        let table: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        insta::assert_snapshot!("options_errors", table.join("\n"));
+    }
+
+    #[test]
+    fn snapshot_unreachable_kinds_and_probe_errors() {
+        let kinds = [
+            UnreachableKind::Refused,
+            UnreachableKind::TimedOut { after_ms: 2000 },
+            UnreachableKind::DnsFailed,
+            UnreachableKind::NoRoute,
+        ];
+        for k in &kinds {
+            match k {
+                UnreachableKind::Refused
+                | UnreachableKind::TimedOut { .. }
+                | UnreachableKind::DnsFailed
+                | UnreachableKind::NoRoute => {}
+            }
+        }
+        let url = Url::parse("http://10.0.0.1:8000").unwrap();
+        let mut rows: Vec<String> = kinds.iter().map(ToString::to_string).collect();
+        rows.push("--".into());
+        let probe_errors = vec![
+            ProbeError::InvalidUrl {
+                input: "http://***@10.0.0.1".into(),
+                reason: "userinfo is not allowed",
+            },
+            ProbeError::OutOfScope { url: url.clone() },
+            ProbeError::Unreachable {
+                url: url.clone(),
+                kind: UnreachableKind::Refused,
+                source: None,
+            },
+            ProbeError::Tls {
+                url: url.clone(),
+                reason: "unknown issuer".into(),
+            },
+            ProbeError::AuthRequired {
+                url: url.clone(),
+                provider_guess: Some(ProviderId::VLLM),
+            },
+            ProbeError::CredentialsRejected { url: url.clone() },
+            ProbeError::NotIdentified { url: url.clone() },
+            ProbeError::DeadlineExceeded { url },
+            ProbeError::Options(OptionsError::NoCapabilities),
+            ProbeError::Cancelled,
+        ];
+        for e in &probe_errors {
+            match e {
+                ProbeError::InvalidUrl { .. }
+                | ProbeError::OutOfScope { .. }
+                | ProbeError::Unreachable { .. }
+                | ProbeError::Tls { .. }
+                | ProbeError::AuthRequired { .. }
+                | ProbeError::CredentialsRejected { .. }
+                | ProbeError::NotIdentified { .. }
+                | ProbeError::DeadlineExceeded { .. }
+                | ProbeError::Options(_)
+                | ProbeError::Cancelled => {}
+            }
+        }
+        rows.extend(probe_errors.iter().map(ToString::to_string));
+        insta::assert_snapshot!("unreachable_kinds_and_probe_errors", rows.join("\n"));
+    }
 }
