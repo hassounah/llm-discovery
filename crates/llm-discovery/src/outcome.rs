@@ -52,8 +52,10 @@ pub struct ProbeReport {
     /// The endpoint that answered.
     pub endpoint: DiscoveredEndpoint,
     /// Its models.
+    #[serde(default)]
     pub models: Vec<DiscoveredModel>,
     /// Warnings raised, for example that a URL path was stripped.
+    #[serde(default)]
     pub warnings: Vec<ScanWarning>,
 }
 

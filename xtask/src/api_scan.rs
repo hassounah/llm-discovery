@@ -24,9 +24,38 @@ const ALLOWED_TYPES: &[(&str, &str)] = &[
     ("ipnet", "IpNet"),
     ("futures_core", "Stream"),
     ("futures_util", "StreamExt"),
-    // Exposed only with the `unstable-provider-dsl` feature.
-    ("serde_json", "Value"),
+    // serde's own traits are how every serializable public type is expressed; serde is 1.x.
+    ("serde", "Serialize"),
+    ("serde", "Deserialize"),
+    ("serde", "Serializer"),
+    ("serde", "Deserializer"),
+    ("serde_core", "Serialize"),
+    ("serde_core", "Deserialize"),
+    ("serde_core", "Serializer"),
+    ("serde_core", "Deserializer"),
 ];
+
+/// Allowed only when the `unstable-provider-dsl` feature is enabled (the DSL is outside the semver
+/// promise).
+const ALLOWED_WITH_DSL: &[(&str, &str)] = &[("serde_json", "Value")];
+
+/// Which feature set a pass of the scan covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// Default features: no foreign type beyond the allow-list, `serde_json::Value` included.
+    Default,
+    /// All features: `serde_json::Value` is additionally allowed.
+    AllFeatures,
+}
+
+impl Pass {
+    fn cargo_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Default => &[],
+            Self::AllFeatures => &["--all-features"],
+        }
+    }
+}
 
 /// A public item that exposes a foreign type outside the allow-list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,17 +78,20 @@ impl fmt::Display for Violation {
 ///
 /// Returns a message when rustdoc fails or its output cannot be read.
 pub fn run(workspace_root: &Path) -> Result<Vec<Violation>, String> {
+    let mut all = run_pass(workspace_root, Pass::Default)?;
+    all.extend(run_pass(workspace_root, Pass::AllFeatures)?);
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+
+fn run_pass(workspace_root: &Path, pass: Pass) -> Result<Vec<Violation>, String> {
     let status = Command::new("cargo")
         .current_dir(workspace_root)
         .arg(format!("+{PINNED_NIGHTLY}"))
-        .args([
-            "rustdoc",
-            "-p",
-            "llm-discovery",
-            "--all-features",
-            "--locked",
-            "--",
-        ])
+        .args(["rustdoc", "-p", "llm-discovery", "--locked"])
+        .args(pass.cargo_args())
+        .arg("--")
         .args(["-Z", "unstable-options", "--output-format", "json"])
         .status()
         .map_err(|e| format!("failed to run cargo rustdoc: {e}"))?;
@@ -73,36 +105,132 @@ pub fn run(workspace_root: &Path) -> Result<Vec<Violation>, String> {
         .map_err(|e| format!("failed to read {}: {e}", json_path.display()))?;
     let doc: Value =
         serde_json::from_str(&text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
-    Ok(scan_doc(&doc))
+    Ok(scan_doc(&doc, pass))
 }
 
 /// Checks a parsed rustdoc JSON document.
-pub fn scan_doc(doc: &Value) -> Vec<Violation> {
+pub fn scan_doc(doc: &Value, pass: Pass) -> Vec<Violation> {
     let Some(index) = doc.get("index").and_then(Value::as_object) else {
         return Vec::new();
     };
-    let exposed = exposed_ids(index);
     let mut violations = BTreeSet::new();
-    for id in &exposed {
-        let Some(item) = index.get(id) else { continue };
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("<unnamed>");
-        let mut refs = Vec::new();
-        if let Some(inner) = item.get("inner") {
-            collect_refs(inner, &mut refs);
-        }
-        for ref_id in refs {
-            if let Some(foreign) = foreign_path(doc, &ref_id) {
-                violations.insert(Violation {
-                    item: name.to_owned(),
-                    foreign,
-                });
-            }
+    for (item_name, ref_id) in surface_refs(index) {
+        if let Some(foreign) = foreign_path(doc, &ref_id, pass) {
+            violations.insert(Violation {
+                item: item_name,
+                foreign,
+            });
         }
     }
     violations.into_iter().collect()
+}
+
+/// Every (exposing item name, referenced type id) pair on the public surface.
+///
+/// The surface is: public items (their whole `inner`), enum variants of public enums and their
+/// fields, public re-exports (`pub use`), and trait impls for public local types (the trait's
+/// generic arguments and the impl's items).
+fn surface_refs(index: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    let mut whole: BTreeSet<String> = BTreeSet::new();
+    for (id, item) in index {
+        if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
+            continue;
+        }
+        let Some(inner) = item.get("inner").and_then(Value::as_object) else {
+            continue;
+        };
+        let is_public = item.get("visibility").and_then(Value::as_str) == Some("public");
+        let name = item_name(item);
+        if let Some(use_item) = inner.get("use") {
+            if is_public && let Some(target) = use_item.get("id").and_then(id_string) {
+                refs.push((name, target));
+            }
+            continue;
+        }
+        if let Some(impl_item) = inner.get("impl") {
+            impl_surface(index, impl_item, &mut refs, &mut whole);
+            continue;
+        }
+        if inner.contains_key("module") || !is_public {
+            continue;
+        }
+        whole.insert(id.clone());
+        let variants = inner
+            .get("enum")
+            .and_then(|e| e.get("variants"))
+            .and_then(Value::as_array);
+        for variant_id in variants.into_iter().flatten().filter_map(id_string) {
+            whole.extend(variant_field_ids(index, &variant_id));
+            whole.insert(variant_id);
+        }
+    }
+    for id in whole {
+        let Some(item) = index.get(&id) else { continue };
+        let name = item_name(item);
+        let mut found = Vec::new();
+        if let Some(inner) = item.get("inner") {
+            collect_refs(inner, &mut found);
+        }
+        refs.extend(found.into_iter().map(|r| (name.clone(), r)));
+    }
+    refs
+}
+
+fn item_name(item: &Value) -> String {
+    item.get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("<unnamed>")
+        .to_owned()
+}
+
+/// Adds the surface of one impl block: only trait impls (inherent methods are public items on
+/// their own) of non-blanket, non-synthetic impls for public local types.
+fn impl_surface(
+    index: &serde_json::Map<String, Value>,
+    impl_item: &Value,
+    refs: &mut Vec<(String, String)>,
+    whole: &mut BTreeSet<String>,
+) {
+    let synthetic = impl_item
+        .get("is_synthetic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let blanket = impl_item.get("blanket_impl").is_some_and(|b| !b.is_null());
+    let Some(trait_ref) = impl_item.get("trait").filter(|t| !t.is_null()) else {
+        return;
+    };
+    if synthetic || blanket {
+        return;
+    }
+    let Some(target_id) = impl_item
+        .get("for")
+        .and_then(|f| f.get("resolved_path"))
+        .and_then(|p| p.get("id"))
+        .and_then(id_string)
+    else {
+        return;
+    };
+    let Some(target) = index.get(&target_id) else {
+        return;
+    };
+    if target.get("visibility").and_then(Value::as_str) != Some("public") {
+        return;
+    }
+    let name = format!("{} (trait impl)", item_name(target));
+    let mut found = Vec::new();
+    if let Some(args) = trait_ref.get("args") {
+        collect_refs(args, &mut found);
+    }
+    refs.extend(found.into_iter().map(|r| (name.clone(), r)));
+    whole.extend(
+        impl_item
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(id_string),
+    );
 }
 
 impl Ord for Violation {
@@ -115,39 +243,6 @@ impl PartialOrd for Violation {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
-}
-
-/// Ids of local items that are part of the public API surface.
-///
-/// That is every item with `public` visibility, plus the variants of public enums and their fields,
-/// which rustdoc marks with default visibility. Impl blocks and re-exports are skipped.
-fn exposed_ids(index: &serde_json::Map<String, Value>) -> BTreeSet<String> {
-    let mut exposed = BTreeSet::new();
-    for (id, item) in index {
-        if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
-            continue;
-        }
-        let Some(inner) = item.get("inner").and_then(Value::as_object) else {
-            continue;
-        };
-        if inner.contains_key("impl") || inner.contains_key("use") || inner.contains_key("module") {
-            continue;
-        }
-        let is_public = item.get("visibility").and_then(Value::as_str) == Some("public");
-        if !is_public {
-            continue;
-        }
-        exposed.insert(id.clone());
-        let variants = inner
-            .get("enum")
-            .and_then(|e| e.get("variants"))
-            .and_then(Value::as_array);
-        for variant_id in variants.into_iter().flatten().filter_map(id_string) {
-            exposed.extend(variant_field_ids(index, &variant_id));
-            exposed.insert(variant_id);
-        }
-    }
-    exposed
 }
 
 fn variant_field_ids(index: &serde_json::Map<String, Value>, variant_id: &str) -> Vec<String> {
@@ -203,7 +298,7 @@ fn collect_refs(value: &Value, out: &mut Vec<String>) {
 }
 
 /// Returns the full path of the type behind `id` when it is foreign and not allowed.
-fn foreign_path(doc: &Value, id: &str) -> Option<String> {
+fn foreign_path(doc: &Value, id: &str, pass: Pass) -> Option<String> {
     let entry = doc.get("paths")?.get(id)?;
     let crate_id = entry.get("crate_id")?.as_u64()?;
     if crate_id == 0 {
@@ -221,7 +316,11 @@ fn foreign_path(doc: &Value, id: &str) -> Option<String> {
         .filter_map(Value::as_str)
         .collect();
     let type_name = segments.last().copied().unwrap_or_default();
-    if ALLOWED_CRATES.contains(&crate_name) || ALLOWED_TYPES.contains(&(crate_name, type_name)) {
+    let key = (crate_name, type_name);
+    let allowed = ALLOWED_CRATES.contains(&crate_name)
+        || ALLOWED_TYPES.contains(&key)
+        || (pass == Pass::AllFeatures && ALLOWED_WITH_DSL.contains(&key));
+    if allowed {
         return None;
     }
     Some(segments.join("::"))
@@ -233,6 +332,11 @@ mod tests {
 
     use super::*;
 
+    /// Scans with default features, the strictest pass.
+    fn scan_doc(doc: &Value) -> Vec<Violation> {
+        super::scan_doc(doc, Pass::Default)
+    }
+
     fn doc(items: Value, paths: Value) -> Value {
         json!({
             "index": items,
@@ -241,9 +345,133 @@ mod tests {
                 "1": {"name": "core"},
                 "2": {"name": "url"},
                 "3": {"name": "reqwest"},
-                "4": {"name": "ipnet"}
+                "4": {"name": "ipnet"},
+                "5": {"name": "serde_json"},
+                "6": {"name": "hyper"}
             }
         })
+    }
+
+    #[test]
+    fn serde_json_value_is_allowed_only_with_the_dsl_feature() {
+        let d = doc(
+            json!({"10": public_fn("raw", 100)}),
+            json!({"100": {"crate_id": 5, "path": ["serde_json", "value", "Value"]}}),
+        );
+        assert_eq!(scan_doc(&d).len(), 1);
+        assert_eq!(super::scan_doc(&d, Pass::AllFeatures), vec![]);
+    }
+
+    #[test]
+    fn public_reexport_of_a_foreign_type_is_flagged() {
+        let reexport = json!({
+            "crate_id": 0,
+            "name": "Client",
+            "visibility": "public",
+            "inner": {"use": {"source": "reqwest::Client", "name": "Client", "id": 100, "is_glob": false}}
+        });
+        let private_reexport = json!({
+            "crate_id": 0,
+            "name": "Client",
+            "visibility": "default",
+            "inner": {"use": {"source": "reqwest::Client", "name": "Client", "id": 100, "is_glob": false}}
+        });
+        let paths = json!({"100": {"crate_id": 3, "path": ["reqwest", "Client"]}});
+        let found = scan_doc(&doc(json!({"10": reexport}), paths.clone()));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].foreign, "reqwest::Client");
+        assert_eq!(
+            scan_doc(&doc(json!({"10": private_reexport}), paths)),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn allow_listed_reexports_pass() {
+        let reexport = json!({
+            "crate_id": 0,
+            "name": "Url",
+            "visibility": "public",
+            "inner": {"use": {"source": "url::Url", "name": "Url", "id": 100, "is_glob": false}}
+        });
+        let d = doc(
+            json!({"10": reexport}),
+            json!({"100": {"crate_id": 2, "path": ["url", "Url"]}}),
+        );
+        assert_eq!(scan_doc(&d), vec![]);
+    }
+
+    fn trait_impl(for_id: u64, trait_arg_id: u64, items: Vec<u64>) -> Value {
+        json!({
+            "crate_id": 0,
+            "name": null,
+            "visibility": "default",
+            "inner": {"impl": {
+                "is_synthetic": false,
+                "blanket_impl": null,
+                "for": {"resolved_path": {"path": "MyError", "id": for_id}},
+                "trait": {"path": "From", "id": 900, "args": {"angle_bracketed": {"args": [
+                    {"type": {"resolved_path": {"path": "Error", "id": trait_arg_id}}}
+                ]}}},
+                "items": items
+            }}
+        })
+    }
+
+    fn public_struct(name: &str) -> Value {
+        json!({"crate_id": 0, "name": name, "visibility": "public", "inner": {"struct": {}}})
+    }
+
+    #[test]
+    fn foreign_type_in_a_trait_impl_argument_is_flagged() {
+        // impl From<hyper::Error> for MyError
+        let d = doc(
+            json!({"10": public_struct("MyError"), "11": trait_impl(10, 100, vec![])}),
+            json!({"100": {"crate_id": 6, "path": ["hyper", "error", "Error"]}}),
+        );
+        let found = scan_doc(&d);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].item, "MyError (trait impl)");
+        assert_eq!(found[0].foreign, "hyper::error::Error");
+    }
+
+    #[test]
+    fn trait_impl_methods_are_scanned_too() {
+        let method = json!({
+            "crate_id": 0,
+            "name": "from",
+            "visibility": "default",
+            "inner": {"function": {"sig": {"inputs": [["e", {"resolved_path": {"path": "Error", "id": 100}}]]}}}
+        });
+        let d = doc(
+            json!({"10": public_struct("MyError"), "11": trait_impl(10, 1, vec![12]), "12": method}),
+            json!({
+                "1": {"crate_id": 1, "path": ["core", "fmt", "Error"]},
+                "100": {"crate_id": 6, "path": ["hyper", "error", "Error"]}
+            }),
+        );
+        let found = scan_doc(&d);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].item, "from");
+    }
+
+    #[test]
+    fn impls_for_private_types_and_blanket_impls_are_ignored() {
+        let mut private = public_struct("Hidden");
+        private["visibility"] = json!("default");
+        let mut blanket = trait_impl(10, 100, vec![]);
+        blanket["inner"]["impl"]["blanket_impl"] = json!({"generic": "T"});
+        let paths = json!({"100": {"crate_id": 6, "path": ["hyper", "error", "Error"]}});
+        let d = doc(
+            json!({"10": private, "11": trait_impl(10, 100, vec![])}),
+            paths.clone(),
+        );
+        assert_eq!(scan_doc(&d), vec![]);
+        let d = doc(
+            json!({"10": public_struct("MyError"), "11": blanket}),
+            paths,
+        );
+        assert_eq!(scan_doc(&d), vec![]);
     }
 
     fn public_fn(name: &str, ref_id: u64) -> Value {
