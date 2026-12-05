@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::credentials::Credential;
+use crate::model::TlsStatus;
 
 /// The URL scheme of an origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,7 +31,9 @@ pub(crate) struct Origin {
     /// The hostname or IP literal, used for SNI and certificate verification.
     pub(crate) host: String,
     pub(crate) port: u16,
-    /// The scanned, in-scope addresses this origin may connect to.
+    /// The scanned, in-scope addresses this origin may connect to. The real transport keeps one
+    /// client and pool per (name, pin set), so several endpoints may share a name with different
+    /// sets (for example `[ip]` each) without ever sharing a connection.
     pub(crate) pin: Vec<IpAddr>,
 }
 
@@ -77,6 +80,9 @@ pub(crate) struct Fetched {
     /// Lower-cased names of the headers the library cares about, with their values.
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Arc<ParsedBody>,
+    /// The TLS state of the connection that produced this response: `None` for plain HTTP,
+    /// `Verified`, or `Unverified` under `accept_invalid_certs`. Failures are `FetchError::Tls`.
+    pub(crate) tls: TlsStatus,
 }
 
 /// How a connection attempt failed.

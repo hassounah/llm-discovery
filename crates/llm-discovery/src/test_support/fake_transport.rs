@@ -15,6 +15,7 @@ use crate::http::transport::{
     BodyClass, ConnectKind, FetchError, FetchFuture, Fetched, Method, Origin, ParsedBody,
     RequestSpec, TlsFailure, Transport,
 };
+use crate::model::TlsStatus;
 use crate::test_support::gauges::Gauge;
 
 /// A failure a route can be scripted to produce.
@@ -106,6 +107,7 @@ impl Canned {
             status: self.status,
             headers: self.headers,
             body: Arc::new(body),
+            tls: TlsStatus::None,
         }
     }
 }
