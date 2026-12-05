@@ -1,0 +1,9 @@
+{
+  "expected_provider": "lm_studio",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/api/v1/models", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"models\":[{\"type\":\"llm\",\"publisher\":\"x\",\"key\":\"model-a\",\"display_name\":\"Nice\\u001b[31m Name\\u202e\\u200b\\u0085\",\"architecture\":\"qw\\u001ben2\",\"quantization\":{\"name\":\"Q4\\u200b_K_M\",\"bits_per_weight\":4},\"size_bytes\":1,\"params_string\":\"7\\u202eB\",\"loaded_instances\":[],\"max_context_length\":4096,\"format\":\"gg\\u001buf\"}]}"}
+  ]
+}

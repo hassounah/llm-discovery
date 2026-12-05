@@ -1,0 +1,15 @@
+{
+  "expected_provider": "ollama",
+  "expected_confidence": "Probable",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/", "status": 200, "headers": {"content-type": "text/plain; charset=utf-8"}, "body": "Ollama is running"},
+    {"method": "GET", "path": "/api/version", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"version\":\"0.13.1\"}"},
+    {"method": "GET", "path": "/api/tags", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"models\":[{\"name\":\"llama3.2:latest\",\"model\":\"llama3.2:latest\",\"size\":2019393189,\"details\":{\"format\":\"gguf\",\"family\":\"llama\",\"parameter_size\":\"3.2B\",\"quantization_level\":\"Q4_K_M\"}},{\"name\":\"nomic-embed-text:latest\",\"model\":\"nomic-embed-text:latest\",\"size\":274302450,\"details\":{\"format\":\"gguf\",\"family\":\"nomic-bert\",\"parameter_size\":\"137M\",\"quantization_level\":\"F16\"}}]}"},
+    {"method": "GET", "path": "/api/ps", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"models\":[{\"name\":\"llama3.2:latest\",\"model\":\"llama3.2:latest\",\"context_length\":4096}]}"},
+    {"method": "POST", "path": "/api/show", "req_body": "{\"model\":\"llama3.2:latest\"}", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"model_info\":{\"general.architecture\":\"llama\",\"llama.context_length\":131072},\"capabilities\":[\"completion\",\"tools\"]}"},
+    {"method": "POST", "path": "/api/show", "req_body": "{\"model\":\"nomic-embed-text:latest\"}", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"model_info\":{\"general.architecture\":\"nomic-bert\",\"nomic-bert.context_length\":2048},\"capabilities\":[\"embedding\"]}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"llama3.2:latest\",\"object\":\"model\",\"created\":1731000000,\"owned_by\":\"library\"},{\"id\":\"nomic-embed-text:latest\",\"object\":\"model\",\"created\":1731000001,\"owned_by\":\"library\"}]}"}
+  ]
+}

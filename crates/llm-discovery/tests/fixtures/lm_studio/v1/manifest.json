@@ -1,0 +1,10 @@
+{
+  "expected_provider": "lm_studio",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/api/v1/models", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"models\":[{\"type\":\"llm\",\"publisher\":\"lmstudio-community\",\"key\":\"qwen2.5-7b-instruct\",\"display_name\":\"Qwen2.5 7B Instruct\",\"architecture\":\"qwen2\",\"quantization\":{\"name\":\"Q4_K_M\",\"bits_per_weight\":4},\"size_bytes\":4683073856,\"params_string\":\"7B\",\"loaded_instances\":[{\"id\":\"qwen2.5-7b-instruct\",\"config\":{\"context_length\":4096}}],\"max_context_length\":32768,\"format\":\"gguf\",\"capabilities\":{\"vision\":false,\"trained_for_tool_use\":true}},{\"type\":\"embedding\",\"publisher\":\"nomic-ai\",\"key\":\"text-embedding-nomic-embed-text-v1.5\",\"display_name\":\"Nomic Embed Text v1.5\",\"architecture\":\"nomic-bert\",\"quantization\":{\"name\":\"Q4_K_M\",\"bits_per_weight\":4},\"size_bytes\":84106624,\"params_string\":null,\"loaded_instances\":[],\"max_context_length\":2048,\"format\":\"gguf\"}]}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"data\":[{\"id\":\"qwen2.5-7b-instruct\",\"object\":\"model\",\"owned_by\":\"organization_owner\"},{\"id\":\"text-embedding-nomic-embed-text-v1.5\",\"object\":\"model\",\"owned_by\":\"organization_owner\"}],\"object\":\"list\"}"}
+  ]
+}

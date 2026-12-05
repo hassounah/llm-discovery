@@ -1,0 +1,11 @@
+{
+  "expected_provider": "tabby_api",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/.well-known/serviceinfo", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"version\":\"0.0.1\",\"software\":{\"name\":\"TabbyAPI\"}}"},
+    {"method": "GET", "path": "/api/extra/version", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"result\":\"KoboldCpp\",\"version\":\"1.80.3\"}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen2.5-7B-Instruct-exl2\",\"object\":\"model\",\"owned_by\":\"tabbyAPI\"}]}"}
+  ]
+}

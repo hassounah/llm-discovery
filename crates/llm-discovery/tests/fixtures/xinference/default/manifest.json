@@ -1,0 +1,11 @@
+{
+  "expected_provider": "xinference",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/v1/cluster/auth", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"auth\":false}"},
+    {"method": "GET", "path": "/v1/cluster/version", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"version\":\"1.2.0\",\"full-revisionid\":\"abc123\",\"date\":\"2025-01-10\",\"dirty\":false,\"error\":null}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"qwen2.5-instruct\",\"object\":\"model\",\"created\":0,\"owned_by\":\"xinference\",\"model_name\":\"qwen2.5-instruct\",\"model_type\":\"LLM\",\"model_format\":\"ggufv2\",\"model_size_in_billions\":7,\"quantization\":\"Q4_K_M\",\"context_length\":32768,\"model_ability\":[\"generate\",\"chat\",\"tools\"]},{\"id\":\"bge-m3\",\"object\":\"model\",\"created\":0,\"owned_by\":\"xinference\",\"model_name\":\"bge-m3\",\"model_type\":\"embedding\",\"model_format\":\"pytorch\",\"quantization\":\"none\",\"context_length\":8192}]}"}
+  ]
+}

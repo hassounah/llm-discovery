@@ -1,0 +1,10 @@
+{
+  "expected_provider": "tgi",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/info", "status": 200, "headers": {"server": "envoy", "content-type": "application/json"}, "body": "{\"model_id\":\"mistralai/Mistral-7B-Instruct-v0.3\",\"router\":\"text-generation-router\",\"version\":\"2.4.0\",\"max_total_tokens\":4096}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "envoy", "content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"mistralai/Mistral-7B-Instruct-v0.3\",\"object\":\"model\",\"created\":0,\"owned_by\":\"mistralai\"}]}"}
+  ]
+}

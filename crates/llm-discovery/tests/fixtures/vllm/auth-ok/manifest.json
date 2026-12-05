@@ -1,0 +1,11 @@
+{
+  "expected_provider": "vllm",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/version", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"version\":\"0.7.1\"}"},
+    {"method": "GET", "path": "/health", "status": 200, "headers": {"server": "uvicorn"}, "body": ""},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"meta-llama/Llama-3.1-8B-Instruct\",\"object\":\"model\",\"owned_by\":\"vllm\",\"max_model_len\":131072},{\"id\":\"my-lora\",\"object\":\"model\",\"owned_by\":\"vllm\",\"max_model_len\":131072}]}"}
+  ]
+}

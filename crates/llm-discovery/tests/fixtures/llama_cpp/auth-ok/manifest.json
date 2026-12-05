@@ -1,0 +1,11 @@
+{
+  "expected_provider": "llama_cpp",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/health", "status": 200, "headers": {"server": "llama.cpp", "content-type": "application/json; charset=utf-8"}, "body": "{\"status\":\"ok\"}"},
+    {"method": "GET", "path": "/props", "status": 200, "headers": {"server": "llama.cpp", "content-type": "application/json; charset=utf-8"}, "body": "{\"build_info\":\"b4321-aabbcc1\",\"default_generation_settings\":{\"n_ctx\":2048},\"modalities\":{\"vision\":false}}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "llama.cpp", "content-type": "application/json; charset=utf-8"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"llama-3.2-1b-instruct-q8_0.gguf\",\"object\":\"model\",\"owned_by\":\"llamacpp\",\"meta\":{\"n_ctx_train\":131072}}]}"}
+  ]
+}

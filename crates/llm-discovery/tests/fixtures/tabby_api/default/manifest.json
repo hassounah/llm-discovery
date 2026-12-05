@@ -1,0 +1,11 @@
+{
+  "expected_provider": "tabby_api",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/.well-known/serviceinfo", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"version\":\"0.0.1\",\"software\":{\"name\":\"TabbyAPI\",\"repository\":\"https://github.com/theroyallab/tabbyAPI\"}}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen2.5-7B-Instruct-exl2\",\"object\":\"model\",\"created\":1731000000,\"owned_by\":\"tabbyAPI\"}]}"},
+    {"method": "GET", "path": "/v1/model", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"id\":\"Qwen2.5-7B-Instruct-exl2\",\"object\":\"model\",\"created\":1731000000,\"owned_by\":\"tabbyAPI\",\"parameters\":{\"max_seq_len\":32768,\"use_vision\":false}}"}
+  ]
+}

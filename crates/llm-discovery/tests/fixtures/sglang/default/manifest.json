@@ -1,0 +1,12 @@
+{
+  "expected_provider": "sglang",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "\"SGLang is running\""},
+    {"method": "GET", "path": "/model_info", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"model_path\":\"Qwen/Qwen2.5-7B-Instruct\",\"tokenizer_path\":\"Qwen/Qwen2.5-7B-Instruct\",\"is_generation\":true,\"preferred_sampling_params\":null}"},
+    {"method": "GET", "path": "/server_info", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"version\":\"0.4.1\",\"model_path\":\"Qwen/Qwen2.5-7B-Instruct\"}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen/Qwen2.5-7B-Instruct\",\"object\":\"model\",\"created\":1731000000,\"owned_by\":\"sglang\",\"root\":\"Qwen/Qwen2.5-7B-Instruct\",\"max_model_len\":32768}]}"}
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "expected_provider": "litellm",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/health/liveliness", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "\"I'm alive!\""},
+    {"method": "GET", "path": "/health/readiness", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"status\":\"healthy\",\"db\":\"Not connected\",\"litellm_version\":\"1.55.8\"}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"data\":[{\"id\":\"gpt-4o\",\"object\":\"model\",\"created\":1677610602,\"owned_by\":\"openai\"},{\"id\":\"local-llama\",\"object\":\"model\",\"created\":1677610602,\"owned_by\":\"openai\"}],\"object\":\"list\"}"},
+    {"method": "GET", "path": "/model/info", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"data\":[{\"model_name\":\"gpt-4o\",\"litellm_params\":{\"model\":\"openai/gpt-4o\",\"api_base\":\"https://api.openai.com/v1\",\"api_key\":\"<redacted>\"},\"model_info\":{\"max_input_tokens\":128000,\"mode\":\"chat\",\"supports_vision\":true,\"supports_function_calling\":true}},{\"model_name\":\"local-llama\",\"litellm_params\":{\"model\":\"openai/llama3\",\"api_base\":\"http://10.0.0.1:8000\"},\"model_info\":{\"max_input_tokens\":8192,\"mode\":\"chat\",\"supports_vision\":false,\"supports_function_calling\":false}}]}"}
+  ]
+}

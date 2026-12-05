@@ -55,6 +55,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
       - run: cargo test --workspace --all-features --locked
+      - name: Synthetic fixture count
+        run: cargo test -p llm-discovery --test fixtures_schema --locked -- --nocapture counts_synthetic_fixtures
 
   test-no-default-features:
     name: test (no-default-features)

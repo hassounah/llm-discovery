@@ -1,0 +1,10 @@
+{
+  "expected_provider": "tgi",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/info", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"model_id\":\"meta-llama/Llama-3.1-8B-Instruct\",\"model_dtype\":\"torch.float16\",\"router\":\"text-generation-router\",\"version\":\"3.0.1\",\"max_total_tokens\":8192,\"max_input_tokens\":7167}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"meta-llama/Llama-3.1-8B-Instruct\",\"object\":\"model\",\"created\":0,\"owned_by\":\"meta-llama\"}]}"}
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "expected_provider": "none",
+  "expected_confidence": "Unidentified",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/", "status": 200, "headers": {"server": "nginx/1.24.0", "content-type": "text/html"}, "body": "<!DOCTYPE html><html><head><title>Welcome to nginx!</title></head><body><h1>Welcome to nginx!</h1><p>If you see this page, the nginx web server is successfully installed and working.</p></body></html>"},
+    {"method": "GET", "path": "/v1/models", "status": 404, "headers": {"server": "nginx/1.24.0", "content-type": "text/html"}, "body": "<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx/1.24.0</center></body></html>"},
+    {"method": "GET", "path": "/version", "status": 404, "headers": {"server": "nginx/1.24.0", "content-type": "text/html"}, "body": "<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center></body></html>"}
+  ]
+}

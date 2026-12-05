@@ -1,0 +1,12 @@
+{
+  "expected_provider": "none",
+  "expected_confidence": "Unidentified",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/", "status": 302, "headers": {"server": "TornadoServer/6.4", "content-type": "text/html; charset=UTF-8"}, "body": ""},
+    {"method": "GET", "path": "/api", "status": 200, "headers": {"server": "TornadoServer/6.4", "content-type": "application/json"}, "body": "{\"version\":\"2.14.2\"}"},
+    {"method": "GET", "path": "/version", "status": 404, "headers": {"server": "TornadoServer/6.4", "content-type": "text/html"}, "body": "<html><title>404: Not Found</title><body>404: Not Found</body></html>"},
+    {"method": "GET", "path": "/v1/models", "status": 404, "headers": {"server": "TornadoServer/6.4", "content-type": "text/html"}, "body": "<html><title>404: Not Found</title><body>404: Not Found</body></html>"}
+  ]
+}

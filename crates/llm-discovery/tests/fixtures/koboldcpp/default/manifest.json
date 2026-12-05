@@ -1,0 +1,12 @@
+{
+  "expected_provider": "koboldcpp",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/.well-known/serviceinfo", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"version\":\"0.0.1\",\"software\":{\"name\":\"KoboldCpp\",\"version\":\"1.80.3\"}}"},
+    {"method": "GET", "path": "/api/extra/version", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"result\":\"KoboldCpp\",\"version\":\"1.80.3\",\"protected\":false,\"txt2img\":false,\"vision\":true,\"transcribe\":false,\"multiplayer\":false,\"websearch\":false,\"tts\":false,\"embeddings\":false}"},
+    {"method": "GET", "path": "/api/extra/true_max_context_length", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"value\":8192}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"koboldcpp/mistral-7b-instruct\",\"object\":\"model\",\"created\":1731000000,\"owned_by\":\"koboldcpp\"}]}"}
+  ]
+}
