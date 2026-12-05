@@ -517,14 +517,15 @@ fn percent_decode(text: &str) -> String {
                 .and_then(|c| char::from(*c).to_digit(16))
                 .and_then(|d| u8::try_from(d).ok())
         };
-        if b == b'%'
-            && let (Some(hi), Some(lo)) = (hex(1), hex(2))
-        {
-            out.push(hi * 16 + lo);
-            i += 3;
-        } else {
-            out.push(b);
-            i += 1;
+        match (b, hex(1), hex(2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push(hi * 16 + lo);
+                i += 3;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
         }
     }
     String::from_utf8_lossy(&out).into_owned()
