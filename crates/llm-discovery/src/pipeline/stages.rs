@@ -436,7 +436,12 @@ mod tests {
         let mut e = sample_model().endpoint;
         e.host = host(ip, None);
         e.port = port;
-        e.base_url = Url::parse(&format!("http://{ip}:{port}/")).unwrap();
+        let literal = if ip.contains(':') {
+            format!("[{ip}]")
+        } else {
+            ip.to_owned()
+        };
+        e.base_url = Url::parse(&format!("http://{literal}:{port}/")).unwrap();
         e
     }
 
