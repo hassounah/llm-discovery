@@ -11,6 +11,8 @@ documentation = "https://docs.rs/llm-discovery"
 readme = "README.md"
 keywords = ["llm", "discovery", "ollama", "vllm", "network"]
 categories = ["network-programming"]
+# Recorded and synthetic fixtures are test data only; `cargo xtask check-package` enforces this.
+exclude = ["tests/fixtures/"]
 
 [features]
 default = ["ping", "local-subnets"]
