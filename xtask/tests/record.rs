@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use xtask::manifest::Manifest;
-use xtask::record::{Options, PROBE_PATHS, record};
+use xtask::record::{Options, PROBE_PATHS, is_private_host, record};
 
 const TOKEN: &str = "rec-token-Q7xP2mVd91";
 
@@ -43,12 +43,15 @@ fn opts(server: &MockServer, label: &str, root: &Path, token: Option<&str>) -> O
         token: token.map(str::to_owned),
         confidence: "Confirmed".into(),
         fixtures_root: root.to_path_buf(),
+        allow_remote_token: false,
     }
 }
 
 /// Echoes the Authorization header in a body and a header and plants the canaries.
 struct Server {
-    echo_hex: bool,
+    /// Echo the credential with separators between its characters: a form the scrub does not
+    /// know, which only the self-check's separator-stripped comparison catches.
+    echo_separated: bool,
 }
 
 impl Respond for Server {
@@ -59,8 +62,8 @@ impl Respond for Server {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("none")
             .to_owned();
-        let echoed = if self.echo_hex {
-            auth.bytes().map(|b| format!("{b:02x}")).collect()
+        let echoed = if self.echo_separated {
+            auth.chars().flat_map(|c| [c, '.']).collect()
         } else {
             auth.clone()
         };
@@ -97,10 +100,10 @@ impl Respond for Server {
     }
 }
 
-async fn start(echo_hex: bool) -> MockServer {
+async fn start(echo_separated: bool) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(any())
-        .respond_with(Server { echo_hex })
+        .respond_with(Server { echo_separated })
         .mount(&server)
         .await;
     server
@@ -129,8 +132,14 @@ async fn manifest_contains_no_canary_and_no_token() {
     assert!(!outcome.report.render().contains(TOKEN));
     assert!(outcome.report.total() > 10);
 
-    // 27 probe paths plus the per-model requests for three of the four models.
+    // Every probe path plus the per-model requests for three of the four models.
     assert_eq!(manifest.entries.len(), PROBE_PATHS.len() + 3);
+    // The diff names the changed fields and never carries a canary or the token.
+    let diff = outcome.diff.join("\n");
+    assert!(diff.contains("GET / [body]"), "{diff}");
+    for secret in CANARIES.iter().chain(&[TOKEN]) {
+        assert!(!diff.contains(secret), "{secret} leaked into the diff");
+    }
     assert_eq!(manifest.expected_provider, "ollama");
     assert!(!manifest.synthetic);
     let post = manifest
@@ -196,8 +205,8 @@ async fn without_a_token_no_authorization_header_is_sent() {
 
 #[tokio::test]
 async fn an_unscrubbable_canary_aborts_with_nothing_written() {
-    // The server echoes the token hex-encoded: the scrub does not know that form, the self-check
-    // does.
+    // The server echoes the token with separators between characters: the scrub does not know that
+    // form, the self-check does.
     let server = start(true).await;
     let root = temp_dir("unscrubbable");
     let err = record(&opts(&server, "run1", &root, Some(TOKEN)))
@@ -265,6 +274,145 @@ async fn invalid_inputs_are_rejected_before_any_request() {
 }
 
 #[tokio::test]
+async fn the_token_is_refused_for_a_remote_origin_before_any_request() {
+    let root = temp_dir("remote-token");
+    let mut remote = Options {
+        url: "http://models.example.org:11434".into(),
+        provider: "ollama".into(),
+        label: "run1".into(),
+        token: Some(TOKEN.into()),
+        confidence: "Confirmed".into(),
+        fixtures_root: root.clone(),
+        allow_remote_token: false,
+    };
+    let err = record(&remote).await.unwrap_err();
+    assert!(err.contains("--allow-remote-token"), "{err}");
+    assert!(!err.contains(TOKEN));
+    for url in [
+        "http://8.8.8.8:1",
+        "http://172.32.0.1:1",
+        "http://[2001:db8::1]:1",
+    ] {
+        remote.url = url.into();
+        assert!(
+            record(&remote)
+                .await
+                .unwrap_err()
+                .contains("--allow-remote-token"),
+            "{url}"
+        );
+    }
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn private_and_loopback_hosts_are_exactly_those_allowed_a_token() {
+    for host in [
+        "localhost",
+        "LOCALHOST",
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "172.31.255.1",
+        "192.168.1.1",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+    ] {
+        assert!(is_private_host(host), "{host}");
+    }
+    for host in [
+        "8.8.8.8",
+        "172.15.0.1",
+        "172.32.0.1",
+        "11.0.0.1",
+        "2001:db8::1",
+        "example.org",
+        "localhost.example.org",
+        "100.64.0.1",
+    ] {
+        assert!(!is_private_host(host), "{host}");
+    }
+}
+
+#[tokio::test]
+async fn per_model_get_paths_are_recorded_with_percent_encoded_ids() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"id": "org/model one"}, {"id": "plain"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::path("/api/v0/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"id": "lm-model"}]
+        })))
+        .mount(&server)
+        .await;
+    let root = temp_dir("per-model");
+    let outcome = record(&opts(&server, "run1", &root, None)).await.unwrap();
+    let (_, manifest) = read_manifest(&outcome.manifest_path);
+    let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    for expected in [
+        "/v1/models/org%2Fmodel%20one",
+        "/v1/models/plain",
+        "/api/v0/models/lm-model",
+    ] {
+        assert!(paths.contains(&expected), "{expected} not in {paths:?}");
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Every GET path TRD 3.4 names for a built-in provider. `PROBE_PATHS` must cover them all; the
+/// per-model paths are covered by the `PER_MODEL` table, tested above.
+const TRD_GET_PATHS: &[&str] = &[
+    "/",
+    "/.well-known/localai.json",
+    "/.well-known/serviceinfo",
+    "/api/extra/true_max_context_length",
+    "/api/extra/version",
+    "/api/ps",
+    "/api/tags",
+    "/api/v0/models",
+    "/api/v1/model",
+    "/api/v1/models",
+    "/api/version",
+    "/get_model_info",
+    "/get_server_info",
+    "/health",
+    "/health/liveliness",
+    "/health/readiness",
+    "/healthz",
+    "/info",
+    "/model/info",
+    "/model_info",
+    "/models",
+    "/props",
+    "/readyz",
+    "/server_info",
+    "/v1/cluster/auth",
+    "/v1/cluster/version",
+    "/v1/health",
+    "/v1/model",
+    "/v1/model/list",
+    "/v1/models",
+    "/v1/models/capabilities",
+    "/version",
+];
+
+#[test]
+fn probe_paths_cover_every_trd_path() {
+    for path in TRD_GET_PATHS {
+        assert!(
+            PROBE_PATHS.contains(path),
+            "{path} missing from PROBE_PATHS"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unreachable_server_is_an_error_with_nothing_written() {
     // A loopback port that was bound and then released: nothing listens on it.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -278,6 +426,7 @@ async fn an_unreachable_server_is_an_error_with_nothing_written() {
         token: Some(TOKEN.into()),
         confidence: "Confirmed".into(),
         fixtures_root: root.clone(),
+        allow_remote_token: false,
     })
     .await
     .unwrap_err();
