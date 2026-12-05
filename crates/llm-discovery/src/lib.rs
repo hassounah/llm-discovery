@@ -28,6 +28,8 @@ mod provider;
 #[allow(dead_code)]
 mod sanitize;
 mod scanner;
+// Expansion, scope, resolution and preparation are consumed by the driver (plan step 3.3a).
+#[allow(dead_code)]
 mod target;
 #[cfg(test)]
 #[allow(dead_code)]
