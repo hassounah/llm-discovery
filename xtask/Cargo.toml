@@ -7,7 +7,20 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+regex = "1"
+# The recorder is plain http only (TRD 7.5, BE H-6). The workspace unifies reqwest's rustls feature
+# on (the library needs it), and building a client then needs a TLS config even for http, so the
+# same feature and an empty-root ring config are set here explicitly. That keeps `-p xtask` and
+# `--workspace` builds identical.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { workspace = true }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tokio = { version = "1.54", default-features = false, features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt", "macros"] }
+wiremock = "0.6.5"
 
 [lints]
 workspace = true
