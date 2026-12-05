@@ -794,9 +794,12 @@ mod tests {
         let hint = AuthHint::get("/api/extra/version", "/protected", json!(true));
         let def = builder().auth_hint(hint.clone()).build().unwrap();
         assert_eq!(def.auth_hints(), [hint]);
-        let back: ProviderDef =
-            serde_json::from_str(&serde_json::to_string(&def).unwrap()).unwrap();
-        assert_eq!(back.auth_hints(), def.auth_hints());
+        #[cfg(feature = "unstable-provider-dsl")]
+        {
+            let back: ProviderDef =
+                serde_json::from_str(&serde_json::to_string(&def).unwrap()).unwrap();
+            assert_eq!(back.auth_hints(), def.auth_hints());
+        }
 
         let bad_pointer = err(builder().auth_hint(AuthHint::get("/x", "protected", json!(true))));
         assert!(

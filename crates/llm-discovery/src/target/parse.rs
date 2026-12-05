@@ -13,13 +13,7 @@ use crate::error::TargetParseError;
 
 /// Replaces anything before the last `@` with `***@`, with or without a scheme.
 pub(crate) fn redact(input: &str) -> String {
-    if input.contains("://") {
-        return redact_userinfo(input);
-    }
-    match input.rsplit_once('@') {
-        Some((_, host)) => format!("***@{host}"),
-        None => input.to_owned(),
-    }
+    redact_userinfo(input)
 }
 
 fn bad_host(input: &str, reason: impl Into<String>) -> TargetParseError {

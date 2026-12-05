@@ -45,19 +45,8 @@ pub(crate) struct ParsedProbe {
 
 fn invalid(input: &str, reason: &'static str) -> ProbeError {
     ProbeError::InvalidUrl {
-        input: redact(input),
+        input: redact_userinfo(input),
         reason,
-    }
-}
-
-/// The input with userinfo replaced by `***`, with or without a scheme.
-fn redact(input: &str) -> String {
-    if input.contains("://") {
-        return redact_userinfo(input);
-    }
-    match input.rsplit_once('@') {
-        Some((_, rest)) => format!("***@{rest}"),
-        None => input.to_owned(),
     }
 }
 

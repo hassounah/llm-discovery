@@ -125,6 +125,14 @@ fn userinfo_is_rejected_and_redacted_in_the_error() {
         format!("https://user:{CANARY}@gpu1/v1"),
         format!("http://:{CANARY}@10.0.0.5:8000"),
         format!("user:{CANARY}@10.0.0.5:8000"),
+        // Passwords holding URL delimiters, and a second `://` later in the input.
+        format!("http://admin:{CANARY}#ss@host:8080"),
+        format!("http://admin:{CANARY}/x?y@host:8080/p"),
+        format!("http://admin:{CANARY}?q=1@host:8080"),
+        format!("user:{CANARY}@host:80/r?u=http://x"),
+        format!("http://a:{CANARY}@@host:80"),
+        format!("ftp://user:{CANARY}@host:21"),
+        format!("{CANARY}@host:99999"),
     ] {
         let err = parse_probe_url(&input).unwrap_err();
         let shown = format!("{err} | {err:?}");

@@ -267,15 +267,26 @@ impl From<Hint> for HintRepr {
     }
 }
 
-/// Replaces any `user:pass@` prefix of the authority in `raw` with `***@`.
+/// Whether `s` is a URL scheme (`[A-Za-z][A-Za-z0-9+.-]*`).
+fn is_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+/// Replaces everything up to the **last** `@` of `raw` (after an optional scheme) with `***@`.
+///
+/// This is for error text and logs, so it errs on the side of hiding too much. A password may
+/// contain `/`, `?`, `#` or `@` unescaped in a malformed URL, so the authority cannot be found
+/// by looking for the first delimiter: everything before the last `@` is treated as userinfo.
+/// It works with a scheme (`http://u:p@h`) and without one (`u:p@h:80`).
 pub(crate) fn redact_userinfo(raw: &str) -> String {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return raw.to_owned();
+    let (prefix, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) if is_scheme(scheme) => (format!("{scheme}://"), rest),
+        _ => (String::new(), raw),
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://***@{host}{tail}"),
+    match rest.rsplit_once('@') {
+        Some((_, after)) => format!("{prefix}***@{after}"),
         None => raw.to_owned(),
     }
 }
@@ -398,6 +409,37 @@ mod tests {
         let shown = format!("{err} {err:?}");
         assert!(!shown.contains("canary-pass"), "{shown}");
         assert!(shown.contains("***"), "{shown}");
+    }
+
+    #[test]
+    fn redaction_hides_passwords_with_url_delimiters() {
+        const PW: &str = "pw-canary";
+        for (input, expected) in [
+            (
+                format!("http://admin:{PW}/x#y@host:8080"),
+                "http://***@host:8080",
+            ),
+            (
+                format!("http://admin:{PW}#ss@host:8080"),
+                "http://***@host:8080",
+            ),
+            (
+                format!("http://admin:{PW}?q@host:8080/p"),
+                "http://***@host:8080/p",
+            ),
+            (format!("http://a:{PW}@@host:80"), "http://***@host:80"),
+            (
+                format!("user:{PW}@host:80/r?u=http://x"),
+                "***@host:80/r?u=http://x",
+            ),
+            (format!("{PW}@10.0.0.1:99999"), "***@10.0.0.1:99999"),
+            ("http://host:80/p".to_owned(), "http://host:80/p"),
+            ("host:80".to_owned(), "host:80"),
+        ] {
+            let shown = redact_userinfo(&input);
+            assert_eq!(shown, expected, "{input}");
+            assert!(!shown.contains(PW), "{input}: {shown}");
+        }
     }
 
     #[test]
