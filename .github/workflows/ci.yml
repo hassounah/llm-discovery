@@ -122,7 +122,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - if: steps.detect.outputs.present == 'true'
         working-directory: spikes/transport-spike
-        run: cargo test --locked
+        run: cargo test --locked -- --nocapture
       - name: Assert aws-lc-rs is absent from the dependency graph
         if: steps.detect.outputs.present == 'true'
         working-directory: spikes/transport-spike
