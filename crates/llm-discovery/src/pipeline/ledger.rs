@@ -175,6 +175,7 @@ impl EventTap for Ledger {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::event::Progress;

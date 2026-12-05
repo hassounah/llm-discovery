@@ -1,6 +1,8 @@
 //! Driver tests: the whole pipeline over a fake transport, a scripted connector and stand-ins for
 //! the two stages (Hints, HostAlive) that land in plan step 3.4.
 
+#![allow(clippy::indexing_slicing)]
+
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,16 +15,20 @@ use super::*;
 use crate::capability::Capabilities;
 use crate::error::NoHostsReason;
 use crate::event::AliveMethod;
+use crate::http::client::{HttpTransport, TransportConfig};
+use crate::http::tls::TrustMode;
 use crate::http::transport::{
     BodyClass, FetchFuture, Origin, RequestSpec, Transport as TransportTrait,
 };
 use crate::options::HostOrder;
+use crate::pipeline::limits::MemoryBudget;
 use crate::pipeline::stage::EVENT_CHANNEL;
 use crate::pipeline::sweep::{ConnectFuture, ConnectResult};
 use crate::pipeline::test_rig::{HOST, Rig};
 use crate::target::resolve::fake::FakeResolver;
 use crate::test_support::fake_transport::{Canned, FakeTransport, RouteBuilder};
 use crate::test_support::gauges::Gauge;
+use crate::test_support::raw::{Behaviour, RawServer, http_response};
 
 const OLLAMA: u16 = 11434;
 
@@ -269,7 +275,6 @@ fn kind(e: &ScanEvent) -> &'static str {
         ScanEvent::StageComplete { .. } => "stage_complete",
         ScanEvent::Warning(_) => "warning",
         ScanEvent::Finished(_) => "finished",
-        _ => "other",
     }
 }
 
@@ -859,7 +864,6 @@ async fn a_stalled_consumer_pauses_the_scan_without_holding_requests() {
     let (_, ()) =
         tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(scan, drain) })
             .await
-            .map(|(a, b)| (a, b))
             .expect("the scan resumed and finished");
 }
 
@@ -889,4 +893,149 @@ async fn dropping_the_receiver_stops_the_scan() {
     )
     .await
     .expect("a scan whose receiver is gone ends");
+}
+
+// ---- the memory budget, over the real transport and real sockets -----------------------------
+
+/// `n` Ollama-like servers on loopback, each listing one model in a body of about `body` bytes.
+async fn big_servers(n: usize, body: usize) -> Vec<RawServer> {
+    let text = [("content-type", "text/plain; charset=utf-8")];
+    let json = [("content-type", "application/json")];
+    let tags = format!(
+        r#"{{"models":[{{"name":"m","size":1,"pad":"{}"}}]}}"#,
+        "x".repeat(body)
+    );
+    let routes = vec![
+        (
+            "/".to_owned(),
+            http_response("200 OK", &text, b"Ollama is running"),
+        ),
+        (
+            "/api/version".to_owned(),
+            http_response("200 OK", &json, br#"{"version":"0.5.1"}"#),
+        ),
+        (
+            "/api/tags".to_owned(),
+            http_response("200 OK", &json, tags.as_bytes()),
+        ),
+    ];
+    let mut servers = Vec::new();
+    for _ in 0..n {
+        servers.push(RawServer::start(Behaviour::Routes(routes.clone())).await);
+    }
+    servers
+}
+
+/// A real transport whose bodies are charged to `budget`.
+fn real_backends(budget: &MemoryBudget, body_cap: usize) -> Backends {
+    let http = HttpTransport::new(
+        &TrustMode::AcceptInvalid,
+        TransportConfig {
+            max_bytes: body_cap,
+            ..TransportConfig::default()
+        },
+    )
+    .unwrap();
+    let scan = http
+        .begin_scan()
+        .with_caps(64 * 1024, body_cap)
+        .with_memory_budget(budget.clone());
+    let mut backends = Backends::real(Arc::new(scan));
+    backends.hints = fake_hints();
+    backends
+}
+
+fn hint_options(servers: &[RawServer]) -> ScanOptions {
+    let mut o = options(
+        Capabilities::NONE
+            .with(Capability::Hints)
+            .with(Capability::Identify),
+    );
+    o.hints = servers
+        .iter()
+        .map(|s| hint(&format!("http://127.0.0.1:{}", s.addr.port())))
+        .collect();
+    o
+}
+
+#[tokio::test]
+async fn sixty_four_large_endpoints_stay_within_the_memory_budget_and_finish() {
+    const BODY: usize = 1024 * 1024;
+    let servers = big_servers(64, BODY).await;
+    let budget = MemoryBudget::new(4 * BODY);
+    let total = budget.total_bytes();
+
+    let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL);
+    let state = Arc::new(SummaryState::default());
+    let input = ScanInput {
+        providers: Providers::builtin(),
+        options: hint_options(&servers),
+        targets: Targets::parse("127.0.0.1").unwrap(),
+    };
+    let resolver = FakeResolver::with(&[]);
+    let collect = async {
+        let mut n = 0usize;
+        while rx.recv().await.is_some() {
+            n += 1;
+        }
+        n
+    };
+    let scan = run_scan(
+        input,
+        real_backends(&budget, 2 * BODY),
+        &resolver,
+        tx,
+        CancelToken::new(),
+        Arc::clone(&state),
+    );
+    let (_, events) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(scan, collect)
+    })
+    .await
+    .expect("64 endpoints with large bodies finish: no task waits holding byte permits");
+
+    let summary = state.take_summary().unwrap();
+    assert!(events > 64);
+    assert_eq!(summary.endpoints, 64, "{summary:?}");
+    assert_eq!(summary.models, 64);
+    let peak = budget.peak_charged_bytes();
+    assert!(peak <= total, "peak charged {peak} of {total}");
+    assert_eq!(budget.available_bytes(), total, "nothing is left charged");
+}
+
+#[tokio::test]
+async fn a_stalled_consumer_holds_no_memory_permit() {
+    const BODY: usize = 256 * 1024;
+    let servers = big_servers(8, BODY).await;
+    let budget = MemoryBudget::new(8 * BODY);
+    let total = budget.total_bytes();
+
+    let (tx, mut rx) = mpsc::channel(1);
+    let state = Arc::new(SummaryState::default());
+    let input = ScanInput {
+        providers: Providers::builtin(),
+        options: hint_options(&servers),
+        targets: Targets::parse("127.0.0.1").unwrap(),
+    };
+    let resolver = FakeResolver::with(&[]);
+    let scan = run_scan(
+        input,
+        real_backends(&budget, 2 * BODY),
+        &resolver,
+        tx,
+        CancelToken::new(),
+        state,
+    );
+    tokio::pin!(scan);
+    let stalled = tokio::time::timeout(ms(1500), &mut scan).await;
+    assert!(stalled.is_err(), "the scan waits for the consumer");
+    assert_eq!(
+        budget.available_bytes(),
+        total,
+        "every response was read and released; events waiting hold no bytes"
+    );
+    let drain = async { while rx.recv().await.is_some() {} };
+    tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(scan, drain) })
+        .await
+        .expect("reading resumes the scan");
 }

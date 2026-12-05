@@ -151,6 +151,8 @@ impl MemPermit {
 pub(crate) struct MemoryBudget {
     sem: Arc<Semaphore>,
     total_units: usize,
+    /// The fewest units that were ever free: the high-water mark of the charge.
+    low_water: Arc<AtomicUsize>,
 }
 
 fn units(bytes: usize) -> usize {
@@ -163,7 +165,21 @@ impl MemoryBudget {
         Self {
             sem: Arc::new(Semaphore::new(total_units)),
             total_units,
+            low_water: Arc::new(AtomicUsize::new(total_units)),
         }
+    }
+
+    /// The most bytes that were charged at any one moment since the budget was made.
+    #[cfg(test)]
+    pub(crate) fn peak_charged_bytes(&self) -> usize {
+        self.total_units
+            .saturating_sub(self.low_water.load(Ordering::Acquire))
+            .saturating_mul(BYTES_PER_UNIT)
+    }
+
+    fn note_charge(&self) {
+        self.low_water
+            .fetch_min(self.sem.available_permits(), Ordering::AcqRel);
     }
 
     /// The budget in bytes (rounded up to units).
@@ -186,6 +202,7 @@ impl MemoryBudget {
     pub(crate) fn try_charge(&self, bytes: usize) -> Option<MemPermit> {
         let n = u32::try_from(units(bytes)).ok()?;
         let permit = Arc::clone(&self.sem).try_acquire_many_owned(n).ok()?;
+        self.note_charge();
         Some(MemPermit {
             _permit: permit,
             bytes,
@@ -206,6 +223,7 @@ impl MemoryBudget {
             .acquire_many_owned(n)
             .await
             .map_err(|_| CannotFit)?;
+        self.note_charge();
         Ok(MemPermit {
             _permit: permit,
             bytes,

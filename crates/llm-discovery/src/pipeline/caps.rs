@@ -74,15 +74,14 @@ pub(crate) fn wiring(caps: Capabilities) -> Wiring {
     let identify = caps.contains(Capability::Identify);
     // Enrich needs the endpoints Identify finds; without Identify it has nothing to work on.
     let enrich = identify && caps.contains(Capability::Enrich);
-    let hint_lane = hints.then(|| {
-        if identify {
-            HintLane::Identify
-        } else if sweep {
-            HintLane::Sweep
-        } else {
-            HintLane::Terminal
-        }
-    });
+    let lane = if identify {
+        HintLane::Identify
+    } else if sweep {
+        HintLane::Sweep
+    } else {
+        HintLane::Terminal
+    };
+    let hint_lane = hints.then_some(lane);
     Wiring {
         hints,
         alive,
