@@ -12,7 +12,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{App, Effect};
 use crate::forwarder::TICK;
-use crate::msg::{AppMsg, CHANNEL_CAPACITY};
+use crate::msg::{CHANNEL_CAPACITY, Envelope};
 use crate::style::Styles;
 use crate::ui;
 
@@ -22,9 +22,10 @@ pub struct ScanHandle {
     pub cancel: Box<dyn Fn() + Send>,
 }
 
-/// Starts a scan: spawns whatever feeds `tx` and returns how to cancel it. An `Err` is shown as
-/// the scan's failure.
-pub type Starter<'a> = dyn FnMut(&App, mpsc::Sender<AppMsg>) -> Result<ScanHandle, String> + 'a;
+/// Starts a scan: spawns whatever feeds `tx`, tagging every message with `generation`, and returns
+/// how to cancel it. An `Err` is shown as the scan's failure.
+pub type Starter<'a> =
+    dyn FnMut(&App, mpsc::Sender<Envelope>, u64) -> Result<ScanHandle, String> + 'a;
 
 /// What the loop did, for tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,7 @@ pub async fn run<B, E>(
     styles: Styles,
     mut events: E,
     start: &mut Starter<'_>,
+    auto_start: bool,
 ) -> io::Result<Stats>
 where
     B: Backend,
@@ -56,6 +58,9 @@ where
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut handle: Option<ScanHandle> = None;
     let mut stats = Stats { draws: 0 };
+    if auto_start && app.request_start() == Effect::StartScan {
+        begin(app, start, &tx, &mut handle);
+    }
     loop {
         tokio::select! {
             event = events.next() => match event {
@@ -63,13 +68,7 @@ where
                 Some(Err(e)) => return finish(handle, Err(e)),
                 Some(Ok(Event::Key(key))) => match app.on_key(&key) {
                     Effect::Quit => break,
-                    Effect::StartScan => match start(app, tx.clone()) {
-                        Ok(h) => {
-                            app.scan_started();
-                            handle = Some(h);
-                        }
-                        Err(message) => app.scan_failed(&message),
-                    },
+                    Effect::StartScan => begin(app, start, &tx, &mut handle),
                     Effect::CancelScan => {
                         if let Some(h) = &handle {
                             (h.cancel)();
@@ -80,10 +79,9 @@ where
                 Some(Ok(Event::Resize(width, height))) => app.resize(width, height),
                 Some(Ok(_)) => {}
             },
-            Some(msg) = rx.recv() => {
-                let closed = matches!(msg, AppMsg::Closed);
-                app.on_msg(msg);
-                if closed || !app.scanning() {
+            Some(envelope) = rx.recv() => {
+                app.on_msg(envelope);
+                if !app.scanning() {
                     handle = None;
                 }
             }
@@ -99,6 +97,23 @@ where
         }
     }
     finish(handle, Ok(stats))
+}
+
+/// Starts a scan as the next generation.
+fn begin(
+    app: &mut App,
+    start: &mut Starter<'_>,
+    tx: &mpsc::Sender<Envelope>,
+    handle: &mut Option<ScanHandle>,
+) {
+    let generation = app.next_generation();
+    match start(app, tx.clone(), generation) {
+        Ok(h) => {
+            app.scan_started(generation);
+            *handle = Some(h);
+        }
+        Err(message) => app.scan_failed(&message),
+    }
 }
 
 fn finish(handle: Option<ScanHandle>, result: io::Result<Stats>) -> io::Result<Stats> {
@@ -133,8 +148,8 @@ mod tests {
         }))
     }
 
-    fn no_scan() -> impl FnMut(&App, mpsc::Sender<AppMsg>) -> Result<ScanHandle, String> {
-        |_, _| Err("not wired".to_owned())
+    fn no_scan() -> impl FnMut(&App, mpsc::Sender<Envelope>, u64) -> Result<ScanHandle, String> {
+        |_, _, _| Err("not wired".to_owned())
     }
 
     #[tokio::test]
@@ -158,6 +173,7 @@ mod tests {
             Styles::new(ColorMode::Plain),
             feed(rx),
             &mut starter,
+            false,
         )
         .await
         .expect("run");
@@ -185,11 +201,49 @@ mod tests {
                 Styles::new(ColorMode::Plain),
                 feed(rx),
                 &mut starter,
+                false,
             ),
         )
         .await
         .expect("quits")
         .expect("run");
+    }
+
+    #[tokio::test]
+    async fn auto_start_begins_a_scan_before_any_key_and_respects_the_checks() {
+        for (providers_on, want_started) in [(true, true), (false, false)] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(key('q')).expect("send");
+            let started = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&started);
+            let mut starter = move |_: &App, _: mpsc::Sender<Envelope>, generation: u64| {
+                assert_eq!(generation, 1);
+                flag.store(true, Ordering::SeqCst);
+                Ok(ScanHandle {
+                    cancel: Box::new(|| {}),
+                })
+            };
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+            let mut app = App::new(100, 30);
+            if !providers_on {
+                app.select_providers(&[]);
+            }
+            run(
+                &mut terminal,
+                &mut app,
+                Styles::new(ColorMode::Plain),
+                feed(rx),
+                &mut starter,
+                true,
+            )
+            .await
+            .expect("run");
+            assert_eq!(started.load(Ordering::SeqCst), want_started);
+            assert_eq!(app.scanning(), want_started);
+            if !want_started {
+                assert_eq!(app.status.as_deref(), Some("select at least one provider"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -206,6 +260,7 @@ mod tests {
             Styles::new(ColorMode::Plain),
             feed(rx),
             &mut starter,
+            false,
         )
         .await
         .expect("run");
@@ -217,7 +272,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
-        let mut starter = move |_: &App, msgs: mpsc::Sender<AppMsg>| {
+        let mut starter = move |_: &App, msgs: mpsc::Sender<Envelope>, generation: u64| {
             let (src_tx, src_rx) = mpsc::channel::<ScanEvent>(16);
             let lines: Vec<ScanEvent> = include_str!("../tests/data/minimal.ndjson")
                 .lines()
@@ -230,7 +285,7 @@ mod tests {
                     }
                 }
             });
-            tokio::spawn(forward(src_rx, msgs, TICK));
+            tokio::spawn(forward(src_rx, msgs, TICK, generation));
             let flag = Arc::clone(&flag);
             Ok(ScanHandle {
                 cancel: Box::new(move || flag.store(true, Ordering::SeqCst)),
@@ -249,6 +304,7 @@ mod tests {
             Styles::new(ColorMode::Plain),
             feed(rx),
             &mut starter,
+            false,
         )
         .await
         .expect("run");
@@ -272,7 +328,7 @@ mod tests {
         tx.send(key('q')).expect("send");
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
-        let mut starter = move |_: &App, _: mpsc::Sender<AppMsg>| {
+        let mut starter = move |_: &App, _: mpsc::Sender<Envelope>, _: u64| {
             let flag = Arc::clone(&flag);
             Ok(ScanHandle {
                 cancel: Box::new(move || flag.store(true, Ordering::SeqCst)),
@@ -286,6 +342,7 @@ mod tests {
             Styles::new(ColorMode::Plain),
             feed(rx),
             &mut starter,
+            false,
         )
         .await
         .expect("run");

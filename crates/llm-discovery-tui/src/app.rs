@@ -5,14 +5,14 @@ use std::net::IpAddr;
 
 use crossterm::event::KeyEvent;
 use llm_discovery::{
-    Capability, DiscoveredEndpoint, ModelAccumulator, Progress, ScanEvent, ScanSummary,
-    ScanWarning, Targets,
+    Capabilities, Capability, DiscoveredEndpoint, ModelAccumulator, Progress, ProviderId,
+    Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, Target, Targets,
 };
 
 use crate::input::TextInput;
 use crate::keymap::{self, Action, Mode, Preset};
 use crate::layout::LayoutKind;
-use crate::msg::AppMsg;
+use crate::msg::{AppMsg, Envelope};
 use crate::view;
 
 /// Which pane has focus.
@@ -136,8 +136,65 @@ pub struct App {
     pub filter: Option<String>,
     /// A one-line message in the footer.
     pub status: Option<String>,
+    /// The providers list.
+    pub providers: Vec<ProviderRow>,
+    /// The cursor in the providers list.
+    pub provider_cursor: usize,
+    /// The capabilities a scan would run.
+    pub capabilities: Capabilities,
+    /// The cursor in the capability list.
+    pub mode_cursor: usize,
+    /// The last targets text that did not parse, with the library's suggestion.
+    pub targets_error: Option<String>,
+    /// What pressing `s` would scan, from `Targets::preview`.
+    pub scope: Option<String>,
+    /// The header banners.
+    pub banners: Banners,
+    /// Credentials exist and no targets were given: the scope warning line is shown.
+    pub scope_warning: bool,
+    /// Whether public addresses may be scanned (affects the scope preview).
+    pub allow_public: bool,
+    /// How many warnings were dropped after [`MAX_WARNINGS`].
+    pub warnings_dropped: u64,
+    /// The generation of the current (or last) scan; messages from other generations are stale.
+    pub generation: u64,
     /// Whether the screen must be redrawn.
     pub dirty: bool,
+}
+
+/// The most warnings kept; a noisy scan must not grow memory without bound.
+pub const MAX_WARNINGS: usize = 1000;
+
+/// How far PgUp and PgDn move.
+const PAGE: usize = 5;
+
+/// The capabilities the mode panel lists, in execution order.
+pub const CAPABILITY_ROWS: [Capability; 5] = [
+    Capability::Hints,
+    Capability::HostAlive,
+    Capability::PortSweep,
+    Capability::Identify,
+    Capability::Enrich,
+];
+
+/// A provider checkbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRow {
+    /// The id.
+    pub id: ProviderId,
+    /// The display name.
+    pub name: String,
+    /// Whether a scan looks for it.
+    pub enabled: bool,
+}
+
+/// Banners in the header, as plain text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Banners {
+    /// `--insecure` is set.
+    pub insecure: bool,
+    /// The token banner text, when credentials are active.
+    pub token: Option<String>,
 }
 
 impl App {
@@ -157,8 +214,83 @@ impl App {
             warnings: Vec::new(),
             filter: None,
             status: None,
+            providers: Providers::builtin()
+                .enabled()
+                .map(|def| ProviderRow {
+                    id: def.id().clone(),
+                    name: def.display_name().to_owned(),
+                    enabled: true,
+                })
+                .collect(),
+            provider_cursor: 0,
+            capabilities: Capabilities::STANDARD,
+            mode_cursor: 0,
+            targets_error: None,
+            scope: None,
+            banners: Banners::default(),
+            scope_warning: false,
+            allow_public: false,
+            warnings_dropped: 0,
+            generation: 0,
             dirty: true,
         }
+    }
+
+    /// Enables exactly `ids` in the providers list.
+    pub fn select_providers(&mut self, ids: &[ProviderId]) {
+        for row in &mut self.providers {
+            row.enabled = ids.contains(&row.id);
+        }
+        self.dirty = true;
+    }
+
+    /// The enabled providers. The scan starter reads this once scans are wired (plan step 3.3).
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn enabled_providers(&self) -> Vec<ProviderId> {
+        self.providers
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    /// Chooses a preset. `Custom` keeps the current capabilities.
+    pub fn set_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        match preset {
+            Preset::Quick => self.capabilities = Capabilities::QUICK,
+            Preset::Standard => self.capabilities = Capabilities::STANDARD,
+            Preset::All => self.capabilities = Capabilities::ALL,
+            Preset::Custom => {}
+        }
+        self.dirty = true;
+    }
+
+    /// The error that stops a scan from starting with the current capabilities, if any. Enrich
+    /// without Identify is shown inline as soon as it is selected.
+    #[must_use]
+    pub fn capability_error(&self) -> Option<String> {
+        self.capabilities.validate().err().map(|e| e.to_string())
+    }
+
+    /// Recomputes what pressing `s` would scan, with `Targets::preview` (no DNS, no traffic). With
+    /// no targets the scope is this machine's networks and loopback.
+    pub fn refresh_scope(&mut self) {
+        let local = self.targets_text.trim().is_empty();
+        let targets = if local {
+            Some(Targets::from(Target::local()))
+        } else {
+            Targets::parse(&self.targets_text).ok()
+        };
+        self.scope = targets.and_then(|t| {
+            let options = ScanOptions::builder()
+                .allow_public_targets(self.allow_public)
+                .build()
+                .ok()?;
+            Some(view::scope_line(&t.preview(&options), local))
+        });
+        self.dirty = true;
     }
 
     /// The terminal was resized.
@@ -179,8 +311,16 @@ impl App {
         matches!(self.scan, ScanState::Running { .. })
     }
 
-    /// Marks a scan as started.
-    pub fn scan_started(&mut self) {
+    /// The generation the next scan will carry.
+    #[must_use]
+    pub fn next_generation(&self) -> u64 {
+        self.generation + 1
+    }
+
+    /// Marks a scan as started. Messages from any other generation are ignored from now on.
+    pub fn scan_started(&mut self, generation: u64) {
+        self.generation = generation;
+        self.warnings_dropped = 0;
         self.scan = ScanState::Running {
             progress: BTreeMap::new(),
             cancelling: false,
@@ -198,10 +338,13 @@ impl App {
         self.dirty = true;
     }
 
-    /// Applies a message from the forwarder.
-    pub fn on_msg(&mut self, msg: AppMsg) {
+    /// Applies a message from the forwarder. A message from an earlier scan is dropped.
+    pub fn on_msg(&mut self, envelope: Envelope) {
+        if envelope.generation != self.generation {
+            return;
+        }
         self.dirty = true;
-        match msg {
+        match envelope.msg {
             AppMsg::Progress(p) => {
                 if let ScanState::Running { progress, .. } = &mut self.scan {
                     progress.insert(p.stage, p);
@@ -223,7 +366,13 @@ impl App {
                 self.endpoints
                     .insert((endpoint.host.ip, endpoint.port), endpoint);
             }
-            ScanEvent::Warning(w) => self.warnings.push(w),
+            ScanEvent::Warning(w) => {
+                if self.warnings.len() < MAX_WARNINGS {
+                    self.warnings.push(w);
+                } else {
+                    self.warnings_dropped += 1;
+                }
+            }
             ScanEvent::Finished(summary) => {
                 self.scan = match summary.error.as_ref() {
                     Some(failure) => ScanState::Failed(
@@ -278,18 +427,82 @@ impl App {
     fn finish_edit(&mut self, commit: bool) {
         let mode = std::mem::replace(&mut self.mode, InputMode::Normal);
         match (mode, commit) {
-            (InputMode::EditTargets(input), true) => match Targets::parse(input.text()) {
-                Ok(_) => {
-                    self.targets_text = input.text().to_owned();
-                    self.status = None;
+            (InputMode::EditTargets(input), true) => {
+                // Empty text means "this machine", like giving no targets. The library's error
+                // already carries its "did you mean" suggestion.
+                match Targets::parse(input.text()) {
+                    Ok(_) => {
+                        self.targets_text = input.text().trim().to_owned();
+                        self.targets_error = None;
+                        self.refresh_scope();
+                    }
+                    Err(e) if !input.text().trim().is_empty() => {
+                        self.targets_error =
+                            Some(view::bad_targets(&view::render_safe(&e.to_string())));
+                        self.mode = InputMode::EditTargets(input);
+                    }
+                    Err(_) => {
+                        self.targets_text.clear();
+                        self.targets_error = None;
+                        self.refresh_scope();
+                    }
                 }
-                Err(e) => {
-                    self.status = Some(view::bad_targets(&view::render_safe(&e.to_string())));
-                    self.mode = InputMode::EditTargets(input);
-                }
-            },
+            }
+            (InputMode::EditTargets(_), false) => self.targets_error = None,
             (InputMode::Filter(input), true) => {
                 self.filter = Some(input.text().to_owned()).filter(|t| !t.is_empty());
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks that a scan can start. The reason it cannot is shown inline.
+    pub fn request_start(&mut self) -> Effect {
+        if let Some(error) = self.capability_error() {
+            self.status = Some(view::render_safe(&error).into_owned());
+            return Effect::None;
+        }
+        if !self.providers.iter().any(|r| r.enabled) {
+            self.status = Some(view::NO_PROVIDER.to_owned());
+            return Effect::None;
+        }
+        self.status = None;
+        Effect::StartScan
+    }
+
+    fn move_cursor(&mut self, action: Action) {
+        let (cursor, len) = match self.focus {
+            Focus::Providers => (&mut self.provider_cursor, self.providers.len()),
+            Focus::Mode => (&mut self.mode_cursor, CAPABILITY_ROWS.len()),
+            _ => return,
+        };
+        let last = len.saturating_sub(1);
+        *cursor = match action {
+            Action::Up => cursor.saturating_sub(1),
+            Action::Down => (*cursor + 1).min(last),
+            Action::PageUp => cursor.saturating_sub(PAGE),
+            Action::PageDown => (*cursor + PAGE).min(last),
+            Action::Home => 0,
+            _ => last,
+        };
+    }
+
+    fn toggle_at_cursor(&mut self) {
+        match self.focus {
+            Focus::Providers => {
+                if let Some(row) = self.providers.get_mut(self.provider_cursor) {
+                    row.enabled = !row.enabled;
+                }
+            }
+            Focus::Mode => {
+                if let Some(c) = CAPABILITY_ROWS.get(self.mode_cursor) {
+                    self.capabilities = if self.capabilities.contains(*c) {
+                        self.capabilities.without(*c)
+                    } else {
+                        self.capabilities.with(*c)
+                    };
+                    self.preset = Preset::Custom;
+                }
             }
             _ => {}
         }
@@ -305,15 +518,29 @@ impl App {
                 }
             }
             Action::EditTargets => {
+                self.focus = Focus::Targets;
                 self.mode = InputMode::EditTargets(TextInput::new(&self.targets_text));
+            }
+            Action::Up
+            | Action::Down
+            | Action::PageUp
+            | Action::PageDown
+            | Action::Home
+            | Action::End => self.move_cursor(action),
+            Action::ToggleCheck => self.toggle_at_cursor(),
+            Action::SelectAll | Action::SelectNone if self.focus == Focus::Providers => {
+                let on = action == Action::SelectAll;
+                for row in &mut self.providers {
+                    row.enabled = on;
+                }
             }
             Action::EnterFilter => {
                 self.mode = InputMode::Filter(TextInput::new(self.filter.as_deref().unwrap_or("")));
             }
             Action::ShowHelp => self.mode = InputMode::Modal(Modal::Help),
             Action::ShowWarnings => self.mode = InputMode::Modal(Modal::Warnings),
-            Action::SetPreset(preset) => self.preset = preset,
-            Action::StartScan if !self.scanning() => return Effect::StartScan,
+            Action::SetPreset(preset) => self.set_preset(preset),
+            Action::StartScan if !self.scanning() => return self.request_start(),
             Action::CancelScan if self.scanning() => {
                 if let ScanState::Running { cancelling, .. } = &mut self.scan {
                     *cancelling = true;
@@ -329,6 +556,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
+    use llm_discovery::Capabilities;
 
     use super::*;
 
@@ -338,6 +566,13 @@ mod tests {
 
     fn code(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn env(app: &App, msg: AppMsg) -> Envelope {
+        Envelope {
+            generation: app.generation,
+            msg,
+        }
     }
 
     fn ndjson() -> Vec<ScanEvent> {
@@ -388,7 +623,7 @@ mod tests {
             "stays editing"
         );
         assert!(
-            app.status
+            app.targets_error
                 .as_deref()
                 .is_some_and(|s| s.starts_with("invalid targets"))
         );
@@ -396,6 +631,127 @@ mod tests {
             app.targets_text, "192.168.1.0/24,gpu1",
             "the old value is kept"
         );
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.targets_error, None, "Esc drops the error");
+    }
+
+    #[test]
+    fn the_library_suggestion_is_kept_in_the_inline_error() {
+        let mut app = App::new(120, 40);
+        app.on_key(&key('e'));
+        type_text(&mut app, "10.0.0.0/33");
+        app.on_key(&code(KeyCode::Enter));
+        let error = app.targets_error.expect("error");
+        assert!(error.contains("10.0.0.0/33"), "{error}");
+    }
+
+    #[test]
+    fn empty_targets_mean_the_local_networks() {
+        let mut app = App::new(120, 40);
+        app.targets_text = "10.0.0.5".to_owned();
+        app.on_key(&key('e'));
+        for _ in 0..8 {
+            app.on_key(&code(KeyCode::Backspace));
+        }
+        app.on_key(&code(KeyCode::Enter));
+        assert_eq!(app.mode, InputMode::Normal);
+        assert_eq!(app.targets_text, "");
+        assert_eq!(app.targets_error, None);
+    }
+
+    #[test]
+    fn the_scope_preview_comes_from_targets_preview() {
+        let mut app = App::new(120, 40);
+        app.targets_text = "192.168.1.0/24".to_owned();
+        app.allow_public = false;
+        app.refresh_scope();
+        assert_eq!(app.scope.as_deref(), Some("Press s to scan 254 hosts"));
+        app.targets_text = "10.1.2.3".to_owned();
+        app.refresh_scope();
+        assert_eq!(app.scope.as_deref(), Some("Press s to scan 1 host"));
+        // No targets: this machine's networks, ending with loopback.
+        app.targets_text.clear();
+        app.refresh_scope();
+        let scope = app.scope.expect("local scope");
+        assert!(scope.starts_with("Press s to scan "), "{scope}");
+        assert!(scope.ends_with("loopback 127.0.0.1, ::1"), "{scope}");
+    }
+
+    #[test]
+    fn providers_have_checkboxes_with_all_and_none() {
+        let mut app = App::new(120, 40);
+        let total = app.providers.len();
+        assert!(total >= 11, "{total}");
+        assert_eq!(app.enabled_providers().len(), total);
+        app.focus = Focus::Providers;
+        app.on_key(&key('n'));
+        assert!(app.enabled_providers().is_empty());
+        app.on_key(&key('j'));
+        app.on_key(&key(' '));
+        assert_eq!(app.enabled_providers().len(), 1);
+        assert_eq!(app.enabled_providers()[0], app.providers[1].id);
+        app.on_key(&key('a'));
+        assert_eq!(app.enabled_providers().len(), total);
+        // `a` and `n` mean nothing outside the Providers list.
+        app.focus = Focus::Results;
+        app.on_key(&key('n'));
+        assert_eq!(app.enabled_providers().len(), total);
+        // The cursor stays inside the list.
+        app.focus = Focus::Providers;
+        app.on_key(&code(KeyCode::End));
+        assert_eq!(app.provider_cursor, total - 1);
+        app.on_key(&code(KeyCode::Down));
+        assert_eq!(app.provider_cursor, total - 1);
+        app.on_key(&code(KeyCode::Home));
+        app.on_key(&code(KeyCode::Up));
+        assert_eq!(app.provider_cursor, 0);
+    }
+
+    #[test]
+    fn starting_with_no_provider_is_refused_inline() {
+        let mut app = App::new(120, 40);
+        app.focus = Focus::Providers;
+        app.on_key(&key('n'));
+        assert_eq!(app.on_key(&key('s')), Effect::None);
+        assert_eq!(app.status.as_deref(), Some("select at least one provider"));
+    }
+
+    #[test]
+    fn presets_set_the_capabilities_and_custom_follows_the_checkboxes() {
+        let mut app = App::new(120, 40);
+        for (k, caps, preset) in [
+            ('1', Capabilities::QUICK, Preset::Quick),
+            ('2', Capabilities::STANDARD, Preset::Standard),
+            ('3', Capabilities::ALL, Preset::All),
+        ] {
+            app.on_key(&key(k));
+            assert_eq!((app.capabilities, app.preset), (caps, preset));
+        }
+        app.focus = Focus::Mode;
+        app.on_key(&key(' ')); // Hints is the first row
+        assert_eq!(app.preset, Preset::Custom);
+        assert!(!app.capabilities.contains(Capability::Hints));
+        app.on_key(&key('4')); // Custom keeps what is selected
+        assert!(!app.capabilities.contains(Capability::Hints));
+        assert!(app.capabilities.contains(Capability::Enrich));
+    }
+
+    #[test]
+    fn enrich_without_identify_shows_an_error_and_blocks_the_scan() {
+        let mut app = App::new(120, 40);
+        app.focus = Focus::Mode;
+        app.on_key(&key('1'));
+        app.on_key(&key('3'));
+        for _ in 0..3 {
+            app.on_key(&key('j'));
+        }
+        app.on_key(&key(' ')); // Identify off, Enrich still on
+        assert!(!app.capabilities.contains(Capability::Identify));
+        assert!(app.capabilities.contains(Capability::Enrich));
+        let error = app.capability_error().expect("error");
+        assert!(error.to_lowercase().contains("identify"), "{error}");
+        assert_eq!(app.on_key(&key('s')), Effect::None);
+        assert_eq!(app.status.as_deref(), Some(error.as_str()));
     }
 
     #[test]
@@ -428,7 +784,7 @@ mod tests {
         let mut app = App::new(120, 40);
         assert_eq!(app.on_key(&key('x')), Effect::None, "nothing to cancel");
         assert_eq!(app.on_key(&key('s')), Effect::StartScan);
-        app.scan_started();
+        app.scan_started(app.next_generation());
         assert_eq!(app.on_key(&key('s')), Effect::None, "already running");
         assert_eq!(app.on_key(&key('x')), Effect::CancelScan);
         assert!(matches!(
@@ -466,20 +822,20 @@ mod tests {
     #[test]
     fn scan_events_update_the_state() {
         let mut app = App::new(120, 40);
-        app.scan_started();
+        app.scan_started(1);
         for ev in ndjson() {
             if let ScanEvent::Progress(p) = ev {
-                app.on_msg(AppMsg::Progress(p));
+                app.on_msg(env(&app, AppMsg::Progress(p)));
                 assert!(
                     matches!(&app.scan, ScanState::Running { progress, .. } if progress.len() == 1)
                 );
             } else {
-                app.on_msg(AppMsg::Event(Box::new(ev)));
+                app.on_msg(env(&app, AppMsg::Event(Box::new(ev))));
             }
         }
         assert_eq!(app.warnings.len(), 1);
         assert!(matches!(&app.scan, ScanState::Done(s) if s.scan_id == "s1"));
-        app.on_msg(AppMsg::Closed);
+        app.on_msg(env(&app, AppMsg::Closed));
         assert!(
             matches!(app.scan, ScanState::Done(_)),
             "Closed after Finished changes nothing"
@@ -489,11 +845,11 @@ mod tests {
     #[test]
     fn closing_without_a_summary_is_a_failure_and_finished_errors_surface() {
         let mut app = App::new(120, 40);
-        app.scan_started();
-        app.on_msg(AppMsg::Closed);
+        app.scan_started(1);
+        app.on_msg(env(&app, AppMsg::Closed));
         assert!(matches!(app.scan, ScanState::Failed(_)));
 
-        app.scan_started();
+        app.scan_started(2);
         let finished: ScanEvent = serde_json::from_value(serde_json::json!({
             "event": "finished", "scan_id": "s", "duration_ms": 1, "hosts": 0, "ports_probed": 0,
             "ports_open": 0, "endpoints": 0, "endpoints_auth_required": 0,
@@ -502,8 +858,72 @@ mod tests {
             "error": {"code": "no_hosts", "message": "bad\u{1b}[31m"}
         }))
         .expect("finished");
-        app.on_msg(AppMsg::Event(Box::new(finished)));
+        app.on_msg(env(&app, AppMsg::Event(Box::new(finished))));
         assert!(matches!(&app.scan, ScanState::Failed(m) if m == "no_hosts: bad[31m"));
+    }
+
+    /// Review S29 finding 2: a `Closed` that a finished scan's forwarder sends after the user has
+    /// started the next scan must not fail the new one.
+    #[test]
+    fn a_stale_closed_cannot_fail_a_restarted_scan() {
+        let mut app = App::new(120, 40);
+        app.scan_started(1);
+        for ev in ndjson()
+            .into_iter()
+            .filter(|e| !matches!(e, ScanEvent::Progress(_)))
+        {
+            app.on_msg(Envelope {
+                generation: 1,
+                msg: AppMsg::Event(Box::new(ev)),
+            });
+        }
+        assert!(matches!(app.scan, ScanState::Done(_)));
+        // The user presses `s` before the first forwarder has sent its `Closed`.
+        assert_eq!(app.next_generation(), 2);
+        app.scan_started(2);
+        app.dirty = false;
+        app.on_msg(Envelope {
+            generation: 1,
+            msg: AppMsg::Closed,
+        });
+        assert!(
+            matches!(app.scan, ScanState::Running { .. }),
+            "{:?}",
+            app.scan
+        );
+        assert!(!app.dirty, "a stale message changes nothing");
+        // The same goes for stale events: they cannot add warnings to the new scan.
+        for ev in ndjson()
+            .into_iter()
+            .filter(|e| matches!(e, ScanEvent::Warning(_)))
+        {
+            app.on_msg(Envelope {
+                generation: 1,
+                msg: AppMsg::Event(Box::new(ev)),
+            });
+        }
+        assert!(app.warnings.is_empty());
+        // The new scan's own messages still count.
+        app.on_msg(Envelope {
+            generation: 2,
+            msg: AppMsg::Closed,
+        });
+        assert!(matches!(app.scan, ScanState::Failed(_)));
+    }
+
+    #[test]
+    fn warnings_are_capped() {
+        let mut app = App::new(120, 40);
+        app.scan_started(1);
+        let warning = ndjson()
+            .into_iter()
+            .find(|e| matches!(e, ScanEvent::Warning(_)))
+            .expect("fixture has a warning");
+        for _ in 0..MAX_WARNINGS + 5 {
+            app.on_msg(env(&app, AppMsg::Event(Box::new(warning.clone()))));
+        }
+        assert_eq!(app.warnings.len(), MAX_WARNINGS);
+        assert_eq!(app.warnings_dropped, 5);
     }
 
     #[test]

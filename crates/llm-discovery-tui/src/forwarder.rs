@@ -11,7 +11,7 @@ use llm_discovery::{Capability, Progress, ScanEvent, ScanStream};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::msg::AppMsg;
+use crate::msg::{AppMsg, Envelope};
 
 /// The tick that flushes coalesced progress, also the redraw cadence.
 pub const TICK: Duration = Duration::from_millis(33);
@@ -35,14 +35,20 @@ impl EventSource for mpsc::Receiver<ScanEvent> {
 }
 
 /// Runs until the source ends or the receiver is dropped.
-pub async fn forward<S: EventSource>(mut source: S, tx: mpsc::Sender<AppMsg>, tick: Duration) {
+pub async fn forward<S: EventSource>(
+    mut source: S,
+    tx: mpsc::Sender<Envelope>,
+    tick: Duration,
+    generation: u64,
+) {
+    let send = |msg: AppMsg| tx.send(Envelope { generation, msg });
     let mut slots: BTreeMap<Capability, Progress> = BTreeMap::new();
     let mut ticker = interval(tick);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                if !flush(&mut slots, &tx).await {
+                if !flush(&mut slots, &tx, generation).await {
                     return;
                 }
             }
@@ -51,13 +57,13 @@ pub async fn forward<S: EventSource>(mut source: S, tx: mpsc::Sender<AppMsg>, ti
                     slots.insert(p.stage, p);
                 }
                 Some(other) => {
-                    if tx.send(AppMsg::Event(Box::new(other))).await.is_err() {
+                    if send(AppMsg::Event(Box::new(other))).await.is_err() {
                         return;
                     }
                 }
                 None => {
-                    if flush(&mut slots, &tx).await {
-                        let _ = tx.send(AppMsg::Closed).await;
+                    if flush(&mut slots, &tx, generation).await {
+                        let _ = send(AppMsg::Closed).await;
                     }
                     return;
                 }
@@ -67,9 +73,14 @@ pub async fn forward<S: EventSource>(mut source: S, tx: mpsc::Sender<AppMsg>, ti
 }
 
 /// Sends and clears the slots. `false` when the receiver is gone.
-async fn flush(slots: &mut BTreeMap<Capability, Progress>, tx: &mpsc::Sender<AppMsg>) -> bool {
+async fn flush(
+    slots: &mut BTreeMap<Capability, Progress>,
+    tx: &mpsc::Sender<Envelope>,
+    generation: u64,
+) -> bool {
     for (_, p) in std::mem::take(slots) {
-        if tx.send(AppMsg::Progress(p)).await.is_err() {
+        let msg = AppMsg::Progress(p);
+        if tx.send(Envelope { generation, msg }).await.is_err() {
             return false;
         }
     }
@@ -99,7 +110,7 @@ mod tests {
     async fn progress_floods_are_coalesced_and_other_events_keep_their_order() {
         let (src_tx, src_rx) = mpsc::channel(8);
         let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let fwd = tokio::spawn(forward(src_rx, tx, Duration::from_millis(5)));
+        let fwd = tokio::spawn(forward(src_rx, tx, Duration::from_millis(5), 7));
         let feeder = tokio::spawn(async move {
             for i in 0..5_000u64 {
                 src_tx.send(progress("port_sweep", i)).await.expect("send");
@@ -113,7 +124,8 @@ mod tests {
         });
         let (mut warnings, mut progresses, mut last_done) = (Vec::new(), 0usize, 0u64);
         while let Some(msg) = rx.recv().await {
-            match msg {
+            assert_eq!(msg.generation, 7);
+            match msg.msg {
                 AppMsg::Event(ev) => match *ev {
                     ScanEvent::Warning(_) => warnings.push(()),
                     other => panic!("unexpected {other:?}"),
@@ -141,7 +153,7 @@ mod tests {
         let (src_tx, src_rx) = mpsc::channel(8);
         let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
         let probe = tx.clone();
-        let fwd = tokio::spawn(forward(src_rx, tx, Duration::from_millis(2)));
+        let fwd = tokio::spawn(forward(src_rx, tx, Duration::from_millis(2), 7));
         let feeder = tokio::spawn(async move {
             for i in 0..2_000u64 {
                 let stage =
@@ -156,7 +168,7 @@ mod tests {
             received += 1;
             // A slow draw: the consumer is far slower than the producer.
             tokio::time::sleep(Duration::from_millis(1)).await;
-            if matches!(msg, AppMsg::Closed) {
+            if matches!(msg.msg, AppMsg::Closed) {
                 break;
             }
         }
@@ -171,7 +183,7 @@ mod tests {
     async fn the_forwarder_stops_when_the_receiver_is_dropped() {
         let (src_tx, src_rx) = mpsc::channel(8);
         let (tx, rx) = mpsc::channel(1);
-        let fwd = tokio::spawn(forward(src_rx, tx, Duration::from_millis(2)));
+        let fwd = tokio::spawn(forward(src_rx, tx, Duration::from_millis(2), 7));
         drop(rx);
         src_tx.send(warning(0)).await.expect("send");
         tokio::time::timeout(Duration::from_secs(5), fwd)
@@ -192,10 +204,10 @@ mod tests {
             count += 1;
         }
         drop(src_tx);
-        tokio::spawn(forward(src_rx, tx, Duration::from_millis(5)));
+        tokio::spawn(forward(src_rx, tx, Duration::from_millis(5), 7));
         let mut seen = 0;
         while let Some(msg) = rx.recv().await {
-            if matches!(msg, AppMsg::Closed) {
+            if matches!(msg.msg, AppMsg::Closed) {
                 break;
             }
             seen += 1;

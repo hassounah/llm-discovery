@@ -1,16 +1,23 @@
 //! Drawing. Reads the state, never changes it.
 
+pub mod header;
 pub mod modals;
+pub mod mode;
+pub mod providers;
+pub mod targets;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Position, Rect};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::app::{App, Focus, InputMode, ScanState};
 use crate::layout::{self, LayoutKind};
 use crate::style::Styles;
 use crate::view;
+
+/// The height of the Targets panel: one wrapped line of text between the borders.
+const TARGETS_HEIGHT: u16 = 4;
 
 /// Draws the whole screen.
 pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
@@ -19,7 +26,7 @@ pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
         draw_too_small(frame, area, styles);
         return;
     };
-    frame.render_widget(Paragraph::new(header(app, styles)), areas.header);
+    frame.render_widget(Paragraph::new(header::line(app, styles)), areas.header);
     draw_results(frame, areas.results, app, styles);
     // The Narrow overlay is drawn over the results.
     if let Some(left) = areas.left {
@@ -43,26 +50,8 @@ fn draw_too_small(frame: &mut Frame, area: Rect, styles: &Styles) {
     );
 }
 
-fn header(app: &App, styles: &Styles) -> Line<'static> {
-    let status = match &app.scan {
-        ScanState::Idle => view::SCAN_IDLE.to_owned(),
-        ScanState::Running {
-            cancelling: true, ..
-        } => view::SCAN_CANCELLED.to_owned(),
-        ScanState::Running { .. } => view::SCAN_RUNNING.to_owned(),
-        ScanState::Done(s) if s.cancelled => view::SCAN_CANCELLED.to_owned(),
-        ScanState::Done(_) => view::SCAN_DONE.to_owned(),
-        ScanState::Failed(m) => view::scan_failed(m),
-    };
-    Line::from(vec![
-        Span::styled("llm-discovery", styles.title(true)),
-        Span::raw("  "),
-        Span::styled(status, styles.dim()),
-    ])
-}
-
 /// A pane title with the `[*]` focus marker (never colour alone).
-fn title(name: &str, focused: bool, styles: &Styles) -> Line<'static> {
+pub(crate) fn title(name: &str, focused: bool, styles: &Styles) -> Line<'static> {
     let text = if focused {
         format!("{} {name}", view::FOCUS_MARK)
     } else {
@@ -71,15 +60,11 @@ fn title(name: &str, focused: bool, styles: &Styles) -> Line<'static> {
     Line::styled(text, styles.title(focused))
 }
 
+/// Stacks Providers (the rest of the height), Targets and Mode.
 fn draw_left(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
-    let block =
-        |name: &str, focus: Focus| Block::bordered().title(title(name, app.focus == focus, styles));
-    let targets_height = 3.min(area.height);
-    let mode_height = 3.min(area.height.saturating_sub(targets_height));
-    let providers_height = area
-        .height
-        .saturating_sub(targets_height)
-        .saturating_sub(mode_height);
+    let mode_height = mode::HEIGHT.min(area.height);
+    let targets_height = TARGETS_HEIGHT.min(area.height - mode_height);
+    let providers_height = area.height - mode_height - targets_height;
     let providers = Rect::new(area.x, area.y, area.width, providers_height);
     let targets = Rect::new(
         area.x,
@@ -93,31 +78,20 @@ fn draw_left(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         area.width,
         mode_height,
     );
-    frame.render_widget(block(view::PROVIDERS, Focus::Providers), providers);
-    let targets_text = if app.targets_text.is_empty() {
-        "(local)".to_owned()
-    } else {
-        view::render_safe(&app.targets_text).into_owned()
-    };
-    frame.render_widget(
-        Paragraph::new(targets_text).block(block(view::TARGETS, Focus::Targets)),
-        targets,
-    );
-    frame.render_widget(
-        Paragraph::new(format!("{:?}", app.preset)).block(block(view::MODE, Focus::Mode)),
-        mode,
-    );
+    providers::draw(frame, providers, app, styles);
+    targets::draw(frame, targets, app, styles);
+    mode::draw(frame, mode, app, styles);
 }
 
-fn draw_results(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
-    let block = Block::bordered().title(title(view::RESULTS, app.focus == Focus::Results, styles));
-    let lines: Vec<Line> = match &app.scan {
-        ScanState::Idle => vec![Line::styled(view::IDLE_HINT, styles.dim())],
+/// What the results pane says before and after a scan, as lines.
+fn results_lines(app: &App, styles: &Styles) -> Vec<Line<'static>> {
+    match &app.scan {
+        ScanState::Idle => idle_lines(app, styles),
         ScanState::Running { progress, .. } => progress
             .values()
             .map(|p| {
                 Line::raw(view::progress_text(
-                    &format!("{:?}", p.stage),
+                    view::capability_label(p.stage),
                     p.done,
                     p.total,
                 ))
@@ -125,8 +99,39 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
             .collect(),
         ScanState::Done(_) => vec![Line::raw(view::SCAN_DONE)],
         ScanState::Failed(m) => vec![Line::styled(view::scan_failed(m), styles.error())],
-    };
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+}
+
+/// The idle screen: inline errors first, then the scope preview, then the credentials warning.
+fn idle_lines(app: &App, styles: &Styles) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(error) = &app.targets_error {
+        lines.push(Line::styled(error.clone(), styles.error()));
+    }
+    if let Some(error) = app.capability_error() {
+        lines.push(Line::styled(
+            view::render_safe(&error).into_owned(),
+            styles.error(),
+        ));
+    }
+    lines.push(match &app.scope {
+        Some(scope) => Line::raw(scope.clone()),
+        None => Line::styled(view::IDLE_HINT, styles.dim()),
+    });
+    if app.scope_warning {
+        lines.push(Line::styled(view::TOKEN_SCOPE_WARNING, styles.warn()));
+    }
+    lines
+}
+
+fn draw_results(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
+    let block = Block::bordered().title(title(view::RESULTS, app.focus == Focus::Results, styles));
+    frame.render_widget(
+        Paragraph::new(results_lines(app, styles))
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {

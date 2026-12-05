@@ -47,7 +47,13 @@ pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Sty
             view::WARNINGS_TITLE,
             app.warnings
                 .iter()
-                .map(|w| Line::raw(view::render_safe(&format!("{w:?}")).into_owned()))
+                .map(|w| Line::raw(view::warning_text(w)))
+                .chain((app.warnings_dropped > 0).then(|| {
+                    Line::styled(
+                        format!("{} {}", app.warnings_dropped, view::WARNINGS_DROPPED),
+                        styles.warn(),
+                    )
+                }))
                 .collect(),
         ),
     };

@@ -345,6 +345,12 @@ fn lookup(mode: Mode, chord: Chord) -> Option<Action> {
         .map(|(_, action)| *action)
 }
 
+/// Whether a character key with these modifiers is typed text. Shift is already removed by
+/// [`normalise`]. Windows reports AltGr as Control+Alt, and the characters typed with it are text.
+fn is_text_modifiers(mods: KeyModifiers) -> bool {
+    mods.is_empty() || mods == (KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// Maps a key event to an action in `mode`.
 ///
 /// Only `KeyEventKind::Press` counts, so Release and Repeat events (Windows, and terminals with the
@@ -364,7 +370,7 @@ pub fn dispatch(mode: Mode, event: &KeyEvent) -> Option<Action> {
     }
     match (mode, chord.code) {
         (Mode::EditTargets | Mode::Filter, KeyCode::Char(c))
-            if chord.mods.is_empty() && !c.is_control() =>
+            if is_text_modifiers(chord.mods) && !c.is_control() =>
         {
             Some(Action::Insert(c))
         }
@@ -636,6 +642,21 @@ mod tests {
             let event = KeyEvent::new(KeyCode::Char('a'), mods);
             assert_eq!(dispatch(Mode::Filter, &event), None, "{mods:?}");
         }
+    }
+
+    /// Review S29 finding 3: AltGr arrives as Control+Alt on Windows.
+    #[test]
+    fn altgr_characters_are_text() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let event = KeyEvent::new(KeyCode::Char('@'), altgr);
+        assert_eq!(
+            dispatch(Mode::EditTargets, &event),
+            Some(Action::Insert('@'))
+        );
+        assert_eq!(dispatch(Mode::Filter, &event), Some(Action::Insert('@')));
+        // Ctrl-Alt-C is not Ctrl-C, and nothing is bound to it in Normal mode.
+        let ctrl_alt_c = KeyEvent::new(KeyCode::Char('c'), altgr);
+        assert_eq!(dispatch(Mode::Normal, &ctrl_alt_c), None);
     }
 
     #[test]
