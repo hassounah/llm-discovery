@@ -295,6 +295,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::model::TlsStatus;
     use crate::provider::dsl::{Check, Expect};
 
     const ALL: [Outcome; 4] = [
@@ -309,6 +310,7 @@ mod tests {
             status,
             headers: vec![("server".into(), "llama.cpp".into())],
             body: Arc::new(body),
+            tls: TlsStatus::None,
         }
     }
 
