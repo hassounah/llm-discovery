@@ -511,7 +511,9 @@ pub(crate) fn resolve<'c>(
     }
 
     // Provider and Global follow the endpoint's trust, not the caller's matchers.
-    if ctx.out_of_target {
+    // Defence in depth: an endpoint outside the scope never gets a Provider or Global key, even
+    // when it is not flagged as an out-of-target hint.
+    if !ctx.in_scope || ctx.out_of_target {
         return None;
     }
     if matches!(ctx.tls, TlsStatus::Unverified) && !ctx.allow_unverified_tls {
@@ -993,6 +995,21 @@ mod tests {
         c.ambiguous = false;
         c.out_of_target = true;
         assert_eq!(got(&opted_in, &c), None);
+    }
+
+    #[test]
+    fn provider_tier_is_withheld_when_not_in_scope_even_if_not_out_of_target() {
+        let only_provider =
+            Credentials::new().for_provider(ProviderId::VLLM, Credential::bearer("P"));
+        let mut c = ctx("10.1.0.7", 8000, Some(&ProviderId::VLLM));
+        assert_eq!(
+            got(&only_provider, &c),
+            Some("P".into()),
+            "positive control"
+        );
+        c.in_scope = false;
+        c.out_of_target = false;
+        assert_eq!(got(&only_provider, &c), None);
     }
 
     #[test]
