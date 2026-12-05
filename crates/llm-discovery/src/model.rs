@@ -16,14 +16,14 @@ use crate::provider::ProviderId;
 use crate::target::HostRef;
 
 /// Serde helpers that write URLs without a trailing slash.
-mod url_serde {
+pub(crate) mod url_serde {
     use super::{Deserialize, Deserializer, Serializer, Url, de};
 
-    pub(super) fn serialize<S: Serializer>(url: &Url, s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(url: &Url, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(url.as_str().trim_end_matches('/'))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Url, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Url, D::Error> {
         let raw = String::deserialize(d)?;
         Url::parse(&raw).map_err(de::Error::custom)
     }
@@ -44,6 +44,27 @@ mod opt_url_serde {
         let raw = Option::<String>::deserialize(d)?;
         raw.map(|r| Url::parse(&r).map_err(de::Error::custom))
             .transpose()
+    }
+}
+
+/// Serde helpers for URL lists written without trailing slashes.
+mod vec_url_serde {
+    use super::{Deserialize, Deserializer, Serializer, Url, de};
+    use serde::ser::SerializeSeq;
+
+    pub(super) fn serialize<S: Serializer>(urls: &[Url], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(urls.len()))?;
+        for u in urls {
+            seq.serialize_element(u.as_str().trim_end_matches('/'))?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Url>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|r| Url::parse(r).map_err(de::Error::custom))
+            .collect()
     }
 }
 
@@ -85,7 +106,7 @@ pub struct DiscoveredEndpoint {
     /// The same server seen at other local addresses.
     ///
     /// Populated on stream and outcome endpoints; empty on model copies.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, with = "vec_url_serde", skip_serializing_if = "Vec::is_empty")]
     pub also_reachable_at: Vec<Url>,
 }
 
@@ -364,7 +385,7 @@ pub enum LoadState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn sample_endpoint() -> DiscoveredEndpoint {
@@ -503,6 +524,37 @@ mod tests {
         );
         let back: TlsStatus = serde_json::from_str(r#"{"kind":"verified"}"#).unwrap();
         assert_eq!(back, TlsStatus::Verified);
+    }
+
+    #[test]
+    fn trd_example_card_snapshot() {
+        let json = serde_json::to_string_pretty(&sample_model()).unwrap();
+        insta::assert_snapshot!("trd_example_card", json);
+    }
+
+    #[test]
+    fn unknown_fields_are_accepted_and_optional_ones_default() {
+        let mut value = serde_json::to_value(sample_model()).unwrap();
+        value["future_field"] = serde_json::json!(1);
+        value["card"]["another"] = serde_json::json!("x");
+        value["endpoint"].as_object_mut().unwrap().remove("version");
+        let back: DiscoveredModel = serde_json::from_value(value).unwrap();
+        assert_eq!(back.endpoint.version, None);
+        assert!(back.endpoint.also_reachable_at.is_empty());
+    }
+
+    #[test]
+    fn urls_never_serialize_with_a_trailing_slash() {
+        let mut m = sample_model();
+        m.endpoint.also_reachable_at = vec![Url::parse("http://127.0.0.1:11434").unwrap()];
+        let value = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            value["endpoint"]["also_reachable_at"],
+            serde_json::json!(["http://127.0.0.1:11434"])
+        );
+        let back: DiscoveredModel = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(value["endpoint"]["base_url"], "http://192.168.1.20:11434");
     }
 
     #[test]

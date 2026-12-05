@@ -11,14 +11,17 @@
 //! 6. `StageComplete` is emitted when a stage has drained.
 //! 7. `Finished` is always last, including after cancellation or a deadline.
 
+use std::borrow::Cow;
+
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::capability::{Capabilities, Capability};
 use crate::credentials::CredentialTier;
-use crate::model::{DiscoveredEndpoint, DiscoveredModel};
+use crate::model::{DiscoveredEndpoint, DiscoveredModel, url_serde};
 use crate::outcome::OpenPort;
+use crate::sanitize::sanitize_warning;
 use crate::target::{Hint, HostRef};
 
 /// One event of a running scan.
@@ -66,8 +69,10 @@ pub enum ScanEvent {
     /// Two endpoints are the same server on different local addresses.
     EndpointAliased {
         /// The endpoint that is kept.
+        #[serde(with = "url_serde")]
         canonical: Url,
         /// The endpoint that is folded into it.
+        #[serde(with = "url_serde")]
         alias: Url,
     },
     /// A model was found.
@@ -301,6 +306,7 @@ pub enum ScanWarning {
     /// A TLS handshake or verification failed.
     TlsFailed {
         /// The endpoint.
+        #[serde(with = "url_serde")]
         url: Url,
         /// The sanitized reason.
         reason: String,
@@ -308,6 +314,7 @@ pub enum ScanWarning {
     /// A response exceeded its byte cap.
     ResponseTooLarge {
         /// The endpoint.
+        #[serde(with = "url_serde")]
         url: Url,
         /// The request path.
         path: String,
@@ -315,6 +322,7 @@ pub enum ScanWarning {
     /// The model list was cut short.
     ModelsTruncated {
         /// The endpoint.
+        #[serde(with = "url_serde")]
         url: Url,
         /// Models kept.
         kept: usize,
@@ -322,6 +330,7 @@ pub enum ScanWarning {
     /// Models with invalid ids were dropped.
     ModelsDropped {
         /// The endpoint.
+        #[serde(with = "url_serde")]
         url: Url,
         /// Models dropped.
         count: usize,
@@ -331,6 +340,7 @@ pub enum ScanWarning {
     /// Enrichment stopped early.
     EnrichTruncated {
         /// The endpoint.
+        #[serde(with = "url_serde")]
         url: Url,
         /// Models enriched.
         enriched: usize,
@@ -340,6 +350,7 @@ pub enum ScanWarning {
     /// A stage failed on one endpoint.
     EndpointError {
         /// The endpoint.
+        #[serde(with = "url_serde")]
         url: Url,
         /// The stage that failed.
         stage: Capability,
@@ -349,6 +360,7 @@ pub enum ScanWarning {
     /// A credential was presented to an endpoint. Emitted once per endpoint.
     CredentialPresented {
         /// The endpoint.
+        #[serde(with = "url_serde")]
         url: Url,
         /// Which tier supplied the credential.
         tier: CredentialTier,
@@ -369,6 +381,43 @@ pub enum ScanWarning {
         /// How many hints were ignored.
         count: usize,
     },
+}
+
+impl ScanWarning {
+    /// Strips control and format characters from every free-text field and caps each at 256 bytes.
+    ///
+    /// Applied to every warning built from server-supplied or resolver text before it is emitted.
+    #[must_use]
+    // Called by the identify and enrich stages (plan step 2.3).
+    #[allow(dead_code)]
+    pub(crate) fn sanitized(mut self) -> Self {
+        fn clean(s: &mut String) {
+            if let Cow::Owned(cleaned) = sanitize_warning(s) {
+                *s = cleaned;
+            }
+        }
+        match &mut self {
+            Self::IcmpUnavailable { reason }
+            | Self::LocalSubnetsUnavailable { reason }
+            | Self::TlsFailed { reason, .. }
+            | Self::ModelsDropped { reason, .. } => clean(reason),
+            Self::DnsFailed { name, reason } => {
+                clean(name);
+                clean(reason);
+            }
+            Self::OutOfScope { target, .. } => clean(target),
+            Self::LocalSubnetClamped { interface, .. } => clean(interface),
+            Self::ResponseTooLarge { path, .. } => clean(path),
+            Self::EndpointError { message, .. } => clean(message),
+            Self::FdLimitClamped { .. }
+            | Self::ModelsTruncated { .. }
+            | Self::EnrichTruncated { .. }
+            | Self::CredentialPresented { .. }
+            | Self::NoModelsButEndpoints { .. }
+            | Self::HintsIgnored { .. } => {}
+        }
+        self
+    }
 }
 
 /// Whether a presented credential was accepted.
@@ -497,6 +546,277 @@ mod tests {
             serde_json::to_value(AliveMethod::Icmp).unwrap(),
             serde_json::json!({"kind": "icmp"})
         );
+    }
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    fn every_warning() -> Vec<ScanWarning> {
+        vec![
+            ScanWarning::IcmpUnavailable { reason: "r".into() },
+            ScanWarning::FdLimitClamped {
+                requested: 9,
+                effective: 5,
+                soft_limit: 256,
+                open_fds: 10,
+            },
+            ScanWarning::DnsFailed {
+                name: "h".into(),
+                reason: "r".into(),
+            },
+            ScanWarning::OutOfScope {
+                target: "t".into(),
+                count: 3,
+            },
+            ScanWarning::LocalSubnetClamped {
+                interface: "eth0".into(),
+                from: "10.0.0.0/8".parse().unwrap(),
+                to: "10.0.0.0/24".parse().unwrap(),
+            },
+            ScanWarning::LocalSubnetsUnavailable { reason: "r".into() },
+            ScanWarning::TlsFailed {
+                url: url("https://10.0.0.1:8443"),
+                reason: "r".into(),
+            },
+            ScanWarning::ResponseTooLarge {
+                url: url("http://10.0.0.1:80"),
+                path: "/v1/models".into(),
+            },
+            ScanWarning::ModelsTruncated {
+                url: url("http://10.0.0.1:80"),
+                kept: 4,
+            },
+            ScanWarning::ModelsDropped {
+                url: url("http://10.0.0.1:80"),
+                count: 2,
+                reason: "r".into(),
+            },
+            ScanWarning::EnrichTruncated {
+                url: url("http://10.0.0.1:80"),
+                enriched: 1,
+                remaining: 2,
+            },
+            ScanWarning::EndpointError {
+                url: url("http://10.0.0.1:80"),
+                stage: Capability::Identify,
+                message: "m".into(),
+            },
+            ScanWarning::CredentialPresented {
+                url: url("http://10.0.0.1:80"),
+                tier: CredentialTier::Host,
+                plaintext: false,
+                outcome: CredentialOutcome::Authenticated,
+            },
+            ScanWarning::NoModelsButEndpoints {
+                auth_required: 1,
+                tls_failed: 2,
+            },
+            ScanWarning::HintsIgnored { count: 3 },
+        ]
+    }
+
+    fn every_event() -> Vec<ScanEvent> {
+        let model = crate::model::tests::sample_model();
+        let mut failed = summary();
+        failed.error = Some(ScanFailure {
+            code: "all_dns_failed".into(),
+            message: "nothing resolved".into(),
+        });
+        vec![
+            ScanEvent::Started {
+                scan_id: "s1".into(),
+                targets: vec!["10.0.0.0/30".into()],
+                hosts: 4,
+                ports: vec![11434],
+                capabilities: Capabilities::STANDARD,
+                permits: Permits {
+                    connect: 8,
+                    http: 4,
+                },
+            },
+            ScanEvent::HintFound {
+                hint: Hint::new(url("http://10.0.0.1:11434")).unwrap(),
+            },
+            ScanEvent::HostAlive {
+                host: HostRef::from_ip("10.0.0.1".parse().unwrap()),
+                method: AliveMethod::Icmp,
+            },
+            ScanEvent::PortOpen {
+                open: OpenPort {
+                    host: HostRef::from_ip("10.0.0.1".parse().unwrap()),
+                    port: 11434,
+                    rtt_ms: 3,
+                },
+            },
+            ScanEvent::ProviderIdentified {
+                endpoint: model.endpoint.clone(),
+            },
+            ScanEvent::EndpointAliased {
+                canonical: url("http://127.0.0.1:11434"),
+                alias: url("http://192.168.1.20:11434"),
+            },
+            ScanEvent::ModelFound {
+                model: model.clone(),
+            },
+            ScanEvent::ModelEnriched { model },
+            ScanEvent::Progress(Progress {
+                stage: Capability::PortSweep,
+                done: 5,
+                total: None,
+            }),
+            ScanEvent::StageComplete {
+                stage: Capability::Identify,
+                stats: StageStats::zeroed(),
+            },
+            ScanEvent::Warning(ScanWarning::HintsIgnored { count: 1 }),
+            ScanEvent::Finished(summary()),
+            ScanEvent::Finished(failed),
+        ]
+    }
+
+    #[test]
+    fn every_event_and_warning_round_trips() {
+        for ev in every_event() {
+            let v = serde_json::to_value(&ev).unwrap();
+            assert!(v["event"].is_string(), "{v}");
+            let back: ScanEvent = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&back).unwrap(), v);
+        }
+        for w in every_warning() {
+            let v = serde_json::to_value(&w).unwrap();
+            assert!(v["kind"].is_string(), "{v}");
+            let back: ScanWarning = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&back).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn newtype_variants_flatten_into_the_event_object() {
+        let v = serde_json::to_value(ScanEvent::Progress(Progress {
+            stage: Capability::PortSweep,
+            done: 5,
+            total: Some(9),
+        }))
+        .unwrap();
+        assert_eq!(v["event"], "progress");
+        assert_eq!(v["done"], 5);
+        let v = serde_json::to_value(ScanEvent::Warning(ScanWarning::HintsIgnored { count: 1 }))
+            .unwrap();
+        assert_eq!(
+            (&v["event"], &v["kind"]),
+            (&"warning".into(), &"hints_ignored".into())
+        );
+    }
+
+    #[test]
+    fn event_urls_have_no_trailing_slash() {
+        let v = serde_json::to_value(ScanEvent::EndpointAliased {
+            canonical: url("http://127.0.0.1:11434"),
+            alias: url("http://192.168.1.20:11434"),
+        })
+        .unwrap();
+        assert_eq!(v["canonical"], "http://127.0.0.1:11434");
+        assert_eq!(v["alias"], "http://192.168.1.20:11434");
+        let v = serde_json::to_value(ScanWarning::HintsIgnored { count: 0 }).unwrap();
+        assert!(v.get("url").is_none());
+        let v = serde_json::to_value(ScanWarning::ModelsTruncated {
+            url: url("http://10.0.0.1:8080"),
+            kept: 1,
+        })
+        .unwrap();
+        assert_eq!(v["url"], "http://10.0.0.1:8080");
+    }
+
+    #[test]
+    fn unknown_fields_are_accepted_and_missing_required_ones_rejected() {
+        let mut v = serde_json::to_value(ScanWarning::OutOfScope {
+            target: "t".into(),
+            count: 1,
+        })
+        .unwrap();
+        v["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ScanWarning>(v.clone()).is_ok());
+        v.as_object_mut().unwrap().remove("count");
+        assert!(serde_json::from_value::<ScanWarning>(v).is_err());
+        let mut p = serde_json::json!({"event": "progress", "stage": "port_sweep", "done": 1});
+        assert!(serde_json::from_value::<ScanEvent>(p.clone()).is_ok());
+        p.as_object_mut().unwrap().remove("done");
+        assert!(serde_json::from_value::<ScanEvent>(p).is_err());
+    }
+
+    #[test]
+    fn warnings_are_stripped_and_capped_at_256_bytes() {
+        let long = format!("a\u{0}b\u{200b}{}", "é".repeat(300));
+        let w = ScanWarning::EndpointError {
+            url: url("http://10.0.0.1:80"),
+            stage: Capability::Enrich,
+            message: long.clone(),
+        }
+        .sanitized();
+        let ScanWarning::EndpointError { message, .. } = w else {
+            panic!("variant changed");
+        };
+        assert!(message.len() <= 256, "{}", message.len());
+        assert!(message.starts_with("ab"));
+        assert!(message.ends_with('…'));
+        assert!(!message.contains('\u{0}') && !message.contains('\u{200b}'));
+        // Every text-bearing variant is covered.
+        for w in every_warning() {
+            let before = serde_json::to_value(&w).unwrap();
+            let loud = match w {
+                ScanWarning::IcmpUnavailable { .. } => ScanWarning::IcmpUnavailable {
+                    reason: long.clone(),
+                },
+                ScanWarning::DnsFailed { .. } => ScanWarning::DnsFailed {
+                    name: long.clone(),
+                    reason: long.clone(),
+                },
+                ScanWarning::OutOfScope { count, .. } => ScanWarning::OutOfScope {
+                    target: long.clone(),
+                    count,
+                },
+                ScanWarning::LocalSubnetsUnavailable { .. } => {
+                    ScanWarning::LocalSubnetsUnavailable {
+                        reason: long.clone(),
+                    }
+                }
+                ScanWarning::TlsFailed { url, .. } => ScanWarning::TlsFailed {
+                    url,
+                    reason: long.clone(),
+                },
+                ScanWarning::ResponseTooLarge { url, .. } => ScanWarning::ResponseTooLarge {
+                    url,
+                    path: long.clone(),
+                },
+                ScanWarning::ModelsDropped { url, count, .. } => ScanWarning::ModelsDropped {
+                    url,
+                    count,
+                    reason: long.clone(),
+                },
+                ScanWarning::LocalSubnetClamped { from, to, .. } => {
+                    ScanWarning::LocalSubnetClamped {
+                        interface: long.clone(),
+                        from,
+                        to,
+                    }
+                }
+                other => {
+                    // No free text: unchanged by sanitizing.
+                    assert_eq!(
+                        serde_json::to_value(other.clone().sanitized()).unwrap(),
+                        before
+                    );
+                    continue;
+                }
+            };
+            let after = serde_json::to_value(loud.sanitized()).unwrap();
+            for (k, val) in after.as_object().unwrap() {
+                if let Some(s) = val.as_str() {
+                    assert!(s.len() <= 256, "{k} is {} bytes", s.len());
+                }
+            }
+        }
     }
 
     #[test]

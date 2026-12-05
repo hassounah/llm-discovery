@@ -2,19 +2,23 @@
 //!
 //! Step 1.0 declares the public shape. The bodies land in plan steps 2.3 (probe) and 3.3b (scans).
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
 use tokio::sync::mpsc;
+use url::Url;
 
 use crate::cancel::CancelToken;
 use crate::error::{ProbeError, ScanError};
 use crate::event::ScanEvent;
 use crate::model::DiscoveredModel;
 use crate::options::ScanOptions;
-use crate::outcome::{ProbeReport, ScanOutcome};
+use crate::outcome::{ProbeReport, ScanOutcome, sort_models};
 use crate::pipeline::SummaryState;
 use crate::provider::Providers;
 use crate::target::Targets;
@@ -240,19 +244,159 @@ impl Stream for ScanStream {
 /// Incremental upsert, dedupe and collapse helper for custom stream consumers.
 #[derive(Debug, Default)]
 pub struct ModelAccumulator {
-    models: Vec<DiscoveredModel>,
+    models: BTreeMap<(Url, String), DiscoveredModel>,
+    aliases: BTreeSet<Url>,
 }
 
 impl ModelAccumulator {
     /// Applies one event. Returns `true` when the model set changed.
+    ///
+    /// - `ModelFound` inserts a model unless its key is already present (a duplicate never
+    ///   replaces a card, so it cannot undo an enrichment).
+    /// - `ModelEnriched` replaces the card for the same key.
+    /// - `EndpointAliased` drops every model of the alias endpoint, including models that arrived
+    ///   before the event, and ignores later ones.
+    ///
+    /// Every other event leaves the set unchanged.
     pub fn push(&mut self, ev: &ScanEvent) -> bool {
-        let _ = ev;
-        unimplemented!("ModelAccumulator::push lands in plan step 1.5")
+        match ev {
+            ScanEvent::ModelFound { model } => {
+                if self.aliases.contains(model.base_url()) {
+                    return false;
+                }
+                match self.models.entry(model.key()) {
+                    Entry::Occupied(_) => false,
+                    Entry::Vacant(slot) => {
+                        slot.insert(model.clone());
+                        true
+                    }
+                }
+            }
+            ScanEvent::ModelEnriched { model } => {
+                if self.aliases.contains(model.base_url()) {
+                    return false;
+                }
+                self.models.insert(model.key(), model.clone()) != Some(model.clone())
+            }
+            ScanEvent::EndpointAliased { alias, .. } => {
+                let fresh = self.aliases.insert(alias.clone());
+                let before = self.models.len();
+                self.models.retain(|(origin, _), _| origin != alias);
+                fresh && before != self.models.len()
+            }
+            _ => false,
+        }
     }
 
-    /// The current models: deduplicated, collapsed and sorted.
+    /// The current models: deduplicated, collapsed and sorted by (host IP, port, model id).
     #[must_use]
     pub fn models(&self) -> Vec<DiscoveredModel> {
-        self.models.clone()
+        let mut out: Vec<DiscoveredModel> = self.models.values().cloned().collect();
+        sort_models(&mut out);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::tests::sample_model;
+
+    fn found(m: &DiscoveredModel) -> ScanEvent {
+        ScanEvent::ModelFound { model: m.clone() }
+    }
+
+    fn enriched(m: &DiscoveredModel) -> ScanEvent {
+        ScanEvent::ModelEnriched { model: m.clone() }
+    }
+
+    fn on(host: &str, id: &str) -> DiscoveredModel {
+        let mut m = sample_model();
+        m.endpoint.host = crate::target::HostRef::from_ip(host.parse().unwrap());
+        m.endpoint.base_url = Url::parse(&format!("http://{host}:11434")).unwrap();
+        m.card.id = id.to_owned();
+        m
+    }
+
+    #[test]
+    fn duplicate_found_does_not_change_the_set() {
+        let mut acc = ModelAccumulator::default();
+        let m = sample_model();
+        assert!(acc.push(&found(&m)));
+        assert!(!acc.push(&found(&m)));
+        assert_eq!(acc.models(), vec![m]);
+    }
+
+    #[test]
+    fn enrichment_replaces_and_a_later_duplicate_found_cannot_undo_it() {
+        let mut acc = ModelAccumulator::default();
+        let basic = sample_model();
+        let mut rich = basic.clone();
+        rich.card.display_name = Some("Llama".into());
+        assert!(acc.push(&found(&basic)));
+        assert!(acc.push(&enriched(&rich)));
+        assert!(!acc.push(&enriched(&rich)));
+        assert!(!acc.push(&found(&basic)));
+        assert_eq!(acc.models(), vec![rich]);
+    }
+
+    #[test]
+    fn enrichment_without_a_prior_found_still_inserts() {
+        let mut acc = ModelAccumulator::default();
+        assert!(acc.push(&enriched(&sample_model())));
+        assert_eq!(acc.models().len(), 1);
+    }
+
+    #[test]
+    fn alias_models_are_dropped_whichever_order_the_events_arrive() {
+        let canon = on("127.0.0.1", "m");
+        let alias = on("192.168.1.20", "m");
+        let aliased = ScanEvent::EndpointAliased {
+            canonical: canon.base_url().clone(),
+            alias: alias.base_url().clone(),
+        };
+
+        // The alias's model arrives before the aliasing event.
+        let mut acc = ModelAccumulator::default();
+        assert!(acc.push(&found(&canon)));
+        assert!(acc.push(&found(&alias)));
+        assert!(acc.push(&aliased));
+        assert!(!acc.push(&aliased));
+        assert_eq!(acc.models(), vec![canon.clone()]);
+
+        // The aliasing event arrives first; later alias events are ignored.
+        let mut acc = ModelAccumulator::default();
+        assert!(!acc.push(&aliased));
+        assert!(acc.push(&found(&canon)));
+        assert!(!acc.push(&found(&alias)));
+        assert!(!acc.push(&enriched(&alias)));
+        assert_eq!(acc.models(), vec![canon]);
+    }
+
+    #[test]
+    fn models_come_out_sorted_and_other_events_are_ignored() {
+        let mut acc = ModelAccumulator::default();
+        for m in [
+            on("10.0.0.9", "b"),
+            on("10.0.0.9", "a"),
+            on("10.0.0.1", "z"),
+        ] {
+            acc.push(&found(&m));
+        }
+        let ids: Vec<_> = acc
+            .models()
+            .iter()
+            .map(|m| (m.endpoint.host.ip.to_string(), m.id().to_owned()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("10.0.0.1".to_owned(), "z".to_owned()),
+                ("10.0.0.9".to_owned(), "a".to_owned()),
+                ("10.0.0.9".to_owned(), "b".to_owned()),
+            ]
+        );
+        let warning = ScanEvent::Warning(crate::event::ScanWarning::HintsIgnored { count: 1 });
+        assert!(!acc.push(&warning));
     }
 }
