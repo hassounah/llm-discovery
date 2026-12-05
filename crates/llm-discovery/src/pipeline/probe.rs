@@ -22,6 +22,7 @@ use crate::event::{ScanEvent, ScanWarning};
 use crate::http::transport::{ConnectKind, Scheme};
 use crate::model::{AuthStatus, Confidence, DiscoveredModel, Source, TlsStatus};
 use crate::outcome::ProbeReport;
+use crate::sanitize::sanitize_capped;
 use crate::target::resolve::{Resolve, resolve_all};
 use crate::target::scope::is_in_scope;
 use crate::target::{HostRef, redact_userinfo};
@@ -194,6 +195,33 @@ fn unreachable_kind(env: &Env<'_>, failure: &Failure) -> UnreachableKind {
             UnreachableKind::TimedOut { after_ms: waited }
         }
         _ => UnreachableKind::Refused,
+    }
+}
+
+/// The error for a client that could not be built, as a probe sees it. A bad URL is reported in
+/// preference, so the caller fixes the input first. TLS setup is the only part of the client that
+/// can fail, so it is reported as a TLS error for the probed origin.
+pub(crate) fn client_error(input: &str, cause: &crate::error::ScanError) -> ProbeError {
+    let parsed = match parse_probe_url(input) {
+        Ok(parsed) => parsed,
+        Err(e) => return e,
+    };
+    let scheme = if parsed.scheme == Some(Scheme::Https) {
+        "https"
+    } else {
+        "http"
+    };
+    let host = match &parsed.host {
+        Host::Ipv6(ip) => format!("[{ip}]"),
+        other => other.to_string(),
+    };
+    match Url::parse(&format!("{scheme}://{host}:{}/", parsed.port)) {
+        Ok(url) => ProbeError::Tls {
+            url,
+            reason: sanitize_capped(&format!("the TLS client could not be set up: {cause}"), 200)
+                .into_owned(),
+        },
+        Err(_) => invalid(input, "not a valid URL"),
     }
 }
 

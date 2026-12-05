@@ -440,3 +440,30 @@ async fn a_protected_koboldcpp_probe_still_reports_its_models_with_auth_required
     assert_eq!(report.endpoint.auth, crate::model::AuthStatus::Required);
     assert_eq!(report.models.len(), 1);
 }
+
+#[test]
+fn a_client_that_cannot_be_built_is_reported_after_the_url_is_checked() {
+    use crate::error::ScanError;
+
+    let cause = ScanError::HttpClient("root store unavailable".into());
+
+    // A bad URL wins, with the password still redacted.
+    let err = client_error("ftp://user:pw-canary@10.0.0.5:21", &cause);
+    assert!(matches!(err, ProbeError::InvalidUrl { .. }), "{err:?}");
+    assert!(!format!("{err} {err:?}").contains("pw-canary"));
+
+    // A good URL gets a TLS error for its origin that carries the cause.
+    for (input, origin) in [
+        ("10.0.0.5:11434", "http://10.0.0.5:11434/"),
+        ("https://10.0.0.5:8443/v1", "https://10.0.0.5:8443/"),
+        ("[::1]:11434", "http://[::1]:11434/"),
+    ] {
+        match client_error(input, &cause) {
+            ProbeError::Tls { url, reason } => {
+                assert_eq!(url.as_str(), origin);
+                assert!(reason.contains("root store unavailable"), "{reason}");
+            }
+            other => panic!("{input}: {other:?}"),
+        }
+    }
+}

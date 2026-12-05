@@ -39,6 +39,8 @@ pub(crate) enum Behaviour {
     EndlessChunked,
     /// Send a response head with a header value of the given size.
     HugeHeader(usize),
+    /// Answer by request path (the query is ignored). Unlisted paths get an empty `404`.
+    Routes(Vec<(String, Vec<u8>)>),
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -249,6 +251,25 @@ async fn serve(
             while let Some(head) = read_head(&mut stream).await {
                 lock(&requests).push(head);
                 if stream.write_all(&resp).await.is_err() {
+                    return;
+                }
+            }
+        }
+        Behaviour::Routes(routes) => {
+            let not_found = http_response("404 Not Found", &[], b"");
+            while let Some(head) = read_head(&mut stream).await {
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|target| target.split('?').next())
+                    .unwrap_or("")
+                    .to_owned();
+                lock(&requests).push(head);
+                let resp = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map_or(&not_found, |(_, r)| r);
+                if stream.write_all(resp).await.is_err() {
                     return;
                 }
             }

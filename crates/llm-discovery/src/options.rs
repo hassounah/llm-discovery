@@ -273,7 +273,6 @@ pub enum ConnectTimeout {
 impl ConnectTimeout {
     /// The longest connect timeout this policy can choose. It also bounds HTTP connects.
     #[must_use]
-    #[allow(dead_code)] // consumed by the driver when it builds TransportConfig (plan step 3.3a)
     pub(crate) fn max(&self) -> Duration {
         match self {
             Self::Fixed(d) => *d,

@@ -16,12 +16,18 @@ use url::Url;
 use crate::cancel::CancelToken;
 use crate::error::{ProbeError, ScanError};
 use crate::event::ScanEvent;
+use crate::http::client::{HttpTransport, TransportConfig};
+use crate::http::tls::TrustMode;
 use crate::model::DiscoveredModel;
 use crate::options::ScanOptions;
 use crate::outcome::{ProbeReport, ScanOutcome, sort_models};
 use crate::pipeline::SummaryState;
+use crate::pipeline::identify::Env;
+use crate::pipeline::limits::MemoryBudget;
+use crate::pipeline::probe;
 use crate::provider::Providers;
 use crate::target::Targets;
+use crate::target::resolve::SystemResolver;
 
 /// Returns the models found.
 ///
@@ -94,8 +100,7 @@ pub fn scan_stream_with(
 ///
 /// Returns a [`ProbeError`] describing why the endpoint could not be probed.
 pub async fn probe(url: &str) -> Result<ProbeReport, ProbeError> {
-    let _ = url;
-    unimplemented!("probe lands in plan step 2.3")
+    probe_with(url, &Providers::builtin(), &ScanOptions::default()).await
 }
 
 /// Probes one endpoint with explicit providers and options.
@@ -108,8 +113,31 @@ pub async fn probe_with(
     providers: &Providers,
     options: &ScanOptions,
 ) -> Result<ProbeReport, ProbeError> {
-    let _ = (url, providers, options);
-    unimplemented!("probe_with lands in plan step 2.3")
+    // A bad URL is reported before anything about the client, so the caller fixes the input first.
+    let scanner = Scanner::new(providers.clone(), options.clone())
+        .map_err(|e| probe::client_error(url, &e))?;
+    scanner.probe(url).await
+}
+
+/// How server certificates are checked under `options`: accepting any certificate wins, then
+/// custom CAs on top of the bundled roots, then the platform verifier.
+fn trust_mode(options: &ScanOptions) -> TrustMode {
+    if options.accept_invalid_certs {
+        TrustMode::AcceptInvalid
+    } else if options.ca_certs.is_empty() {
+        TrustMode::Platform
+    } else {
+        TrustMode::WebpkiPlusCustom(options.ca_certs.clone())
+    }
+}
+
+fn transport_config(options: &ScanOptions) -> TransportConfig {
+    TransportConfig {
+        connect_timeout_max: options.connect_timeout.max(),
+        user_agent: options.limits.user_agent.clone(),
+        fingerprint_bytes: options.limits.fingerprint_response_bytes,
+        max_bytes: options.limits.max_response_bytes,
+    }
 }
 
 /// Runs scans with one reusable, immutable client, registry and option set.
@@ -121,6 +149,8 @@ pub struct Scanner {
 struct ScannerInner {
     providers: Providers,
     options: ScanOptions,
+    /// The TLS configuration, built once. Each probe or scan makes its own clients from it.
+    transport: HttpTransport,
 }
 
 impl Scanner {
@@ -131,8 +161,14 @@ impl Scanner {
     /// Fails only on environment problems: TLS configuration or root store loading
     /// (`ScanError::HttpClient`).
     pub fn new(providers: Providers, options: ScanOptions) -> Result<Self, ScanError> {
+        let transport = HttpTransport::new(&trust_mode(&options), transport_config(&options))
+            .map_err(|e| ScanError::HttpClient(Box::new(e)))?;
         Ok(Self {
-            inner: Arc::new(ScannerInner { providers, options }),
+            inner: Arc::new(ScannerInner {
+                providers,
+                options,
+                transport,
+            }),
         })
     }
 
@@ -180,8 +216,25 @@ impl Scanner {
     ///
     /// See [`probe`].
     pub async fn probe(&self, url: &str) -> Result<ProbeReport, ProbeError> {
-        let _ = url;
-        unimplemented!("Scanner::probe lands in plan step 2.3")
+        let inner = &self.inner;
+        let limits = &inner.options.limits;
+        // The probe's clients, pools and pin entries are its own and are dropped when it ends.
+        let transport = inner
+            .transport
+            .begin_scan()
+            .with_memory_budget(MemoryBudget::new(limits.memory_budget_bytes));
+        let cancel = CancelToken::new();
+        let env = Env {
+            transport: &transport,
+            providers: &inner.providers,
+            options: &inner.options,
+            cancel: &cancel,
+            global_http: None,
+        };
+        let result = probe::probe_url(&env, &SystemResolver, url).await;
+        drop(env);
+        transport.end();
+        result
     }
 }
 
