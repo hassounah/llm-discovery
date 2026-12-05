@@ -73,6 +73,8 @@ async fn the_free_function_and_a_scanner_agree() {
 async fn a_closed_port_is_unreachable_refused() {
     let port = closed_port().await;
     let err = probe(&format!("127.0.0.1:{port}")).await.unwrap_err();
+    // Windows can report a refused loopback connect only after its retry timeout, so it is
+    // allowed to classify it as timed out (the variance table from Gate 0).
     assert!(
         matches!(
             err,
@@ -80,7 +82,14 @@ async fn a_closed_port_is_unreachable_refused() {
                 kind: UnreachableKind::Refused,
                 ..
             }
-        ),
+        ) || (cfg!(windows)
+            && matches!(
+                err,
+                ProbeError::Unreachable {
+                    kind: UnreachableKind::TimedOut { .. },
+                    ..
+                }
+            )),
         "{err:?}"
     );
 }
