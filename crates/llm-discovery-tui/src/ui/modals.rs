@@ -1,0 +1,92 @@
+//! The help and warnings modals.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+
+use crate::app::{App, Modal};
+use crate::keymap::{self, Mode};
+use crate::style::Styles;
+use crate::view;
+
+/// The rectangle of a modal: centred, at most 76x20, never larger than `area`.
+#[must_use]
+pub fn modal_area(area: Rect) -> Rect {
+    let width = area.width.min(76);
+    let height = area.height.min(20);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// The lines of the help modal, generated from the keymap table.
+#[must_use]
+pub fn help_lines() -> Vec<String> {
+    keymap::help_rows(Mode::Normal)
+        .map(|b| format!("{:<32} {}", b.keys, b.help))
+        .collect()
+}
+
+/// Draws `modal` over the screen.
+pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Styles) {
+    let rect = modal_area(area);
+    let (name, lines): (&str, Vec<Line>) = match modal {
+        Modal::Help => (
+            view::HELP_TITLE,
+            help_lines().into_iter().map(Line::from).collect(),
+        ),
+        Modal::Warnings if app.warnings.is_empty() => (
+            view::WARNINGS_TITLE,
+            vec![Line::styled(view::NO_WARNINGS, styles.dim())],
+        ),
+        Modal::Warnings => (
+            view::WARNINGS_TITLE,
+            app.warnings
+                .iter()
+                .map(|w| Line::raw(view::render_safe(&format!("{w:?}")).into_owned()))
+                .collect(),
+        ),
+    };
+    let block = Block::bordered()
+        .title(Line::styled(name, styles.title(true)))
+        .title_bottom(view::MODAL_FOOTER);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_modal_fits_inside_any_area() {
+        for (w, h) in [(80, 24), (200, 60), (30, 10), (1, 1)] {
+            let area = Rect::new(0, 0, w, h);
+            let m = modal_area(area);
+            assert!(
+                m.right() <= area.right() && m.bottom() <= area.bottom(),
+                "{w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_lists_every_normal_binding_and_ctrl_c() {
+        let help = help_lines().join("\n");
+        for row in keymap::BINDINGS
+            .iter()
+            .filter(|b| matches!(b.mode, Mode::Normal | Mode::Any))
+        {
+            assert!(help.contains(row.keys), "{}", row.keys);
+        }
+    }
+}
