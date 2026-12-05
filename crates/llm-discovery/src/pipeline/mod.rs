@@ -6,6 +6,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub(crate) mod caps;
+pub(crate) mod driver;
 pub(crate) mod enrich;
 pub(crate) mod fetcher;
 pub(crate) mod identify;
