@@ -6,25 +6,27 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-// The skeleton declares crate-private interfaces ahead of their users. Removed once the pipeline
-// (plan steps 2.3 to 3.4) consumes them.
-#![allow(dead_code)]
 
 mod cancel;
 mod capability;
 mod credentials;
 mod error;
 mod event;
+// The transport contract and stage interfaces are declared ahead of their users. Each allow is
+// removed once the pipeline (plan steps 2.1 to 3.4) consumes the module.
+#[allow(dead_code)]
 mod http;
 mod model;
 mod options;
 mod outcome;
+#[allow(dead_code)]
 mod pipeline;
 mod provider;
 mod sanitize;
 mod scanner;
 mod target;
 #[cfg(test)]
+#[allow(dead_code)]
 mod test_support;
 
 pub use cancel::CancelToken;

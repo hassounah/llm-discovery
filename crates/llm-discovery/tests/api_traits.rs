@@ -110,6 +110,7 @@ assert_not_impl_any!(StageStats: Default);
 assert_not_impl_any!(OpenPort: Default);
 assert_not_impl_any!(Progress: Default);
 assert_not_impl_any!(HostRef: Default);
+assert_not_impl_any!(TargetsPreview: Default);
 
 // Result and event types do serialize.
 assert_impl_all!(DiscoveredModel: Serialize);

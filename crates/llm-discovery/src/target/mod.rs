@@ -179,6 +179,8 @@ pub struct HostRef {
 }
 
 impl HostRef {
+    // Used by target resolution in plan step 1.1.
+    #[allow(dead_code)]
     pub(crate) fn from_ip(ip: IpAddr) -> Self {
         Self { ip, hostname: None }
     }
