@@ -1,0 +1,596 @@
+//! `cargo xtask record`: records a real server's responses into a scrubbed fixture manifest
+//! (TRD 7.5). Plain http only, no redirects, no proxy; the token (if any) goes only to the recorded
+//! origin. Nothing is written unless the scrubber's self-check passes.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
+use reqwest::redirect::Policy;
+use serde_json::{Value, json};
+
+use crate::manifest::{Entry, Headers, Manifest};
+use crate::scrub::{Report, Scrubber};
+
+/// The most bytes read from one response before scrubbing.
+const MAX_READ_BYTES: usize = 1024 * 1024;
+/// The most models whose per-model requests are recorded.
+const MAX_PER_MODEL: usize = 3;
+
+/// Every GET path the built-in providers use (TRD 3.4), plus `/`. Hand-maintained as a superset
+/// until the docs generator (step 0.3b) derives it from the definitions.
+pub const PROBE_PATHS: &[&str] = &[
+    "/",
+    "/.well-known/serviceinfo",
+    "/.well-known/localai.json",
+    "/api/extra/version",
+    "/api/extra/true_max_context_length",
+    "/api/tags",
+    "/api/ps",
+    "/api/version",
+    "/api/v0/models",
+    "/api/v1/models",
+    "/get_model_info",
+    "/get_server_info",
+    "/health",
+    "/health/liveliness",
+    "/health/readiness",
+    "/info",
+    "/model/info",
+    "/model_info",
+    "/models",
+    "/props",
+    "/readyz",
+    "/server_info",
+    "/v1/cluster/auth",
+    "/v1/cluster/version",
+    "/v1/model",
+    "/v1/models",
+    "/version",
+];
+
+/// Requests made once per listed model (at most three models): list path, JSON pointer to the
+/// model array, the field holding the name, then the POST path and its body template.
+const PER_MODEL: &[(&str, &str, &str, &str)] = &[("/api/tags", "/models", "name", "/api/show")];
+
+/// What to record.
+#[derive(Clone)]
+pub struct Options {
+    /// The server, `http://HOST:PORT`.
+    pub url: String,
+    /// The provider id the fixture must identify as.
+    pub provider: String,
+    /// The fixture label, a directory name.
+    pub label: String,
+    /// The credential to send, if the server needs one.
+    pub token: Option<String>,
+    /// The `expected_confidence` to write.
+    pub confidence: String,
+    /// The fixtures directory, `crates/llm-discovery/tests/fixtures`.
+    pub fixtures_root: PathBuf,
+}
+
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("url", &self.url)
+            .field("provider", &self.provider)
+            .field("label", &self.label)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("confidence", &self.confidence)
+            .field("fixtures_root", &self.fixtures_root)
+            .finish()
+    }
+}
+
+/// The result of a recording that was written.
+#[derive(Debug)]
+pub struct Outcome {
+    /// Where the manifest went.
+    pub manifest_path: PathBuf,
+    /// How many entries it holds.
+    pub entries: usize,
+    /// What the scrubber changed, as counts.
+    pub report: Report,
+    /// A review aid: every placeholder with a little context. Contains no redacted value.
+    pub preview: String,
+}
+
+struct Origin {
+    base: String,
+    host: String,
+    authority: String,
+}
+
+fn parse_origin(url: &str) -> Result<Origin, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("the recorder is plain http only: the URL must start with http://")?;
+    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+    if authority.is_empty() || authority.contains(['@', '?', '#', ' ']) || !path.is_empty() {
+        return Err("the URL must be http://HOST[:PORT] with no userinfo, path or query".into());
+    }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() {
+        return Err("the URL has no host".into());
+    }
+    Ok(Origin {
+        base: format!("http://{authority}"),
+        host: host.to_owned(),
+        authority: authority.to_owned(),
+    })
+}
+
+fn valid_name(value: &str, allow_dot: bool) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('.')
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || b == b'-'
+                || b == b'_'
+                || (allow_dot && b == b'.')
+        })
+}
+
+/// Validates the options before any request is made.
+fn validate(opts: &Options) -> Result<Origin, String> {
+    if !valid_name(&opts.provider, false) {
+        return Err("--provider must be lowercase letters, digits, `-` or `_`".into());
+    }
+    if !valid_name(&opts.label, true) {
+        return Err("--label must be lowercase letters, digits, `-`, `_` or `.`".into());
+    }
+    parse_origin(&opts.url)
+}
+
+/// A response, reduced to what the manifest keeps.
+struct Raw {
+    status: u16,
+    headers: Headers,
+    body: String,
+}
+
+async fn fetch(
+    client: &reqwest::Client,
+    origin: &Origin,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    token: Option<&str>,
+) -> Result<Raw, String> {
+    let url = format!("{}{path}", origin.base);
+    let mut request = match method {
+        "POST" => client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.unwrap_or_default().to_owned()),
+        _ => client.get(&url),
+    };
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|e| format!("{method} {path}: {}", describe(&e)))?;
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+    };
+    let headers = Headers {
+        server: header("server"),
+        content_type: header("content-type"),
+        www_authenticate: header("www-authenticate"),
+    };
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("{method} {path}: {}", describe(&e)))?
+    {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() >= MAX_READ_BYTES {
+            bytes.truncate(MAX_READ_BYTES);
+            break;
+        }
+    }
+    Ok(Raw {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+/// An error description that cannot carry the URL or any header.
+fn describe(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else if error.is_redirect() {
+        "redirect refused"
+    } else {
+        "request failed"
+    }
+}
+
+fn model_names(list_body: &str, pointer: &str, field: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(list_body) else {
+        return Vec::new();
+    };
+    value
+        .pointer(pointer)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get(field).and_then(Value::as_str))
+        .take(MAX_PER_MODEL)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for a Unix time, without a date crate.
+#[must_use]
+pub fn rfc3339(secs: u64) -> String {
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    rfc3339(secs)
+}
+
+fn build_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .user_agent("llm-discovery-xtask-recorder")
+        .build()
+        .map_err(|_| "could not build the http client".to_owned())
+}
+
+fn scrub_entry(
+    scrubber: &Scrubber,
+    method: &str,
+    path: &str,
+    req_body: Option<&str>,
+    raw: Raw,
+    report: &mut Report,
+) -> Entry {
+    let headers = Headers {
+        server: raw
+            .headers
+            .server
+            .map(|v| scrubber.scrub_header(&v, report)),
+        content_type: raw
+            .headers
+            .content_type
+            .map(|v| scrubber.scrub_header(&v, report)),
+        www_authenticate: raw
+            .headers
+            .www_authenticate
+            .map(|v| scrubber.scrub_header(&v, report)),
+    };
+    Entry {
+        method: method.to_owned(),
+        path: scrubber.scrub_request(path, report),
+        req_body: req_body.map(|b| scrubber.scrub_request(b, report)),
+        status: raw.status,
+        headers,
+        body: scrubber.scrub_body(&raw.body, report),
+    }
+}
+
+/// Records, scrubs, self-checks and writes the manifest.
+///
+/// # Errors
+///
+/// Returns a message (never containing a response body or the token) when the options are invalid,
+/// the target directory exists, the server cannot be reached, or the self-check finds a leak. In
+/// every error case nothing is written.
+pub async fn record(opts: &Options) -> Result<Outcome, String> {
+    let origin = validate(opts)?;
+    let dir = opts.fixtures_root.join(&opts.provider).join(&opts.label);
+    let manifest_path = dir.join("manifest.json");
+    if dir.exists() {
+        return Err(format!(
+            "{} already exists; choose a new --label",
+            dir.display()
+        ));
+    }
+    let scrubber = Scrubber::new(
+        opts.token.as_deref(),
+        &[origin.authority.as_str(), origin.host.as_str()],
+    )
+    .map_err(|e| e.to_string())?;
+    let client = build_client()?;
+    let token = opts.token.as_deref();
+    let mut report = Report::default();
+    let mut entries = Vec::new();
+    let mut per_model_inputs: Vec<(usize, String)> = Vec::new();
+    let mut skipped = Vec::new();
+
+    for path in PROBE_PATHS {
+        match fetch(&client, &origin, "GET", path, None, token).await {
+            Ok(raw) => {
+                for (idx, (list, pointer, field, _)) in PER_MODEL.iter().enumerate() {
+                    if path == list {
+                        for name in model_names(&raw.body, pointer, field) {
+                            per_model_inputs.push((idx, name));
+                        }
+                    }
+                }
+                entries.push(scrub_entry(&scrubber, "GET", path, None, raw, &mut report));
+            }
+            Err(e) => skipped.push(e),
+        }
+    }
+    for (idx, name) in per_model_inputs {
+        let (_, _, _, post_path) = PER_MODEL[idx];
+        let body = json!({ "model": name }).to_string();
+        match fetch(&client, &origin, "POST", post_path, Some(&body), token).await {
+            Ok(raw) => entries.push(scrub_entry(
+                &scrubber,
+                "POST",
+                post_path,
+                Some(&body),
+                raw,
+                &mut report,
+            )),
+            Err(e) => skipped.push(e),
+        }
+    }
+    if entries.is_empty() {
+        return Err(format!(
+            "no request succeeded ({})",
+            skipped.first().map_or("none made", String::as_str)
+        ));
+    }
+
+    let manifest = Manifest {
+        expected_provider: opts.provider.clone(),
+        expected_confidence: opts.confidence.clone(),
+        synthetic: false,
+        recorded_at: now_rfc3339(),
+        entries,
+    };
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|_| "could not serialize the manifest".to_owned())?;
+    scrubber.self_check(&text).map_err(|e| e.to_string())?;
+    write_manifest(&dir, &manifest_path, &text)?;
+    Ok(Outcome {
+        manifest_path,
+        entries: manifest.entries.len(),
+        preview: preview(&manifest),
+        report,
+    })
+}
+
+fn write_manifest(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    let result = fs::write(&tmp, format!("{text}\n")).and_then(|()| fs::rename(&tmp, path));
+    if let Err(e) = result {
+        // Leave nothing behind.
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_dir(dir);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Every placeholder in the manifest with 30 characters of context either side. Only scrubbed
+/// text appears here.
+fn preview(manifest: &Manifest) -> String {
+    let Ok(marker) = Regex::new(r"<(?:redacted|host|ip|ipv6|mac|email|path)>") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for entry in &manifest.entries {
+        let fields = [
+            ("body", entry.body.as_str()),
+            (
+                "server",
+                entry.headers.server.as_deref().unwrap_or_default(),
+            ),
+            (
+                "www-authenticate",
+                entry
+                    .headers
+                    .www_authenticate
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
+        ];
+        for (name, text) in fields {
+            for m in marker.find_iter(text).take(5) {
+                let start = floor_boundary(text, m.start().saturating_sub(30));
+                let end = ceil_boundary(text, (m.end() + 30).min(text.len()));
+                out.push_str(&format!(
+                    "{} {} {name}: ...{}...\n",
+                    entry.method,
+                    entry.path,
+                    &text[start..end]
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn floor_boundary(text: &str, mut idx: usize) -> usize {
+    while !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_boundary(text: &str, mut idx: usize) -> usize {
+    while !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Parses `record` arguments and runs the recording on a small runtime.
+///
+/// # Errors
+///
+/// Returns a usage or recording error message.
+pub fn run(args: &[String], fixtures_root: &Path) -> Result<Vec<String>, String> {
+    let mut url = None;
+    let mut provider = None;
+    let mut label = None;
+    let mut token_env = None;
+    let mut confidence = "Confirmed".to_owned();
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let value = iter
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value"))?
+            .clone();
+        match flag.as_str() {
+            "--url" => url = Some(value),
+            "--provider" => provider = Some(value),
+            "--label" => label = Some(value),
+            "--token-env" => token_env = Some(value),
+            "--confidence" => confidence = value,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    let token = match token_env {
+        Some(var) => Some(
+            std::env::var(&var).map_err(|_| format!("environment variable {var} is not set"))?,
+        ),
+        None => None,
+    };
+    let opts = Options {
+        url: url.ok_or("--url is required")?,
+        provider: provider.ok_or("--provider is required")?,
+        label: label.ok_or("--label is required")?,
+        token,
+        confidence,
+        fixtures_root: fixtures_root.to_path_buf(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|e| format!("cannot start the runtime: {e}"))?;
+    let outcome = runtime.block_on(record(&opts))?;
+    let mut lines = vec![
+        format!(
+            "recorded {} entries to {}",
+            outcome.entries,
+            outcome.manifest_path.display()
+        ),
+        "redaction summary:".to_owned(),
+        outcome.report.render(),
+        "placeholders in the manifest (review the whole file before committing):".to_owned(),
+        outcome.preview,
+        format!(
+            "set expected_confidence in the manifest if it is not {}",
+            opts.confidence
+        ),
+    ];
+    lines.retain(|l| !l.is_empty());
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_known_dates() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_796_463_600), "2026-12-05T09:40:00Z");
+    }
+
+    #[test]
+    fn origin_must_be_plain_http_without_userinfo_or_path() {
+        assert!(parse_origin("http://127.0.0.1:11434").is_ok());
+        assert!(parse_origin("http://127.0.0.1:11434/").is_ok());
+        assert_eq!(parse_origin("http://[::1]:80").unwrap().host, "::1");
+        for bad in [
+            "https://127.0.0.1",
+            "http://user:pw@host",
+            "http://host/path",
+            "http://host?x=1",
+            "http://",
+            "host:80",
+        ] {
+            assert!(parse_origin(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_are_directory_safe() {
+        assert!(valid_name("ollama", false));
+        assert!(valid_name("v0.5.1-cpu", true));
+        for bad in ["", "../x", "A", "a/b", ".hidden", "a b"] {
+            assert!(!valid_name(bad, true), "{bad}");
+        }
+        assert!(!valid_name("a.b", false));
+    }
+
+    #[test]
+    fn options_debug_hides_the_token() {
+        let opts = Options {
+            url: "http://h:1".into(),
+            provider: "p".into(),
+            label: "l".into(),
+            token: Some("super-secret-token".into()),
+            confidence: "Confirmed".into(),
+            fixtures_root: PathBuf::from("x"),
+        };
+        assert!(!format!("{opts:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn model_names_take_at_most_three() {
+        let body = r#"{"models":[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"}]}"#;
+        assert_eq!(model_names(body, "/models", "name"), ["a", "b", "c"]);
+        assert!(model_names("not json", "/models", "name").is_empty());
+    }
+
+    #[test]
+    fn probe_paths_are_unique_and_absolute() {
+        let mut seen = std::collections::BTreeSet::new();
+        for p in PROBE_PATHS {
+            assert!(p.starts_with('/'), "{p}");
+            assert!(seen.insert(*p), "duplicate {p}");
+        }
+    }
+}

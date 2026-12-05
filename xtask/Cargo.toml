@@ -7,7 +7,16 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+regex = "1"
+# The recorder is plain http only: no TLS stack, no proxy support (TRD 7.5, BE H-6).
+reqwest = { workspace = true }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tokio = { version = "1.54", default-features = false, features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt", "macros"] }
+wiremock = "0.6.5"
 
 [lints]
 workspace = true
