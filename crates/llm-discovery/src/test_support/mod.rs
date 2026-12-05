@@ -2,3 +2,5 @@
 //! test-hooks Cargo feature.
 
 pub(crate) mod fake_transport;
+
+pub(crate) mod gauges;
