@@ -220,7 +220,14 @@ pub(crate) async fn fetch_retrying_emfile(
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return (Err(FetchError::Timeout), emfiles);
+            // A sleep can overshoot the deadline (Windows timers tick every 15 ms). When the last
+            // thing that happened was an EMFILE, that is the reason to report, not a timeout.
+            let error = if emfiles > 0 {
+                FetchError::Emfile
+            } else {
+                FetchError::Timeout
+            };
+            return (Err(error), emfiles);
         }
         match transport
             .fetch(origin, req, class, auth, timeout.min(left))
