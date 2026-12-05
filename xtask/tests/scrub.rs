@@ -251,6 +251,39 @@ fn numeric_token_counts_survive_in_text_and_json() {
     assert_eq!(out, "max_total_tokens=4096");
 }
 
+#[test]
+fn throughput_and_tokenizer_numbers_survive() {
+    let s = scrubber();
+    let (out, _) = run(
+        &s,
+        r#"{"tokens_per_second":42.5,"tokenizer.ggml.bos_token_id":1,"token":"abcdefgh"}"#,
+    );
+    assert!(out.contains("42.5"), "{out}");
+    assert!(out.contains("\"tokenizer.ggml.bos_token_id\":1"), "{out}");
+    assert!(!out.contains("abcdefgh"), "{out}");
+}
+
+#[test]
+fn dotted_macs_and_non_ascii_emails_are_replaced() {
+    let s = scrubber();
+    expect(&s, "nic 0011.2233.4455 up", "mac", &["0011.2233.4455"]);
+    expect(
+        &s,
+        "contact jörg.müller@bücher.example.de",
+        "email",
+        &["jörg"],
+    );
+}
+
+#[test]
+fn vendor_media_types_are_not_hosts_but_hosts_still_are() {
+    let s = scrubber();
+    let (out, _) = run(&s, "content-type application/vnd.api+json");
+    assert!(out.contains("application/vnd.api+json"), "{out}");
+    let (out, _) = run(&s, "see vnd.corp.example.com now");
+    assert!(!out.contains("corp.example.com"), "{out}");
+}
+
 // ---- item 4: Bearer and Basic -------------------------------------------------------------------
 
 #[test]

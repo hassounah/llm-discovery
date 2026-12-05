@@ -268,9 +268,11 @@ impl Patterns {
             drive_bs: Regex::new(r#"(?m)(^|[^A-Za-z0-9])[A-Za-z]:\\[^"'<>\r\n]*"#)?,
             drive_fs: Regex::new(r#"(?m)(^|[^A-Za-z0-9])[A-Za-z]:/[A-Za-z0-9_.-][^"'<>\r\n]*"#)?,
             unc: Regex::new(r#"\\\\[^\s"'<>\\]+\\[^"'<>\r\n]*"#)?,
-            mac: Regex::new(r"(?i)\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b")?,
+            mac: Regex::new(
+                r"(?i)\b(?:[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}|[0-9a-f]{4}(?:\.[0-9a-f]{4}){2})\b",
+            )?,
             email: Regex::new(
-                r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
+                r"[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}",
             )?,
             ipv4: Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}")?,
             ipv6: Regex::new(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.-]+)?")?,
@@ -681,7 +683,13 @@ impl Scrubber {
                 let found = &caps[0];
                 let lower = found.to_ascii_lowercase();
                 let extension = lower.rsplit('.').next().unwrap_or_default();
-                if KEEP_HOSTLIKE.contains(&lower.as_str()) || FILE_EXTENSIONS.contains(&extension) {
+                // A vendor media type (`application/vnd.api+json`) is not a host name.
+                let media_type = lower.starts_with("vnd.")
+                    && text[..caps.get(0).map_or(0, |m| m.start())].ends_with('/');
+                if KEEP_HOSTLIKE.contains(&lower.as_str())
+                    || FILE_EXTENSIONS.contains(&extension)
+                    || media_type
+                {
                     found.to_owned()
                 } else {
                     count += 1;
@@ -812,7 +820,10 @@ fn ipv6_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
 
 fn number_key_is_count(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    lower.ends_with("tokens") || lower.ends_with("token_count")
+    lower.ends_with("tokens")
+        || lower.ends_with("token_count")
+        || lower.contains("tokens_per_")
+        || lower.starts_with("tokenizer")
 }
 
 fn litellm_placeholder(original: &Value) -> Value {

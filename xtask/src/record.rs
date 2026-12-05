@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -282,8 +283,10 @@ async fn fetch(
     let header = |name: &str| {
         response
             .headers()
-            .get(name)
+            .get_all(name)
+            .iter()
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .reduce(|a, b| format!("{a}, {b}"))
     };
     let headers = Headers {
         server: header("server"),
@@ -527,7 +530,17 @@ pub async fn record(opts: &Options) -> Result<Outcome, String> {
 fn write_manifest(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let tmp = path.with_extension("json.tmp");
-    let result = fs::write(&tmp, format!("{text}\n")).and_then(|()| fs::rename(&tmp, path));
+    // `create_new` refuses a leftover or planted temp file instead of writing through it, and the
+    // data is on disk before the rename publishes it.
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(format!("{text}\n").as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
     if let Err(e) = result {
         // Leave nothing behind.
         let _ = fs::remove_file(&tmp);
