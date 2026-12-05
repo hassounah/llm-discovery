@@ -2,7 +2,6 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -107,24 +106,6 @@ impl ScanTransport {
         }
     }
 
-    /// Pins a hostname origin to its scanned addresses. IP literals need no resolution. An origin
-    /// with a name and no addresses stays unpinned, so its connect fails closed.
-    ///
-    /// One name has one pin set per scan. A request that pins a name already pinned to a different
-    /// set fails closed with no connection, because the pool would otherwise reuse a connection to
-    /// the old address (it is keyed by name, not IP).
-    fn pin(&self, origin: &Origin) -> Result<(), FetchError> {
-        if origin.host.parse::<IpAddr>().is_err()
-            && !origin.pin.is_empty()
-            && !self.pins.insert(&origin.host, &origin.pin)
-        {
-            return Err(FetchError::Other(
-                "conflicting address pin for one host name".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// GETs or POSTs one path. `timeout` bounds connect, TLS handshake, response and body together.
     /// Anonymous GETs follow at most [`MAX_HOPS`] same-origin redirects; authenticated requests and
     /// POSTs never follow.
@@ -136,10 +117,9 @@ impl ScanTransport {
         auth: Option<&Credential>,
         timeout: Duration,
     ) -> Result<Fetched, FetchError> {
-        let client = self
-            .client
-            .as_ref()
-            .map_err(|e| FetchError::Other(e.clone().into()))?;
+        // One client, and so one pool, per (name, pin set): endpoints that share a name never share
+        // a connection.
+        let client = self.client_for(origin)?;
         let header = match auth {
             Some(c) => Some(
                 c.to_header()
@@ -147,7 +127,6 @@ impl ScanTransport {
             ),
             None => None,
         };
-        self.pin(origin)?;
         let cap = self.cap(class);
         let deadline = Instant::now() + timeout;
         let mut url = url_for(origin, &req.path)?;

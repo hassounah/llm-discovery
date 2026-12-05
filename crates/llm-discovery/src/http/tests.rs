@@ -288,80 +288,128 @@ async fn p1b_concurrent_scans_do_not_share_connections() {
     assert_eq!(transport.pin_entries(), 0, "pin map empty after both scans");
 }
 
-/// Within one scan a name has one pin set. The pool is keyed by name and port, so a re-pin to a
-/// different address would reuse the warmed connection to the old one. The transport refuses the
-/// conflicting request before any connection, and the pinned set keeps working.
+/// Several endpoints can share one name with different pin sets (one name resolving to two
+/// addresses, each scanned as its own endpoint). The pool is keyed by name and port, so each pin set
+/// gets its own client: with the pool warmed on the first listener, a request for the other set still
+/// lands on the other listener, and the first keeps being served by its own.
 #[tokio::test]
-async fn a_conflicting_re_pin_in_one_scan_fails_closed_without_connecting() {
+async fn endpoints_sharing_a_name_with_different_pins_each_reach_their_own_address() {
     let Some((l4, l6)) = dual_listeners().await else {
-        eprintln!("SKIP re-pin: no IPv6 loopback");
+        eprintln!("SKIP shared name: no IPv6 loopback");
         return;
     };
     let port = l4.local_addr().expect("addr").port();
     let s4 = RawServer::start_on(l4, Behaviour::Static(ok_response()));
     let s6 = RawServer::start_on(l6, Behaviour::Static(ok_response()));
-    let scan = plain_scan();
+    let transport = plain_transport();
+    let scan = transport.begin_scan();
     let first = origin(false, "gpu1.test", port, &[LOCAL4]);
     let other = origin(false, "gpu1.test", port, &[LOCAL6]);
 
-    // Warm the pool on the first listener.
-    fetch(&scan, &first, "/", None, 5 * SECOND)
-        .await
-        .expect("first");
-    settle().await;
-    // The conflicting pin errors, and so does a superset or a subset of the pinned set.
-    let both = origin(false, "gpu1.test", port, &[LOCAL4, LOCAL6]);
-    for conflicting in [&other, &both] {
-        let err = fetch(&scan, conflicting, "/", None, 5 * SECOND)
+    // Warm the pool on the first listener, then switch.
+    for _ in 0..2 {
+        fetch(&scan, &first, "/", None, 5 * SECOND)
             .await
-            .expect_err("conflicting pin");
-        assert_eq!(err.kind(), "other");
+            .expect("first");
+        settle().await;
     }
-    assert_eq!(s6.accepts().len(), 0, "the new pin was never contacted");
-    assert_eq!(s4.requests().len(), 1, "the refused requests sent nothing");
-    // The original pin still works, and so does the same set in a different spelling.
+    for _ in 0..2 {
+        fetch(&scan, &other, "/", None, 5 * SECOND)
+            .await
+            .expect("other");
+        settle().await;
+    }
     fetch(&scan, &first, "/", None, 5 * SECOND)
         .await
-        .expect("same pin again");
-    assert_eq!(s4.requests().len(), 2);
-    assert_eq!(s6.requests().len(), 0);
+        .expect("first again");
+    assert_eq!(s4.requests().len(), 3, "the first pin served its requests");
+    assert_eq!(s6.requests().len(), 2, "the second pin served its own");
+    assert!(s4.accepts().iter().all(|p| p.ip() == LOCAL4));
+    assert!(s6.accepts().iter().all(|p| p.ip() == LOCAL6));
+    assert_eq!(scan.client_count(), 2, "one client per pin set");
+    assert_eq!(transport.pin_entries(), 2);
+    scan.end();
+    assert_eq!(transport.pin_entries(), 0, "no pin entry outlives the scan");
 }
 
+/// The same, with the two endpoints in flight at once, repeated so a shared pool would show.
 #[tokio::test]
-async fn the_same_pin_set_in_any_order_is_accepted() {
-    let scan = plain_scan();
-    assert!(scan.pins.insert("gpu1.test", &[LOCAL4, LOCAL6]));
-    assert!(scan.pins.insert("GPU1.test", &[LOCAL6, LOCAL4, LOCAL6]));
-    assert!(!scan.pins.insert("gpu1.test", &[LOCAL4]));
-    assert!(scan.pins.insert("gpu2.test", &[LOCAL4]));
-}
-
-/// Two concurrent requests that pin one name to different sets: exactly one wins and the other
-/// errors, whichever runs first, and no request reaches the loser's address.
-#[tokio::test]
-async fn concurrent_conflicting_pins_let_exactly_one_through() {
+async fn concurrent_endpoints_sharing_a_name_each_reach_their_own_address() {
     let Some((l4, l6)) = dual_listeners().await else {
-        eprintln!("SKIP re-pin: no IPv6 loopback");
+        eprintln!("SKIP shared name: no IPv6 loopback");
         return;
     };
     let port = l4.local_addr().expect("addr").port();
     let s4 = RawServer::start_on(l4, Behaviour::Static(ok_response()));
     let s6 = RawServer::start_on(l6, Behaviour::Static(ok_response()));
-    let scan = plain_scan();
+    let transport = plain_transport();
+    let scan = transport.begin_scan();
     let oa = origin(false, "gpu1.test", port, &[LOCAL4]);
     let ob = origin(false, "gpu1.test", port, &[LOCAL6]);
-    let (ra, rb) = tokio::join!(
-        fetch(&scan, &oa, "/", None, 5 * SECOND),
-        fetch(&scan, &ob, "/", None, 5 * SECOND)
-    );
-    assert_eq!(ra.is_ok() as u8 + rb.is_ok() as u8, 1, "exactly one wins");
-    let landed = s4.requests().len() + s6.requests().len();
-    assert_eq!(landed, 1, "only the winner sent a request");
-    if ra.is_ok() {
-        assert_eq!(s6.requests().len(), 0);
-    } else {
-        assert_eq!(s4.requests().len(), 0);
+    for _ in 0..3 {
+        let (ra, rb) = tokio::join!(
+            fetch(&scan, &oa, "/", None, 5 * SECOND),
+            fetch(&scan, &ob, "/", None, 5 * SECOND)
+        );
+        ra.expect("v4 endpoint");
+        rb.expect("v6 endpoint");
+        settle().await;
     }
+    assert_eq!(s4.requests().len(), 3);
+    assert_eq!(s6.requests().len(), 3);
+    assert!(s4.accepts().iter().all(|p| p.ip() == LOCAL4));
+    assert!(s6.accepts().iter().all(|p| p.ip() == LOCAL6));
+    assert_eq!(scan.client_count(), 2);
+    drop(scan);
+    assert_eq!(
+        transport.pin_entries(),
+        0,
+        "dropping the scan clears the pins"
+    );
+}
+
+/// The same set in a different order, case or with duplicates is the same client.
+#[tokio::test]
+async fn the_same_pin_set_in_any_order_reuses_one_client() {
+    let server = RawServer::start(Behaviour::Static(ok_response())).await;
+    let port = server.addr.port();
+    let scan = plain_scan();
+    for (host, pins) in [
+        ("gpu1.test", vec![LOCAL4, LOCAL6]),
+        ("GPU1.test", vec![LOCAL6, LOCAL4, LOCAL6]),
+        ("gpu1.TEST", vec![LOCAL4, LOCAL6, LOCAL4]),
+    ] {
+        fetch(
+            &scan,
+            &origin(false, host, port, &pins),
+            "/",
+            None,
+            5 * SECOND,
+        )
+        .await
+        .expect("fetch");
+        assert_eq!(scan.client_count(), 1, "{host} {pins:?}");
+    }
+    // A different set, or a different name, is a new client.
+    fetch(
+        &scan,
+        &origin(false, "gpu1.test", port, &[LOCAL4]),
+        "/",
+        None,
+        5 * SECOND,
+    )
+    .await
+    .expect("subset");
+    fetch(
+        &scan,
+        &origin(false, "gpu2.test", port, &[LOCAL4, LOCAL6]),
+        "/",
+        None,
+        5 * SECOND,
+    )
+    .await
+    .expect("other name");
+    assert_eq!(scan.client_count(), 3);
 }
 
 // ---- Property 2: connect + response <= request timeout ----

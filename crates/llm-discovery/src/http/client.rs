@@ -2,13 +2,14 @@
 //! (Gate 0, option A).
 //!
 //! **Property 1b design.** [`HttpTransport`] owns one shared `rustls::ClientConfig` (so roots are
-//! loaded once), and every scan gets its own `reqwest::Client` with its own pin map
-//! ([`ScanTransport`]). Different scans therefore never share a connection pool, so a pooled connection
-//! can never carry a request to an address that was pinned for another scan. Pin-map entries are removed
-//! when the scan ends, and a gauge counts live entries.
+//! loaded once). Every scan ([`ScanTransport`]) owns its clients, and within a scan there is one
+//! `reqwest::Client` per (host name, pin set), each with a resolver that returns exactly that set.
+//! The reqwest pool is keyed by name and port, not address, so separate clients keep separate pools:
+//! a pooled connection can never carry a request to an address pinned for another scan or for
+//! another endpoint that shares the name. Clients and pin entries are dropped when the scan ends, and
+//! a gauge counts live entries.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,7 +20,7 @@ use reqwest::redirect::Policy;
 
 use super::classify::UnpinnedHost;
 use super::tls::{self, TrustMode};
-use super::transport::{BodyClass, FetchFuture, Origin, RequestSpec, Transport};
+use super::transport::{BodyClass, FetchError, FetchFuture, Origin, RequestSpec, Transport};
 use crate::credentials::Credential;
 use crate::pipeline::limits::MemoryBudget;
 
@@ -28,20 +29,22 @@ pub(crate) const DEFAULT_FINGERPRINT_BYTES: usize = 64 * 1024;
 /// Default `List` and `Enrich` body cap: 4 MiB.
 pub(crate) const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Per-scan pin map, with a transport-wide gauge of live entries.
+/// The address set one client may connect to: a single name pinned to a single set. It lives as long
+/// as its client, and a transport-wide gauge counts the live entries.
 #[derive(Debug)]
 pub(crate) struct PinMap {
     map: Mutex<HashMap<String, Vec<IpAddr>>>,
     gauge: Arc<AtomicUsize>,
-    unpinned_lookups: AtomicUsize,
+    /// Shared by every client of the scan.
+    unpinned_lookups: Arc<AtomicUsize>,
 }
 
 impl PinMap {
-    fn new(gauge: Arc<AtomicUsize>) -> Arc<Self> {
+    fn new(gauge: Arc<AtomicUsize>, unpinned_lookups: Arc<AtomicUsize>) -> Arc<Self> {
         Arc::new(Self {
             map: Mutex::new(HashMap::new()),
             gauge,
-            unpinned_lookups: AtomicUsize::new(0),
+            unpinned_lookups,
         })
     }
 
@@ -49,39 +52,21 @@ impl PinMap {
         self.map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Pins `host` to `ips` for the rest of the scan. Repeating the same address set (in any order)
-    /// is a no-op. Pinning a name to a *different* set is refused and returns `false`: the pool is
-    /// keyed by name, not address, so a re-pin could reuse a connection to the old address.
-    #[must_use]
-    pub(crate) fn insert(&self, host: &str, ips: &[IpAddr]) -> bool {
-        let mut wanted = ips.to_vec();
-        wanted.sort_unstable();
-        wanted.dedup();
+    /// Pins `host` to `ips`. A client is built per (name, pin set), so this runs once per client.
+    fn insert(&self, host: &str, ips: &[IpAddr]) {
         let mut map = self.lock();
-        match map.entry(host.to_ascii_lowercase()) {
-            Entry::Occupied(existing) => {
-                let mut have = existing.get().clone();
-                have.sort_unstable();
-                have.dedup();
-                have == wanted
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(ips.to_vec());
-                self.gauge.fetch_add(1, Ordering::SeqCst);
-                true
-            }
+        if map
+            .insert(host.to_ascii_lowercase(), ips.to_vec())
+            .is_none()
+        {
+            self.gauge.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    fn replace_all(&self, new: HashMap<String, Vec<IpAddr>>) {
+    fn clear(&self) {
         let mut map = self.lock();
         self.gauge.fetch_sub(map.len(), Ordering::SeqCst);
-        self.gauge.fetch_add(new.len(), Ordering::SeqCst);
-        *map = new;
-    }
-
-    fn clear(&self) {
-        self.replace_all(HashMap::new());
+        map.clear();
     }
 
     fn lookup(&self, name: &str) -> Option<Vec<IpAddr>> {
@@ -91,6 +76,34 @@ impl PinMap {
         }
         found
     }
+}
+
+/// Which client serves an origin: the lower-cased host and its sorted, de-duplicated pin set. The
+/// reqwest pool is keyed by name and port, not address, so every distinct pin set needs its own
+/// client (and pool) or a pooled connection could carry a request to another endpoint's address.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClientKey {
+    host: String,
+    pins: Vec<IpAddr>,
+}
+
+impl ClientKey {
+    fn of(origin: &Origin) -> Self {
+        let mut pins = origin.pin.clone();
+        pins.sort_unstable();
+        pins.dedup();
+        Self {
+            host: origin.host.to_ascii_lowercase(),
+            pins,
+        }
+    }
+}
+
+/// One client with the pins it resolves from.
+#[derive(Debug)]
+struct PinnedClient {
+    client: reqwest::Client,
+    pins: Arc<PinMap>,
 }
 
 /// Resolves only from the pin map. A name that is not pinned fails closed: system DNS is never used.
@@ -167,32 +180,15 @@ impl HttpTransport {
         self.gauge.load(Ordering::SeqCst)
     }
 
-    /// Starts a scan with its own client, pool and pin map.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: the client builder only fails for an invalid TLS backend or resolver
-    /// configuration, which are fixed here.
+    /// Starts a scan. Its clients, pools and pin maps are its own and are created on demand, one per
+    /// (name, pin set).
     pub(crate) fn begin_scan(&self) -> ScanTransport {
-        let pins = PinMap::new(Arc::clone(&self.gauge));
-        let builder = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .http1_only()
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(2))
-            .connect_timeout(self.settings.connect_timeout_max)
-            .user_agent(self.settings.user_agent.as_str())
-            .dns_resolver(Arc::new(PinningResolver(Arc::clone(&pins))))
-            .tls_backend_preconfigured((*self.config).clone());
-        // The builder's only failure modes are a TLS backend it cannot use and an invalid user
-        // agent; neither is reachable with the fixed configuration above, and a failure would mean no
-        // request can ever be sent, so it is reported at the first fetch rather than by panicking.
-        let client = builder.build().map_err(|e| e.to_string());
         ScanTransport {
-            client,
-            pins,
+            clients: Mutex::new(HashMap::new()),
+            config: Arc::clone(&self.config),
+            settings: self.settings.clone(),
+            gauge: Arc::clone(&self.gauge),
+            unpinned: Arc::new(AtomicUsize::new(0)),
             unverified: self.unverified,
             fingerprint_bytes: self.settings.fingerprint_bytes,
             max_bytes: self.settings.max_bytes,
@@ -201,11 +197,14 @@ impl HttpTransport {
     }
 }
 
-/// One scan's transport: a client, its pool and its pin map.
+/// One scan's transport: a client, pool and pin map per (name, pin set), all dropped at scan end.
 #[derive(Debug)]
 pub(crate) struct ScanTransport {
-    pub(super) client: Result<reqwest::Client, String>,
-    pub(super) pins: Arc<PinMap>,
+    clients: Mutex<HashMap<ClientKey, PinnedClient>>,
+    config: Arc<rustls::ClientConfig>,
+    settings: TransportConfig,
+    gauge: Arc<AtomicUsize>,
+    unpinned: Arc<AtomicUsize>,
     pub(super) unverified: bool,
     pub(super) fingerprint_bytes: usize,
     pub(super) max_bytes: usize,
@@ -238,18 +237,78 @@ impl ScanTransport {
 
     /// Lookups of names that were not pinned (each one failed closed).
     pub(crate) fn unpinned_lookups(&self) -> usize {
-        self.pins.unpinned_lookups.load(Ordering::SeqCst)
+        self.unpinned.load(Ordering::SeqCst)
     }
 
-    /// Ends the scan: removes its pin entries and drops its client and pool.
+    /// The number of clients (and so pools) this scan has created.
+    pub(crate) fn client_count(&self) -> usize {
+        self.lock_clients().len()
+    }
+
+    fn lock_clients(&self) -> std::sync::MutexGuard<'_, HashMap<ClientKey, PinnedClient>> {
+        self.clients.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The client for `origin`'s name and pin set, built on first use. A hostname with no addresses
+    /// gets a client with no pin, so its connect fails closed; IP literals never resolve.
+    pub(super) fn client_for(&self, origin: &Origin) -> Result<reqwest::Client, FetchError> {
+        let key = ClientKey::of(origin);
+        let mut clients = self.lock_clients();
+        if let Some(found) = clients.get(&key) {
+            return Ok(found.client.clone());
+        }
+        let pins = PinMap::new(Arc::clone(&self.gauge), Arc::clone(&self.unpinned));
+        if origin.host.parse::<IpAddr>().is_err() && !key.pins.is_empty() {
+            pins.insert(&key.host, &key.pins);
+        }
+        let built = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .http1_only()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(2))
+            .connect_timeout(self.settings.connect_timeout_max)
+            .user_agent(self.settings.user_agent.as_str())
+            .dns_resolver(Arc::new(PinningResolver(Arc::clone(&pins))))
+            .tls_backend_preconfigured((*self.config).clone())
+            .build();
+        // The builder only fails for a TLS backend it cannot use or an invalid user agent, neither
+        // reachable with the fixed configuration; a failure is reported as a fetch error.
+        let client = match built {
+            Ok(c) => c,
+            Err(e) => {
+                pins.clear();
+                return Err(FetchError::Other(e.to_string().into()));
+            }
+        };
+        clients.insert(
+            key,
+            PinnedClient {
+                client: client.clone(),
+                pins,
+            },
+        );
+        Ok(client)
+    }
+
+    fn clear(&self) {
+        let mut clients = self.lock_clients();
+        for pinned in clients.values() {
+            pinned.pins.clear();
+        }
+        clients.clear();
+    }
+
+    /// Ends the scan: removes its pin entries and drops its clients and pools.
     pub(crate) fn end(self) {
-        self.pins.clear();
+        self.clear();
     }
 }
 
 impl Drop for ScanTransport {
     fn drop(&mut self) {
-        self.pins.clear();
+        self.clear();
     }
 }
 
