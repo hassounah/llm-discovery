@@ -330,18 +330,18 @@ fn cached_rows_state_whether_hints_will_recheck_them() {
         });
         let text = render(&app, &plain(), 120, 30);
         let want = if hints {
-            "cached, last seen 3 days ago, checking now"
+            "(cached, unconfirmed · last seen 3 days ago · no credentials sent)"
         } else {
-            "cached, last seen 3 days ago, not re-checked (Hints is off)"
+            "(cached, unconfirmed · last seen 3 days ago · no credentials sent · not re-checked, press 3 to include Hints)"
         };
-        assert!(text.contains(want), "{text}");
+        assert!(pane(&text).contains(want), "{text}");
         snapshot(&format!("cached_{name}_120x30"), &text);
     }
     let mut app = found(120, 30);
     let key = *app.endpoints.keys().next().expect("endpoint");
     app.endpoints.get_mut(&key).expect("view").not_found = true;
     let text = render(&app, &plain(), 120, 30);
-    assert!(text.contains("not found"), "{text}");
+    assert!(pane(&text).contains("(not found this scan)"), "{text}");
     snapshot("not_found_120x30", &text);
 }
 

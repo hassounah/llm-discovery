@@ -5,8 +5,6 @@
 mod advice;
 mod app;
 mod cli;
-// The clock is used by the cached-row text in plan step 4.4.
-#[allow(dead_code)]
 mod clock;
 mod event_loop;
 mod groups;

@@ -3,12 +3,15 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A source of the current time as seconds since the Unix epoch.
+// The clock sources are wired to `App::now_unix` with the hint cache in plan step 4.4.
+#[allow(dead_code)]
 pub trait Clock {
     /// Now, in seconds since the Unix epoch.
     fn now_unix(&self) -> u64;
 }
 
 /// The real clock.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
@@ -21,6 +24,7 @@ impl Clock for SystemClock {
 }
 
 /// A clock that always says the same thing.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct FixedClock(pub u64);
 

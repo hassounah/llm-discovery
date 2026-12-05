@@ -51,7 +51,7 @@ pub const GROUP_OPEN: &str = "[-]";
 /// The foldable-group marker of a collapsed endpoint.
 pub const GROUP_CLOSED: &str = "[+]";
 /// A cached endpoint that the scan with Hints on did not find again.
-pub const NOT_FOUND: &str = "not found";
+pub const NOT_FOUND: &str = "(not found this scan)";
 /// The scope rules line of the help modal.
 pub const HELP_SCOPE: &str = "Scope: private, loopback and link-local addresses only unless --allow-public; keys go only to servers in the scan's scope";
 /// The prefix of the cache line in the help modal.
@@ -104,25 +104,15 @@ pub fn load_label(l: llm_discovery::LoadState) -> Option<&'static str> {
     }
 }
 
-/// How long ago `then` was, as `just now`, `N min ago`, `N h ago` or `N days ago`.
-#[must_use]
-pub fn ago(now: u64, then: u64) -> String {
-    let secs = now.saturating_sub(then);
-    match secs {
-        0..=59 => "just now".to_owned(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
-    }
-}
-
-/// The label of a cached endpoint row. With Hints on the scan re-checks it.
+/// The label of a cached endpoint row (TRD 3.7.1). A cached hint is never sent a credential, and
+/// the row says so. With Hints off the scan does not re-check it, and the row says how to.
 #[must_use]
 pub fn cached_label(last_seen: &str, rechecked: bool) -> String {
+    let base = format!("cached, unconfirmed · last seen {last_seen} · no credentials sent");
     if rechecked {
-        format!("cached, last seen {last_seen}, checking now")
+        format!("({base})")
     } else {
-        format!("cached, last seen {last_seen}, not re-checked (Hints is off)")
+        format!("({base} · not re-checked, press 3 to include Hints)")
     }
 }
 
@@ -447,11 +437,15 @@ mod tests {
             bytes_label(2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024),
             "2.5 GB"
         );
-        assert_eq!(ago(100, 100), "just now");
-        assert_eq!(ago(1000, 100), "15 min ago");
-        assert_eq!(ago(10_000, 100), "2 h ago");
-        assert_eq!(ago(3 * 86_400 + 5, 0), "3 days ago");
-        assert_eq!(ago(0, 50), "just now");
+        assert_eq!(
+            cached_label("3 days ago", true),
+            "(cached, unconfirmed · last seen 3 days ago · no credentials sent)"
+        );
+        assert_eq!(
+            cached_label("3 days ago", false),
+            "(cached, unconfirmed · last seen 3 days ago · no credentials sent · not re-checked, press 3 to include Hints)"
+        );
+        assert_eq!(NOT_FOUND, "(not found this scan)");
         assert_eq!(models_count(1), "1 model");
         assert_eq!(models_count(2), "2 models");
         let c = EmptyCounts {

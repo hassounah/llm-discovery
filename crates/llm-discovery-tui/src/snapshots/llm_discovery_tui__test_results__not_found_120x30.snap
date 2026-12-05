@@ -6,7 +6,7 @@ llm-discovery  done
 ┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────────────────────────┐
 │  [x] TabbyAPI              ││done: 2 endpoints, 2 models                                                             │
 │  [x] KoboldCpp             ││  [-] Ollama 0.13.1 · http://192.168.1.20:11434 · 2 models · auth not required, plain   │
-│  [x] LocalAI               ││  http · not found                                                                      │
+│  [x] LocalAI               ││  http · (not found this scan)                                                          │
 │  [x] LiteLLM               ││    llama3.2:latest                                                                     │
 │  [x] Xinference            ││    ctx 4096/131072 · Q4_K_M · 3.2B · loaded · chat,tools                               │
 │  [x] SGLang                ││    qwen2.5-coder:32b-instruct-q4_K_M-with-a-very-long-suffix-that-needs-shortening     │

@@ -6,15 +6,15 @@ llm-discovery  done
 ┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────────────────────────┐
 │  [x] TabbyAPI              ││done: 2 endpoints, 2 models                                                             │
 │  [x] KoboldCpp             ││  [-] Ollama 0.13.1 · http://192.168.1.20:11434 · 2 models · auth not required, plain   │
-│  [x] LocalAI               ││  http · cached, last seen 3 days ago, not re-checked (Hints is off)                    │
-│  [x] LiteLLM               ││    llama3.2:latest                                                                     │
-│  [x] Xinference            ││    ctx 4096/131072 · Q4_K_M · 3.2B · loaded · chat,tools                               │
-│  [x] SGLang                ││    qwen2.5-coder:32b-instruct-q4_K_M-with-a-very-long-suffix-that-needs-shortening     │
-│  [x] Text Generation Infere││    no details                                                                          │
-│  [x] llama.cpp             ││  [-] SGLang · http://192.168.1.21:30000 · 0 models · auth required, plain http         │
-│  [x] vLLM                  ││    SGLang at http://192.168.1.21:30000 · requires API key · set                        │
-│  [x] LM Studio             ││    LLM_DISCOVERY_TOKEN_SGLANG and press s                                              │
-│  [x] Ollama                ││                                                                                        │
+│  [x] LocalAI               ││  http · (cached, unconfirmed · last seen 3 days ago · no credentials sent · not        │
+│  [x] LiteLLM               ││  re-checked, press 3 to include Hints)                                                 │
+│  [x] Xinference            ││    llama3.2:latest                                                                     │
+│  [x] SGLang                ││    ctx 4096/131072 · Q4_K_M · 3.2B · loaded · chat,tools                               │
+│  [x] Text Generation Infere││    qwen2.5-coder:32b-instruct-q4_K_M-with-a-very-long-suffix-that-needs-shortening     │
+│  [x] llama.cpp             ││    no details                                                                          │
+│  [x] vLLM                  ││  [-] SGLang · http://192.168.1.21:30000 · 0 models · auth required, plain http         │
+│  [x] LM Studio             ││    SGLang at http://192.168.1.21:30000 · requires API key · set                        │
+│  [x] Ollama                ││    LLM_DISCOVERY_TOKEN_SGLANG and press s                                              │
 │  [x] OpenAI-compatible     ││                                                                                        │
 │                            ││                                                                                        │
 │                            ││                                                                                        │

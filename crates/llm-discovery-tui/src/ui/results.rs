@@ -81,7 +81,7 @@ fn header_text(group: &Group, app: &App) -> String {
         view::tls_label(&e.tls),
     );
     if let Some(cached) = &group.view.cached {
-        let seen = view::ago(app.now_unix, cached.last_seen_unix);
+        let seen = crate::clock::ago(app.now_unix, cached.last_seen_unix);
         text.push_str(" · ");
         text.push_str(&view::cached_label(&seen, cached.rechecked));
     }
