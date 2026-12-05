@@ -1,0 +1,14 @@
+# gitleaks policy (plan step 0.2b).
+#
+# The default rules are always on. The 0.3a value patterns (internal hostnames, private tokens
+# produced by the recorder) are added by step 0.3a. Only the literal scrubber placeholder is
+# allow-listed; nothing else, and in particular no AWS "EXAMPLE" key.
+
+title = "llm-discovery gitleaks policy"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The scrubber's literal placeholder"
+regexes = ['''^<redacted>$''']
