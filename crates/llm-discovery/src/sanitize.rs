@@ -2,8 +2,14 @@
 //!
 //! Model ids, names, versions and warning text come from network peers. Control (`Cc`) and format
 //! (`Cf`) characters are the ones that can hide or reorder text in a terminal or a log: ANSI escape
-//! sequences, bidi overrides, zero-width characters. Identifiers that contain any of them are
+//! sequences, bidi overrides, zero-width characters. The line and paragraph separators U+2028 and
+//! U+2029 (`Zl`, `Zp`) are stripped too: the library's strings reach logs, stderr and NDJSON as well
+//! as the TUI, and these split lines in many consumers. Identifiers that contain any of them are
 //! dropped; other strings have them stripped and are capped.
+//!
+//! Identifiers are held to a stricter rule: they are also dropped when they contain a character that
+//! renders as nothing (the Hangul fillers and the other default-ignorable code points that are not
+//! `Cf`), because two ids that look identical but differ would otherwise both be shown.
 //!
 //! `Cc` is exactly `char::is_control`. `Cf` is a checked-in range table, so the library carries no
 //! Unicode dependency; a dev-dependency cross-check keeps the table complete.
@@ -46,10 +52,31 @@ const CF_RANGES: &[(u32, u32)] = &[
     (0xE0020, 0xE007F),
 ];
 
-/// Whether `c` is a Unicode format character (`Cf`).
-pub(crate) fn is_cf(c: char) -> bool {
+/// Default-ignorable code points (Unicode `DerivedCoreProperties`) that are **not** `Cf`, as
+/// inclusive sorted ranges: they render as nothing, so an id containing one can look identical to a
+/// different id. This includes the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the combining
+/// grapheme joiner, the variation selectors, and the unassigned default-ignorable blocks.
+const INVISIBLE_ID_RANGES: &[(u32, u32)] = &[
+    (0x034F, 0x034F),   // combining grapheme joiner
+    (0x115F, 0x1160),   // Hangul Choseong and Jungseong fillers
+    (0x17B4, 0x17B5),   // Khmer inherent vowels
+    (0x180B, 0x180D),   // Mongolian free variation selectors
+    (0x180F, 0x180F),   // Mongolian free variation selector four
+    (0x2065, 0x2065),   // unassigned, default-ignorable
+    (0x3164, 0x3164),   // Hangul filler
+    (0xFE00, 0xFE0F),   // variation selectors
+    (0xFFA0, 0xFFA0),   // halfwidth Hangul filler
+    (0xFFF0, 0xFFF8),   // unassigned, default-ignorable
+    (0xE0000, 0xE0000), // unassigned, default-ignorable
+    (0xE0002, 0xE001F), // unassigned, default-ignorable
+    (0xE0080, 0xE00FF), // unassigned, default-ignorable
+    (0xE0100, 0xE01EF), // variation selectors supplement
+    (0xE01F0, 0xE0FFF), // unassigned, default-ignorable
+];
+
+fn in_table(table: &[(u32, u32)], c: char) -> bool {
     let v = u32::from(c);
-    CF_RANGES
+    table
         .binary_search_by(|&(lo, hi)| {
             if v < lo {
                 std::cmp::Ordering::Greater
@@ -62,12 +89,27 @@ pub(crate) fn is_cf(c: char) -> bool {
         .is_ok()
 }
 
-/// Whether `c` is stripped from displayed strings: `Cc` or `Cf`.
-pub(crate) fn is_hidden(c: char) -> bool {
-    c.is_control() || is_cf(c)
+/// Whether `c` is a Unicode format character (`Cf`).
+pub(crate) fn is_cf(c: char) -> bool {
+    in_table(CF_RANGES, c)
 }
 
-/// Strips `Cc` and `Cf`, then caps at `cap` bytes on a UTF-8 boundary, marking the cut with `…`.
+/// Whether `c` is the line separator U+2028 (`Zl`) or the paragraph separator U+2029 (`Zp`).
+fn is_line_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Whether `c` is stripped from displayed strings: `Cc`, `Cf`, `Zl` or `Zp`.
+pub(crate) fn is_hidden(c: char) -> bool {
+    c.is_control() || is_cf(c) || is_line_separator(c)
+}
+
+/// Whether `c` renders as nothing without being `Cc`, `Cf`, `Zl` or `Zp`. Used for ids only.
+fn is_invisible_in_id(c: char) -> bool {
+    in_table(INVISIBLE_ID_RANGES, c)
+}
+
+/// Strips `Cc`, `Cf`, `Zl` and `Zp`, then caps at `cap` bytes on a UTF-8 boundary, marking the cut with `…`.
 /// The result, marker included, is at most `cap` bytes. Borrows when nothing changes.
 pub(crate) fn sanitize_capped(s: &str, cap: usize) -> Cow<'_, str> {
     let needs_strip = s.chars().any(is_hidden);
@@ -107,11 +149,14 @@ pub(crate) fn sanitize_warning(s: &str) -> Cow<'_, str> {
     sanitize_capped(s, MAX_WARNING_BYTES)
 }
 
-/// Validates a model id. Ids that are empty, longer than 512 bytes or contain any `Cc` or `Cf`
-/// character are rejected (`None`): they are dropped, never repaired, because a repaired id could
-/// collide with a different real one.
+/// Validates a model id. Ids that are empty, longer than 512 bytes, or contain a `Cc`, `Cf`, `Zl` or
+/// `Zp` character, a Hangul filler or any other default-ignorable code point are rejected (`None`):
+/// they are dropped, never repaired, because a repaired id could collide with a different real one.
 pub(crate) fn valid_id(s: &str) -> Option<&str> {
-    if s.is_empty() || s.len() > MAX_ID_BYTES || s.chars().any(is_hidden) {
+    if s.is_empty()
+        || s.len() > MAX_ID_BYTES
+        || s.chars().any(|c| is_hidden(c) || is_invisible_in_id(c))
+    {
         None
     } else {
         Some(s)
@@ -123,12 +168,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_table_is_sorted_and_disjoint() {
-        for w in CF_RANGES.windows(2) {
-            assert!(w[0].1 < w[1].0, "{w:?}");
+    fn the_tables_are_sorted_and_disjoint() {
+        for table in [CF_RANGES, INVISIBLE_ID_RANGES] {
+            for w in table.windows(2) {
+                assert!(w[0].1 < w[1].0, "{w:?}");
+            }
+            for (lo, hi) in table {
+                assert!(lo <= hi);
+            }
         }
-        for (lo, hi) in CF_RANGES {
-            assert!(lo <= hi);
+    }
+
+    #[test]
+    fn the_invisible_id_table_never_overlaps_cc_cf_zl_or_zp() {
+        for (lo, hi) in INVISIBLE_ID_RANGES {
+            for v in *lo..=*hi {
+                let c = char::from_u32(v).expect("scalar value");
+                assert!(!is_hidden(c), "U+{v:04X} is already stripped");
+            }
+        }
+    }
+
+    /// Zl and Zp split lines in logs, stderr and NDJSON consumers.
+    #[test]
+    fn line_and_paragraph_separators_are_stripped_and_make_ids_invalid() {
+        for c in ['\u{2028}', '\u{2029}'] {
+            assert_eq!(
+                sanitize_display(&format!("a{c}b")),
+                "ab",
+                "U+{:04X}",
+                c as u32
+            );
+            assert_eq!(valid_id(&format!("a{c}b")), None, "U+{:04X}", c as u32);
+        }
+        // The neighbours are untouched: U+2027 (hyphenation point) and U+202F (narrow no-break space,
+        // `Zs`) are visible or ordinary spaces.
+        assert_eq!(
+            sanitize_display("a\u{2027}b\u{202f}c"),
+            "a\u{2027}b\u{202f}c"
+        );
+    }
+
+    /// One case per class of invisible character in ids, from the review.
+    #[test]
+    fn invisible_characters_make_an_id_invalid_but_are_kept_in_display_strings() {
+        let classes: &[(&str, char)] = &[
+            ("Hangul Choseong filler", '\u{115f}'),
+            ("Hangul Jungseong filler", '\u{1160}'),
+            ("Hangul filler", '\u{3164}'),
+            ("halfwidth Hangul filler", '\u{ffa0}'),
+            ("combining grapheme joiner", '\u{34f}'),
+            ("Khmer inherent vowel", '\u{17b4}'),
+            ("Mongolian free variation selector", '\u{180b}'),
+            ("Mongolian free variation selector four", '\u{180f}'),
+            ("unassigned default-ignorable U+2065", '\u{2065}'),
+            ("variation selector 16", '\u{fe0f}'),
+            ("variation selector 1", '\u{fe00}'),
+            ("unassigned default-ignorable U+FFF0", '\u{fff0}'),
+            ("unassigned default-ignorable U+FFF8", '\u{fff8}'),
+            ("unassigned tag-block code point", '\u{e0002}'),
+            ("unassigned tag-block U+E0080", '\u{e0080}'),
+            ("variation selector supplement", '\u{e0100}'),
+            ("unassigned default-ignorable U+E01F0", '\u{e01f0}'),
+        ];
+        for (label, c) in classes {
+            let id = format!("llama{c}3");
+            assert_eq!(valid_id(&id), None, "{label}");
+            // Display strings keep them: they are not Cc, Cf, Zl or Zp.
+            assert_eq!(sanitize_display(&id), id.as_str(), "{label}");
+        }
+        // Ordinary ids with non-ASCII letters stay valid, including the Hangul syllables around the
+        // fillers and the combining marks that are not default-ignorable.
+        for ok in [
+            "\u{d55c}\u{ad6d}\u{c5b4}",
+            "e\u{301}",
+            "\u{1100}\u{1161}",
+            "model\u{fe1f}",
+            "model\u{ff9f}",
+        ] {
+            assert_eq!(valid_id(ok), Some(ok), "{ok:?}");
+        }
+    }
+
+    /// The stripped set is exactly Cc, Cf, Zl and Zp, checked against the Unicode database.
+    #[test]
+    fn hidden_is_cc_cf_zl_and_zp_over_every_code_point() {
+        use unicode_general_category::{GeneralCategory as G, get_general_category};
+        for v in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(v) else { continue };
+            let want = matches!(
+                get_general_category(c),
+                G::Control | G::Format | G::LineSeparator | G::ParagraphSeparator
+            );
+            assert_eq!(is_hidden(c), want, "U+{v:04X}");
         }
     }
 
