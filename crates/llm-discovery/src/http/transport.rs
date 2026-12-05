@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::credentials::Credential;
+use crate::model::TlsStatus;
 
 /// The URL scheme of an origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +78,9 @@ pub(crate) struct Fetched {
     /// Lower-cased names of the headers the library cares about, with their values.
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Arc<ParsedBody>,
+    /// The TLS state of the connection that produced this response: `None` for plain HTTP,
+    /// `Verified`, or `Unverified` under `accept_invalid_certs`. Failures are `FetchError::Tls`.
+    pub(crate) tls: TlsStatus,
 }
 
 /// How a connection attempt failed.
