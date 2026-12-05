@@ -1,0 +1,205 @@
+//! Stage interfaces (TRD 3.6.6).
+//!
+//! Every stage is an async function over a [`StageCtx`]: it reads items from `input`, writes items
+//! to `output`, reports counters through `stats`, and sends events through `events`.
+//!
+//! Permit rules the bodies must follow:
+//!
+//! - **P1.** No permit is ever held across a channel `send().await`.
+//! - **P2.** Acquire per-host, then global HTTP, then memory; release in reverse order.
+//! - **P3.** `HostCtx` entries live in a map of `Weak` references; every `EndpointCtx` keeps an `Arc`.
+//! - **P4.** Acquire the permit before `JoinSet::spawn`.
+//! - **P5.** Memory permits never cause hold-and-wait.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use tokio::sync::{Semaphore, mpsc};
+
+use crate::cancel::CancelToken;
+use crate::event::{ScanEvent, StageStats};
+use crate::http::transport::Origin;
+use crate::model::DiscoveredEndpoint;
+use crate::outcome::OpenPort;
+use crate::target::{Hint, HostRef};
+
+/// Channel capacity for hosts.
+pub(crate) const HOST_CHANNEL: usize = 256;
+/// Channel capacity for open ports.
+pub(crate) const PORT_CHANNEL: usize = 256;
+/// Channel capacity for endpoint contexts.
+pub(crate) const ENDPOINT_CHANNEL: usize = 64;
+/// Channel capacity for events.
+pub(crate) const EVENT_CHANNEL: usize = 1024;
+
+/// Per-host state shared by Identify and Enrich for the same host.
+#[derive(Debug)]
+pub(crate) struct HostCtx {
+    /// Limits concurrent HTTP requests to this host.
+    pub(crate) per_host: Arc<Semaphore>,
+}
+
+impl HostCtx {
+    pub(crate) fn new(permits: usize) -> Self {
+        Self {
+            per_host: Arc::new(Semaphore::new(permits)),
+        }
+    }
+}
+
+/// The per-scan map of host contexts. Entries are `Weak`: a context lives as long as some endpoint
+/// holds an `Arc` to it.
+#[derive(Debug, Default)]
+pub(crate) struct HostMap {
+    entries: Mutex<HashMap<IpAddr, Weak<HostCtx>>>,
+}
+
+impl HostMap {
+    /// Returns the live context for `ip`, creating one with `permits` per-host permits if needed.
+    pub(crate) fn get_or_create(&self, ip: IpAddr, permits: usize) -> Arc<HostCtx> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(live) = entries.get(&ip).and_then(Weak::upgrade) {
+            return live;
+        }
+        let ctx = Arc::new(HostCtx::new(permits));
+        entries.insert(ip, Arc::downgrade(&ctx));
+        ctx
+    }
+}
+
+/// A handle through which a stage updates its counters.
+#[derive(Debug, Clone)]
+pub(crate) struct StageStatsHandle(Arc<Mutex<StageStats>>);
+
+impl StageStatsHandle {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(StageStats::zeroed())))
+    }
+
+    /// Applies `f` to the counters.
+    pub(crate) fn update(&self, f: impl FnOnce(&mut StageStats)) {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// A copy of the counters.
+    pub(crate) fn snapshot(&self) -> StageStats {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Sends events, never blocking cancellation: every send races the cancel token.
+#[derive(Debug, Clone)]
+pub(crate) struct EventSink {
+    tx: mpsc::Sender<ScanEvent>,
+    cancel: CancelToken,
+}
+
+impl EventSink {
+    pub(crate) fn new(tx: mpsc::Sender<ScanEvent>, cancel: CancelToken) -> Self {
+        Self { tx, cancel }
+    }
+
+    /// Sends `event`. Returns `false` when the scan was cancelled or the receiver is gone.
+    pub(crate) async fn send(&self, event: ScanEvent) -> bool {
+        tokio::select! {
+            sent = self.tx.send(event) => sent.is_ok(),
+            () = self.cancel.cancelled() => false,
+        }
+    }
+}
+
+/// Everything a stage needs.
+pub(crate) struct StageCtx<In, Out> {
+    pub(crate) input: mpsc::Receiver<In>,
+    pub(crate) output: mpsc::Sender<Out>,
+    pub(crate) stats: StageStatsHandle,
+    pub(crate) hosts: Arc<HostMap>,
+    pub(crate) cancel: CancelToken,
+    pub(crate) events: EventSink,
+}
+
+/// An identified endpoint on its way from Identify to Enrich.
+///
+/// Identify finishes all of its requests, drops its cache and every permit, and only then sends the
+/// context (rule P1).
+#[derive(Debug, Clone)]
+pub(crate) struct EndpointCtx {
+    pub(crate) origin: Origin,
+    pub(crate) endpoint: DiscoveredEndpoint,
+    pub(crate) host: Arc<HostCtx>,
+}
+
+/// T0: emits `HintFound` for every hint, then forwards hints that need probing.
+pub(crate) async fn run_hints(ctx: StageCtx<Hint, Hint>) {
+    let _ = ctx;
+    unimplemented!("the Hints stage lands in plan step 3.4")
+}
+
+/// T1: checks which hosts answer (ICMP, with a TCP fallback).
+pub(crate) async fn run_alive(ctx: StageCtx<IpAddr, HostRef>) {
+    let _ = ctx;
+    unimplemented!("the HostAlive stage lands in plan step 3.4")
+}
+
+/// T2: sweeps ports on live hosts.
+pub(crate) async fn run_sweep(ctx: StageCtx<HostRef, OpenPort>) {
+    let _ = ctx;
+    unimplemented!("the PortSweep stage lands in plan step 2.6")
+}
+
+/// T3: fingerprints the provider behind each open port.
+pub(crate) async fn run_identify(ctx: StageCtx<OpenPort, EndpointCtx>) {
+    let _ = ctx;
+    unimplemented!("the Identify stage lands in plan step 2.3")
+}
+
+/// T4: fetches richer model details. It is the last stage, so it has no downstream output.
+pub(crate) async fn run_enrich(ctx: StageCtx<EndpointCtx, ()>) {
+    let _ = ctx;
+    unimplemented!("the Enrich stage lands in plan step 2.3")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_map_shares_live_contexts_and_recreates_dropped_ones() {
+        let map = HostMap::default();
+        let ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let a = map.get_or_create(ip, 2);
+        let b = map.get_or_create(ip, 2);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.per_host.available_permits(), 2);
+        drop((a, b));
+        let c = map.get_or_create(ip, 3);
+        assert_eq!(c.per_host.available_permits(), 3);
+    }
+
+    #[test]
+    fn stats_handle_updates_are_visible_in_snapshots() {
+        let stats = StageStatsHandle::new();
+        let other = stats.clone();
+        other.update(|s| s.requests += 2);
+        assert_eq!(stats.snapshot().requests, 2);
+    }
+
+    #[tokio::test]
+    async fn event_sink_delivers_and_reports_cancellation() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = CancelToken::new();
+        let sink = EventSink::new(tx, cancel.clone());
+        let event = ScanEvent::Warning(crate::event::ScanWarning::HintsIgnored { count: 1 });
+        assert!(sink.send(event.clone()).await);
+        assert!(rx.recv().await.is_some());
+
+        // Fill the channel, then cancel: a blocked send must return false instead of hanging.
+        assert!(sink.send(event.clone()).await);
+        cancel.cancel();
+        assert!(!sink.send(event).await);
+    }
+}
