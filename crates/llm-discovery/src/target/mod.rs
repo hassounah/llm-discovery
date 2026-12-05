@@ -1,7 +1,15 @@
 //! Scan targets, hints and the scope preview.
 //!
-//! Step 1.0 declares the public shape. Parsing, expansion, the address-class guard and
-//! `Targets::preview` land in plan step 1.1.
+//! Parsing lives in `parse`, address arithmetic and host iteration in `expand`, the address-class
+//! guard in `scope`, local interfaces in `local`, name resolution in `resolve`, and the glue that
+//! turns a target list into a scan's hosts in `prepare`.
+
+pub(crate) mod expand;
+pub(crate) mod local;
+pub(crate) mod parse;
+pub(crate) mod prepare;
+pub(crate) mod resolve;
+pub(crate) mod scope;
 
 use std::fmt;
 use std::net::IpAddr;
@@ -50,23 +58,46 @@ impl Target {
     ///
     /// Returns [`TargetParseError`] when the text is neither.
     pub fn host(name_or_ip: &str) -> Result<Self, TargetParseError> {
-        let _ = name_or_ip;
-        unimplemented!("Target::host lands in plan step 1.1")
+        match parse::parse_target(name_or_ip)? {
+            t @ (Self::Ip(_) | Self::Hostname(_)) => Ok(t),
+            other => Err(TargetParseError::BadHostname {
+                input: parse::redact(name_or_ip.trim()),
+                reason: format!(
+                    "expected one address or host name, but this is {}; use Target::from_str for it",
+                    other.kind()
+                ),
+                suggestion: None,
+            }),
+        }
     }
 
     /// The number of addresses the target covers, or `None` for hostnames and local subnets.
+    ///
+    /// IPv4 CIDR blocks shorter than /31 do not count their network and broadcast addresses, and
+    /// the scope guard is not applied: this is the size of the target as written.
     #[must_use]
     pub fn host_count(&self) -> Option<u128> {
-        unimplemented!("Target::host_count lands in plan step 1.1")
+        expand::target_addrs(self).map(|s| s.len())
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Cidr(_) => "a CIDR block",
+            Self::Range { .. } => "an address range",
+            Self::Ip(_) => "an address",
+            Self::Hostname(_) => "a host name",
+            Self::LocalSubnets => "the local subnets",
+        }
     }
 }
 
 impl FromStr for Target {
     type Err = TargetParseError;
 
+    /// Accepts `192.168.1.0/24`, `fd00::/120`, `10.0.0.10-10.0.0.40`, `10.0.0.10-40`, an address,
+    /// a host name, and `@local` (or `@localnet`).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let _ = s;
-        unimplemented!("Target parsing lands in plan step 1.1")
+        parse::parse_target(s)
     }
 }
 
@@ -93,8 +124,17 @@ impl Targets {
     ///
     /// Returns [`TargetParseError::InList`] naming the failing element.
     pub fn parse(s: &str) -> Result<Self, TargetParseError> {
-        let _ = s;
-        unimplemented!("Targets::parse lands in plan step 1.1")
+        parse::split_list(s)
+            .enumerate()
+            .map(|(index, token)| {
+                parse::parse_target(token).map_err(|source| TargetParseError::InList {
+                    index,
+                    token: parse::redact(token),
+                    source: Box::new(source),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
     }
 
     /// Whether the list is empty. An empty list makes a scan fail with `NoHosts`.
@@ -111,8 +151,7 @@ impl Targets {
     /// What a scan with these options would cover, without DNS or network traffic.
     #[must_use]
     pub fn preview(&self, options: &ScanOptions) -> TargetsPreview {
-        let _ = options;
-        unimplemented!("Targets::preview lands in plan step 1.1")
+        prepare::preview(self, options)
     }
 }
 
@@ -307,7 +346,7 @@ impl FromStr for Hint {
             format!("http://{s}")
         };
         let url = Url::parse(&text).map_err(|e| TargetParseError::InvalidHint {
-            input: redact_userinfo(s),
+            input: parse::redact(s),
             reason: e.to_string(),
         })?;
         Self::new(url)
@@ -359,6 +398,22 @@ mod tests {
         let shown = format!("{err} {err:?}");
         assert!(!shown.contains("canary-pass"), "{shown}");
         assert!(shown.contains("***"), "{shown}");
+    }
+
+    #[test]
+    fn userinfo_is_redacted_when_the_input_has_no_scheme() {
+        // `host:port` form with userinfo and an unparsable port: the URL parser fails, and the raw
+        // input must not reach the error.
+        for input in ["user:canary-pass@host:99999", "canary-pass@10.0.0.1:99999"] {
+            let err = hint(input).unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(
+                matches!(err, TargetParseError::InvalidHint { .. }),
+                "{shown}"
+            );
+            assert!(!shown.contains("canary-pass"), "{input}: {shown}");
+            assert!(shown.contains("***@"), "{input}: {shown}");
+        }
     }
 
     #[test]

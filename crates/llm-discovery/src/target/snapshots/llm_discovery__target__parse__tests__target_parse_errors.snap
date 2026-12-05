@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery/src/target/parse.rs
+expression: joined
+---
+invalid CIDR '10.0.0.0/33': prefix length 33 is larger than 32 (did you mean 10.0.0.0/32?)
+invalid CIDR '10.0.0.x': wildcards are not supported; write a CIDR block (did you mean 10.0.0.0/24?)
+invalid CIDR '192.168.1.0/255.255.255.0': netmasks are not supported; use a prefix length (did you mean 192.168.1.0/24?)
+invalid CIDR 'gpu1/24': 'gpu1' is not an IP address
+invalid range '10.0.0.40-10.0.0.10': the start is after the end (did you mean 10.0.0.10-10.0.0.40?)
+invalid range '10.0.0.1-x': the end is not an IP address
+invalid range '10.0.0.1-::2': the start and end are different address families
+invalid range '10.0.0-5': a range is written start-end, for example 10.0.0.10-10.0.0.40
+invalid host '-gpu': a label may not start or end with '-'
+invalid host '10.0.0.256': looks like an IPv4 address but is not a valid one
+invalid host 'café.example': contains non-ASCII characters; use the punycode (xn--) form
+invalid host 'fe80::1%eth0': scoped IPv6 addresses (with %zone) are not supported
+invalid host 'gpu1:': not a valid IP address or hostname
+invalid host 'http://***@10.0.0.1:8000/v1': this is a URL; targets are hosts. To check one URL use probe(url) (did you mean 10.0.0.1?)
+invalid host '***@10.0.0.1': userinfo is not allowed in a target
+`192.168.1.20:11434`: targets are hosts, not endpoints; to check one URL use probe("http://192.168.1.20:11434"), or add the port with Providers::add_ports
+`[::1]:11434`: targets are hosts, not endpoints; to check one URL use probe("http://[::1]:11434"), or add the port with Providers::add_ports
+`a,b` is a list; use Targets::parse for comma or space separated targets
+invalid host '': empty target
+target #1 '192.168.1.20:11434': `192.168.1.20:11434`: targets are hosts, not endpoints; to check one URL use probe("http://192.168.1.20:11434"), or add the port with Providers::add_ports
+invalid hint 'ftp://10.0.0.1/': only http and https origins are supported
+invalid hint 'http://***@10.0.0.1:8000/': put credentials in Credentials, not the URL
+invalid hint 'http://10.0.0.1:8000/?a=b': an origin must not have a query
+invalid host '10.0.0.0/24': expected one address or host name, but this is a CIDR block; use Target::from_str for it
