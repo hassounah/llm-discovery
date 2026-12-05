@@ -18,7 +18,8 @@ use crate::target::Hint;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
-const GIB: usize = 1024 * MIB;
+/// The largest `memory_budget_bytes`: 4 GiB.
+const MAX_MEMORY_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
 
 /// A CA file or PEM blob larger than this is rejected.
 const MAX_CA_BYTES: usize = MIB;
@@ -270,7 +271,7 @@ pub enum ConnectTimeout {
 impl ConnectTimeout {
     /// The longest connect timeout this policy can choose. It also bounds HTTP connects.
     #[must_use]
-    pub fn max(&self) -> Duration {
+    pub(crate) fn max(&self) -> Duration {
         match self {
             Self::Fixed(d) => *d,
             Self::Adaptive { max, .. } => *max,
@@ -290,7 +291,7 @@ pub enum HostOrder {
 }
 
 /// Builds [`ScanOptions`]. All validation happens in [`build`](ScanOptionsBuilder::build).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ScanOptionsBuilder {
     capabilities: Option<Capabilities>,
     hints: Vec<Hint>,
@@ -315,6 +316,43 @@ pub struct ScanOptionsBuilder {
     send_credentials_over_unverified_tls: Option<bool>,
     raise_fd_limit: Option<bool>,
     limits: Option<Limits>,
+}
+
+impl std::fmt::Debug for ScanOptionsBuilder {
+    /// Prints every setting except the contents of `ca_pem`, which show only as a byte count.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanOptionsBuilder")
+            .field("capabilities", &self.capabilities)
+            .field("hints", &self.hints)
+            .field("cached_hints", &self.cached_hints)
+            .field("credentials", &self.credentials)
+            .field("allow_public_targets", &self.allow_public_targets)
+            .field("max_hosts", &self.max_hosts)
+            .field("connect_concurrency", &self.connect_concurrency)
+            .field("identify_concurrency", &self.identify_concurrency)
+            .field("enrich_concurrency", &self.enrich_concurrency)
+            .field("per_host_concurrency", &self.per_host_concurrency)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("ping_timeout", &self.ping_timeout)
+            .field("identify_timeout", &self.identify_timeout)
+            .field("enrich_timeout", &self.enrich_timeout)
+            .field("identify_deadline", &self.identify_deadline)
+            .field("enrich_deadline", &self.enrich_deadline)
+            .field("scan_deadline", &self.scan_deadline)
+            .field("ca_file", &self.ca_file)
+            .field(
+                "ca_pem",
+                &self.ca_pem.as_ref().map(|b| format!("<{} bytes>", b.len())),
+            )
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field(
+                "send_credentials_over_unverified_tls",
+                &self.send_credentials_over_unverified_tls,
+            )
+            .field("raise_fd_limit", &self.raise_fd_limit)
+            .field("limits", &self.limits)
+            .finish()
+    }
 }
 
 impl ScanOptionsBuilder {
@@ -717,7 +755,9 @@ impl Limits {
             "fingerprint_response_bytes",
             self.fingerprint_response_bytes,
         )?;
-        if !(MIB..=4 * GIB).contains(&self.memory_budget_bytes) {
+        // Compared as u64: 4 GiB does not fit a 32-bit usize.
+        let budget = u64::try_from(self.memory_budget_bytes).unwrap_or(u64::MAX);
+        if !(MIB as u64..=MAX_MEMORY_BUDGET).contains(&budget) {
             return Err(range_err(
                 "memory_budget_bytes",
                 "out of range",
@@ -770,7 +810,22 @@ fn load_ca_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, OptionsErro
         path: path.to_path_buf(),
         source,
     };
-    let file = File::open(path).map_err(io_err)?;
+    let not_regular = || {
+        io_err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    };
+    // A FIFO or device would block `open` or never end, so only regular files are read. The check
+    // follows symlinks, and the open below is non-blocking on unix in case the path is swapped for a
+    // FIFO between the two steps.
+    if !std::fs::metadata(path).map_err(io_err)?.is_file() {
+        return Err(not_regular());
+    }
+    let file = open_nonblocking(path).map_err(io_err)?;
+    if !file.metadata().map_err(io_err)?.is_file() {
+        return Err(not_regular());
+    }
     let mut bytes = Vec::new();
     file.take(MAX_CA_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -785,6 +840,22 @@ fn load_ca_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, OptionsErro
         });
     }
     parse_ca_pem(&bytes, path)
+}
+
+/// Opens `path` for reading without blocking on a FIFO (unix); plain `File::open` elsewhere.
+#[cfg(unix)]
+fn open_nonblocking(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_nonblocking(path: &Path) -> std::io::Result<File> {
+    File::open(path)
 }
 
 /// Keeps only `CERTIFICATE` PEM blocks. Zero certificates, or a malformed one, is `CaInvalid`.
@@ -1163,6 +1234,7 @@ mod tests {
             "a\rb",
             "a\0b",
             "a\tb",
+            "a\u{7f}b",
             "caf\u{e9}",
             "",
         ] {
@@ -1242,6 +1314,22 @@ mod tests {
             build(|b| b.connect_timeout(ConnectTimeout::Adaptive { initial, min, max }))
         };
         assert!(adaptive(MS(100), MS(50), MS(100)).is_ok());
+        // Exact boundaries: initial equal to min, to max, and all three equal.
+        assert!(adaptive(MS(60), MS(60), MS(200)).is_ok());
+        assert!(adaptive(MS(200), MS(60), MS(200)).is_ok());
+        assert!(adaptive(MS(50), MS(50), MS(50)).is_ok());
+        assert!(adaptive(Duration::from_secs(30), MS(50), Duration::from_secs(30)).is_ok());
+        // One tick off each boundary.
+        assert_invalid(adaptive(MS(59), MS(60), MS(200)), "connect_timeout.initial");
+        assert_invalid(
+            adaptive(MS(201), MS(60), MS(200)),
+            "connect_timeout.initial",
+        );
+        // `initial` set alone through the builder: min and max keep their defaults, 300 ms and 2 s.
+        assert_invalid(
+            adaptive(MS(299), MS(300), MS(2000)),
+            "connect_timeout.initial",
+        );
         assert_invalid(adaptive(MS(100), MS(49), MS(200)), "connect_timeout.min");
         assert_invalid(
             adaptive(MS(100), MS(60), Duration::from_secs(31)),
@@ -1297,6 +1385,17 @@ mod tests {
             build(|b| b.enrich_timeout(secs(5)).enrich_deadline(secs(4))),
             "enrich_timeout",
         );
+        // The lower bound applies to both deadlines, checked before the timeout comparison.
+        assert!(build(|b| b.enrich_deadline(MS(100)).enrich_timeout(MS(100))).is_ok());
+        assert_invalid(build(|b| b.enrich_deadline(MS(99))), "enrich_deadline");
+        assert!(build(|b| b.identify_deadline(MS(100)).identify_timeout(MS(100))).is_ok());
+        assert_invalid(build(|b| b.identify_deadline(MS(99))), "identify_deadline");
+        // `scan_deadline` has no upper bound (it is opt-in) but must not be zero.
+        assert_invalid(
+            build(|b| b.scan_deadline(Some(Duration::ZERO))),
+            "scan_deadline",
+        );
+        assert!(build(|b| b.scan_deadline(Some(Duration::from_secs(86_400)))).is_ok());
         assert!(build(|b| b.scan_deadline(Some(secs(7200)))).is_ok());
         assert!(build(|b| b.scan_deadline(None)).is_ok());
         assert_invalid(
@@ -1330,10 +1429,13 @@ mod tests {
             build(|b| b.limits(l().memory_budget_bytes(MIB - 1))),
             "memory_budget_bytes",
         );
-        assert_invalid(
-            build(|b| b.limits(l().memory_budget_bytes(4 * GIB + 1))),
-            "memory_budget_bytes",
-        );
+        // 4 GiB + 1 only exists as a usize on 64-bit targets.
+        if let Ok(over) = usize::try_from(MAX_MEMORY_BUDGET + 1) {
+            assert_invalid(
+                build(|b| b.limits(l().memory_budget_bytes(over))),
+                "memory_budget_bytes",
+            );
+        }
         // chain
         assert_invalid(
             build(|b| b.limits(l().fingerprint_response_bytes(5 * MIB))),
@@ -1452,6 +1554,89 @@ mod tests {
             other => panic!("expected CaInvalid, got {other:?}"),
         }
         std::fs::remove_file(&key_only).unwrap();
+    }
+
+    #[test]
+    fn ca_pem_is_capped_at_one_mib() {
+        let mut blob = cert_pem().into_bytes();
+        blob.resize(MIB, b'\n');
+        assert!(build(|b| b.ca_pem(blob.clone())).is_ok());
+        blob.push(b'\n');
+        match build(|b| b.ca_pem(blob)) {
+            Err(OptionsError::CaInvalid { path }) => assert_eq!(path, Path::new("<ca_pem>")),
+            other => panic!("expected CaInvalid, got {other:?}"),
+        }
+    }
+
+    fn assert_not_regular(path: &Path) {
+        match build(|b| b.ca_file(path)) {
+            Err(OptionsError::CaFile { source, .. }) => {
+                assert!(
+                    source.to_string().contains("not a regular file"),
+                    "{source}"
+                );
+            }
+            other => panic!("expected CaFile for {path:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ca_file_must_be_a_regular_file() {
+        let dir = std::env::temp_dir();
+        assert_not_regular(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A symlink to a regular file is fine; one to a directory is not.
+            let good = temp_path("ca-link-target.pem");
+            std::fs::write(&good, cert_pem()).unwrap();
+            let link = temp_path("ca-link.pem");
+            let _ = std::fs::remove_file(&link);
+            symlink(&good, &link).unwrap();
+            assert_eq!(build(|b| b.ca_file(&link)).unwrap().ca_certs.len(), 1);
+            let dir_link = temp_path("ca-dir-link");
+            let _ = std::fs::remove_file(&dir_link);
+            symlink(&dir, &dir_link).unwrap();
+            assert_not_regular(&dir_link);
+            std::fs::remove_file(&link).unwrap();
+            std::fs::remove_file(&dir_link).unwrap();
+            std::fs::remove_file(&good).unwrap();
+        }
+    }
+
+    /// A FIFO with no writer would block `File::open` forever. The build must return, and with an
+    /// error, within a few seconds. It runs on a thread so that a regression fails instead of hanging.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_ca_file_is_rejected_without_hanging() {
+        let fifo = temp_path("ca-fifo");
+        let _ = std::fs::remove_file(&fifo);
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !matches!(made, Ok(s) if s.success()) {
+            eprintln!("SKIP: mkfifo is not available");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(build(|b| b.ca_file(&path)).is_err());
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        if result.is_ok() {
+            std::fs::remove_file(&fifo).unwrap();
+        }
+        assert_eq!(result, Ok(true), "a FIFO must be refused promptly");
+    }
+
+    #[test]
+    fn the_builder_debug_output_hides_ca_pem_bytes() {
+        let b = ScanOptions::builder().ca_pem(b"SECRET-PEM-BYTES".to_vec());
+        let shown = format!("{b:?} {b:#?}");
+        assert!(!shown.contains("SECRET-PEM-BYTES"), "{shown}");
+        assert!(shown.contains("<16 bytes>"), "{shown}");
+        assert!(shown.contains("ScanOptionsBuilder"));
+        let credentialed = ScanOptions::builder().credentials(Credentials::bearer("tok-canary"));
+        assert!(!format!("{credentialed:?}").contains("tok-canary"));
     }
 
     #[test]
