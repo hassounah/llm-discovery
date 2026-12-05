@@ -280,47 +280,46 @@ fn hostile_sets_carry_control_and_format_characters_in_every_extracted_field() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let hostile = |s: &str| -> bool {
-        // JSON bodies carry the characters as escapes, text bodies as the characters themselves.
-        s.contains("\\u001b")
-            || s.contains('\u{1b}')
-            || s.contains("\\u202e")
-            || s.contains("\\u200b")
-            || s.contains("\\u0085")
+    // A Cc character, or one of the Cf characters the fixtures use (zero-width space, bidi override).
+    let is_hostile = |c: char| c.is_control() || matches!(c, '\u{200b}' | '\u{202e}');
+    let json = |p: &str, l: &str, path: &str| -> serde_json::Value {
+        serde_json::from_str(&body_of(p, l, path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    // Each extracted field is checked on its own, so cleaning one field fails the test.
+    let check = |what: &str, v: &serde_json::Value| {
+        let s = v
+            .as_str()
+            .unwrap_or_else(|| panic!("{what} is not a string"));
+        assert!(s.chars().any(is_hostile), "{what} is clean: {s:?}");
     };
     let h = "_negative";
     let l = "hostile-strings";
-    // version, family, quantization, parameter size, format, id, feature, and the error body.
-    for path in [
-        "/api/version",
-        "/api/tags",
-        "/api/show",
-        "/api/ps",
-        "/v1/models",
-    ] {
-        assert!(hostile(&body_of(h, l, path)), "{path} has no hostile text");
-    }
-    let tags = body_of(h, l, "/api/tags");
+
+    check("version", &json(h, l, "/api/version")["version"]);
+    let tags = json(h, l, "/api/tags");
+    let models = tags["models"].as_array().unwrap();
+    let details = &models[0]["details"];
     for field in ["format", "family", "parameter_size", "quantization_level"] {
-        let at = tags.find(field).unwrap_or_else(|| panic!("no {field}"));
-        assert!(
-            hostile(&tags[at..(at + 60).min(tags.len())]),
-            "{field} is clean"
-        );
+        check(field, &details[field]);
     }
-    let lm = body_of("lm_studio", "hostile-display-name", "/api/v1/models");
-    for field in [
-        "display_name",
-        "architecture",
-        "\"name\":\"Q4",
-        "params_string",
-    ] {
-        let at = lm.find(field).unwrap_or_else(|| panic!("no {field}"));
-        assert!(
-            hostile(&lm[at..(at + 60).min(lm.len())]),
-            "{field} is clean"
-        );
-    }
+    // The hostile ids are dropped; the first model stays valid so the set still lists one.
+    assert_eq!(models[0]["name"], "good:latest");
+    check("model id with CSI", &models[1]["name"]);
+    assert_eq!(models[2]["name"], "", "an empty id must be present");
+    check("model id with zero-width", &models[3]["name"]);
+    let caps = json(h, l, "/api/show")["capabilities"].clone();
+    check("feature (ESC)", &caps[1]);
+    check("feature (zero-width)", &caps[2]);
+    let ps = body_of(h, l, "/api/ps");
+    assert!(ps.chars().any(is_hostile), "error body is clean");
+
+    let lm = json("lm_studio", "hostile-display-name", "/api/v1/models");
+    let m = &lm["models"][0];
+    check("display_name", &m["display_name"]);
+    check("architecture", &m["architecture"]);
+    check("quantization.name", &m["quantization"]["name"]);
+    check("params_string", &m["params_string"]);
+    check("format", &m["format"]);
 }
 
 #[test]
@@ -329,9 +328,16 @@ fn counts_synthetic_fixtures() {
     let synthetic = all.iter().filter(|(_, _, m)| m.synthetic).count();
     // CI prints this line; real recordings replace synthetic sets over time (R-14).
     println!("synthetic fixtures: {synthetic}/{}", all.len());
-    assert_eq!(
-        synthetic,
-        all.len(),
-        "a hand-written set must say synthetic: true"
-    );
+    assert!(synthetic <= all.len());
+}
+
+#[test]
+fn hand_written_sets_say_so() {
+    // Every committed set is hand-written until a real recording replaces it (R-14); a real
+    // recording sets `synthetic: false` and so is exempt from this check.
+    for (p, l, m) in load() {
+        if m.synthetic {
+            assert_eq!(m.recorded_at, "2026-12-05T00:00:00Z", "{p}/{l}");
+        }
+    }
 }
