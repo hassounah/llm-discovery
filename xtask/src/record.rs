@@ -457,6 +457,15 @@ pub async fn record(opts: &Options) -> Result<Outcome, String> {
     let dir = opts.fixtures_root.join(&opts.provider).join(&opts.label);
     let manifest_path = dir.join("manifest.json");
     if dir.exists() {
+        let stale = manifest_path.with_extension("json.tmp");
+        if stale.exists() && !manifest_path.exists() {
+            return Err(format!(
+                "{} holds {}, left by an interrupted recording; check it and delete the directory, \
+                 or choose a new --label",
+                dir.display(),
+                stale.display()
+            ));
+        }
         return Err(format!(
             "{} already exists; choose a new --label",
             dir.display()
@@ -532,10 +541,20 @@ fn write_manifest(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     // `create_new` refuses a leftover or planted temp file instead of writing through it, and the
     // data is on disk before the rename publishes it.
-    let result = fs::OpenOptions::new()
+    let opened = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)
+        .open(&tmp);
+    if let Err(e) = &opened
+        && e.kind() == std::io::ErrorKind::AlreadyExists
+    {
+        // Not ours to delete: it may come from an interrupted run, or be planted. Say so and stop.
+        return Err(format!(
+            "{} already exists, left by an interrupted recording; check it and delete it, then run again",
+            tmp.display()
+        ));
+    }
+    let result = opened
         .and_then(|mut file| {
             file.write_all(format!("{text}\n").as_bytes())?;
             file.sync_all()

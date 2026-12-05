@@ -313,6 +313,49 @@ async fn a_401_that_echoes_the_token_is_recorded_scrubbed() {
 }
 
 #[tokio::test]
+async fn repeated_www_authenticate_lines_are_recorded_joined_with_a_comma() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(401)
+                .append_header("www-authenticate", "Basic realm=\"one\"")
+                .append_header("www-authenticate", "Bearer realm=\"two\"")
+                .set_body_string("no"),
+        )
+        .mount(&server)
+        .await;
+    let root = temp_dir("multi-auth");
+    let outcome = record(&opts(&server, "run1", &root, None)).await.unwrap();
+    let (_, manifest) = read_manifest(&outcome.manifest_path);
+    let challenge = manifest
+        .entries
+        .iter()
+        .find_map(|e| e.headers.www_authenticate.clone())
+        .expect("a www-authenticate header was recorded");
+    assert_eq!(challenge, "Basic realm=\"one\", Bearer realm=\"two\"");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_temp_file_gets_a_clear_error_and_is_left_alone() {
+    let server = start(false).await;
+    let root = temp_dir("stale-tmp");
+    let dir = root.join("ollama").join("run1");
+    fs::create_dir_all(&dir).unwrap();
+    let stale = dir.join("manifest.json.tmp");
+    fs::write(&stale, "partial").unwrap();
+    let err = record(&opts(&server, "run1", &root, None))
+        .await
+        .unwrap_err();
+    assert!(err.contains("manifest.json.tmp"), "{err}");
+    assert!(err.contains("interrupted"), "{err}");
+    assert!(err.contains("delete"), "{err}");
+    assert_eq!(fs::read_to_string(&stale).unwrap(), "partial");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
 async fn windows_reserved_names_and_unknown_confidence_are_rejected() {
     let server = start(false).await;
     let root = temp_dir("reserved");
