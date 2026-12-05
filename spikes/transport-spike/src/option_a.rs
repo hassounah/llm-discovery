@@ -42,6 +42,12 @@ impl Origin {
         } else {
             self.host.clone()
         };
+        // A path that does not start with `/` could be parsed as part of the authority (userinfo).
+        if !path.starts_with('/') {
+            return Err(FetchError::Other(
+                "request path must start with '/'".to_owned(),
+            ));
+        }
         Url::parse(&format!("{scheme}://{host}:{}{path}", self.port))
             .map_err(|e| FetchError::Other(e.to_string()))
     }
@@ -247,7 +253,10 @@ impl Scan {
             }
             let mut resp = req.send().await.map_err(|e| classify(&e))?;
             let status = resp.status();
-            if status.is_redirection() && bearer.is_none() {
+            // Only these statuses carry a followable redirect. Any other 3xx (304, 300, 305, ...) and
+            // a followable status without `Location` are returned as ordinary responses.
+            let followable = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
+            if followable && bearer.is_none() && resp.headers().contains_key(LOCATION) {
                 let location = resp
                     .headers()
                     .get(LOCATION)

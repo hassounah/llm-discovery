@@ -40,7 +40,11 @@ pub fn provider() -> Arc<CryptoProvider> {
 
 /// Parse every certificate in a PEM blob.
 pub fn parse_pem(blob: &[u8]) -> Result<Vec<CertificateDer<'static>>, pem::Error> {
-    CertificateDer::pem_slice_iter(blob).collect()
+    let certs = CertificateDer::pem_slice_iter(blob).collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(pem::Error::NoItemsFound);
+    }
+    Ok(certs)
 }
 
 /// Build the client config for `mode`. HTTP/1.1 only.

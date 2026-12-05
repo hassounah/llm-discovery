@@ -4,4 +4,5 @@
 docs/
 
 # Rust
-target/
+/target/
+/spikes/*/target/

@@ -94,6 +94,11 @@ async fn p1_pinned_ip_with_hostname_sni_and_fail_closed() {
     );
 }
 
+/// Let the pool check the connection back in before the next request (check-in is asynchronous).
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 // ---- Property 1b: no connection sharing across scans with different pins ----
 
 #[tokio::test]
@@ -114,6 +119,7 @@ async fn p1b_back_to_back_scans_do_not_share_connections() {
         a.fetch(&o, "/", None, CAP, 5 * SECOND)
             .await
             .expect("scan A");
+        settle().await;
     }
     a.end();
     assert_eq!(transport.pin_entries(), 0, "pin map empty after scan A");
@@ -124,18 +130,21 @@ async fn p1b_back_to_back_scans_do_not_share_connections() {
         .expect("scan B");
     b.end();
 
-    assert_eq!(
-        s4.accepts().len(),
-        1,
-        "scan A used one connection, to its own pin"
-    );
-    assert_eq!(s4.requests().len(), 2);
+    // Pool check-in is asynchronous, so scan A may open one or two connections; what must hold is
+    // that every request landed on its own scan's pin and scan B never touched scan A's listener.
+    assert!((1..=2).contains(&s4.accepts().len()), "scan A accepts");
+    assert_eq!(s4.requests().len(), 2, "scan A requests only on its pin");
     assert_eq!(
         s6.accepts().len(),
         1,
         "scan B opened its own connection to its own pin"
     );
     assert_eq!(s6.requests().len(), 1);
+    assert!(
+        s4.accepts().iter().all(|p| p.ip() == LOCAL4)
+            && s6.accepts().iter().all(|p| p.ip() == LOCAL6),
+        "every connection came from the matching loopback family"
+    );
     assert_eq!(transport.pin_entries(), 0);
 }
 
@@ -161,13 +170,16 @@ async fn p1b_concurrent_scans_do_not_share_connections() {
         );
         ra.expect("scan A");
         rb.expect("scan B");
+        settle().await;
     }
     a.end();
     b.end();
-    assert_eq!(s4.accepts().len(), 1);
+    // Each listener serves exactly its own scan's three requests; a shared pool would move requests
+    // across listeners. Connection counts are bounded, not exact, because check-in is asynchronous.
     assert_eq!(s4.requests().len(), 3);
-    assert_eq!(s6.accepts().len(), 1);
     assert_eq!(s6.requests().len(), 3);
+    assert!((1..=3).contains(&s4.accepts().len()));
+    assert!((1..=3).contains(&s6.accepts().len()));
     assert_eq!(transport.pin_entries(), 0, "pin map empty after both scans");
 }
 
@@ -190,6 +202,7 @@ async fn p1b_negative_control_shared_client_leaks_pool() {
         .fetch(&o, "/", None, CAP, 5 * SECOND)
         .await
         .expect("first");
+    settle().await;
     shared.replace_pins(pin("gpu1.test", LOCAL6));
     shared
         .fetch(&o, "/", None, CAP, 5 * SECOND)
@@ -222,7 +235,48 @@ async fn p2_total_timeout_bounds_connect_and_response() {
         .expect_err("must time out");
     let elapsed = started.elapsed();
     assert_eq!(err, FetchError::Timeout);
-    assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(1000),
+        "took {elapsed:?}"
+    );
+}
+
+/// The per-request timeout is a total from the start of connecting (reqwest `RequestBuilder::timeout`
+/// docs), so connect + TLS handshake + response share one budget. A server that accepts TCP and
+/// never answers the ClientHello stalls the connect phase from reqwest's point of view.
+///
+/// A true blackhole connect (SYN dropped) needs a non-routable address, which the test rules forbid
+/// (loopback only). That phase is therefore covered by design: the client connect timeout is
+/// `connect_timeout.max` and the same request timeout wraps the whole connect.
+#[tokio::test]
+async fn p2_total_timeout_covers_the_tls_handshake_phase() {
+    let server = RawServer::start(Behaviour::AcceptNeverAnswer).await;
+    let transport = plain_transport();
+    let scan = transport.begin_scan(HashMap::new());
+    let started = Instant::now();
+    let err = scan
+        .fetch(
+            &origin(true, "127.0.0.1", server.addr.port()),
+            "/",
+            None,
+            CAP,
+            Duration::from_millis(300),
+        )
+        .await
+        .expect_err("handshake never completes");
+    let elapsed = started.elapsed();
+    assert_eq!(server.accepts().len(), 1, "TCP connect did succeed");
+    assert!(
+        matches!(
+            err,
+            FetchError::Timeout | FetchError::Connect(ConnectKind::TimedOut)
+        ),
+        "got {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(1000),
+        "took {elapsed:?}"
+    );
 }
 
 #[tokio::test]
@@ -253,9 +307,18 @@ fn redirect(location: &str) -> Vec<u8> {
     http_response("302 Found", &[("Location", location)], b"")
 }
 
-async fn redirect_outcome(location: &str) -> (Result<u16, FetchError>, usize) {
-    let server =
-        RawServer::start(Behaviour::Sequence(vec![redirect(location), ok_response()])).await;
+/// Serve a 302 whose `Location` is built from the server's own port, so every variant differs from
+/// the request origin in exactly the property under test and is not refused merely for its port.
+async fn redirect_outcome(
+    location_for: impl FnOnce(u16) -> String,
+) -> (Result<u16, FetchError>, usize) {
+    let listener = TcpListener::bind((LOCAL4, 0)).await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let location = location_for(port);
+    let server = RawServer::start_on(
+        listener,
+        Behaviour::Sequence(vec![redirect(&location), ok_response()]),
+    );
     let scan = plain_transport().begin_scan(HashMap::new());
     let got = scan
         .fetch(
@@ -272,38 +335,115 @@ async fn redirect_outcome(location: &str) -> (Result<u16, FetchError>, usize) {
 
 #[tokio::test]
 async fn p4_relative_redirect_is_followed_when_anonymous() {
-    let (got, requests) = redirect_outcome("/next").await;
+    let (got, requests) = redirect_outcome(|_| "/next".to_owned()).await;
     assert_eq!(got, Ok(200));
     assert_eq!(requests, 2);
 }
 
 #[tokio::test]
-async fn p4_location_variants_are_refused() {
-    for location in [
-        "//evil/",
-        "//127.0.0.1:1/",
-        "http://127.0.0.1:1/",
-        "http://localhost/",
-        "https://127.0.0.1/",
-        "http://user:pw@127.0.0.1/x",
-        "http://user@127.0.0.1/x",
+async fn p4_same_origin_absolute_and_protocol_relative_locations_are_followed() {
+    // Control for the refusal cases below: these differ from the origin in nothing but spelling.
+    for build in [
+        (|p: u16| format!("http://127.0.0.1:{p}/next")) as fn(u16) -> String,
+        |p| format!("//127.0.0.1:{p}/next"),
     ] {
-        let (got, requests) = redirect_outcome(location).await;
-        assert_eq!(got, Err(FetchError::Redirect), "location {location}");
-        assert_eq!(requests, 1, "location {location} must not be followed");
+        let (got, requests) = redirect_outcome(build).await;
+        assert_eq!(got, Ok(200));
+        assert_eq!(requests, 2);
+    }
+}
+
+#[tokio::test]
+async fn p4_location_variants_are_refused() {
+    // Each variant uses the server's real port, so it is refused only for the stated reason.
+    type Build = fn(u16) -> String;
+    let variants: [(&str, Build); 5] = [
+        ("userinfo user:pw", |p| {
+            format!("http://user:pw@127.0.0.1:{p}/x")
+        }),
+        ("userinfo user only", |p| {
+            format!("http://user@127.0.0.1:{p}/x")
+        }),
+        ("scheme upgrade", |p| format!("https://127.0.0.1:{p}/x")),
+        ("different host", |p| format!("http://localhost:{p}/x")),
+        ("protocol-relative other host", |p| {
+            format!("//evil.test:{p}/x")
+        }),
+    ];
+    for (name, build) in variants {
+        let (got, requests) = redirect_outcome(build).await;
+        assert_eq!(got, Err(FetchError::Redirect), "variant {name}");
+        assert_eq!(requests, 1, "variant {name} must not be followed");
     }
 }
 
 #[tokio::test]
 async fn p4_same_host_different_port_is_refused() {
     let other = RawServer::start(Behaviour::Static(ok_response())).await;
-    let location = format!("http://127.0.0.1:{}/x", other.addr.port());
-    let (got, _) = redirect_outcome(&location).await;
+    let other_port = other.addr.port();
+    let (got, _) = redirect_outcome(move |_| format!("http://127.0.0.1:{other_port}/x")).await;
     assert_eq!(got, Err(FetchError::Redirect));
     assert!(
         other.accepts().is_empty(),
         "the other port was never contacted"
     );
+}
+
+#[tokio::test]
+async fn p4_only_followable_statuses_with_location_are_redirects() {
+    // 304 and friends, and a followable status without Location, come back as plain responses.
+    for (status, headers) in [
+        ("304 Not Modified", vec![("Location", "/next")]),
+        ("300 Multiple Choices", vec![("Location", "/next")]),
+        ("305 Use Proxy", vec![("Location", "/next")]),
+        ("302 Found", vec![]),
+        ("304 Not Modified", vec![]),
+    ] {
+        let server =
+            RawServer::start(Behaviour::Static(http_response(status, &headers, b""))).await;
+        let scan = plain_transport().begin_scan(HashMap::new());
+        let got = scan
+            .fetch(
+                &origin(false, "127.0.0.1", server.addr.port()),
+                "/",
+                None,
+                CAP,
+                5 * SECOND,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{status} {headers:?} must not be an error: {e}"));
+        assert_eq!(got.status, status[..3].parse::<u16>().expect("code"));
+        assert_eq!(server.requests().len(), 1, "{status} must not be followed");
+    }
+}
+
+#[tokio::test]
+async fn p4_all_five_followable_statuses_are_followed() {
+    for code in [
+        "301 Moved Permanently",
+        "302 Found",
+        "303 See Other",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect",
+    ] {
+        let server = RawServer::start(Behaviour::Sequence(vec![
+            http_response(code, &[("Location", "/next")], b""),
+            ok_response(),
+        ]))
+        .await;
+        let scan = plain_transport().begin_scan(HashMap::new());
+        let got = scan
+            .fetch(
+                &origin(false, "127.0.0.1", server.addr.port()),
+                "/",
+                None,
+                CAP,
+                5 * SECOND,
+            )
+            .await
+            .expect(code);
+        assert_eq!((got.status, got.hops), (200, 1), "{code}");
+    }
 }
 
 #[tokio::test]
@@ -357,7 +497,14 @@ async fn p4_authenticated_request_never_follows_a_redirect() {
 async fn p4_https_to_http_downgrade_is_refused() {
     let pki = TestPki::new();
     let leaf = pki.issue(&["gpu1.test"]);
-    let server = TlsServer::start(&leaf, redirect("http://gpu1.test/x")).await;
+    // The Location uses the server's real port: it differs from the origin only in scheme.
+    let listener = TcpListener::bind((LOCAL4, 0)).await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = TlsServer::start_on(
+        listener,
+        &leaf,
+        redirect(&format!("http://gpu1.test:{port}/x")),
+    );
     let transport = Transport::new(
         &TrustMode::WebpkiPlusCustom(vec![pki.root_der()]),
         2 * SECOND,
