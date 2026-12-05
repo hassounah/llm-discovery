@@ -57,12 +57,17 @@ pub fn check_graph(crates: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
         }
     }
     for (name, prefix) in [("hyper", "1."), ("rustls", "0.23.")] {
-        let count = crates.get(name).map_or(0, |versions| {
-            versions.iter().filter(|v| v.starts_with(prefix)).count()
+        let found: Vec<&str> = crates.get(name).map_or_else(Vec::new, |versions| {
+            versions
+                .iter()
+                .filter(|v| v.starts_with(prefix))
+                .map(String::as_str)
+                .collect()
         });
-        if count != 1 {
+        if found.len() != 1 {
             problems.push(format!(
-                "expected exactly one {name} {prefix}x, found {count}"
+                "expected exactly one {name} {prefix}x, found {}: {found:?}",
+                found.len()
             ));
         }
     }
