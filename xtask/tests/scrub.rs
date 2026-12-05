@@ -252,6 +252,19 @@ fn numeric_token_counts_survive_in_text_and_json() {
 }
 
 #[test]
+fn json_keys_get_the_host_and_ip_rules() {
+    let s = scrubber();
+    let out = expect(
+        &s,
+        r#"{"10.77.88.99":1,"box.internal:11434":{"ok":true},"general.architecture":"x"}"#,
+        "ipv4",
+        &["10.77.88.99", "box.internal"],
+    );
+    // Dotted metadata keys are not host names.
+    assert!(out.contains("general.architecture"), "{out}");
+}
+
+#[test]
 fn throughput_and_tokenizer_numbers_survive() {
     let s = scrubber();
     let (out, _) = run(

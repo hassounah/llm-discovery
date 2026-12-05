@@ -163,7 +163,7 @@ fn parse_origin(url: &str) -> Result<Origin, String> {
         .strip_prefix("http://")
         .ok_or("the recorder is plain http only: the URL must start with http://")?;
     let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-    if authority.is_empty() || authority.contains(['@', '?', '#', ' ']) || !path.is_empty() {
+    if authority.is_empty() || authority.contains(['@', '?', '#', ' ', '\\']) || !path.is_empty() {
         return Err("the URL must be http://HOST[:PORT] with no userinfo, path or query".into());
     }
     let host = if let Some(stripped) = authority.strip_prefix('[') {

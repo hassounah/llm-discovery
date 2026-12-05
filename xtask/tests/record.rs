@@ -267,6 +267,9 @@ async fn invalid_inputs_are_rejected_before_any_request() {
     let mut bad = opts(&server, "../escape", &root, None);
     bad.label = "../escape".into();
     assert!(record(&bad).await.unwrap_err().contains("--label"));
+    let mut bad = opts(&server, "run1", &root, None);
+    bad.url = "http://127.0.0.1:1\\@evil.example".into();
+    assert!(record(&bad).await.unwrap_err().contains("no userinfo"));
     let short = opts(&server, "run1", &root, Some("short"));
     assert!(record(&short).await.unwrap_err().contains("at least"));
     assert!(server.received_requests().await.unwrap().is_empty());

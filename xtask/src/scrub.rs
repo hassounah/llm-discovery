@@ -567,15 +567,16 @@ impl Scrubber {
         out
     }
 
-    /// Applies every string-level rule. `hosts` is false for JSON keys, which keep dotted names
-    /// such as `general.architecture` and `llama.context_length`.
+    /// Applies every string-level rule. The recorded origin and IP addresses go from keys too;
+    /// `hosts` (the generic host-name rule) is false for JSON keys, which keep dotted names such
+    /// as `general.architecture` and `llama.context_length`.
     fn scrub_text(&self, input: &str, hosts: bool, report: &mut Report) -> String {
         let p = &self.patterns;
         let mut text = input.to_owned();
         if let Some(re) = &self.token_re {
             text = replace(re, text, REDACTED, R_TOKEN, report);
         }
-        if hosts && let Some(re) = &self.origin_re {
+        if let Some(re) = &self.origin_re {
             text = replace(re, text, "<host>", R_ORIGIN, report);
         }
         text = replace(&p.userinfo, text, "${1}<redacted>@", R_USERINFO, report);
@@ -602,9 +603,9 @@ impl Scrubber {
         text = self.replace_abs_paths(text, report);
         text = replace(&p.mac, text, "<mac>", R_MAC, report);
         text = replace(&p.email, text, "<email>", R_EMAIL, report);
+        text = self.replace_ipv4(&text, report);
+        text = self.replace_ipv6(&text, report);
         if hosts {
-            text = self.replace_ipv4(&text, report);
-            text = self.replace_ipv6(&text, report);
             text = self.replace_hosts(text, report);
         }
         text
