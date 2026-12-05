@@ -710,8 +710,18 @@ async fn run<'a>(
                         None,
                     ));
                 }
-                None if authed.halted() => return Err(halt_reason(&authed)),
-                None => return Err(Ended::NotIdentified),
+                None => {
+                    // The credential may have gone out even though no endpoint is reported, and
+                    // every presentation is reported once.
+                    if authed.counters().authenticated > 0 {
+                        events.push(presented(&facts, tier, CredentialOutcome::Rejected));
+                    }
+                    return Err(if authed.halted() {
+                        halt_reason(&authed)
+                    } else {
+                        Ended::NotIdentified
+                    });
+                }
             }
         }
     };
@@ -725,10 +735,16 @@ async fn run<'a>(
     let mut cards: Vec<ModelCard> = Vec::new();
     let mut post_events: Vec<ScanEvent> = Vec::new();
     let url = facts.url.clone();
+    // A credential is presented to the model lists at most once per endpoint, whatever comes back.
+    let mut list_presented = false;
     for spec in def.model_lists() {
         let request = request_spec(&spec.request);
         let mut resp = work.fetch(&request, BodyClass::List, true).await;
         if resp.is_challenge() && !work.authenticated() {
+            if list_presented {
+                auth = AuthStatus::Required;
+                break;
+            }
             let ctx = facts.eligibility(
                 Some(def.id()),
                 settled.confidence,
@@ -740,6 +756,7 @@ async fn run<'a>(
                 Some((tier, credential)) => {
                     let authed = work.with_auth(credential);
                     resp = authed.fetch(&request, BodyClass::List, true).await;
+                    list_presented = authed.counters().authenticated > 0;
                     if resp.success().is_some() {
                         pre_events.push(presented(&facts, tier, CredentialOutcome::Authenticated));
                         session = Some((tier, credential));
@@ -749,6 +766,11 @@ async fn run<'a>(
                         pre_events.push(presented(&facts, tier, CredentialOutcome::Rejected));
                         auth = AuthStatus::Rejected;
                         break;
+                    } else if list_presented {
+                        // An inconclusive answer (a 500, a timeout) is reported as Rejected and
+                        // the credential is not sent again; the endpoint stays auth-gated.
+                        pre_events.push(presented(&facts, tier, CredentialOutcome::Rejected));
+                        auth = AuthStatus::Required;
                     }
                 }
                 None => {
@@ -798,6 +820,11 @@ async fn run<'a>(
             let resp = work
                 .fetch(&request_spec(&hint.request), BodyClass::Fingerprint, true)
                 .await;
+            if resp.is_challenge() {
+                // The hint request itself wants credentials.
+                auth = AuthStatus::Required;
+                break;
+            }
             let protected = resp
                 .success()
                 .and_then(|f| json_of(f))

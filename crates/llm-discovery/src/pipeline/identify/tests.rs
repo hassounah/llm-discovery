@@ -745,6 +745,103 @@ async fn a_challenged_model_list_follows_the_credential_rules() {
     assert_eq!(got.models.len(), 1);
 }
 
+fn presentations(report: &IdentifyReport) -> Vec<CredentialOutcome> {
+    report
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            ScanEvent::Warning(ScanWarning::CredentialPresented { outcome, .. }) => Some(*outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_inconclusive_authenticated_list_is_reported_once_and_never_resent() {
+    // llama.cpp has two model lists; both want the credential, and the first one errors with it.
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::bearer("tok-test");
+    rig.get(
+        8080,
+        "/health",
+        Canned::json(200, json!({"status": "ok"})).header("Server", "llama.cpp"),
+    );
+    rig.get(8080, "/", Canned::text(200, "ok"));
+    for (path, canned) in [
+        ("/models", Canned::status(500)),
+        (
+            "/v1/models",
+            Canned::json(200, json!({"data": [{"id": "m"}]})),
+        ),
+    ] {
+        rig.ft.route(
+            RouteBuilder::get(HOST, 8080, path)
+                .requires(&secret)
+                .respond(canned),
+        );
+    }
+    let report = identify(&rig, &target(8080)).await;
+    let got = found(&report);
+    assert_eq!(got.endpoint.provider, Some(ProviderId::LLAMA_CPP));
+    assert_eq!(got.endpoint.auth, AuthStatus::Required);
+    assert!(got.models.is_empty());
+    // One presentation, reported once, and the credential never went to the second list.
+    assert_eq!(presentations(&report), [CredentialOutcome::Rejected]);
+    let authed: Vec<String> = rig
+        .ft
+        .requests()
+        .into_iter()
+        .filter(|r| r.auth.is_some())
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(authed, ["/models"], "{authed:?}");
+}
+
+#[tokio::test]
+async fn a_credential_sent_on_the_auth_path_is_reported_even_when_nothing_is_identified() {
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::bearer("tok-test");
+    rig.get(4000, "/", Canned::text(200, "ok"));
+    for path in ["/health/liveliness", "/v1/models"] {
+        // Blocked without the credential, an ordinary 404 with it.
+        rig.ft.route(
+            RouteBuilder::get(HOST, 4000, path)
+                .requires(&secret)
+                .respond(Canned::status(404)),
+        );
+    }
+    let report = identify(&rig, &target(4000)).await;
+    assert_eq!(report.result.as_ref().unwrap_err(), &Ended::NotIdentified);
+    assert!(rig.ft.requests().iter().any(|r| r.auth.is_some()));
+    assert_eq!(presentations(&report), [CredentialOutcome::Rejected]);
+}
+
+#[tokio::test]
+async fn a_hint_request_that_is_itself_challenged_means_auth_required() {
+    for status in [401, 403] {
+        let rig = Rig::new();
+        kobold_serviceinfo(&rig, 5001);
+        rig.get(5001, "/", Canned::text(200, "ok"));
+        rig.get(5001, "/api/extra/version", Canned::status(status));
+        rig.json(
+            5001,
+            "/v1/models",
+            json!({"data": [{"id": "koboldcpp/model"}]}),
+        );
+        let report = identify(&rig, &target(5001)).await;
+        let got = found(&report);
+        assert_eq!(
+            got.endpoint.provider,
+            Some(ProviderId::KOBOLDCPP),
+            "{status}"
+        );
+        assert_eq!(got.endpoint.auth, AuthStatus::Required, "{status}");
+        assert_eq!(got.models.len(), 1);
+    }
+}
+
 // ---- helpers ---------------------------------------------------------------------------------
 
 #[test]

@@ -133,6 +133,8 @@ impl Resp {
 pub(crate) struct Counters {
     /// Requests sent, retries included.
     pub(crate) requests: u64,
+    /// Requests that carried a credential (also counted in `requests`).
+    pub(crate) authenticated: u64,
     /// Requests that were retries.
     pub(crate) retries: u64,
     /// Requests that ended in an error.
@@ -315,6 +317,9 @@ impl<'a> Fetcher<'a> {
                 }
                 inner.used += 1;
                 inner.counters.requests += 1;
+                if self.auth.is_some() {
+                    inner.counters.authenticated += 1;
+                }
                 if attempt > 0 {
                     inner.counters.retries += 1;
                 }
@@ -335,6 +340,10 @@ impl<'a> Fetcher<'a> {
                         let mut inner = self.lock();
                         inner.used = inner.used.saturating_sub(1);
                         inner.counters.requests = inner.counters.requests.saturating_sub(1);
+                        if self.auth.is_some() {
+                            inner.counters.authenticated =
+                                inner.counters.authenticated.saturating_sub(1);
+                        }
                         inner.counters.emfile += 1;
                     }
                     tokio::time::sleep(backoff.min(self.remaining())).await;
