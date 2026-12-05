@@ -4,4 +4,4 @@
 docs/
 
 # Rust
-/target/
+target/
