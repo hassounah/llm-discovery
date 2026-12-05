@@ -24,6 +24,8 @@ mod outcome;
 #[allow(dead_code)]
 mod pipeline;
 mod provider;
+// The id and warning sanitizers are consumed by the identify and enrich stages (plan step 2.3).
+#[allow(dead_code)]
 mod sanitize;
 mod scanner;
 mod target;
