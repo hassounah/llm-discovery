@@ -30,12 +30,15 @@ impl TokenInfo {
     pub fn from_vars(vars: &BTreeMap<String, String>) -> Self {
         let mut info = Self::default();
         for (name, value) in vars {
-            if value.trim().is_empty() || !name.starts_with(TOKEN_PREFIX) {
+            // The library matches these names case-insensitively on Windows, so the safety rule
+            // does on every OS: a variable it would use must never go unnoticed here.
+            let upper = name.to_ascii_uppercase();
+            if value.trim().is_empty() || !upper.starts_with(TOKEN_PREFIX) {
                 continue;
             }
-            if name == TOKEN_PREFIX {
+            if upper == TOKEN_PREFIX {
                 info.global = true;
-            } else if name.len() > PROVIDER_PREFIX.len() && name.starts_with(PROVIDER_PREFIX) {
+            } else if upper.len() > PROVIDER_PREFIX.len() && upper.starts_with(PROVIDER_PREFIX) {
                 info.providers += 1;
             }
         }
@@ -316,6 +319,26 @@ mod tests {
             }),
             Start::Auto
         );
+    }
+
+    /// The library reads these names case-insensitively on Windows, so the rule must see them.
+    #[test]
+    fn token_names_match_case_insensitively() {
+        for name in [
+            "llm_discovery_token_ollama",
+            "Llm_Discovery_Token",
+            "LLM_DISCOVERY_TOKEN_Ollama",
+        ] {
+            let env = [(name, "k")];
+            for args in [&[][..], &["--scan"]] {
+                let (app, start) = configured(args, &env);
+                assert_eq!(start, Ok(Start::Manual), "{name} {args:?}");
+                assert!(app.scope_warning, "{name}");
+                assert!(app.banners.token.is_some(), "{name}");
+            }
+        }
+        let bare = TokenInfo::from_vars(&vars(&[("llm_discovery_token_", "k")]));
+        assert!(!bare.any());
     }
 
     fn configured(args: &[&str], env: &[(&str, &str)]) -> (App, Result<Start, String>) {
