@@ -82,6 +82,13 @@ async fn main() -> anyhow::Result<()> {
 
     install_panic_hook();
     let mut guard = TerminalGuard::enter().context("preparing the terminal")?;
+    // Test switch for the pty smoke test (plan 4.6): a panic with the terminal in raw mode on the
+    // alternate screen. Read from the same env snapshot as everything else, and not compiled into
+    // release builds.
+    #[cfg(debug_assertions)]
+    if vars.contains_key("LLM_DISCOVERY_TUI_TEST_PANIC") {
+        panic!("test panic requested by LLM_DISCOVERY_TUI_TEST_PANIC");
+    }
     // Starting a scan is wired once the library driver exists (plan step 3.3).
     let mut starter: Box<Starter<'_>> =
         Box::new(|_, _, _| Err("starting a scan is not wired yet".to_owned()));

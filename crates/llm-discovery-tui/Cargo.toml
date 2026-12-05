@@ -27,6 +27,12 @@ tokio = { version = "1.54", default-features = false, features = ["rt-multi-thre
 
 [dev-dependencies]
 insta = "1"
+# The pty smoke test (plan 4.6). expectrl was not tried: portable-pty gives the raw bytes, which the
+# escape-sequence assertions need, and it supports resizing the pty.
+portable-pty = "0.9"
+# Parses the bytes written to the pty into a screen, because ratatui draws by cursor movement and
+# a word on screen is not a contiguous byte string.
+vt100 = "0.16"
 
 [lints]
 workspace = true
