@@ -40,7 +40,12 @@ fn report(name: &str, result: Result<Vec<String>, String>) -> ExitCode {
 
 fn main() -> ExitCode {
     let root = workspace_root();
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != 1 {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    match args.first().map(String::as_str) {
         Some("api-scan") => report(
             "api-scan",
             api_scan::run(&root).map(|v| v.iter().map(ToString::to_string).collect()),

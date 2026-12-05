@@ -9,6 +9,6 @@ title = "llm-discovery gitleaks policy"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "The scrubber's literal placeholder"
 regexes = ['''^<redacted>$''']

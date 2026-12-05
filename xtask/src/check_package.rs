@@ -26,7 +26,12 @@ const ALLOWED_FILES: &[&str] = &[
 ];
 
 /// Prefixes under which files may be packaged.
-const ALLOWED_PREFIXES: &[&str] = &["src/", "docs/", "examples/", "tests/"];
+const ALLOWED_PREFIXES: &[&str] = &["src/", "docs/", "examples/"];
+
+/// Integration tests may be packaged, but only Rust sources.
+fn is_test_source(path: &str) -> bool {
+    path.starts_with("tests/") && Path::new(path).extension().is_some_and(|ext| ext == "rs")
+}
 
 /// Checks a file list (one path per line, as printed by `cargo package --list`).
 pub fn check_list(list: &str) -> Vec<String> {
@@ -46,7 +51,8 @@ pub fn check_list(list: &str) -> Vec<String> {
             continue;
         }
         let allowed = ALLOWED_FILES.contains(&path.as_str())
-            || ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p));
+            || ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p))
+            || is_test_source(&path);
         if !allowed {
             problems.push(format!("`{path}` is not in the expected package file list"));
         }
@@ -64,9 +70,11 @@ pub fn check_list(list: &str) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// Returns a message when `cargo package --list` fails.
+/// Returns a message when `cargo package --list` fails or the package does not build from its own
+/// tarball (`cargo package` verifies by default).
 pub fn run(root: &Path) -> Result<Vec<String>, String> {
-    let output = Command::new("cargo")
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(&cargo)
         .current_dir(root)
         .args(["package", "-p", "llm-discovery", "--locked", "--list"])
         .output()
@@ -77,7 +85,28 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(check_list(&String::from_utf8_lossy(&output.stdout)))
+    let problems = check_list(&String::from_utf8_lossy(&output.stdout));
+    if !problems.is_empty() {
+        return Ok(problems);
+    }
+    let verify = Command::new(&cargo)
+        .current_dir(root)
+        .args([
+            "package",
+            "-p",
+            "llm-discovery",
+            "--locked",
+            "--allow-dirty",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run cargo package: {e}"))?;
+    if !verify.status.success() {
+        return Err(format!(
+            "cargo package (verify build) failed: {}",
+            String::from_utf8_lossy(&verify.stderr).trim()
+        ));
+    }
+    Ok(problems)
 }
 
 #[cfg(test)]
@@ -115,6 +144,19 @@ mod tests {
     fn missing_manifest_or_lib_is_reported() {
         let problems = check_list("README.md\n");
         assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn non_rust_files_under_tests_are_rejected() {
+        let problems = check_list(&format!("{GOOD}tests/other/big.bin\ntests/x.json\n"));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+    }
+
+    #[test]
+    fn parent_directory_paths_are_rejected() {
+        let problems = check_list(&format!("{GOOD}../secret.txt\n"));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("must not be packaged"));
     }
 
     #[test]

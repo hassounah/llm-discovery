@@ -1,0 +1,6 @@
+# The toolchain every CI job and local build uses. Bumped through a reviewed PR, never floating.
+# MSRV jobs (1.85, 1.88) and the api-scan/docs nightly pass `+<toolchain>` explicitly.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

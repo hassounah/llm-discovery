@@ -12,12 +12,17 @@ use std::process::Command;
 const FORBIDDEN: &[&str] = &[
     "aws-lc-rs",
     "aws-lc-sys",
+    "aws-lc-fips-sys",
     "openssl",
     "openssl-sys",
     "native-tls",
 ];
 
-/// Parses `cargo tree --prefix none` output into crate name -> set of versions.
+/// Parses `cargo tree --prefix none` output into crate name -> set of `version [source]` keys.
+///
+/// The source (the trailing `(path or git url)`) is part of the key, so two crates with the same
+/// version from different sources count as two. The `(*)` and `(proc-macro)` markers are not
+/// sources.
 pub fn parse_tree(text: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut crates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for line in text.lines() {
@@ -28,10 +33,15 @@ pub fn parse_tree(text: &str) -> BTreeMap<String, BTreeSet<String>> {
         let Some(version) = version.strip_prefix('v') else {
             continue;
         };
-        crates
-            .entry(name.to_owned())
-            .or_default()
-            .insert(version.to_owned());
+        let source: Vec<&str> = parts
+            .filter(|p| *p != "(*)" && *p != "(proc-macro)")
+            .collect();
+        let key = if source.is_empty() {
+            version.to_owned()
+        } else {
+            format!("{version} {}", source.join(" "))
+        };
+        crates.entry(name.to_owned()).or_default().insert(key);
     }
     crates
 }
@@ -63,14 +73,18 @@ pub fn check_graph(crates: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// Returns a message when `cargo tree` cannot be run.
+/// Returns a message when `cargo tree` cannot be run or prints nothing recognisable (a parser that
+/// sees nothing must not report success).
 pub fn run(root: &Path) -> Result<Vec<String>, String> {
-    let output = Command::new("cargo")
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
         .current_dir(root)
         .args([
             "tree",
             "--workspace",
             "--all-features",
+            "--target",
+            "all",
             "--edges",
             "all",
             "--prefix",
@@ -86,6 +100,9 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
         ));
     }
     let crates = parse_tree(&String::from_utf8_lossy(&output.stdout));
+    if !crates.contains_key("llm-discovery") {
+        return Err("cargo tree output does not list the llm-discovery crate".to_owned());
+    }
     Ok(check_graph(&crates))
 }
 
@@ -127,6 +144,28 @@ mod tests {
     fn other_major_versions_do_not_count() {
         let text = format!("{GOOD}hyper v0.14.30\nrustls v0.21.0\n");
         assert!(check_graph(&parse_tree(&text)).is_empty());
+    }
+
+    #[test]
+    fn fips_sys_is_flagged() {
+        let problems = check_graph(&parse_tree(&format!("{GOOD}aws-lc-fips-sys v0.13.0\n")));
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn same_version_from_two_sources_counts_twice() {
+        let text = format!("{GOOD}hyper v1.13.0 (https://example.invalid/hyper?rev=abc)\n");
+        let problems = check_graph(&parse_tree(&text));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("hyper"));
+    }
+
+    #[test]
+    fn markers_are_not_sources() {
+        let text = "hyper v1.13.0 (*)\nhyper v1.13.0\nrustls v0.23.48 (proc-macro)\n";
+        let crates = parse_tree(text);
+        assert_eq!(crates["hyper"].len(), 1);
+        assert_eq!(crates["rustls"].len(), 1);
     }
 
     #[test]

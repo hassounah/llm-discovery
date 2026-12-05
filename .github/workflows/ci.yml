@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, feat/0001-llm-discovery]
   pull_request:
 
 permissions:
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: rustup toolchain install --profile minimal --component rustfmt
       - run: cargo fmt --check
 
   clippy:
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup toolchain install --profile minimal --component clippy
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo test --workspace --all-features --locked
 
   test-no-default-features:
@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo test -p llm-discovery --no-default-features --locked
 
   doctest:
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo test --doc --workspace --all-features --locked
 
   msrv-lib:
@@ -106,9 +106,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo install --locked --version 0.22.3 cargo-deny
       - run: cargo deny check bans sources licenses
+      # A yanked crate blocks; other advisories do not (they would break unrelated PRs). cargo-deny
+      # cannot split the two, so the JSON diagnostics are filtered. Missing output fails closed.
+      - name: Yanked crates
+        run: |
+          cargo deny --format json check advisories 2> advisories.json || true
+          jq -e 'select(.type == "summary")' advisories.json > /dev/null \
+            || { echo "cargo deny produced no summary; failing closed" >&2; exit 1; }
+          if jq -e 'select(.type == "diagnostic" and .fields.code == "yanked")' advisories.json; then
+            echo "a yanked crate is in the dependency graph" >&2
+            exit 1
+          fi
 
   advisories:
     name: advisories (non-blocking)
@@ -118,7 +129,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo install --locked --version 0.22.3 cargo-deny
       - run: cargo deny check advisories
 
@@ -129,7 +140,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo xtask check-deps
 
   check-actions:
@@ -139,7 +150,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo xtask check-actions
 
   gitleaks:
@@ -170,10 +181,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo install --locked --version 0.6.47 cargo-hack
       # No --locked: --no-dev-deps rewrites the manifest, which prunes dev-only entries from the lockfile.
       - run: cargo hack --feature-powerset --no-dev-deps -p llm-discovery check
+      # hack may rewrite Cargo.lock; the committed lockfile must already be what it produces.
+      - run: git diff --exit-code Cargo.lock
 
   docs-stable:
     name: docs-stable
@@ -184,7 +197,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo doc --no-deps --workspace --locked
 
   docs-nightly:
@@ -206,7 +219,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: cargo package -p llm-discovery --locked
       - run: cargo xtask check-package
 
@@ -217,7 +230,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install --profile minimal
       - run: rustup toolchain install nightly-2026-11-20 --profile minimal
       - run: cargo xtask api-scan
 
