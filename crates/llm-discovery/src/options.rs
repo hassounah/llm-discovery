@@ -5,6 +5,8 @@
 
 use std::fs::File;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -271,6 +273,7 @@ pub enum ConnectTimeout {
 impl ConnectTimeout {
     /// The longest connect timeout this policy can choose. It also bounds HTTP connects.
     #[must_use]
+    #[allow(dead_code)] // consumed by the driver when it builds TransportConfig (plan step 3.3a)
     pub(crate) fn max(&self) -> Duration {
         match self {
             Self::Fixed(d) => *d,
@@ -845,8 +848,6 @@ fn load_ca_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, OptionsErro
 /// Opens `path` for reading without blocking on a FIFO (unix); plain `File::open` elsewhere.
 #[cfg(unix)]
 fn open_nonblocking(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
