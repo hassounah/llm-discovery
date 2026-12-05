@@ -203,6 +203,10 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
     let mut sweep_open = true;
     let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
+        // The cancel branch below is always enabled, so `else` could never fire: end here.
+        if !hints_open && !sweep_open {
+            break;
+        }
         let target = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => break,
@@ -220,7 +224,6 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
                     continue;
                 }
             },
-            else => break,
         };
         if !seen.admit(&target.host, target.port) {
             continue;
