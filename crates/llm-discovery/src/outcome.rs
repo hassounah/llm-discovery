@@ -102,8 +102,7 @@ pub(crate) struct Collapsed {
 }
 
 /// Preference order for the canonical address: `127.0.0.1`, then `::1`, then the lowest address.
-#[allow(dead_code)]
-fn canonical_rank(ip: IpAddr) -> (u8, IpAddr) {
+pub(crate) fn canonical_rank(ip: IpAddr) -> (u8, IpAddr) {
     let class = if ip == IpAddr::V4(Ipv4Addr::LOCALHOST) {
         0
     } else if ip == IpAddr::V6(Ipv6Addr::LOCALHOST) {

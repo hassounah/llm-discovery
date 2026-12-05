@@ -23,7 +23,6 @@ use crate::credentials::Credential;
 use crate::event::{ScanEvent, StageStats};
 use crate::http::transport::Origin;
 use crate::model::{DiscoveredEndpoint, ModelCard};
-use crate::outcome::OpenPort;
 use crate::target::{Hint, HostRef};
 
 /// Channel capacity for hosts.
@@ -182,19 +181,8 @@ pub(crate) async fn run_alive(ctx: StageCtx<IpAddr, HostRef>) {
     unimplemented!("the HostAlive stage lands in plan step 3.4")
 }
 
-// T2, the port sweep, lives in `pipeline::sweep` (`run_sweep`).
-
-/// T3: fingerprints the provider behind each open port.
-pub(crate) async fn run_identify(ctx: StageCtx<OpenPort, EndpointCtx>) {
-    let _ = ctx;
-    unimplemented!("the Identify stage lands in plan step 2.3")
-}
-
-/// T4: fetches richer model details. It is the last stage, so it has no downstream output.
-pub(crate) async fn run_enrich(ctx: StageCtx<EndpointCtx, ()>) {
-    let _ = ctx;
-    unimplemented!("the Enrich stage lands in plan step 2.3")
-}
+// T2, the port sweep, lives in `pipeline::sweep` (`run_sweep`). T3 and T4 live in
+// `pipeline::stages` (`run_identify`, `run_enrich`).
 
 #[cfg(test)]
 mod tests {

@@ -14,6 +14,7 @@ pub(crate) mod limits;
 pub(crate) mod probe;
 pub(crate) mod rtt;
 pub(crate) mod stage;
+pub(crate) mod stages;
 pub(crate) mod sweep;
 #[cfg(test)]
 pub(crate) mod test_rig;
