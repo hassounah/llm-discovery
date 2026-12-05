@@ -249,6 +249,10 @@ pub enum ProbeError {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
     /// TLS verification failed.
+    ///
+    /// This is also what a probe reports when the TLS client itself cannot be set up (for example
+    /// the root store or a configured CA cannot be loaded). `reason` then says the client could
+    /// not be set up, and `url` is the origin that was to be probed.
     #[error(
         "TLS verification failed for {url}: {reason}; add the CA with ScanOptions::ca_pem/ca_file (recommended) or use accept_invalid_certs"
     )]
