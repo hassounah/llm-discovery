@@ -21,6 +21,23 @@ fn draw(app: &App, styles: &Styles, width: u16, height: u16) -> Buffer {
     terminal.backend().buffer().clone()
 }
 
+/// Every foreground and background colour other than `Reset` that the screen uses.
+pub fn colors_used(app: &App, styles: &Styles, width: u16, height: u16) -> Vec<Color> {
+    let buf = draw(app, styles, width, height);
+    let mut used = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let style = buf[(x, y)].style();
+            for color in [style.fg, style.bg].into_iter().flatten() {
+                if color != Color::Reset && !used.contains(&color) {
+                    used.push(color);
+                }
+            }
+        }
+    }
+    used
+}
+
 /// The screen as text, trailing spaces trimmed.
 pub fn render(app: &App, styles: &Styles, width: u16, height: u16) -> String {
     let buf = draw(app, styles, width, height);
@@ -184,7 +201,7 @@ mod tests {
         let mut app = App::new(100, 30);
         app.scan_failed("boom\u{1b}[2J\u{2028}x");
         let text = render(&app, &plain(), 100, 30);
-        assert!(text.contains("scan failed: boom[2Jx"), "{text}");
+        assert!(text.contains("error[start]: boom[2Jx"), "{text}");
         assert!(!text.contains('\u{1b}') && !text.contains('\u{2028}'));
     }
 

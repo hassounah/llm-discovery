@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  failed
+┌[*] Results───────────────────────────────────────────────────────────────────┐
+│error[no_hosts]: the targets resolved to no hosts                             │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

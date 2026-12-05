@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+                         terminal too small (need 80x24)

@@ -1,0 +1,44 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  done
+┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────────────────────────┐
+│  [x] TabbyAPI              ││done: 4 endpoints, 0 models                                                             │
+│  [x] KoboldCpp             ││  [-] Ollama 0.13.1 · http://10.0.0.1:1234 · 0 models · auth required, plain http       │
+│  [x] LocalAI               ││    Ollama at http://10.0.0.1:1234 · requires API key · set LLM_DISCOVERY_TOKEN_OLLAMA  │
+│  [x] LiteLLM               ││    and press s                                                                         │
+│  [x] Xinference            ││  [-] Ollama 0.13.1 · http://10.0.0.2:1234 · 0 models · auth not required, tls failed   │
+│  [x] SGLang                ││    TLS certificate rejected · use --ca-file PATH (or --insecure)                       │
+│  [x] Text Generation Infere││  [-] Ollama 0.13.1 · http://10.0.0.3:1234 · 0 models · auth rejected, plain http       │
+│  [x] llama.cpp             ││    credentials rejected                                                                │
+│  [x] vLLM                  ││  [-] LM Studio 0.13.1 · http://10.0.0.4:1234 · 0 models · auth required, plain http    │
+│  [x] LM Studio             ││    probably LM Studio (auth required)                                                  │
+│  [x] Ollama                ││                                                                                        │
+│  [x] OpenAI-compatible     ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+└────────────────────────────┘│                                                                                        │
+┌Targets─────────────────────┐│                                                                                        │
+│(local)                     ││                                                                                        │
+│                            ││                                                                                        │
+└────────────────────────────┘│                                                                                        │
+┌Mode────────────────────────┐│                                                                                        │
+│Preset: Standard            ││                                                                                        │
+│  [ ] Hints                 ││                                                                                        │
+│  [ ] HostAlive             ││                                                                                        │
+│  [x] PortSweep             ││                                                                                        │
+│  [x] Identify              ││                                                                                        │
+│  [x] Enrich                ││                                                                                        │
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  done
+┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────┐
+│  [x] TabbyAPI              ││done: 2 endpoints, 2 models                                         │
+│  [x] Kob┌Warnings──────────────────────────────────────────────────────────────────────┐· auth   │
+│  [x] Loc│{"kind":"icmp_unavailable","reason":"no raw socket"}                          │         │
+│  [x] Lit│                                                                              │         │
+│  [x] Xin│                                                                              │         │
+│  [x] SGL│                                                                              │rtening  │
+│  [x] Tex│                                                                              │         │
+│  [x] lla│                                                                              │required,│
+│  [x] vLL│                                                                              │         │
+│  [x] LM │                                                                              │· set    │
+│  [x] Oll│                                                                              │         │
+│  [x] Ope│                                                                              │         │
+│         │                                                                              │         │
+│         │                                                                              │         │
+└─────────│                                                                              │         │
+┌Targets──│                                                                              │         │
+│(local)  │                                                                              │         │
+│         │                                                                              │         │
+└─────────│                                                                              │         │
+┌Mode─────│                                                                              │         │
+│Preset: S│                                                                              │         │
+│  [ ] Hin│                                                                              │         │
+│  [ ] Hos│                                                                              │         │
+│  [x] Por│                                                                              │         │
+│  [x] Ide└Esc to close──────────────────────────────────────────────────────────────────┘         │
+│  [x] Enrich                ││                                                                    │
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

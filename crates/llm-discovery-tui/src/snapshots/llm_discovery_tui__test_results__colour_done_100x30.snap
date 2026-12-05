@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+{Cyan+bold|llm-discovery}  {DarkGray|done}
+┌Providers───────────────────┐┌{Cyan+bold|[*] Results}─────────────────────────────────────────────────────────┐
+│  [x] TabbyAPI              ││{DarkGray|done: 2 endpoints, 2 models}                                         │
+│  [x] KoboldCpp             ││  [-] Ollama 0.13.1 · http://192.168.1.20:11434 · 2 models · auth   │
+│  [x] LocalAI               ││  not required, plain http                                          │
+│  [x] LiteLLM               ││    llama3.2:latest                                                 │
+│  [x] Xinference            ││{DarkGray|    ctx 4096/131072 · Q4_K_M · 3.2B · loaded · chat,tools}           │
+│  [x] SGLang                ││    qwen2.5-coder:32b-instruct-q4_K…g-suffix-that-needs-shortening  │
+│  [x] Text Generation Infere││{DarkGray|    no details}                                                      │
+│  [x] llama.cpp             ││  [-] SGLang · http://192.168.1.21:30000 · 0 models · auth required,│
+│  [x] vLLM                  ││  plain http                                                        │
+│  [x] LM Studio             ││{Yellow+bold|    SGLang at http://192.168.1.21:30000 · requires API key · set}    │
+│  [x] Ollama                ││{Yellow+bold|    LLM_DISCOVERY_TOKEN_SGLANG and press s}                          │
+│  [x] OpenAI-compatible     ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+└────────────────────────────┘│                                                                    │
+┌Targets─────────────────────┐│                                                                    │
+│(local)                     ││                                                                    │
+│                            ││                                                                    │
+└────────────────────────────┘│                                                                    │
+┌Mode────────────────────────┐│                                                                    │
+│Preset: Standard            ││                                                                    │
+│  [ ] Hints                 ││                                                                    │
+│  [ ] HostAlive             ││                                                                    │
+│  [x] PortSweep             ││                                                                    │
+│  [x] Identify              ││                                                                    │
+│  [x] Enrich                ││                                                                    │
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+{DarkGray|s scan  x cancel  e targets  / filter  w warnings  ? help  q quit}

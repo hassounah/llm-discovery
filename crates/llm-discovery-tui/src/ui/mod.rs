@@ -4,14 +4,15 @@ pub mod header;
 pub mod modals;
 pub mod mode;
 pub mod providers;
+pub mod results;
 pub mod targets;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Position, Rect};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 
-use crate::app::{App, Focus, InputMode, ScanState};
+use crate::app::{App, InputMode};
 use crate::layout::{self, LayoutKind};
 use crate::style::Styles;
 use crate::view;
@@ -27,7 +28,7 @@ pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
         return;
     };
     frame.render_widget(Paragraph::new(header::line(app, styles)), areas.header);
-    draw_results(frame, areas.results, app, styles);
+    results::draw(frame, areas.results, app, styles);
     // The Narrow overlay is drawn over the results.
     if let Some(left) = areas.left {
         if app.layout == LayoutKind::Narrow {
@@ -83,27 +84,8 @@ fn draw_left(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     mode::draw(frame, mode, app, styles);
 }
 
-/// What the results pane says before and after a scan, as lines.
-fn results_lines(app: &App, styles: &Styles) -> Vec<Line<'static>> {
-    match &app.scan {
-        ScanState::Idle => idle_lines(app, styles),
-        ScanState::Running { progress, .. } => progress
-            .values()
-            .map(|p| {
-                Line::raw(view::progress_text(
-                    view::capability_label(p.stage),
-                    p.done,
-                    p.total,
-                ))
-            })
-            .collect(),
-        ScanState::Done(_) => vec![Line::raw(view::SCAN_DONE)],
-        ScanState::Failed(m) => vec![Line::styled(view::scan_failed(m), styles.error())],
-    }
-}
-
 /// The idle screen: inline errors first, then the scope preview, then the credentials warning.
-fn idle_lines(app: &App, styles: &Styles) -> Vec<Line<'static>> {
+pub(crate) fn idle_lines(app: &App, styles: &Styles) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(error) = &app.targets_error {
         lines.push(Line::styled(error.clone(), styles.error()));
@@ -122,16 +104,6 @@ fn idle_lines(app: &App, styles: &Styles) -> Vec<Line<'static>> {
         lines.push(Line::styled(view::TOKEN_SCOPE_WARNING, styles.warn()));
     }
     lines
-}
-
-fn draw_results(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
-    let block = Block::bordered().title(title(view::RESULTS, app.focus == Focus::Results, styles));
-    frame.render_widget(
-        Paragraph::new(results_lines(app, styles))
-            .wrap(Wrap { trim: false })
-            .block(block),
-        area,
-    );
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {

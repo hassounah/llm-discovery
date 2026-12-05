@@ -10,11 +10,11 @@ use crate::keymap::{self, Mode};
 use crate::style::Styles;
 use crate::view;
 
-/// The rectangle of a modal: centred, at most 76x20, never larger than `area`.
+/// The rectangle of a modal: centred, at most 80x24, never larger than `area`.
 #[must_use]
 pub fn modal_area(area: Rect) -> Rect {
-    let width = area.width.min(76);
-    let height = area.height.min(20);
+    let width = area.width.min(80);
+    let height = area.height.min(24);
     Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -27,7 +27,7 @@ pub fn modal_area(area: Rect) -> Rect {
 #[must_use]
 pub fn help_lines() -> Vec<String> {
     keymap::help_rows(Mode::Normal)
-        .map(|b| format!("{:<32} {}", b.keys, b.help))
+        .map(|b| format!("{:<30} {}", b.keys, b.help))
         .collect()
 }
 
@@ -35,10 +35,17 @@ pub fn help_lines() -> Vec<String> {
 pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Styles) {
     let rect = modal_area(area);
     let (name, lines): (&str, Vec<Line>) = match modal {
-        Modal::Help => (
-            view::HELP_TITLE,
-            help_lines().into_iter().map(Line::from).collect(),
-        ),
+        Modal::Help => {
+            let cache = app.cache_path.as_deref().unwrap_or(view::HELP_NO_CACHE);
+            let mut lines: Vec<Line> = help_lines().into_iter().map(Line::from).collect();
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(view::HELP_SCOPE, styles.dim()));
+            lines.push(Line::styled(
+                format!("{}{}", view::HELP_CACHE, view::render_safe(cache)),
+                styles.dim(),
+            ));
+            (view::HELP_TITLE, lines)
+        }
         Modal::Warnings if app.warnings.is_empty() => (
             view::WARNINGS_TITLE,
             vec![Line::styled(view::NO_WARNINGS, styles.dim())],

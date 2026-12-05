@@ -264,7 +264,7 @@ mod tests {
         )
         .await
         .expect("run");
-        assert!(matches!(&app.scan, ScanState::Failed(m) if m == "not wired"));
+        assert!(matches!(&app.scan, ScanState::Failed(m) if m == "error[start]: not wired"));
     }
 
     #[tokio::test]

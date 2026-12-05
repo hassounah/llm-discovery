@@ -2,12 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod advice;
 mod app;
 mod cli;
 // The clock is used by the cached-row text in plan step 4.4.
 #[allow(dead_code)]
 mod clock;
 mod event_loop;
+mod groups;
 // The forwarder is spawned by the scan starter, which waits for the library driver (plan step 3.3).
 #[allow(dead_code)]
 mod forwarder;
@@ -21,6 +23,8 @@ mod style;
 mod terminal;
 #[cfg(test)]
 mod test_render;
+#[cfg(test)]
+mod test_results;
 mod ui;
 mod view;
 

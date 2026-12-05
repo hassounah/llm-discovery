@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  done
+┌[*] Results───────────────────────────────────────────────────────────────────┐
+│done: 2 endpoints, 2 models                                                   │
+│  [-] Ollama 0.13.1 · http://192.168.1.20:11434 · 2 models · auth not         │
+│  required, plain http                                                        │
+│    llama3.2:latest                                                           │
+│    ctx 4096/131072 · Q4_K_M · 3.2B · loaded · chat,tools                     │
+│    qwen2.5-coder:32b-instruct-q4_K_M-wi…y-long-suffix-that-needs-shortening  │
+│    no details                                                                │
+│  [-] SGLang · http://192.168.1.21:30000 · 0 models · auth required, plain    │
+│  http                                                                        │
+│    SGLang at http://192.168.1.21:30000 · requires API key · set              │
+│    LLM_DISCOVERY_TOKEN_SGLANG and press s                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

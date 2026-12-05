@@ -1,14 +1,16 @@
 //! Application state and its transitions (TRD 3.7.4). Pure: no I/O, no terminal.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use crossterm::event::KeyEvent;
 use llm_discovery::{
     Capabilities, Capability, DiscoveredEndpoint, ModelAccumulator, Progress, ProviderId,
-    Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, Target, Targets,
+    Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, StageStats, Target, Targets,
 };
 
+use crate::groups;
 use crate::input::TextInput;
 use crate::keymap::{self, Action, Mode, Preset};
 use crate::layout::LayoutKind;
@@ -96,6 +98,52 @@ pub enum ScanState {
     Failed(String),
 }
 
+/// What the user selected: an item's identity, never a row index, so streaming re-sorts cannot
+/// move the selection to a different item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionKey {
+    /// An endpoint header, by its origin URL.
+    Endpoint(String),
+    /// A model card, by its endpoint origin and model id (`DiscoveredModel::key`).
+    Model(String, String),
+}
+
+/// What is known about an endpoint that came from the hint cache and was not confirmed (plan
+/// step 4.4 fills this in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedInfo {
+    /// When it was last seen, in seconds since the Unix epoch.
+    pub last_seen_unix: u64,
+    /// Whether the Hints capability is on, so the scan re-checks it.
+    pub rechecked: bool,
+}
+
+/// An endpoint row group.
+#[derive(Debug, Clone)]
+pub struct EndpointView {
+    /// The endpoint.
+    pub endpoint: DiscoveredEndpoint,
+    /// Whether its models are hidden.
+    pub collapsed: bool,
+    /// Set for a cached, unconfirmed endpoint.
+    pub cached: Option<CachedInfo>,
+    /// A cached endpoint that a scan with Hints on did not find again.
+    pub not_found: bool,
+}
+
+impl EndpointView {
+    /// A fresh, expanded view of a confirmed endpoint.
+    #[must_use]
+    pub fn new(endpoint: DiscoveredEndpoint) -> Self {
+        Self {
+            endpoint,
+            collapsed: false,
+            cached: None,
+            not_found: false,
+        }
+    }
+}
+
 /// What the event loop must do after a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -127,7 +175,22 @@ pub struct App {
     /// The scan state.
     pub scan: ScanState,
     /// Endpoints by (address, port).
-    pub endpoints: BTreeMap<(IpAddr, u16), DiscoveredEndpoint>,
+    pub endpoints: BTreeMap<(IpAddr, u16), EndpointView>,
+    /// Open ports seen by the sweep, with their connect time in milliseconds.
+    pub open_ports: BTreeMap<(IpAddr, u16), u32>,
+    /// The capabilities the running or last scan was started with, from its `Started` event.
+    pub scan_capabilities: Option<Capabilities>,
+    /// The counters each finished stage reported.
+    pub stage_stats: BTreeMap<Capability, StageStats>,
+    /// The selected item.
+    pub selection: Option<SelectionKey>,
+    /// The first visible line of the results pane. Kept here so scrolling is stable between
+    /// frames; drawing only reads the app, hence the cell.
+    pub results_scroll: Cell<usize>,
+    /// The current time, in seconds since the Unix epoch, for "last seen N days ago".
+    pub now_unix: u64,
+    /// Where the hint cache lives, for the help modal. `None` when no cache is in use.
+    pub cache_path: Option<String>,
     /// Models, deduplicated.
     pub models: ModelAccumulator,
     /// Warnings of the scan.
@@ -210,6 +273,13 @@ impl App {
             targets_text: String::new(),
             scan: ScanState::Idle,
             endpoints: BTreeMap::new(),
+            open_ports: BTreeMap::new(),
+            scan_capabilities: None,
+            stage_stats: BTreeMap::new(),
+            selection: None,
+            results_scroll: Cell::new(0),
+            now_unix: 0,
+            cache_path: None,
             models: ModelAccumulator::default(),
             warnings: Vec::new(),
             filter: None,
@@ -325,7 +395,16 @@ impl App {
             progress: BTreeMap::new(),
             cancelling: false,
         };
-        self.endpoints.clear();
+        // Cached endpoints stay until the scan confirms them.
+        self.endpoints.retain(|_, v| v.cached.is_some());
+        for v in self.endpoints.values_mut() {
+            v.not_found = false;
+        }
+        self.open_ports.clear();
+        self.stage_stats.clear();
+        self.scan_capabilities = None;
+        self.selection = None;
+        self.results_scroll.set(0);
         self.models = ModelAccumulator::default();
         self.warnings.clear();
         self.status = None;
@@ -334,7 +413,7 @@ impl App {
 
     /// A scan could not be started.
     pub fn scan_failed(&mut self, message: &str) {
-        self.scan = ScanState::Failed(view::render_safe(message).into_owned());
+        self.scan = ScanState::Failed(format!("error[start]: {}", view::render_safe(message)));
         self.dirty = true;
     }
 
@@ -362,9 +441,32 @@ impl App {
     fn on_event(&mut self, ev: ScanEvent) {
         self.models.push(&ev);
         match ev {
+            ScanEvent::Started { capabilities, .. } => self.scan_capabilities = Some(capabilities),
+            ScanEvent::PortOpen { open } => {
+                self.open_ports
+                    .insert((open.host.ip, open.port), open.rtt_ms);
+            }
             ScanEvent::ProviderIdentified { endpoint } => {
+                // A confirmed endpoint replaces a cached one but keeps its fold state.
+                let key = (endpoint.host.ip, endpoint.port);
+                let collapsed = self.endpoints.get(&key).is_some_and(|v| v.collapsed);
+                let mut view = EndpointView::new(endpoint);
+                view.collapsed = collapsed;
+                self.endpoints.insert(key, view);
+            }
+            ScanEvent::ModelFound { model } | ScanEvent::ModelEnriched { model } => {
+                let key = (model.endpoint.host.ip, model.endpoint.port);
                 self.endpoints
-                    .insert((endpoint.host.ip, endpoint.port), endpoint);
+                    .entry(key)
+                    .or_insert_with(|| EndpointView::new(model.endpoint.clone()));
+            }
+            ScanEvent::EndpointAliased { alias, .. } => {
+                let alias = alias.as_str().trim_end_matches('/').to_owned();
+                self.endpoints
+                    .retain(|_, v| groups::origin(&v.endpoint) != alias);
+            }
+            ScanEvent::StageComplete { stage, stats } => {
+                self.stage_stats.insert(stage, stats);
             }
             ScanEvent::Warning(w) => {
                 if self.warnings.len() < MAX_WARNINGS {
@@ -375,10 +477,11 @@ impl App {
             }
             ScanEvent::Finished(summary) => {
                 self.scan = match summary.error.as_ref() {
-                    Some(failure) => ScanState::Failed(
-                        view::render_safe(&format!("{}: {}", failure.code, failure.message))
-                            .into_owned(),
-                    ),
+                    Some(failure) => ScanState::Failed(format!(
+                        "error[{}]: {}",
+                        view::render_safe(&failure.code),
+                        view::render_safe(&failure.message)
+                    )),
                     None => ScanState::Done(Box::new(summary)),
                 };
             }
@@ -470,10 +573,66 @@ impl App {
         Effect::StartScan
     }
 
+    /// Moves the results selection. The selection is an identity, so it follows its item when
+    /// streaming changes the order; with none selected, any move lands on the first item (End on
+    /// the last).
+    fn move_selection(&mut self, action: Action) {
+        let keys = groups::selectable(&groups::groups(self));
+        let Some(last) = keys.len().checked_sub(1) else {
+            self.selection = None;
+            return;
+        };
+        let at = self
+            .selection
+            .as_ref()
+            .and_then(|s| keys.iter().position(|k| k == s));
+        let next = match (at, action) {
+            (_, Action::Home) | (None, Action::Up | Action::Down) => 0,
+            (_, Action::End) => last,
+            (None, _) => PAGE.saturating_sub(1).min(last),
+            (Some(i), Action::Up) => i.saturating_sub(1),
+            (Some(i), Action::Down) => (i + 1).min(last),
+            (Some(i), Action::PageUp) => i.saturating_sub(PAGE),
+            (Some(i), _) => (i + PAGE).min(last),
+        };
+        self.selection = keys.get(next).cloned();
+    }
+
+    /// Expands, collapses or toggles the group of the selection. Collapsing from a model moves the
+    /// selection to the group header, which stays visible.
+    fn fold_selection(&mut self, action: Action) {
+        let origin = match &self.selection {
+            Some(SelectionKey::Endpoint(o) | SelectionKey::Model(o, _)) => o.clone(),
+            None => return,
+        };
+        let on_model = matches!(self.selection, Some(SelectionKey::Model(..)));
+        let Some(view) = self
+            .endpoints
+            .values_mut()
+            .find(|v| groups::origin(&v.endpoint) == origin)
+        else {
+            return;
+        };
+        let collapse = match action {
+            Action::Expand => false,
+            Action::Collapse => true,
+            _ => !view.collapsed,
+        };
+        // Enter on a model card has nothing to fold.
+        if on_model && action == Action::ToggleGroup {
+            return;
+        }
+        view.collapsed = collapse;
+        if collapse && on_model {
+            self.selection = Some(SelectionKey::Endpoint(origin));
+        }
+    }
+
     fn move_cursor(&mut self, action: Action) {
         let (cursor, len) = match self.focus {
             Focus::Providers => (&mut self.provider_cursor, self.providers.len()),
             Focus::Mode => (&mut self.mode_cursor, CAPABILITY_ROWS.len()),
+            Focus::Results => return self.move_selection(action),
             _ => return,
         };
         let last = len.saturating_sub(1);
@@ -528,6 +687,11 @@ impl App {
             | Action::Home
             | Action::End => self.move_cursor(action),
             Action::ToggleCheck => self.toggle_at_cursor(),
+            Action::ToggleGroup | Action::Expand | Action::Collapse
+                if self.focus == Focus::Results =>
+            {
+                self.fold_selection(action);
+            }
             Action::SelectAll | Action::SelectNone if self.focus == Focus::Providers => {
                 let on = action == Action::SelectAll;
                 for row in &mut self.providers {
@@ -859,7 +1023,7 @@ mod tests {
         }))
         .expect("finished");
         app.on_msg(env(&app, AppMsg::Event(Box::new(finished))));
-        assert!(matches!(&app.scan, ScanState::Failed(m) if m == "no_hosts: bad[31m"));
+        assert!(matches!(&app.scan, ScanState::Failed(m) if m == "error[no_hosts]: bad[31m"));
     }
 
     /// Review S29 finding 2: a `Closed` that a finished scan's forwarder sends after the user has

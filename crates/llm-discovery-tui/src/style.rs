@@ -48,8 +48,6 @@ impl Styles {
 
     /// The selected row: bold and reverse video (the `>` marker is drawn by the view).
     #[must_use]
-    // Used by the results pane in plan step 4.3.
-    #[allow(dead_code)]
     pub fn selected(&self) -> Style {
         Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
     }

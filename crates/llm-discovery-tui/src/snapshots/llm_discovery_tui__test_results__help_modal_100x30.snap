@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  done
+┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────┐
+│  [x] TabbyAPI              ││done: 2 endpoints, 2 models                                         │
+│  [x] Kob┌Help──────────────────────────────────────────────────────────────────────────┐· auth   │
+│  [x] Loc│Ctrl-C                         Quit, in every mode                            │         │
+│  [x] Lit│Tab / Shift-Tab, p             Cycle focus / toggle the left overlay (narrow  │         │
+│  [x] Xin│layout)                                                                       │         │
+│  [x] SGL│↑/↓ k/j, PgUp/PgDn, Home/End   Move                                           │rtening  │
+│  [x] Tex│Enter / → / ←                  Expand or collapse the endpoint group          │         │
+│  [x] lla│Space                          Toggle a provider or capability checkbox       │required,│
+│  [x] vLL│a / n (Providers)              All / none                                     │         │
+│  [x] LM │e (Targets)                    Edit the targets                               │· set    │
+│  [x] Oll│1 / 2 / 3 / 4                  Preset Quick / Standard / All / Custom         │         │
+│  [x] Ope│s                              Start scan (Enrich without Identify shows the  │         │
+│         │error inline)                                                                 │         │
+│         │x                              Cancel the scan                                │         │
+└─────────│c                              Copy the selection as pretty JSON (the only    │         │
+┌Targets──│copy key; cached rows are refused)                                            │         │
+│(local)  │/                              Edit the filter                                │         │
+│         │w / ?                          Warnings modal / help modal                    │         │
+└─────────│q                              Quit (cancels the scan and restores the        │         │
+┌Mode─────│terminal)                                                                     │         │
+│Preset: S│                                                                              │         │
+│  [ ] Hin│Scope: private, loopback and link-local addresses only unless --allow-public; │         │
+│  [ ] Hos│keys go only to servers in the scan's scope                                   │         │
+│  [x] Por│Hint cache: /home/u/.cache/llm-discovery/hints.json                           │         │
+│  [x] Ide└Esc to close──────────────────────────────────────────────────────────────────┘         │
+│  [x] Enrich                ││                                                                    │
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

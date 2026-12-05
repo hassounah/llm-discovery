@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+┌Help──────────────────────────────────────────────────────────────────────────┐
+│Ctrl-C                         Quit, in every mode                            │
+│Tab / Shift-Tab, p             Cycle focus / toggle the left overlay (narrow  │
+│layout)                                                                       │
+│↑/↓ k/j, PgUp/PgDn, Home/End   Move                                           │
+│Enter / → / ←                  Expand or collapse the endpoint group          │
+│Space                          Toggle a provider or capability checkbox       │
+│a / n (Providers)              All / none                                     │
+│e (Targets)                    Edit the targets                               │
+│1 / 2 / 3 / 4                  Preset Quick / Standard / All / Custom         │
+│s                              Start scan (Enrich without Identify shows the  │
+│error inline)                                                                 │
+│x                              Cancel the scan                                │
+│c                              Copy the selection as pretty JSON (the only    │
+│copy key; cached rows are refused)                                            │
+│/                              Edit the filter                                │
+│w / ?                          Warnings modal / help modal                    │
+│q                              Quit (cancels the scan and restores the        │
+│terminal)                                                                     │
+│                                                                              │
+│Scope: private, loopback and link-local addresses only unless --allow-public; │
+│keys go only to servers in the scan's scope                                   │
+│Hint cache: /home/u/.cache/llm-discovery/hints.json                           │
+└Esc to close──────────────────────────────────────────────────────────────────┘

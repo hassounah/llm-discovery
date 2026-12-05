@@ -17,7 +17,7 @@ pub fn line(app: &App, styles: &Styles) -> Line<'static> {
         ScanState::Running { .. } => view::SCAN_RUNNING.to_owned(),
         ScanState::Done(s) if s.cancelled => view::SCAN_CANCELLED.to_owned(),
         ScanState::Done(_) => view::SCAN_DONE.to_owned(),
-        ScanState::Failed(m) => view::scan_failed(m),
+        ScanState::Failed(_) => view::SCAN_FAILED.to_owned(),
     };
     let mut spans = vec![
         Span::styled("llm-discovery", styles.title(true)),

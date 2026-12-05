@@ -1285,6 +1285,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "insta",
  "llm-discovery",
  "ratatui",
  "serde_json",
