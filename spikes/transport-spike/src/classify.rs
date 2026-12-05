@@ -265,10 +265,12 @@ pub const TABLE: &[Expect] = &[
         expected: "protocol",
         windows_also: &[],
     },
+    // Windows retries a refused loopback connect for about two seconds, so it can race the 2 s
+    // client connect timeout (measured: one CI run refused, another timed out).
     Expect {
         case: "refused",
         expected: "connect-refused",
-        windows_also: &[],
+        windows_also: &["connect-timed-out"],
     },
     Expect {
         case: "http400_to_tls_client",
