@@ -30,6 +30,23 @@ fn ok() -> Vec<u8> {
     http_response("200 OK", &[], b"ok")
 }
 
+/// Sec L4: building a transport and fetching over TLS never installs a process-global rustls
+/// provider. Nothing in this test binary installs one, so the state is checked both before and
+/// after a full handshake.
+#[tokio::test]
+async fn process_default_crypto_provider_stays_unset() {
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    let pki = TestPki::new();
+    let server = TlsServer::start(&pki.issue(&["gpu1.test"]), ok()).await;
+    let mode = TrustMode::WebpkiPlusCustom(vec![pki.root_der()]);
+    let status = fetch_with(&mode, &server).await.expect("fetch");
+    assert_eq!(status, TlsStatus::Verified);
+    assert!(
+        rustls::crypto::CryptoProvider::get_default().is_none(),
+        "a global default provider was installed"
+    );
+}
+
 #[tokio::test]
 async fn custom_ca_via_pem_blob_verifies() {
     let pki = TestPki::new();
