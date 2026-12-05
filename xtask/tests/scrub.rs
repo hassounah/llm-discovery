@@ -277,6 +277,42 @@ fn throughput_and_tokenizer_numbers_survive() {
 }
 
 #[test]
+fn secret_keys_with_tokenizer_or_throughput_names_stay_redacted() {
+    let s = scrubber();
+    let (out, _) = run(
+        &s,
+        r#"{"tokenizer_api_key":12345678,"tokenizer.auth_token":87654321,"tokens_per_secret":1122334455,"tokens_per_second":42.5,"tokenizer.eos_token_id":2}"#,
+    );
+    for leaked in ["12345678", "87654321", "1122334455"] {
+        assert!(!out.contains(leaked), "{leaked} survived in {out}");
+    }
+    assert!(out.contains("\"tokens_per_second\":42.5"), "{out}");
+    assert!(out.contains("\"tokenizer.eos_token_id\":2"), "{out}");
+}
+
+#[test]
+fn only_real_media_types_exempt_vnd_subtypes() {
+    let s = scrubber();
+    for hostile in [
+        "http://vnd.internal.corp/x",
+        "https://user@vnd.corp.example/x",
+        "see //vnd.corp.example now",
+    ] {
+        let (out, _) = run(&s, hostile);
+        assert!(!out.contains("vnd."), "{hostile} -> {out}");
+    }
+    let (out, _) = run(&s, "Accept: Application/vnd.api+json, text/vnd.example");
+    assert!(out.contains("Application/vnd.api+json"), "{out}");
+}
+
+#[test]
+fn the_token_minimum_counts_characters_not_bytes() {
+    // Three characters, nine bytes.
+    let result = Scrubber::new(Some("日本語"), &[]);
+    assert!(matches!(result, Err(ScrubError::TokenTooShort)));
+}
+
+#[test]
 fn dotted_macs_and_non_ascii_emails_are_replaced() {
     let s = scrubber();
     expect(&s, "nic 0011.2233.4455 up", "mac", &["0011.2233.4455"]);

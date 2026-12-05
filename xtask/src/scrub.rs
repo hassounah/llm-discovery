@@ -97,6 +97,18 @@ pub const API_SEGMENTS: &[&str] = &[
 const TRUNCATE_CHARS: usize = 200;
 const TRUNCATED_KEYS: [&str; 5] = ["modelfile", "template", "system", "license", "parameters"];
 const KEEP_HOSTLIKE: [&str; 1] = ["llama.cpp"];
+/// Top-level media types (RFC 6838): `vnd.*` after one of these is a subtype, not a host.
+const MEDIA_TOP_LEVEL: [&str; 9] = [
+    "application",
+    "audio",
+    "font",
+    "image",
+    "message",
+    "model",
+    "multipart",
+    "text",
+    "video",
+];
 const FILE_EXTENSIONS: [&str; 11] = [
     "gguf",
     "ggml",
@@ -685,8 +697,12 @@ impl Scrubber {
                 let lower = found.to_ascii_lowercase();
                 let extension = lower.rsplit('.').next().unwrap_or_default();
                 // A vendor media type (`application/vnd.api+json`) is not a host name.
+                // Only after a real top-level media type: `//vnd.corp/` is a host.
+                let before = text[..caps.get(0).map_or(0, |m| m.start())].to_ascii_lowercase();
                 let media_type = lower.starts_with("vnd.")
-                    && text[..caps.get(0).map_or(0, |m| m.start())].ends_with('/');
+                    && MEDIA_TOP_LEVEL
+                        .iter()
+                        .any(|top| before.ends_with(&format!("{top}/")));
                 if KEEP_HOSTLIKE.contains(&lower.as_str())
                     || FILE_EXTENSIONS.contains(&extension)
                     || media_type
@@ -819,12 +835,32 @@ fn ipv6_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Words that make a key a credential whatever else it says.
+const SECRET_MARKERS: [&str; 10] = [
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "auth",
+    "credential",
+    "bearer",
+    "private",
+    "aws",
+    "vertex",
+];
+
+/// True for keys whose number is a count, not a credential: `max_total_tokens`, `token_count`,
+/// throughput (`tokens_per_second`) and tokenizer ids (`tokenizer.eos_token_id`). A secret marker
+/// anywhere in the key (`tokenizer_api_key`, `tokens_per_secret`) keeps it redacted.
 fn number_key_is_count(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    lower.ends_with("tokens")
-        || lower.ends_with("token_count")
-        || lower.contains("tokens_per_")
-        || lower.starts_with("tokenizer")
+    if lower.ends_with("tokens") || lower.ends_with("token_count") {
+        return true;
+    }
+    let tokenizer_id = lower.starts_with("tokenizer")
+        && (lower.ends_with("token_id") || lower.ends_with("token_ids"));
+    let throughput = lower.starts_with("tokens_per_");
+    (tokenizer_id || throughput) && !SECRET_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 fn litellm_placeholder(original: &Value) -> Value {
