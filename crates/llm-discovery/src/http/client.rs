@@ -89,6 +89,19 @@ struct ClientKey {
 
 impl ClientKey {
     fn of(origin: &Origin) -> Self {
+        // IP literals never resolve and the pool is keyed by address and port, so every literal
+        // shares one client instead of one per scanned host.
+        if origin
+            .host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok()
+        {
+            return Self {
+                host: String::new(),
+                pins: Vec::new(),
+            };
+        }
         let mut pins = origin.pin.clone();
         pins.sort_unstable();
         pins.dedup();
@@ -258,7 +271,7 @@ impl ScanTransport {
             return Ok(found.client.clone());
         }
         let pins = PinMap::new(Arc::clone(&self.gauge), Arc::clone(&self.unpinned));
-        if origin.host.parse::<IpAddr>().is_err() && !key.pins.is_empty() {
+        if !key.host.is_empty() && !key.pins.is_empty() {
             pins.insert(&key.host, &key.pins);
         }
         let built = reqwest::Client::builder()

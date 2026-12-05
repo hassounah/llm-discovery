@@ -412,6 +412,30 @@ async fn the_same_pin_set_in_any_order_reuses_one_client() {
     assert_eq!(scan.client_count(), 3);
 }
 
+/// Follow-up #97: a sweep over a /16 must not build one reqwest client per address.
+#[test]
+fn ip_literal_origins_share_one_client() {
+    let scan = plain_scan();
+    for host in [
+        "10.0.0.1",
+        "10.0.0.2",
+        "192.168.1.9",
+        "::1",
+        "[::1]",
+        "fe80::1",
+    ] {
+        scan.client_for(&origin(false, host, 80, &[]))
+            .expect("client");
+        scan.client_for(&origin(true, host, 443, &[LOCAL4]))
+            .expect("client");
+    }
+    assert_eq!(scan.client_count(), 1);
+    // A hostname still gets its own.
+    scan.client_for(&origin(false, "gpu1.test", 80, &[LOCAL4]))
+        .expect("client");
+    assert_eq!(scan.client_count(), 2);
+}
+
 // ---- Property 2: connect + response <= request timeout ----
 
 #[tokio::test]
