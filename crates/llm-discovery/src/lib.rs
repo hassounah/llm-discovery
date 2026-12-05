@@ -23,6 +23,9 @@ mod options;
 mod outcome;
 #[allow(dead_code)]
 mod pipeline;
+// The evaluator, DSL accessors and registry internals are consumed by identification (plan steps
+// 2.2 and 2.3); the allow is removed then.
+#[allow(dead_code)]
 mod provider;
 // The id and warning sanitizers are consumed by the identify and enrich stages (plan step 2.3).
 #[allow(dead_code)]
@@ -57,6 +60,8 @@ pub use outcome::{OpenPort, ProbeReport, ScanOutcome};
 pub use provider::{
     PortPlan, ProviderDef, ProviderDefError, ProviderId, ProviderIdError, Providers, ProvidersError,
 };
+#[cfg(feature = "unstable-provider-dsl")]
+pub use provider::{ProviderDefBuilder, dsl};
 pub use sanitize::sanitize_display;
 pub use scanner::{
     ModelAccumulator, ScanStream, Scanner, probe, probe_with, scan, scan_stream, scan_stream_with,

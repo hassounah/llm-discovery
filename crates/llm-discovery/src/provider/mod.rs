@@ -1,20 +1,29 @@
-//! Provider identifiers and the provider registry.
+//! Provider identifiers, definitions and the provider registry.
 //!
-//! Step 1.0 declares the public shape. The registry mechanics, `FromStr` suggestions and the built-in
-//! table land in plan steps 1.4 and 2.2.
+//! The built-in table lands in plan step 2.2; candidate ordering and guards in 2.2 and 2.3.
 
 #![deny(clippy::indexing_slicing)]
 
 mod def;
+#[cfg(feature = "unstable-provider-dsl")]
+pub mod dsl;
+#[cfg(not(feature = "unstable-provider-dsl"))]
+pub(crate) mod dsl;
+pub(crate) mod eval;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "unstable-provider-dsl")]
+pub use def::ProviderDefBuilder;
+#[cfg(not(feature = "unstable-provider-dsl"))]
+#[allow(unused_imports)]
+pub(crate) use def::ProviderDefBuilder;
 pub use def::{ProviderDef, ProviderDefError};
 
 const MAX_ID_LEN: usize = 48;
@@ -137,8 +146,36 @@ impl FromStr for ProviderId {
 
     /// Accepts known ids only, with a "did you mean" suggestion for near misses.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let _ = s;
-        unimplemented!("ProviderId::from_str lands in plan step 1.4")
+        let known = Self::builtin_ids();
+        if let Some(found) = known.iter().find(|id| id.as_str() == s) {
+            return Ok(found.clone());
+        }
+        Err(unknown_provider(s, known.iter()))
+    }
+}
+
+/// The error for an id that is not registered, with a "did you mean" suggestion for near misses.
+fn unknown_provider<'a>(
+    given: &str,
+    valid: impl Iterator<Item = &'a ProviderId> + Clone,
+) -> ProvidersError {
+    // Short ids (`tgi`) tolerate one edit only, or every three-letter word would match.
+    let limit = if given.chars().count() <= 4 { 1 } else { 2 };
+    let suggestion = valid
+        .clone()
+        .map(|id| (strsim::damerau_levenshtein(given, id.as_str()), id))
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, id)| format!(" (did you mean '{id}'?)"))
+        .unwrap_or_default();
+    let valid = valid.map(ProviderId::as_str).collect::<Vec<_>>().join(", ");
+    ProvidersError::UnknownProvider {
+        id: crate::sanitize::sanitize_display(given)
+            .chars()
+            .take(48)
+            .collect(),
+        suggestion,
+        valid,
     }
 }
 
@@ -175,16 +212,58 @@ impl Providers {
     ///
     /// Returns [`ProvidersError::UnknownProvider`] for an id that is not registered.
     pub fn only(ids: impl IntoIterator<Item = ProviderId>) -> Result<Self, ProvidersError> {
-        let _ = ids.into_iter().next();
-        unimplemented!("registry mechanics land in plan step 1.4")
+        Self::builtin().restrict_to(ids)
     }
 
-    /// Adds a definition, or replaces the one with the same id.
+    /// A registry of exactly these definitions, all enabled. A later definition replaces an earlier
+    /// one with the same id.
+    pub(crate) fn from_defs(defs: impl IntoIterator<Item = ProviderDef>) -> Self {
+        defs.into_iter().fold(
+            Self {
+                entries: Vec::new(),
+            },
+            Self::with,
+        )
+    }
+
+    /// Enables only `ids` and disables the rest, which still act as guards.
+    pub(crate) fn restrict_to(
+        mut self,
+        ids: impl IntoIterator<Item = ProviderId>,
+    ) -> Result<Self, ProvidersError> {
+        let mut wanted = BTreeSet::new();
+        for id in ids {
+            self.require(&id)?;
+            wanted.insert(id);
+        }
+        for (def, enabled) in &mut self.entries {
+            *enabled = wanted.contains(def.id());
+        }
+        Ok(self)
+    }
+
+    /// Checks that `id` is registered, with a suggestion from the registered ids if not.
+    fn require(&self, id: &ProviderId) -> Result<(), ProvidersError> {
+        if self.get(id).is_some() {
+            Ok(())
+        } else {
+            Err(unknown_provider(
+                id.as_str(),
+                self.entries.iter().map(|(def, _)| def.id()),
+            ))
+        }
+    }
+
+    /// Adds a definition, or replaces the one with the same id. A replaced definition keeps its
+    /// position and its enabled state; a new one is enabled.
     #[must_use]
     pub fn with(mut self, def: ProviderDef) -> Self {
-        let _ = &mut self.entries;
-        let _ = def;
-        unimplemented!("registry mechanics land in plan step 1.4")
+        let slot = self.entries.iter_mut().find(|(d, _)| d.id() == def.id());
+        match slot {
+            Some((existing, _)) => *existing = Arc::new(def),
+            None => self.entries.push((Arc::new(def), true)),
+        }
+        self
     }
 
     /// Disables a provider. It still acts as an emulation guard.
@@ -192,9 +271,14 @@ impl Providers {
     /// # Errors
     ///
     /// Returns [`ProvidersError::UnknownProvider`] for an id that is not registered.
-    pub fn without(self, id: ProviderId) -> Result<Self, ProvidersError> {
-        let _ = id;
-        unimplemented!("registry mechanics land in plan step 1.4")
+    pub fn without(mut self, id: ProviderId) -> Result<Self, ProvidersError> {
+        self.require(&id)?;
+        for (def, enabled) in &mut self.entries {
+            if def.id() == &id {
+                *enabled = false;
+            }
+        }
+        Ok(self)
     }
 
     /// Replaces a provider's default ports.
@@ -203,12 +287,18 @@ impl Providers {
     ///
     /// Returns [`ProvidersError::UnknownProvider`] for an id that is not registered.
     pub fn set_ports(
-        self,
+        mut self,
         id: ProviderId,
         ports: impl IntoIterator<Item = u16>,
     ) -> Result<Self, ProvidersError> {
-        let _ = (id, ports.into_iter().next());
-        unimplemented!("registry mechanics land in plan step 1.4")
+        self.require(&id)?;
+        let ports: Vec<u16> = ports.into_iter().collect();
+        for (def, _) in &mut self.entries {
+            if def.id() == &id {
+                Arc::make_mut(def).set_ports(ports.iter().copied());
+            }
+        }
+        Ok(self)
     }
 
     /// Adds ports to a provider's defaults.
@@ -217,19 +307,29 @@ impl Providers {
     ///
     /// Returns [`ProvidersError::UnknownProvider`] for an id that is not registered.
     pub fn add_ports(
-        self,
+        mut self,
         id: ProviderId,
         ports: impl IntoIterator<Item = u16>,
     ) -> Result<Self, ProvidersError> {
-        let _ = (id, ports.into_iter().next());
-        unimplemented!("registry mechanics land in plan step 1.4")
+        self.require(&id)?;
+        let ports: Vec<u16> = ports.into_iter().collect();
+        for (def, _) in &mut self.entries {
+            if def.id() == &id {
+                Arc::make_mut(def).add_ports(ports.iter().copied());
+            }
+        }
+        Ok(self)
     }
 
-    /// Adds ports to every provider ("also check 8081 for everything").
+    /// Adds ports to every provider ("also check 8081 for everything"), disabled ones and the
+    /// fallback included. Port 0 is ignored.
     #[must_use]
-    pub fn add_ports_all(self, ports: impl IntoIterator<Item = u16>) -> Self {
-        let _ = ports.into_iter().next();
-        unimplemented!("registry mechanics land in plan step 1.4")
+    pub fn add_ports_all(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        let ports: Vec<u16> = ports.into_iter().collect();
+        for (def, _) in &mut self.entries {
+            Arc::make_mut(def).add_ports(ports.iter().copied());
+        }
+        self
     }
 
     /// The enabled definitions.
@@ -252,7 +352,24 @@ impl Providers {
     /// The deduplicated, sorted ports to sweep, with each port's provider affinity.
     #[must_use]
     pub fn port_plan(&self) -> PortPlan {
-        unimplemented!("port plans land in plan step 1.4")
+        let mut affinity: BTreeMap<u16, Vec<(u16, ProviderId)>> = BTreeMap::new();
+        for def in self.enabled() {
+            for port in def.default_ports() {
+                affinity
+                    .entry(*port)
+                    .or_default()
+                    .push((def.priority(), def.id().clone()));
+            }
+        }
+        let ports = affinity.keys().copied().collect();
+        let affinity = affinity
+            .into_iter()
+            .map(|(port, mut owners)| {
+                owners.sort();
+                (port, owners.into_iter().map(|(_, id)| id).collect())
+            })
+            .collect();
+        PortPlan { ports, affinity }
     }
 }
 
@@ -261,6 +378,21 @@ impl Providers {
 pub struct PortPlan {
     ports: Vec<u16>,
     affinity: BTreeMap<u16, Vec<ProviderId>>,
+}
+
+impl PortPlan {
+    /// The deduplicated, sorted ports of the enabled providers.
+    #[must_use]
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+
+    /// The enabled providers expected on `port`, by priority then id; empty for a port outside the
+    /// plan.
+    #[must_use]
+    pub fn providers_on(&self, port: u16) -> &[ProviderId] {
+        self.affinity.get(&port).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Why a registry operation failed.
@@ -282,6 +414,177 @@ pub enum ProvidersError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn def(id: &str, priority: u16, ports: &[u16]) -> ProviderDef {
+        use crate::provider::dsl::{Check, Expect, Rule};
+        ProviderDefBuilder::new(ProviderId::custom(id).unwrap(), id)
+            .priority(priority)
+            .ports(ports.iter().copied())
+            .rule(Rule::weak("r", vec![Check::get("/x", Expect::Success)]))
+            .build()
+            .unwrap()
+    }
+
+    fn registry() -> Providers {
+        Providers::from_defs([
+            def("alpha", 20, &[8000, 8080]),
+            def("beta", 10, &[8080]),
+            def("gamma", 30, &[]),
+        ])
+    }
+
+    fn ids(p: &Providers) -> Vec<String> {
+        p.enabled().map(|d| d.id().to_string()).collect()
+    }
+
+    #[test]
+    fn from_str_accepts_known_ids_only() {
+        assert_eq!("ollama".parse::<ProviderId>().unwrap(), ProviderId::OLLAMA);
+        for id in ProviderId::builtin_ids() {
+            assert_eq!(id.as_str().parse::<ProviderId>().unwrap(), *id);
+        }
+        let e = "Ollama".parse::<ProviderId>().unwrap_err();
+        assert!(matches!(e, ProvidersError::UnknownProvider { .. }));
+    }
+
+    #[test]
+    fn from_str_suggests_near_misses() {
+        let e = "sglan".parse::<ProviderId>().unwrap_err();
+        assert!(
+            e.to_string().starts_with(
+                "unknown provider 'sglan' (did you mean 'sglang'?); valid ids: ollama, "
+            ),
+            "{e}"
+        );
+        let e = "olama".parse::<ProviderId>().unwrap_err().to_string();
+        assert!(e.contains("did you mean 'ollama'?"), "{e}");
+        let e = "llamacpp".parse::<ProviderId>().unwrap_err().to_string();
+        assert!(e.contains("did you mean 'llama_cpp'?"), "{e}");
+        // Far from everything, and short ids tolerate one edit only.
+        for far in ["banana", "zzzzzz", "xyz", "tg", ""] {
+            let e = far.parse::<ProviderId>().unwrap_err().to_string();
+            if far == "tg" {
+                assert!(e.contains("did you mean 'tgi'?"), "{e}");
+            } else {
+                assert!(!e.contains("did you mean"), "{far}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_str_error_never_echoes_control_characters_or_long_input() {
+        let nasty = format!("\u{1b}[31mred{}", "x".repeat(500));
+        let e = nasty.parse::<ProviderId>().unwrap_err().to_string();
+        assert!(!e.contains('\u{1b}'), "{e:?}");
+        assert!(e.len() < 400, "{}", e.len());
+    }
+
+    #[test]
+    fn with_adds_or_replaces_in_place() {
+        let r = registry().with(def("delta", 5, &[1]));
+        assert_eq!(ids(&r), ["alpha", "beta", "gamma", "delta"]);
+        let r = r.without(ProviderId::custom("beta").unwrap()).unwrap();
+        let r = r.with(def("beta", 99, &[7]));
+        let beta = ProviderId::custom("beta").unwrap();
+        assert_eq!(r.get(&beta).unwrap().priority(), 99);
+        assert_eq!(r.get(&beta).unwrap().default_ports(), [7]);
+        assert!(
+            !ids(&r).contains(&"beta".to_owned()),
+            "replace keeps the disabled state"
+        );
+        assert_eq!(r.entries.len(), 4);
+    }
+
+    #[test]
+    fn restrict_to_disables_the_rest_but_keeps_them() {
+        let alpha = ProviderId::custom("alpha").unwrap();
+        let r = registry().restrict_to([alpha.clone()]).unwrap();
+        assert_eq!(ids(&r), ["alpha"]);
+        assert!(r.get(&ProviderId::custom("beta").unwrap()).is_some());
+        let none = registry().restrict_to([]).unwrap();
+        assert!(ids(&none).is_empty());
+        let e = registry()
+            .restrict_to([ProviderId::custom("alpa").unwrap()])
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "unknown provider 'alpa' (did you mean 'alpha'?); valid ids: alpha, beta, gamma"
+        );
+    }
+
+    #[test]
+    fn without_disables_and_rejects_unknown_ids() {
+        let r = registry()
+            .without(ProviderId::custom("alpha").unwrap())
+            .unwrap();
+        assert_eq!(ids(&r), ["beta", "gamma"]);
+        assert!(r.get(&ProviderId::custom("alpha").unwrap()).is_some());
+        assert!(registry().without(ProviderId::VLLM).is_err());
+    }
+
+    #[test]
+    fn port_edits_normalize_and_reject_unknown_ids() {
+        let alpha = ProviderId::custom("alpha").unwrap();
+        let r = registry().set_ports(alpha.clone(), [9, 9, 0, 3]).unwrap();
+        assert_eq!(r.get(&alpha).unwrap().default_ports(), [3, 9]);
+        let r = r.add_ports(alpha.clone(), [3, 4]).unwrap();
+        assert_eq!(r.get(&alpha).unwrap().default_ports(), [3, 4, 9]);
+        assert!(registry().set_ports(ProviderId::TGI, [1]).is_err());
+        assert!(registry().add_ports(ProviderId::TGI, [1]).is_err());
+        let all = registry().add_ports_all([8081, 0]);
+        for d in all.entries.iter().map(|(d, _)| d) {
+            assert!(d.default_ports().contains(&8081), "{}", d.id());
+            assert!(!d.default_ports().contains(&0));
+        }
+    }
+
+    #[test]
+    fn edits_do_not_touch_clones() {
+        let original = registry();
+        let edited = original.clone().add_ports_all([1]);
+        let alpha = ProviderId::custom("alpha").unwrap();
+        assert_eq!(original.get(&alpha).unwrap().default_ports(), [8000, 8080]);
+        assert_eq!(edited.get(&alpha).unwrap().default_ports(), [1, 8000, 8080]);
+    }
+
+    #[test]
+    fn port_plan_is_sorted_deduplicated_and_ordered_by_priority() {
+        let plan = registry().port_plan();
+        assert_eq!(plan.ports(), [8000, 8080]);
+        let on = |port: u16| {
+            plan.providers_on(port)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(on(8080), ["beta", "alpha"]);
+        assert_eq!(on(8000), ["alpha"]);
+        assert!(on(1).is_empty());
+    }
+
+    #[test]
+    fn port_plan_skips_disabled_providers() {
+        let r = registry()
+            .without(ProviderId::custom("alpha").unwrap())
+            .unwrap();
+        let plan = r.port_plan();
+        assert_eq!(plan.ports(), [8080]);
+        assert_eq!(plan.providers_on(8080).len(), 1);
+        let none = registry().restrict_to([]).unwrap().port_plan();
+        assert!(none.ports().is_empty());
+    }
+
+    #[test]
+    fn equal_priorities_order_by_id() {
+        let r = Providers::from_defs([def("zed", 10, &[1]), def("abc", 10, &[1])]);
+        let plan = r.port_plan();
+        let order: Vec<_> = plan
+            .providers_on(1)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(order, ["abc", "zed"]);
+    }
 
     #[test]
     fn constants_have_the_documented_strings() {
