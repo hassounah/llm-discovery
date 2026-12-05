@@ -1,0 +1,13 @@
+---
+source: crates/llm-discovery/src/pipeline/probe/tests.rs
+expression: text
+---
+invalid_url: invalid URL "ftp://10.0.0.5:21": only http and https URLs can be probed
+out_of_scope: http://169.254.169.254:11434/ is outside private/local address ranges; set ScanOptions::allow_public_targets(true)
+unreachable: could not connect to http://10.0.0.5:11434/: connection refused
+tls: TLS verification failed for https://10.0.0.5:8443/: certificate issuer is not trusted; add the CA with ScanOptions::ca_pem/ca_file (recommended) or use accept_invalid_certs
+auth_required: http://10.0.0.5:4000/ requires credentials (looks like litellm); pass them with ScanOptions::credentials (e.g. Credentials::from_env())
+credentials_rejected: credentials were rejected by http://10.0.0.5:4000/
+not_identified: no known provider answered at http://10.0.0.5:9999/ (HTTP responded, but no fingerprint matched)
+deadline_exceeded: probe deadline exceeded for http://10.0.0.5:8000/
+cancelled: probe cancelled

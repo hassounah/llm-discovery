@@ -214,6 +214,7 @@ pub(crate) struct FakeTransport {
     in_flight: Arc<Gauge>,
     fingerprint_cap: usize,
     max_cap: usize,
+    unrouted_404: bool,
 }
 
 impl Default for FakeTransport {
@@ -224,6 +225,7 @@ impl Default for FakeTransport {
             in_flight: Gauge::new(),
             fingerprint_cap: 64 * 1024,
             max_cap: 4 * 1024 * 1024,
+            unrouted_404: false,
         }
     }
 }
@@ -231,6 +233,14 @@ impl Default for FakeTransport {
 impl FakeTransport {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// A path with no route answers 404 on a host and port that has routes, as a real server
+    /// does, instead of refusing the connection. A host and port with no route at all still
+    /// refuses.
+    pub(crate) fn with_404_for_unrouted_paths(mut self) -> Self {
+        self.unrouted_404 = true;
+        self
     }
 
     /// Overrides the body caps (`Fingerprint`, and `List` and `Enrich`).
@@ -290,20 +300,24 @@ impl FakeTransport {
                 class,
             });
 
-        let route = {
+        let on_host = |r: &Route| {
+            r.port == origin.port
+                && (r.host == origin.host || origin.pin.iter().any(|ip| ip.to_string() == r.host))
+        };
+        let (route, host_has_routes) = {
             let routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
-            routes
-                .iter()
-                .find(|r| {
-                    r.port == origin.port
-                        && r.method == req.method
-                        && r.path == req.path
-                        && (r.host == origin.host
-                            || origin.pin.iter().any(|ip| ip.to_string() == r.host))
-                })
-                .cloned()
+            (
+                routes
+                    .iter()
+                    .find(|r| on_host(r) && r.method == req.method && r.path == req.path)
+                    .cloned(),
+                routes.iter().any(on_host),
+            )
         };
         let Some(route) = route else {
+            if self.unrouted_404 && host_has_routes {
+                return Ok(Canned::status(404).into_fetched());
+            }
             return Err(FetchError::Connect(ConnectKind::Refused));
         };
         if route.latency > timeout {

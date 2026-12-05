@@ -4,11 +4,15 @@
 //! request could not be judged). A transport error is never a `Miss`, so negation cannot turn a
 //! network failure into a match.
 
+use std::net::IpAddr;
+
 use serde_json::{Number, Value};
+use url::{Host, Url};
 
 use super::dsl::{Check, Expect, FieldMap, Transform};
 use crate::http::transport::{Fetched, ParsedBody};
 use crate::sanitize::sanitize_display;
+use crate::target::scope::is_in_scope;
 
 /// The largest integer a JSON number can carry exactly (2^53).
 const MAX_SAFE_INT: u64 = 1 << 53;
@@ -191,6 +195,42 @@ pub(crate) fn coerce_string(value: &Value) -> Option<String> {
         Value::Number(n) => Some(number_as_u64(n).map_or_else(|| n.to_string(), |v| v.to_string())),
         Value::String(s) => Some(sanitize_display(s).into_owned()),
         _ => None,
+    }
+}
+
+/// The key a `StateMap` looks up: strings and numbers as in [`coerce_string`], and booleans as
+/// `"true"` or `"false"`, so `is_sleeping` and "has loaded instances" fit the same shape.
+pub(crate) fn coerce_state_key(value: &Value) -> Option<String> {
+    match value {
+        Value::Bool(b) => Some(b.to_string()),
+        other => coerce_string(other),
+    }
+}
+
+/// Hostnames that always mean this machine or its container host.
+const LOCAL_NAMES: [&str; 2] = ["localhost", "host.docker.internal"];
+
+/// Whether an upstream base URL points at a remote service: `Some(false)` for loopback, private
+/// and link-local addresses and local names, `Some(true)` for a public address or any other host
+/// name, and `None` when the text is not an `http(s)` URL with a host.
+///
+/// The URL is read for this one decision. Callers keep only the answer, never the text.
+pub(crate) fn classify_remote(value: &Value) -> Option<bool> {
+    let text = value.as_str()?;
+    let url = Url::parse(text.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    match url.host()? {
+        Host::Ipv4(ip) => Some(!is_in_scope(IpAddr::V4(ip), false)),
+        Host::Ipv6(ip) => Some(!is_in_scope(IpAddr::V6(ip), false)),
+        Host::Domain(name) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            let local = LOCAL_NAMES.contains(&name.as_str())
+                || name.ends_with(".localhost")
+                || name.ends_with(".local");
+            Some(!local)
+        }
     }
 }
 

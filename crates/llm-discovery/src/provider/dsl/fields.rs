@@ -158,6 +158,12 @@ pub struct ModelFields {
     /// The feature rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<FeatureRule>,
+    /// A field that holds the model's upstream base URL (LiteLLM's `litellm_params.api_base`).
+    ///
+    /// Only whether the upstream is a remote service is kept, as `remote`. The URL itself is read,
+    /// classified and dropped: it is never stored, logged or put in an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_from: Option<FieldMap>,
 }
 
 impl ModelFields {
@@ -165,6 +171,13 @@ impl ModelFields {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the field holding the upstream base URL, from which `remote` is computed.
+    #[must_use]
+    pub fn with_remote_from(mut self, f: FieldMap) -> Self {
+        self.remote_from = Some(f);
+        self
     }
 
     /// Sets the display name field.

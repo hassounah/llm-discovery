@@ -5,10 +5,16 @@
 
 #![deny(clippy::indexing_slicing)]
 
+pub(crate) mod enrich;
+pub(crate) mod fetcher;
+pub(crate) mod identify;
 pub(crate) mod limits;
+pub(crate) mod probe;
 pub(crate) mod rtt;
 pub(crate) mod stage;
 pub(crate) mod sweep;
+#[cfg(test)]
+pub(crate) mod test_rig;
 
 use std::sync::{Mutex, PoisonError};
 

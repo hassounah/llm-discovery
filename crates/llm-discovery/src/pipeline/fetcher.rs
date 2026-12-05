@@ -1,0 +1,632 @@
+//! The per-endpoint request layer shared by Identify and Enrich (TRD 3.6.4, 3.6.5).
+//!
+//! A [`Fetcher`] wraps a [`Transport`] with everything an endpoint's requests have in common: one
+//! deadline for the whole step, one request budget that counts every attempt (retries and
+//! authenticated retries included), a small response cache, the per-host and global HTTP permits
+//! (acquired per request and never held across anything else), and cancellation.
+//!
+//! The cache stores parsed responses. Identify's cache is dropped before the endpoint is handed to
+//! Enrich (rule P1), which starts its own.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+
+use super::stage::HostCtx;
+use crate::cancel::CancelToken;
+use crate::credentials::Credential;
+use crate::http::transport::{
+    BodyClass, ConnectKind, FetchError, Fetched, Origin, RequestSpec, TlsFailure, Transport,
+};
+
+/// The first pause after an out-of-descriptors error. It doubles up to [`EMFILE_BACKOFF_MAX`].
+const EMFILE_BACKOFF: Duration = Duration::from_millis(5);
+/// The longest pause after an out-of-descriptors error.
+const EMFILE_BACKOFF_MAX: Duration = Duration::from_millis(200);
+
+/// The bounds of one endpoint's step.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bounds {
+    /// The deadline for the whole step.
+    pub(crate) deadline: Duration,
+    /// The most requests, retries included.
+    pub(crate) budget: u16,
+    /// The timeout of one request.
+    pub(crate) timeout: Duration,
+    /// How many times a retryable failure is tried again.
+    pub(crate) retries: u8,
+}
+
+/// Why a request produced no response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The connection failed.
+    Connect(ConnectKind),
+    /// TLS failed.
+    Tls(TlsFailure),
+    /// A parse error, or EOF or reset before the headers.
+    Protocol,
+    /// The request timed out.
+    Timeout,
+    /// The body exceeded its cap.
+    TooLarge,
+    /// A redirect that policy refuses.
+    Redirect,
+    /// Any other transport error.
+    Other,
+}
+
+impl From<FetchError> for Failure {
+    fn from(e: FetchError) -> Self {
+        match e {
+            FetchError::Connect(kind) => Self::Connect(kind),
+            FetchError::Tls(t) => Self::Tls(t),
+            FetchError::Protocol => Self::Protocol,
+            FetchError::Timeout => Self::Timeout,
+            FetchError::BodyTooLarge => Self::TooLarge,
+            FetchError::Redirect => Self::Redirect,
+            // Emfile is retried inside the fetcher and never surfaces; the rest is opaque.
+            FetchError::Emfile | FetchError::Other(_) => Self::Other,
+        }
+    }
+}
+
+impl Failure {
+    fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Protocol | Self::Other | Self::Connect(ConnectKind::Other)
+        )
+    }
+}
+
+/// What a request came to.
+#[derive(Debug, Clone)]
+pub(crate) enum Resp {
+    /// A response arrived, with any status.
+    Ok(Arc<Fetched>),
+    /// The request failed.
+    Failed(Failure),
+    /// The request budget was spent; nothing was sent.
+    Exhausted,
+    /// The step deadline passed.
+    DeadlinePassed,
+    /// The scan was cancelled.
+    Cancelled,
+}
+
+impl Resp {
+    /// The response, when there is one.
+    pub(crate) fn fetched(&self) -> Option<&Arc<Fetched>> {
+        match self {
+            Self::Ok(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The response when it is a 2xx.
+    pub(crate) fn success(&self) -> Option<&Arc<Fetched>> {
+        self.fetched().filter(|f| (200..300).contains(&f.status))
+    }
+
+    /// Whether the server answered 401 or 403.
+    pub(crate) fn is_challenge(&self) -> bool {
+        self.fetched()
+            .is_some_and(|f| matches!(f.status, 401 | 403))
+    }
+
+    /// Whether the step cannot go on: the deadline passed, the budget is spent or the scan was
+    /// cancelled.
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Exhausted | Self::DeadlinePassed | Self::Cancelled
+        )
+    }
+}
+
+/// Counters a step reports into `StageStats`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counters {
+    /// Requests sent, retries included.
+    pub(crate) requests: u64,
+    /// Requests that were retries.
+    pub(crate) retries: u64,
+    /// Requests that ended in an error.
+    pub(crate) errors: u64,
+    /// Requests that timed out.
+    pub(crate) timed_out: u64,
+    /// Out-of-descriptors errors absorbed.
+    pub(crate) emfile: u64,
+    /// The budget ran out.
+    pub(crate) budget_exhausted: bool,
+    /// The deadline passed.
+    pub(crate) deadline_hit: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    used: u16,
+    cache: HashMap<String, Resp>,
+    counters: Counters,
+}
+
+enum Sent {
+    Done(Result<Fetched, FetchError>),
+    Deadline,
+    Cancelled,
+}
+
+/// Sends the requests of one endpoint within its bounds.
+///
+/// Cloning-by-view: [`Fetcher::with_origin`] and [`Fetcher::with_auth`] return views that share the
+/// deadline, the budget and the cache (keys carry the scheme and whether credentials were used).
+pub(crate) struct Fetcher<'a> {
+    transport: &'a dyn Transport,
+    origin: Origin,
+    host: Arc<HostCtx>,
+    global: Option<Arc<Semaphore>>,
+    cancel: &'a CancelToken,
+    auth: Option<&'a Credential>,
+    bounds: Bounds,
+    deadline: Instant,
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl<'a> Fetcher<'a> {
+    /// A fetcher whose deadline starts now.
+    pub(crate) fn new(
+        transport: &'a dyn Transport,
+        origin: Origin,
+        host: Arc<HostCtx>,
+        global: Option<Arc<Semaphore>>,
+        cancel: &'a CancelToken,
+        bounds: Bounds,
+    ) -> Self {
+        Self {
+            transport,
+            origin,
+            host,
+            global,
+            cancel,
+            auth: None,
+            bounds,
+            deadline: Instant::now() + bounds.deadline,
+            inner: Arc::default(),
+        }
+    }
+
+    /// A view of the same step against another origin (the https attempt).
+    pub(crate) fn with_origin(&self, origin: Origin) -> Fetcher<'a> {
+        Fetcher {
+            transport: self.transport,
+            origin,
+            host: Arc::clone(&self.host),
+            global: self.global.clone(),
+            cancel: self.cancel,
+            auth: self.auth,
+            bounds: self.bounds,
+            deadline: self.deadline,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// A view that presents `credential` on every request.
+    pub(crate) fn with_auth(&self, credential: &'a Credential) -> Fetcher<'a> {
+        Fetcher {
+            auth: Some(credential),
+            ..self.with_origin(self.origin.clone())
+        }
+    }
+
+    /// The origin requests go to.
+    pub(crate) fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// Whether this view presents credentials.
+    pub(crate) fn authenticated(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    /// The time left before the deadline.
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Whether the step should stop asking: it was cancelled or the deadline passed.
+    pub(crate) fn halted(&self) -> bool {
+        self.cancel.is_cancelled() || self.lock().counters.deadline_hit
+    }
+
+    /// The per-request timeout.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.bounds.timeout
+    }
+
+    /// The counters so far.
+    pub(crate) fn counters(&self) -> Counters {
+        self.lock().counters
+    }
+
+    /// The number of cached responses.
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.lock().cache.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn key(&self, req: &RequestSpec, class: BodyClass) -> String {
+        let body = req
+            .body
+            .as_deref()
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default();
+        format!(
+            "{:?}|{}|{:?}|{class:?}|{}|{body}",
+            self.origin.scheme,
+            u8::from(self.auth.is_some()),
+            req.method,
+            req.path,
+        )
+    }
+
+    /// Sends `req`, or answers from the cache. `retry` allows retries of retryable failures.
+    pub(crate) async fn fetch(&self, req: &RequestSpec, class: BodyClass, retry: bool) -> Resp {
+        let key = self.key(req, class);
+        if let Some(hit) = self.lock().cache.get(&key) {
+            return hit.clone();
+        }
+        let resp = self.send_with_retries(req, class, retry).await;
+        if matches!(resp, Resp::Ok(_) | Resp::Failed(_)) {
+            self.lock().cache.insert(key, resp.clone());
+        }
+        resp
+    }
+
+    async fn send_with_retries(&self, req: &RequestSpec, class: BodyClass, retry: bool) -> Resp {
+        let attempts = if retry {
+            u32::from(self.bounds.retries) + 1
+        } else {
+            1
+        };
+        let mut attempt = 0_u32;
+        let mut backoff = EMFILE_BACKOFF;
+        loop {
+            if self.cancel.is_cancelled() {
+                return Resp::Cancelled;
+            }
+            let left = self.remaining();
+            if left.is_zero() {
+                self.lock().counters.deadline_hit = true;
+                return Resp::DeadlinePassed;
+            }
+            {
+                let mut inner = self.lock();
+                if inner.used >= self.bounds.budget {
+                    inner.counters.budget_exhausted = true;
+                    return Resp::Exhausted;
+                }
+                inner.used += 1;
+                inner.counters.requests += 1;
+                if attempt > 0 {
+                    inner.counters.retries += 1;
+                }
+            }
+            match self
+                .send(req, class, self.bounds.timeout.min(left), left)
+                .await
+            {
+                Sent::Cancelled => return Resp::Cancelled,
+                Sent::Deadline => {
+                    self.lock().counters.deadline_hit = true;
+                    return Resp::DeadlinePassed;
+                }
+                Sent::Done(Ok(fetched)) => return Resp::Ok(Arc::new(fetched)),
+                Sent::Done(Err(FetchError::Emfile)) => {
+                    // Out of descriptors: back off and retry without charging the budget.
+                    {
+                        let mut inner = self.lock();
+                        inner.used = inner.used.saturating_sub(1);
+                        inner.counters.requests = inner.counters.requests.saturating_sub(1);
+                        inner.counters.emfile += 1;
+                    }
+                    tokio::time::sleep(backoff.min(self.remaining())).await;
+                    backoff = (backoff * 2).min(EMFILE_BACKOFF_MAX);
+                }
+                Sent::Done(Err(e)) => {
+                    let failure = Failure::from(e);
+                    if failure.retryable() && attempt + 1 < attempts {
+                        attempt += 1;
+                        continue;
+                    }
+                    let mut inner = self.lock();
+                    inner.counters.errors += 1;
+                    if failure == Failure::Timeout {
+                        inner.counters.timed_out += 1;
+                    }
+                    return Resp::Failed(failure);
+                }
+            }
+        }
+    }
+
+    /// One transport call under the per-host then the global permit (rule P2), bounded by the
+    /// deadline and cancellation. Both permits are released when this returns.
+    async fn send(
+        &self,
+        req: &RequestSpec,
+        class: BodyClass,
+        timeout: Duration,
+        left: Duration,
+    ) -> Sent {
+        let call = async {
+            let _host = self.host.per_host.acquire().await.ok()?;
+            let _global = match &self.global {
+                Some(pool) => Some(pool.acquire().await.ok()?),
+                None => None,
+            };
+            Some(
+                self.transport
+                    .fetch(&self.origin, req, class, self.auth, timeout)
+                    .await,
+            )
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Sent::Cancelled,
+            done = tokio::time::timeout(left, call) => match done {
+                Err(_elapsed) => Sent::Deadline,
+                Ok(None) => Sent::Done(Err(FetchError::Other("permit pool closed".into()))),
+                Ok(Some(result)) => Sent::Done(result),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::http::transport::{Method, Scheme};
+    use crate::test_support::fake_transport::{
+        Canned, Failure as Scripted, FakeTransport, RouteBuilder,
+    };
+
+    fn origin() -> Origin {
+        Origin {
+            scheme: Scheme::Http,
+            host: "10.0.0.5".into(),
+            port: 8000,
+            pin: vec!["10.0.0.5".parse().unwrap()],
+        }
+    }
+
+    fn get(path: &str) -> RequestSpec {
+        RequestSpec {
+            method: Method::Get,
+            path: path.into(),
+            body: None,
+        }
+    }
+
+    fn bounds(budget: u16, retries: u8) -> Bounds {
+        Bounds {
+            deadline: Duration::from_secs(5),
+            budget,
+            timeout: Duration::from_millis(500),
+            retries,
+        }
+    }
+
+    fn fetcher<'a>(ft: &'a FakeTransport, cancel: &'a CancelToken, bounds: Bounds) -> Fetcher<'a> {
+        Fetcher::new(
+            ft,
+            origin(),
+            Arc::new(HostCtx::new(4)),
+            None,
+            cancel,
+            bounds,
+        )
+    }
+
+    fn route(path: &str) -> RouteBuilder {
+        RouteBuilder::get("10.0.0.5", 8000, path)
+    }
+
+    #[tokio::test]
+    async fn a_repeated_request_is_answered_from_the_cache() {
+        let ft = FakeTransport::new();
+        ft.route(route("/a").respond(Canned::json(200, json!({"x": 1}))));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(8, 0));
+        let first = f.fetch(&get("/a"), BodyClass::Fingerprint, false).await;
+        let second = f.fetch(&get("/a"), BodyClass::Fingerprint, false).await;
+        assert!(first.success().is_some() && second.success().is_some());
+        assert_eq!(ft.requests().len(), 1);
+        assert_eq!(f.counters().requests, 1);
+        // The body class is part of the key: a list fetch of the same path goes out again.
+        f.fetch(&get("/a"), BodyClass::List, false).await;
+        assert_eq!(ft.requests().len(), 2);
+        assert_eq!(f.cache_len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_budget_counts_every_request_and_then_refuses_without_sending() {
+        let ft = FakeTransport::new();
+        ft.route(route("/a"));
+        ft.route(route("/b"));
+        ft.route(route("/c"));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(2, 0));
+        assert!(
+            f.fetch(&get("/a"), BodyClass::Fingerprint, false)
+                .await
+                .success()
+                .is_some()
+        );
+        assert!(
+            f.fetch(&get("/b"), BodyClass::Fingerprint, false)
+                .await
+                .success()
+                .is_some()
+        );
+        let third = f.fetch(&get("/c"), BodyClass::Fingerprint, false).await;
+        assert!(matches!(third, Resp::Exhausted));
+        assert!(third.is_terminal());
+        assert_eq!(ft.requests().len(), 2);
+        assert!(f.counters().budget_exhausted);
+        // An exhausted answer is not cached: it says nothing about the path.
+        assert_eq!(f.cache_len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_are_charged_to_the_budget() {
+        let ft = FakeTransport::new();
+        ft.route(route("/flaky").fail(Scripted::Protocol));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(3, 5));
+        let got = f.fetch(&get("/flaky"), BodyClass::Fingerprint, true).await;
+        // Three attempts spent the budget; the fourth was refused before it was sent.
+        assert!(matches!(got, Resp::Exhausted), "{got:?}");
+        assert_eq!(ft.requests().len(), 3);
+        assert_eq!(f.counters().requests, 3);
+        assert_eq!(f.counters().retries, 2);
+    }
+
+    #[tokio::test]
+    async fn retries_stop_after_the_configured_count_and_cover_retryable_failures_only() {
+        let ft = FakeTransport::new();
+        ft.route(route("/proto").fail(Scripted::Protocol));
+        ft.route(route("/refused").fail(Scripted::Connect(ConnectKind::Refused)));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(20, 2));
+        let got = f.fetch(&get("/proto"), BodyClass::Fingerprint, true).await;
+        assert!(matches!(got, Resp::Failed(Failure::Protocol)), "{got:?}");
+        assert_eq!(ft.requests().len(), 3);
+        let got = f
+            .fetch(&get("/refused"), BodyClass::Fingerprint, true)
+            .await;
+        assert!(matches!(
+            got,
+            Resp::Failed(Failure::Connect(ConnectKind::Refused))
+        ));
+        assert_eq!(ft.requests().len(), 4);
+        // The gate asks for no retries.
+        ft.route(route("/gate").fail(Scripted::Protocol));
+        f.fetch(&get("/gate"), BodyClass::Fingerprint, false).await;
+        assert_eq!(ft.requests().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn emfile_is_absorbed_without_charging_the_budget() {
+        let ft = FakeTransport::new();
+        ft.route(route("/a").fail(Scripted::Emfile));
+        let cancel = CancelToken::new();
+        let mut b = bounds(1, 0);
+        b.deadline = Duration::from_millis(60);
+        let f = fetcher(&ft, &cancel, b);
+        let got = f.fetch(&get("/a"), BodyClass::Fingerprint, false).await;
+        // It keeps backing off until the deadline, never exhausting the budget of one.
+        assert!(matches!(got, Resp::DeadlinePassed), "{got:?}");
+        let c = f.counters();
+        assert!(c.emfile >= 2, "{c:?}");
+        assert!(!c.budget_exhausted && c.deadline_hit, "{c:?}");
+        assert_eq!(c.requests, 0);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_reported_and_counted() {
+        let ft = FakeTransport::new();
+        ft.route(route("/slow").latency(Duration::from_secs(60)));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(4, 0));
+        let got = f.fetch(&get("/slow"), BodyClass::Fingerprint, false).await;
+        assert!(matches!(got, Resp::Failed(Failure::Timeout)));
+        assert_eq!(f.counters().timed_out, 1);
+        assert_eq!(f.counters().errors, 1);
+    }
+
+    #[tokio::test]
+    async fn a_passed_deadline_sends_nothing() {
+        let ft = FakeTransport::new();
+        ft.route(route("/a"));
+        let cancel = CancelToken::new();
+        let mut b = bounds(4, 0);
+        b.deadline = Duration::ZERO;
+        let f = fetcher(&ft, &cancel, b);
+        let got = f.fetch(&get("/a"), BodyClass::Fingerprint, false).await;
+        assert!(matches!(got, Resp::DeadlinePassed));
+        assert!(ft.requests().is_empty());
+        assert!(f.counters().deadline_hit);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_scan_sends_nothing() {
+        let ft = FakeTransport::new();
+        ft.route(route("/a"));
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let f = fetcher(&ft, &cancel, bounds(4, 0));
+        let got = f.fetch(&get("/a"), BodyClass::Fingerprint, false).await;
+        assert!(matches!(got, Resp::Cancelled));
+        assert!(ft.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn authenticated_views_share_the_budget_but_not_the_cache() {
+        let secret = Credential::bearer("tok");
+        let ft = FakeTransport::new();
+        ft.route(route("/a").requires(&secret).respond(Canned::status(200)));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(2, 0));
+        let plain = f.fetch(&get("/a"), BodyClass::Fingerprint, false).await;
+        assert!(plain.is_challenge());
+        let authed = f.with_auth(&secret);
+        assert!(authed.authenticated() && !f.authenticated());
+        let again = authed
+            .fetch(&get("/a"), BodyClass::Fingerprint, false)
+            .await;
+        assert!(again.success().is_some());
+        assert_eq!(f.counters().requests, 2);
+        // The budget of two is spent by both views together.
+        assert!(matches!(
+            authed
+                .fetch(&get("/b"), BodyClass::Fingerprint, false)
+                .await,
+            Resp::Exhausted
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_per_host_semaphore_bounds_concurrency() {
+        let ft = FakeTransport::new();
+        for p in ["/a", "/b", "/c", "/d"] {
+            ft.route(route(p));
+        }
+        let cancel = CancelToken::new();
+        let f = Fetcher::new(
+            &ft,
+            origin(),
+            Arc::new(HostCtx::new(2)),
+            None,
+            &cancel,
+            bounds(8, 0),
+        );
+        let reqs: Vec<RequestSpec> = ["/a", "/b", "/c", "/d"].map(get).into();
+        let all = futures_util::future::join_all(
+            reqs.iter()
+                .map(|r| f.fetch(r, BodyClass::Fingerprint, false)),
+        )
+        .await;
+        assert!(all.iter().all(|r| r.success().is_some()));
+        assert!(ft.peak_in_flight() <= 2, "{}", ft.peak_in_flight());
+    }
+}

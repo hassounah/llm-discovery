@@ -5,6 +5,7 @@
 
 #![deny(clippy::indexing_slicing)]
 
+pub(crate) mod apply;
 mod builtin;
 mod def;
 #[cfg(feature = "unstable-provider-dsl")]
@@ -12,7 +13,7 @@ pub mod dsl;
 #[cfg(not(feature = "unstable-provider-dsl"))]
 pub(crate) mod dsl;
 pub(crate) mod eval;
-mod order;
+pub(crate) mod order;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

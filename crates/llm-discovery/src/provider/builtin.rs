@@ -7,8 +7,8 @@
 use serde_json::{Value, json};
 
 use super::dsl::{
-    Check, EnrichSpec, Expect, FeatureRule, FeatureWhen, FieldMap, ModelFields, ModelListSpec,
-    Request, Rule, StateMap, Transform, ValueSource,
+    AuthHint, Check, EnrichSpec, Expect, FeatureRule, FeatureWhen, FieldMap, ModelFields,
+    ModelListSpec, Request, Rule, StateMap, Transform, ValueSource,
 };
 use super::{ProviderDef, ProviderDefBuilder, ProviderId};
 use crate::model::{LoadState, ModelFeature};
@@ -194,6 +194,13 @@ fn koboldcpp() -> ProviderDef {
                 .with_public(true),
             )
             .version_source(ValueSource::get("/api/extra/version", "/version"))
+            // A protected KoboldCpp still answers its GETs with 200, so this flag is the only
+            // signal that credentials are needed (TRD 3.4, row 20).
+            .auth_hint(AuthHint::get(
+                "/api/extra/version",
+                "/protected",
+                Value::Bool(true),
+            ))
             .model_list(openai_models(
                 ModelFields::new().with_state(StateMap::new(ptr("/status/value"), status_pairs())),
             ))
@@ -257,7 +264,10 @@ fn litellm() -> ProviderDef {
             ptr("/model_info/supports_function_calling"),
             ModelFeature::Tools,
         ))
-        .with_feature(is("/model_info/mode", "embedding", ModelFeature::Embedding));
+        .with_feature(is("/model_info/mode", "embedding", ModelFeature::Embedding))
+        // `remote` is computed from this field and the URL is dropped; it is never stored,
+        // logged or put in an event (TRD 3.4, row 40).
+        .with_remote_from(ptr("/litellm_params/api_base"));
     built(
         ProviderDefBuilder::new(ProviderId::LITELLM, "LiteLLM")
             .ports([4000])
@@ -274,8 +284,6 @@ fn litellm() -> ProviderDef {
             )
             .version_source(ValueSource::get("/health/readiness", "/litellm_version"))
             .model_list(openai_models(ModelFields::new()))
-            // The `remote` flag comes from `litellm_params.api_base`, which the evaluator reads
-            // for that one decision and never stores or logs.
             .enrich(EnrichSpec::join_list(
                 Request::get("/model/info"),
                 "/data",
@@ -683,6 +691,20 @@ mod tests {
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             })
+    }
+
+    #[test]
+    fn koboldcpp_and_litellm_carry_their_dsl_extensions() {
+        let defs = definitions();
+        let get = |id: &ProviderId| defs.iter().find(|d| d.id() == id).unwrap();
+        let hints = get(&ProviderId::KOBOLDCPP).auth_hints();
+        assert!(matches!(hints, [h] if h.pointer == "/protected" && h.equals == Value::Bool(true)));
+        assert!(get(&ProviderId::OLLAMA).auth_hints().is_empty());
+        let has_remote = get(&ProviderId::LITELLM).enrich().iter().any(|s| {
+            matches!(s, EnrichSpec::PerModel { fields, .. } | EnrichSpec::JoinList { fields, .. } | EnrichSpec::Endpoint { fields, .. }
+                if fields.remote_from.is_some())
+        });
+        assert!(has_remote);
     }
 
     #[test]

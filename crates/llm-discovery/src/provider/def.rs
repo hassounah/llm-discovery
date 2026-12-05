@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::ProviderId;
 use super::dsl::{
-    Check, EnrichSpec, Expect, Method, ModelFields, ModelListSpec, Request, Rule, ValueSource,
+    AuthHint, Check, EnrichSpec, Expect, Method, ModelFields, ModelListSpec, Request, Rule,
+    ValueSource,
 };
 
 /// The default priority of a custom definition. Built-ins use 10 to 110.
@@ -39,6 +40,7 @@ pub struct ProviderDef {
     rules: Vec<Rule>,
     emulates: Vec<ProviderId>,
     version: Vec<ValueSource>,
+    auth_hints: Vec<AuthHint>,
     model_lists: Vec<ModelListSpec>,
     enrich: Vec<EnrichSpec>,
     openai_base_path: String,
@@ -138,6 +140,11 @@ impl ProviderDef {
         &self.version
     }
 
+    /// The signals that an endpoint wants credentials although its requests succeed.
+    pub(crate) fn auth_hints(&self) -> &[AuthHint] {
+        &self.auth_hints
+    }
+
     /// The model list requests, in order of preference.
     pub(crate) fn model_lists(&self) -> &[ModelListSpec] {
         &self.model_lists
@@ -184,6 +191,7 @@ pub struct ProviderDefBuilder {
     rules: Vec<Rule>,
     emulates: Vec<ProviderId>,
     version: Vec<ValueSource>,
+    auth_hints: Vec<AuthHint>,
     model_lists: Vec<ModelListSpec>,
     enrich: Vec<EnrichSpec>,
     openai_base_path: String,
@@ -201,6 +209,7 @@ impl ProviderDefBuilder {
             rules: Vec::new(),
             emulates: Vec::new(),
             version: Vec::new(),
+            auth_hints: Vec::new(),
             model_lists: Vec::new(),
             enrich: Vec::new(),
             openai_base_path: DEFAULT_BASE_PATH.to_owned(),
@@ -240,6 +249,13 @@ impl ProviderDefBuilder {
     /// Adds a version source, tried in the order added.
     pub fn version_source(mut self, source: ValueSource) -> Self {
         self.version.push(source);
+        self
+    }
+
+    /// Adds an auth hint: a response field that says the endpoint wants credentials even though
+    /// its requests succeed.
+    pub fn auth_hint(mut self, hint: AuthHint) -> Self {
+        self.auth_hints.push(hint);
         self
     }
 
@@ -294,6 +310,15 @@ impl ProviderDefBuilder {
             )?;
             validate_pointer(&source.pointer, &format!("{field}.pointer"))?;
         }
+        for (i, hint) in self.auth_hints.iter().enumerate() {
+            let field = format!("auth_hints[{i}]");
+            validate_request(
+                &hint.request,
+                &format!("{field}.request"),
+                Context::Fingerprint,
+            )?;
+            validate_pointer(&hint.pointer, &format!("{field}.pointer"))?;
+        }
         for (i, list) in self.model_lists.iter().enumerate() {
             validate_list(list, &format!("model_lists[{i}]"))?;
         }
@@ -318,6 +343,7 @@ impl ProviderDefBuilder {
             rules: self.rules,
             emulates,
             version: self.version,
+            auth_hints: self.auth_hints,
             model_lists: self.model_lists,
             enrich: self.enrich,
             openai_base_path: self.openai_base_path,
@@ -404,6 +430,9 @@ fn validate_fields(fields: &ModelFields, field: &str) -> Result<(), ProviderDefE
         if let Some(map) = map {
             validate_pointer(&map.pointer, &format!("{field}.{name}.pointer"))?;
         }
+    }
+    if let Some(map) = &fields.remote_from {
+        validate_pointer(&map.pointer, &format!("{field}.remote_from.pointer"))?;
     }
     if let Some(state) = &fields.state {
         validate_pointer(
@@ -596,6 +625,8 @@ struct Raw {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     version: Vec<ValueSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    auth_hints: Vec<AuthHint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     model_lists: Vec<ModelListSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     enrich: Vec<EnrichSpec>,
@@ -614,6 +645,7 @@ impl Serialize for ProviderDef {
             rules: self.rules.clone(),
             emulates: self.emulates.iter().map(ToString::to_string).collect(),
             version: self.version.clone(),
+            auth_hints: self.auth_hints.clone(),
             model_lists: self.model_lists.clone(),
             enrich: self.enrich.clone(),
             openai_base_path: self.openai_base_path.clone(),
@@ -642,6 +674,7 @@ impl<'de> Deserialize<'de> for ProviderDef {
         builder.rules = raw.rules;
         builder.emulates = emulates;
         builder.version = raw.version;
+        builder.auth_hints = raw.auth_hints;
         builder.model_lists = raw.model_lists;
         builder.enrich = raw.enrich;
         builder.build().map_err(D::Error::custom)
@@ -752,6 +785,34 @@ mod tests {
 
     fn err(b: ProviderDefBuilder) -> String {
         b.build().unwrap_err().to_string()
+    }
+
+    #[test]
+    fn auth_hints_are_validated_and_round_trip() {
+        use crate::provider::dsl::AuthHint;
+
+        let hint = AuthHint::get("/api/extra/version", "/protected", json!(true));
+        let def = builder().auth_hint(hint.clone()).build().unwrap();
+        assert_eq!(def.auth_hints(), [hint]);
+        let back: ProviderDef =
+            serde_json::from_str(&serde_json::to_string(&def).unwrap()).unwrap();
+        assert_eq!(back.auth_hints(), def.auth_hints());
+
+        let bad_pointer = err(builder().auth_hint(AuthHint::get("/x", "protected", json!(true))));
+        assert!(
+            bad_pointer.contains("auth_hints[0].pointer"),
+            "{bad_pointer}"
+        );
+        let bad_path = err(builder().auth_hint(AuthHint::get("x", "/protected", json!(true))));
+        assert!(bad_path.contains("auth_hints[0].request"), "{bad_path}");
+    }
+
+    #[test]
+    fn remote_from_pointer_is_validated() {
+        let fields = ModelFields::new().with_remote_from(FieldMap::ptr("no-slash"));
+        let message =
+            err(builder().enrich(EnrichSpec::per_model(Request::get("/m/{model}"), fields)));
+        assert!(message.contains("remote_from"), "{message}");
     }
 
     #[test]

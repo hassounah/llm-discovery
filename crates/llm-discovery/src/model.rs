@@ -303,6 +303,27 @@ pub struct ModelCard {
     pub enriched: bool,
 }
 
+impl ModelCard {
+    /// A card with only an id and a load state, as a model list produces it.
+    pub(crate) fn basic(id: String, load_state: LoadState) -> Self {
+        Self {
+            id,
+            display_name: None,
+            served_context_length: None,
+            trained_context_length: None,
+            features: BTreeSet::new(),
+            quantization: None,
+            parameter_size: None,
+            family: None,
+            format: None,
+            size_bytes: None,
+            load_state,
+            remote: None,
+            enriched: false,
+        }
+    }
+}
+
 /// What a model can do. `Other` carries a provider-specific feature name.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

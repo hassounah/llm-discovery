@@ -268,7 +268,7 @@ impl From<Hint> for HintRepr {
 }
 
 /// Replaces any `user:pass@` prefix of the authority in `raw` with `***@`.
-fn redact_userinfo(raw: &str) -> String {
+pub(crate) fn redact_userinfo(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return raw.to_owned();
     };

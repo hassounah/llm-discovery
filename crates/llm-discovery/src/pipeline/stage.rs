@@ -18,9 +18,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::cancel::CancelToken;
+use crate::credentials::Credential;
 use crate::event::{ScanEvent, StageStats};
 use crate::http::transport::Origin;
-use crate::model::DiscoveredEndpoint;
+use crate::model::{DiscoveredEndpoint, ModelCard};
 use crate::outcome::OpenPort;
 use crate::target::{Hint, HostRef};
 
@@ -130,7 +131,11 @@ pub(crate) struct StageCtx<In, Out> {
 pub(crate) struct EndpointCtx {
     pub(crate) origin: Origin,
     pub(crate) endpoint: DiscoveredEndpoint,
+    /// The basic cards Identify listed, for Enrich to fill in.
+    pub(crate) models: Vec<ModelCard>,
     pub(crate) host: Arc<HostCtx>,
+    /// The credential Identify's session was accepted with, so Enrich keeps using it.
+    pub(crate) credential: Option<Credential>,
 }
 
 /// T0: emits `HintFound` for every hint, then forwards hints that need probing.

@@ -254,6 +254,34 @@ impl Rule {
     }
 }
 
+/// A signal that an identified endpoint wants credentials even though its requests succeed: a
+/// field of a GET response that strictly equals a value (KoboldCpp's `protected: true`).
+///
+/// When the field matches, the endpoint's `auth` is `Required` unless credentials were accepted.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthHint {
+    /// The GET request.
+    pub request: Request,
+    /// The pointer to the field in the JSON response.
+    pub pointer: String,
+    /// The value that means "credentials required". Compared strictly, as in `JsonEquals`.
+    pub equals: Value,
+}
+
+impl AuthHint {
+    /// A hint read from `pointer` in the response to a `GET` of `path`.
+    #[must_use]
+    pub fn get(path: impl Into<String>, pointer: impl Into<String>, equals: Value) -> Self {
+        Self {
+            request: Request::get(path),
+            pointer: pointer.into(),
+            equals,
+        }
+    }
+}
+
 /// Where a single value (the server version) is read from.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
