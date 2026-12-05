@@ -9,6 +9,7 @@ pub(crate) mod caps;
 pub(crate) mod enrich;
 pub(crate) mod fetcher;
 pub(crate) mod identify;
+pub(crate) mod ledger;
 pub(crate) mod limits;
 pub(crate) mod probe;
 pub(crate) mod rtt;

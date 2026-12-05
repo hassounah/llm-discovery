@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::{Semaphore, mpsc};
 
+use super::ledger::EventTap;
 use crate::cancel::CancelToken;
 use crate::credentials::Credential;
 use crate::event::{ScanEvent, StageStats};
@@ -97,19 +98,50 @@ impl StageStatsHandle {
 pub(crate) struct EventSink {
     tx: mpsc::Sender<ScanEvent>,
     cancel: CancelToken,
+    tap: Option<Arc<dyn EventTap>>,
 }
 
 impl EventSink {
     pub(crate) fn new(tx: mpsc::Sender<ScanEvent>, cancel: CancelToken) -> Self {
-        Self { tx, cancel }
+        Self {
+            tx,
+            cancel,
+            tap: None,
+        }
+    }
+
+    /// A sink whose events pass through `tap` first (the scan ledger).
+    pub(crate) fn tapped(
+        tx: mpsc::Sender<ScanEvent>,
+        cancel: CancelToken,
+        tap: Arc<dyn EventTap>,
+    ) -> Self {
+        Self {
+            tx,
+            cancel,
+            tap: Some(tap),
+        }
     }
 
     /// Sends `event`. Returns `false` when the scan was cancelled or the receiver is gone.
+    ///
+    /// A tap may drop the event or add events after it. Those are sent in order, and the result is
+    /// `false` as soon as one send fails.
     pub(crate) async fn send(&self, event: ScanEvent) -> bool {
-        tokio::select! {
-            sent = self.tx.send(event) => sent.is_ok(),
-            () = self.cancel.cancelled() => false,
+        let events = match &self.tap {
+            Some(tap) => tap.observe(event),
+            None => vec![event],
+        };
+        for event in events {
+            let sent = tokio::select! {
+                sent = self.tx.send(event) => sent.is_ok(),
+                () = self.cancel.cancelled() => false,
+            };
+            if !sent {
+                return false;
+            }
         }
+        true
     }
 }
 
