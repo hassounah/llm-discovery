@@ -1,10 +1,11 @@
 //! Scans a range and prints each finding as it arrives instead of waiting for the end.
 //!
-//! Run: `cargo run --example scan_cidr_stream -- 192.168.1.0/24` (the range defaults to
-//! 192.168.1.0/24). Expected output, for a machine running Ollama:
+//! Run: `cargo run --example scan_cidr_stream -- 192.168.1.0/24`. The range defaults to
+//! 127.0.0.0/30, so a bare run touches only this machine. Expected output for a range with one
+//! Ollama server:
 //!
 //! ```text
-//! found ollama at http://192.168.1.20:11434
+//! found Ollama at http://192.168.1.20:11434
 //! model ollama  http://192.168.1.20:11434/v1  llama3.2:latest
 //! done: 254 hosts, 1 endpoints, 3 models in 2310 ms
 //! ```
@@ -18,7 +19,7 @@ use llm_discovery::{Providers, ScanEvent, ScanOptions, Targets, scan_stream_with
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let range = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "192.168.1.0/24".to_owned());
+        .unwrap_or_else(|| "127.0.0.0/30".to_owned());
     let targets = Targets::parse(&range)?;
     let mut stream = scan_stream_with(&Providers::builtin(), targets, &ScanOptions::default())?;
 

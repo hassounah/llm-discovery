@@ -94,13 +94,14 @@ HEADLESS:
 
 EXIT CODES:
   0  the scan completed (including with zero models)
-  1  runtime error, cancellation or SIGINT
+  1  runtime error, a scan deadline that passed, cancellation or SIGINT, or output that could
+     not be written
   2  usage error (bad arguments, the token rule without --yes, bad targets or options,
      nothing in scope)
 
 EXAMPLES:
   llm-discovery-tui 192.168.1.0/24,gpu1
-  llm-discovery-tui --json models | jq '.[].id'
+  llm-discovery-tui --json models | jq '.[].card.id'
 
 TROUBLESHOOTING:
   https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md

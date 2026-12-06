@@ -303,6 +303,9 @@ fn without_version(s: &str) -> String {
 fn help_and_version_are_stable() {
     let help = text(&run(&["--help"], &[]).stdout);
     insta::assert_snapshot!("help", without_version(&help));
+    // The example's jq path must exist in a model: the id is nested under `card`. A model's JSON
+    // shape is checked by the unit tests of the models output (`m["card"]["id"]`).
+    assert!(help.contains("jq '.[].card.id'"), "{help}");
     let version = run(&["--version"], &[]);
     assert_eq!(version.status.code(), Some(0));
     insta::assert_snapshot!("version", without_version(&text(&version.stdout)));
