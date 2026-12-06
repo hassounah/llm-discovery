@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod docs;
 pub mod manifest;
 pub mod record;
 pub mod scrub;

@@ -14,6 +14,7 @@ use regex::Regex;
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
+use crate::docs;
 use crate::manifest::{Entry, Headers, Manifest};
 use crate::scrub::{Report, Scrubber, encode_segment, redaction_diff};
 
@@ -22,42 +23,30 @@ const MAX_READ_BYTES: usize = 1024 * 1024;
 /// The most models whose per-model requests are recorded.
 const MAX_PER_MODEL: usize = 3;
 
-/// Every GET path the built-in providers use (TRD 3.4), plus `/`. Hand-maintained as a superset
-/// until the docs generator (step 0.3b) derives it from the definitions.
-pub const PROBE_PATHS: &[&str] = &[
-    "/",
-    "/.well-known/localai.json",
-    "/.well-known/serviceinfo",
-    "/api/extra/true_max_context_length",
-    "/api/extra/version",
-    "/api/ps",
-    "/api/tags",
-    "/api/v0/models",
+/// Paths the TRD documents (3.4) that no built-in rule requests today. The recorder still records
+/// them, so the evidence is there when a rule or an alias needs it (for example the unverified
+/// LocalAI `/v1/models/capabilities`, TRD open item). Everything else comes from the built-in
+/// definitions through [`docs::probe_paths`]. A test fails when a built-in starts using one of
+/// these, so the list cannot go stale.
+pub const EVIDENCE_PATHS: &[&str] = &[
     "/api/v1/model",
-    "/api/v1/models",
-    "/api/version",
-    "/get_model_info",
-    "/get_server_info",
-    "/health",
-    "/health/liveliness",
-    "/health/readiness",
     "/healthz",
-    "/info",
-    "/model/info",
-    "/model_info",
-    "/models",
-    "/props",
-    "/readyz",
-    "/server_info",
-    "/v1/cluster/auth",
-    "/v1/cluster/version",
     "/v1/health",
-    "/v1/model",
     "/v1/model/list",
-    "/v1/models",
     "/v1/models/capabilities",
-    "/version",
 ];
+
+/// Every GET path the recorder fetches: the paths the built-in definitions request, `/`, and the
+/// [`EVIDENCE_PATHS`], sorted and unique.
+///
+/// # Errors
+///
+/// Returns a message when a built-in definition cannot be read.
+pub fn probe_paths() -> Result<Vec<String>, String> {
+    let mut paths: std::collections::BTreeSet<String> = docs::probe_paths()?.into_iter().collect();
+    paths.extend(EVIDENCE_PATHS.iter().map(|p| (*p).to_owned()));
+    Ok(paths.into_iter().collect())
+}
 
 /// One request made per listed model, for at most three models.
 struct PerModel {
@@ -484,11 +473,11 @@ pub async fn record(opts: &Options) -> Result<Outcome, String> {
     let mut per_model_inputs: Vec<(&PerModel, String)> = Vec::new();
     let mut skipped = Vec::new();
 
-    for path in PROBE_PATHS {
+    for path in &probe_paths()? {
         match fetch(&client, &origin, "GET", path, None, token).await {
             Ok(raw) => {
                 per_model_inputs.extend(per_model_requests(path, &raw.body));
-                let request = ("GET", *path, None);
+                let request = ("GET", path.as_str(), None);
                 entries.push(scrub_entry(&scrubber, request, raw, &mut report, &mut diff));
             }
             Err(e) => skipped.push(e),
@@ -756,9 +745,23 @@ mod tests {
     #[test]
     fn probe_paths_are_unique_and_absolute() {
         let mut seen = std::collections::BTreeSet::new();
-        for p in PROBE_PATHS {
+        for p in probe_paths().unwrap() {
             assert!(p.starts_with('/'), "{p}");
-            assert!(seen.insert(*p), "duplicate {p}");
+            assert!(seen.insert(p.clone()), "duplicate {p}");
         }
+    }
+
+    #[test]
+    fn evidence_paths_are_not_requested_by_any_built_in() {
+        // When a built-in starts to use one, it comes from the definitions and leaves this list.
+        let derived = docs::probe_paths().unwrap();
+        for path in EVIDENCE_PATHS {
+            assert!(
+                !derived.iter().any(|d| d == path),
+                "{path} is now a built-in path"
+            );
+        }
+        let all = probe_paths().unwrap();
+        assert_eq!(all.len(), derived.len() + EVIDENCE_PATHS.len());
     }
 }

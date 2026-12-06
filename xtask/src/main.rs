@@ -10,7 +10,7 @@ mod check_package;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <command>\n\ncommands:\n  api-scan        fail when a public item exposes a foreign type outside the allow-list\n  check-deps      dependency-graph invariants (no aws-lc, one hyper 1.x, one rustls 0.23)\n  check-actions   every workflow `uses:` is SHA-pinned and matches its tag comment\n  check-package   the packaged file list is the expected one\n  record          record and scrub a fixture: --url http://HOST:PORT --provider ID --label TAG [--token-env VAR] [--allow-remote-token] [--confidence C]";
+const USAGE: &str = "usage: cargo xtask <command>\n\ncommands:\n  api-scan        fail when a public item exposes a foreign type outside the allow-list\n  check-deps      dependency-graph invariants (no aws-lc, one hyper 1.x, one rustls 0.23)\n  check-actions   every workflow `uses:` is SHA-pinned and matches its tag comment\n  check-package   the packaged file list is the expected one\n  docs [--check]  render the provider table into docs/providers.md and the READMEs; --check fails on drift\n  record         record and scrub a fixture: --url http://HOST:PORT --provider ID --label TAG [--token-env VAR] [--allow-remote-token] [--confidence C]";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -62,6 +62,18 @@ fn main() -> ExitCode {
         && command == "record"
     {
         return record(rest, &root);
+    }
+    if let Some((command, rest)) = args.split_first()
+        && command == "docs"
+    {
+        return match rest {
+            [] => report("docs", xtask::docs::run(&root, false)),
+            [flag] if flag == "--check" => report("docs", xtask::docs::run(&root, true)),
+            _ => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        };
     }
     if args.len() != 1 {
         eprintln!("{USAGE}");

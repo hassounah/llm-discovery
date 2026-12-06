@@ -238,6 +238,16 @@ jobs:
       - run: rustup toolchain install nightly-2026-11-20 --profile minimal
       - run: cargo xtask api-scan
 
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo xtask docs --check
+
   # Disabled until step 3.7 creates the baseline tag.
   semver:
     name: semver (disabled until 3.7)

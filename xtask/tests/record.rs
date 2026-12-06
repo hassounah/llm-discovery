@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use xtask::manifest::Manifest;
-use xtask::record::{Options, PROBE_PATHS, is_private_host, record};
+use xtask::record::{Options, is_private_host, probe_paths, record};
 
 const TOKEN: &str = "rec-token-Q7xP2mVd91";
 
@@ -133,7 +133,7 @@ async fn manifest_contains_no_canary_and_no_token() {
     assert!(outcome.report.total() > 10);
 
     // Every probe path plus the per-model requests for three of the four models.
-    assert_eq!(manifest.entries.len(), PROBE_PATHS.len() + 3);
+    assert_eq!(manifest.entries.len(), probe_paths().unwrap().len() + 3);
     // The diff names the changed fields and never carries a canary or the token.
     let diff = outcome.diff.join("\n");
     assert!(diff.contains("GET / [body]"), "{diff}");
@@ -493,10 +493,13 @@ fn probe_paths_cover_every_builtin_get_path() {
     for must in ["/api/tags", "/get_model_info", "/.well-known/serviceinfo"] {
         assert!(paths.contains(must), "{must} not extracted: {paths:?}");
     }
+    // The recorder's paths come from the built-in definitions, so the scrape above is an
+    // independent check on that derivation: it must find every path the source mentions.
+    let recorded = xtask::record::probe_paths().unwrap();
     for path in &paths {
         assert!(
-            PROBE_PATHS.contains(&path.as_str()),
-            "{path} missing from PROBE_PATHS"
+            recorded.iter().any(|r| r == path),
+            "{path} missing from the recorder's paths"
         );
     }
 }

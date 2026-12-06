@@ -7,6 +7,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# The docs generator and the recorder read the built-in provider table. The serialized form of a
+# definition needs `unstable-provider-dsl`; the transport features are not needed.
+llm-discovery = { path = "../crates/llm-discovery", default-features = false, features = ["unstable-provider-dsl"] }
 regex = "1"
 # The recorder is plain http only (TRD 7.5, BE H-6). The workspace unifies reqwest's rustls feature
 # on (the library needs it), and building a client then needs a TLS config even for http, so the
