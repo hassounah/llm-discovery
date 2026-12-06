@@ -4,8 +4,8 @@ expression: text
 ---
 ┌Help──────────────────────────────────────────────────────────────────────────┐
 │Ctrl-C                         Quit, in every mode                            │
-│Tab / Shift-Tab, p             Cycle focus / toggle the left overlay (narrow  │
-│layout)                                                                       │
+│Tab / Shift-Tab                Cycle focus                                    │
+│p                              Toggle the left overlay (narrow layout)        │
 │↑/↓ k/j, PgUp/PgDn, Home/End   Move                                           │
 │Enter / → / ←                  Expand or collapse the endpoint group          │
 │Space                          Toggle a provider or capability checkbox       │

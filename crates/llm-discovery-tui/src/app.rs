@@ -11,6 +11,7 @@ use llm_discovery::{
     Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, StageStats, Target, Targets,
 };
 
+use crate::advice;
 use crate::cache::{Cache, CacheEntry};
 use crate::clipboard::Toast;
 use crate::groups;
@@ -522,9 +523,9 @@ impl App {
         }
     }
 
-    /// A scan could not be started.
-    pub fn scan_failed(&mut self, message: &str) {
-        self.scan = ScanState::Failed(format!("error[start]: {}", view::render_safe(message)));
+    /// A scan could not be started, with the error's stable `code` and its `message`.
+    pub fn scan_failed(&mut self, code: &str, message: &str) {
+        self.scan = ScanState::Failed(advice::failure_text(code, message));
         self.dirty = true;
     }
 
@@ -588,11 +589,9 @@ impl App {
             }
             ScanEvent::Finished(summary) => {
                 self.scan = match summary.error.as_ref() {
-                    Some(failure) => ScanState::Failed(format!(
-                        "error[{}]: {}",
-                        view::render_safe(&failure.code),
-                        view::render_safe(&failure.message)
-                    )),
+                    Some(failure) => {
+                        ScanState::Failed(advice::failure_text(&failure.code, &failure.message))
+                    }
                     None => ScanState::Done(Box::new(summary)),
                 };
             }
@@ -1135,7 +1134,13 @@ mod tests {
         }))
         .expect("finished");
         app.on_msg(env(&app, AppMsg::Event(Box::new(finished))));
-        assert!(matches!(&app.scan, ScanState::Failed(m) if m == "error[no_hosts]: bad[31m"));
+        // The server's text is sanitized, and the code gets the command-line advice and guide link.
+        assert!(matches!(
+            &app.scan,
+            ScanState::Failed(m) if m.starts_with("error[no_hosts]: bad[31m")
+                && m.contains("pass targets")
+                && m.ends_with("troubleshooting.md#no_hosts")
+        ));
     }
 
     /// Review S29 finding 2: a `Closed` that a finished scan's forwarder sends after the user has

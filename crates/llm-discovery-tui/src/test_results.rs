@@ -466,7 +466,7 @@ fn no_color_uses_no_colours_and_normal_renders_stay_in_ansi_16() {
         Color::White,
     ];
     let mut failed = fresh(100, 30);
-    failed.scan_failed("boom");
+    failed.scan_failed("start", "boom");
     let apps = [
         found(100, 30),
         empty_done(100, 30, &["port_sweep"], false),
@@ -624,7 +624,7 @@ fn modals_and_the_narrow_overlay_snapshot() {
 #[test]
 fn colour_snapshots_for_each_state() {
     let mut failed = fresh(100, 30);
-    failed.scan_failed("boom");
+    failed.scan_failed("start", "boom");
     let states = [
         ("idle", App::new(100, 30)),
         ("done", found(100, 30)),

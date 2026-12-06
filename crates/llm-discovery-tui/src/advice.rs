@@ -35,6 +35,71 @@ pub const ALL: [&str; 7] = [
     EMPTY_TRY,
 ];
 
+/// The troubleshooting guide; every error code in [`GUIDE_CODES`] has a `## <code>` section in it.
+pub const GUIDE_URL: &str = "https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md";
+
+/// The error codes the guide has a section for: the library's, and the terminal UI's `usage` and `io`.
+const GUIDE_CODES: [&str; 18] = [
+    "options",
+    "target",
+    "no_hosts",
+    "out_of_scope",
+    "too_many_hosts",
+    "identify_required",
+    "http_client",
+    "cancelled",
+    "deadline_exceeded",
+    "no_runtime",
+    "invalid_url",
+    "unreachable",
+    "tls",
+    "auth_required",
+    "credentials_rejected",
+    "not_identified",
+    "usage",
+    "io",
+];
+
+/// What to do about an error code with the command line's own words (flags, not library methods).
+#[must_use]
+pub fn cli_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "out_of_scope" => Some(
+            "pass --allow-public to scan public addresses (only networks you are allowed to scan)",
+        ),
+        "tls" => Some("pass --ca-file PATH, or --insecure on a network you trust"),
+        "http_client" => Some("check the --ca-file path and its contents"),
+        "no_hosts" => Some("pass targets, for example 192.168.1.0/24"),
+        "too_many_hosts" => Some("pass a smaller range"),
+        "identify_required" => Some("choose a preset that includes Identify (1, 2 or 3)"),
+        _ => None,
+    }
+}
+
+/// The troubleshooting URL for an error code, when the guide has a section for it.
+#[must_use]
+pub fn guide_url(code: &str) -> Option<String> {
+    GUIDE_CODES
+        .contains(&code)
+        .then(|| format!("{GUIDE_URL}#{code}"))
+}
+
+/// `error[<code>]: <message>`, then the command-line advice for the code and the guide URL. The
+/// library's message is kept, because it names the cause; the advice says which flag fixes it.
+#[must_use]
+pub fn failure_text(code: &str, message: &str) -> String {
+    let mut text = format!("error[{}]: {}", render_safe(code), render_safe(message));
+    if let Some(hint) = cli_hint(code) {
+        text.push_str(" · ");
+        text.push_str(hint);
+    }
+    if let Some(url) = guide_url(code) {
+        text.push_str(" · see ");
+        text.push_str(&url);
+    }
+    text
+}
+
 /// The hint line for an endpoint with no models, most specific cause first.
 #[must_use]
 pub fn zero_model_hint(endpoint: &DiscoveredEndpoint) -> String {
@@ -138,6 +203,32 @@ mod tests {
             !hint.contains('\u{1b}') && !hint.contains('\u{2028}'),
             "{hint:?}"
         );
+    }
+
+    #[test]
+    fn errors_get_command_line_advice_and_the_guide_url() {
+        let text = failure_text("out_of_scope", "every target is public");
+        assert!(text.starts_with("error[out_of_scope]: every target is public"));
+        assert!(text.contains("--allow-public"), "{text}");
+        assert!(text.ends_with("troubleshooting.md#out_of_scope"), "{text}");
+        assert!(failure_text("tls", "x").contains("--ca-file"));
+        // No advice invented for a code without a flag, and no URL for a code without a section.
+        assert_eq!(failure_text("start", "nope"), "error[start]: nope");
+        assert!(failure_text("target", "bad").contains("#target"));
+        assert!(!failure_text("target", "bad").contains("--"));
+    }
+
+    #[test]
+    fn the_guide_has_a_section_for_every_code_it_is_linked_with() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../llm-discovery/docs/troubleshooting.md");
+        let guide = fs::read_to_string(&path).expect("troubleshooting.md");
+        for code in GUIDE_CODES {
+            assert!(
+                guide.lines().any(|l| l.strip_prefix("## ") == Some(code)),
+                "no `## {code}` section"
+            );
+        }
     }
 
     /// UX M-9: the strings on screen are the strings in the guide.

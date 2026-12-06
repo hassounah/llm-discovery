@@ -181,7 +181,18 @@ async fn a_failure_before_started_ends_with_finished_error_and_exits_2() {
     let last: Value = serde_json::from_str(r.out.lines().last().expect("a line")).expect("json");
     assert_eq!(last["event"], "finished");
     assert_eq!(last["error"]["code"], "out_of_scope");
-    assert_eq!(r.err, "error[out_of_scope]: all targets are outside\n");
+    assert!(
+        r.err
+            .starts_with("error[out_of_scope]: all targets are outside · pass --allow-public"),
+        "{}",
+        r.err
+    );
+    assert!(
+        r.err.ends_with("troubleshooting.md#out_of_scope\n"),
+        "{}",
+        r.err
+    );
+    assert_eq!(r.err.lines().count(), 1);
 }
 
 #[tokio::test]

@@ -7,8 +7,8 @@ llm-discovery  done
 │  [x] TabbyAPI              ││done: 2 endpoints, 2 models                                         │
 │  [x] Kob┌Help──────────────────────────────────────────────────────────────────────────┐· auth   │
 │  [x] Loc│Ctrl-C                         Quit, in every mode                            │         │
-│  [x] Lit│Tab / Shift-Tab, p             Cycle focus / toggle the left overlay (narrow  │         │
-│  [x] Xin│layout)                                                                       │         │
+│  [x] Lit│Tab / Shift-Tab                Cycle focus                                    │         │
+│  [x] Xin│p                              Toggle the left overlay (narrow layout)        │         │
 │  [x] SGL│↑/↓ k/j, PgUp/PgDn, Home/End   Move                                           │rtening  │
 │  [x] Tex│Enter / → / ←                  Expand or collapse the endpoint group          │         │
 │  [x] lla│Space                          Toggle a provider or capability checkbox       │required,│

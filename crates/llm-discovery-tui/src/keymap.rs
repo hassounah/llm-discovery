@@ -160,13 +160,18 @@ pub static BINDINGS: &[Binding] = &[
     },
     Binding {
         mode: Mode::Normal,
-        keys: "Tab / Shift-Tab, p",
-        help: "Cycle focus / toggle the left overlay (narrow layout)",
+        keys: "Tab / Shift-Tab",
+        help: "Cycle focus",
         entries: &[
             (key(KeyCode::Tab), A::FocusNext),
             (key(KeyCode::BackTab), A::FocusPrev),
-            (ch('p'), A::ToggleOverlay),
         ],
+    },
+    Binding {
+        mode: Mode::Normal,
+        keys: "p",
+        help: "Toggle the left overlay (narrow layout)",
+        entries: &[(ch('p'), A::ToggleOverlay)],
     },
     Binding {
         mode: Mode::Normal,

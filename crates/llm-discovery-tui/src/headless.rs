@@ -16,6 +16,7 @@ use std::pin::pin;
 
 use llm_discovery::{ModelAccumulator, ScanEvent};
 
+use crate::advice;
 use crate::app::App;
 use crate::cli::{Cli, JsonMode};
 use crate::forwarder::EventSource;
@@ -67,10 +68,11 @@ pub fn exit_for_failure(code: &str) -> i32 {
     }
 }
 
-/// `error[<code>]: <message>`, sanitized to one line.
+/// `error[<code>]: <message>`, with the command-line advice and the troubleshooting URL for the
+/// code, sanitized to one line.
 #[must_use]
 pub fn error_line(code: &str, message: &str) -> String {
-    format!("error[{}]: {}", one_line(code), one_line(message))
+    one_line(&advice::failure_text(&one_line(code), &one_line(message)))
 }
 
 /// `warning[<kind>]: <text>`, sanitized to one line.

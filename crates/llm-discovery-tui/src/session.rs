@@ -228,14 +228,14 @@ pub fn open_stream(app: &App, cli: &Cli) -> Result<llm_discovery::ScanStream, St
 ///
 /// # Errors
 ///
-/// The message to show as the scan's failure: bad options, targets or providers.
+/// The code and message to show as the scan's failure: bad options, targets or providers.
 pub fn start_scan(
     app: &App,
     cli: &Cli,
     tx: mpsc::Sender<Envelope>,
     generation: u64,
-) -> Result<ScanHandle, String> {
-    let stream = open_stream(app, cli).map_err(|e| e.message)?;
+) -> Result<ScanHandle, StartError> {
+    let stream = open_stream(app, cli)?;
     let token = stream.cancel_token();
     tokio::spawn(forwarder::forward(stream, tx, forwarder::TICK, generation));
     Ok(ScanHandle {

@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn server_text_cannot_inject_escapes_or_line_breaks() {
         let mut app = App::new(100, 30);
-        app.scan_failed("boom\u{1b}[2J\u{2028}x");
+        app.scan_failed("start", "boom\u{1b}[2J\u{2028}x");
         let text = render(&app, &plain(), 100, 30);
         assert!(text.contains("error[start]: boom[2Jx"), "{text}");
         assert!(!text.contains('\u{1b}') && !text.contains('\u{2028}'));

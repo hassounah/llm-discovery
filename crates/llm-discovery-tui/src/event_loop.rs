@@ -15,6 +15,7 @@ use crate::app::{App, CopyPayload, Effect};
 use crate::clipboard::Toast;
 use crate::forwarder::TICK;
 use crate::msg::{CHANNEL_CAPACITY, Envelope};
+use crate::session::StartError;
 use crate::style::Styles;
 use crate::ui;
 
@@ -27,7 +28,7 @@ pub struct ScanHandle {
 /// Starts a scan: spawns whatever feeds `tx`, tagging every message with `generation`, and returns
 /// how to cancel it. An `Err` is shown as the scan's failure.
 pub type Starter<'a> =
-    dyn FnMut(&App, mpsc::Sender<Envelope>, u64) -> Result<ScanHandle, String> + 'a;
+    dyn FnMut(&App, mpsc::Sender<Envelope>, u64) -> Result<ScanHandle, StartError> + 'a;
 
 /// What the loop asks of the outside world besides starting scans: the clipboard and the cache.
 pub trait Hooks {
@@ -185,7 +186,7 @@ fn begin(
             app.scan_started(generation);
             *handle = Some(h);
         }
-        Err(message) => app.scan_failed(&message),
+        Err(e) => app.scan_failed(&e.code, &e.message),
     }
 }
 
@@ -221,8 +222,14 @@ mod tests {
         }))
     }
 
-    fn no_scan() -> impl FnMut(&App, mpsc::Sender<Envelope>, u64) -> Result<ScanHandle, String> {
-        |_, _, _| Err("not wired".to_owned())
+    fn no_scan() -> impl FnMut(&App, mpsc::Sender<Envelope>, u64) -> Result<ScanHandle, StartError>
+    {
+        |_, _, _| {
+            Err(StartError {
+                code: "start".to_owned(),
+                message: "not wired".to_owned(),
+            })
+        }
     }
 
     #[tokio::test]
