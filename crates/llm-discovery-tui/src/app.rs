@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
 use llm_discovery::{
@@ -10,6 +11,8 @@ use llm_discovery::{
     Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, StageStats, Target, Targets,
 };
 
+use crate::cache::{Cache, CacheEntry};
+use crate::clipboard::Toast;
 use crate::groups;
 use crate::input::TextInput;
 use crate::keymap::{self, Action, Mode, Preset};
@@ -110,7 +113,7 @@ pub enum SelectionKey {
 
 /// What is known about an endpoint that came from the hint cache and was not confirmed (plan
 /// step 4.4 fills this in).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedInfo {
     /// When it was last seen, in seconds since the Unix epoch.
     pub last_seen_unix: u64,
@@ -155,7 +158,21 @@ pub enum Effect {
     StartScan,
     /// Cancel the running scan.
     CancelScan,
+    /// Copy the selection: the loop asks [`App::copy_payload`] what to copy.
+    Copy,
 }
+
+/// What the copy key puts on the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyPayload {
+    /// What was copied, for the toast: a model id or an endpoint origin.
+    pub label: String,
+    /// The pretty JSON.
+    pub json: String,
+}
+
+/// How long a toast that is not sticky stays in the footer.
+pub const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
 /// The whole UI state.
 #[derive(Debug)]
@@ -191,6 +208,12 @@ pub struct App {
     pub now_unix: u64,
     /// Where the hint cache lives, for the help modal. `None` when no cache is in use.
     pub cache_path: Option<String>,
+    /// The checked cache directory, when the cache is in use (not `--no-cache`, and safe).
+    pub cache: Option<Cache>,
+    /// The entries read from the cache at start, the base the next save is merged into.
+    pub cached_entries: Vec<CacheEntry>,
+    /// When the footer toast was shown, if it is not sticky.
+    pub toast_at: Option<Instant>,
     /// Models, deduplicated.
     pub models: ModelAccumulator,
     /// Warnings of the scan.
@@ -280,6 +303,9 @@ impl App {
             results_scroll: Cell::new(0),
             now_unix: 0,
             cache_path: None,
+            cache: None,
+            cached_entries: Vec::new(),
+            toast_at: None,
             models: ModelAccumulator::default(),
             warnings: Vec::new(),
             filter: None,
@@ -397,8 +423,12 @@ impl App {
         };
         // Cached endpoints stay until the scan confirms them.
         self.endpoints.retain(|_, v| v.cached.is_some());
+        let rechecked = self.rechecks_cached();
         for v in self.endpoints.values_mut() {
             v.not_found = false;
+            if let Some(cached) = &mut v.cached {
+                cached.rechecked = rechecked;
+            }
         }
         self.open_ports.clear();
         self.stage_stats.clear();
@@ -409,6 +439,84 @@ impl App {
         self.warnings.clear();
         self.status = None;
         self.dirty = true;
+    }
+
+    /// Whether a scan with the current capabilities re-checks cached endpoints.
+    #[must_use]
+    pub fn rechecks_cached(&self) -> bool {
+        self.capabilities.contains(Capability::Hints)
+    }
+
+    /// Marks the cached endpoints a finished scan did not confirm. Only a scan with Hints on can
+    /// say so: without it the cached rows were never looked at.
+    pub fn mark_cached_not_found(&mut self) {
+        let hints_ran = self
+            .scan_capabilities
+            .is_some_and(|c| c.contains(Capability::Hints));
+        if !hints_ran {
+            return;
+        }
+        for view in self.endpoints.values_mut().filter(|v| v.cached.is_some()) {
+            view.not_found = true;
+        }
+        self.dirty = true;
+    }
+
+    /// What the copy key copies: the selected model (as the library's JSON) or the selected
+    /// endpoint. A cached endpoint was not confirmed by this run, so it is refused.
+    ///
+    /// # Errors
+    ///
+    /// The message to show when nothing can be copied.
+    pub fn copy_payload(&self) -> Result<CopyPayload, &'static str> {
+        match self.selection.as_ref().ok_or(view::COPY_NOTHING)? {
+            SelectionKey::Endpoint(origin) => {
+                let view = self
+                    .endpoints
+                    .values()
+                    .find(|v| &groups::origin(&v.endpoint) == origin)
+                    .ok_or(view::COPY_NOTHING)?;
+                if view.cached.is_some() {
+                    return Err(view::COPY_CACHED);
+                }
+                Ok(CopyPayload {
+                    label: origin.clone(),
+                    json: serde_json::to_string_pretty(&view.endpoint)
+                        .map_err(|_| view::COPY_FAILED)?,
+                })
+            }
+            SelectionKey::Model(origin, id) => {
+                let models = self.models.models();
+                let model = models
+                    .iter()
+                    .find(|m| &groups::origin(&m.endpoint) == origin && m.id() == id)
+                    .ok_or(view::COPY_NOTHING)?;
+                Ok(CopyPayload {
+                    label: id.clone(),
+                    json: serde_json::to_string_pretty(model).map_err(|_| view::COPY_FAILED)?,
+                })
+            }
+        }
+    }
+
+    /// Shows `toast` in the footer. A toast that is not sticky goes away after
+    /// [`TOAST_LIFETIME`], see [`App::expire_toast`].
+    pub fn set_toast(&mut self, toast: &Toast, now: Instant) {
+        self.status = Some(view::render_safe(&toast.text).into_owned());
+        self.toast_at = (!toast.sticky).then_some(now);
+        self.dirty = true;
+    }
+
+    /// Clears a toast that has been up for [`TOAST_LIFETIME`].
+    pub fn expire_toast(&mut self, now: Instant) {
+        if self
+            .toast_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= TOAST_LIFETIME)
+        {
+            self.toast_at = None;
+            self.status = None;
+            self.dirty = true;
+        }
     }
 
     /// A scan could not be started.
@@ -711,6 +819,7 @@ impl App {
                 }
                 return Effect::CancelScan;
             }
+            Action::Copy => return Effect::Copy,
             _ => {}
         }
         Effect::None

@@ -255,6 +255,12 @@ pub const TOKEN_SCOPE_WARNING: &str =
 pub const TARGETS_LOCAL: &str = "(local)";
 /// Shown when no provider is selected.
 pub const NO_PROVIDER: &str = "select at least one provider";
+/// The copy key with nothing selected.
+pub const COPY_NOTHING: &str = "select a model or an endpoint to copy";
+/// The copy key on a cached endpoint, which this run did not confirm (plan 4.4).
+pub const COPY_CACHED: &str = "confirm with a scan first";
+/// The selection could not be turned into JSON.
+pub const COPY_FAILED: &str = "cannot copy: the selection could not be written as JSON";
 /// How the scope preview ends when the targets are the local networks.
 pub const AND_LOOPBACK: &str = "and loopback 127.0.0.1, ::1";
 /// The title of the warnings modal when warnings were dropped.

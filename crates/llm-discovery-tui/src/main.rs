@@ -4,12 +4,8 @@
 
 mod advice;
 mod app;
-// The cache is wired into the app and the startup in the next slice of plan step 4.4.
-#[allow(dead_code)]
 mod cache;
 mod cli;
-// The copy key calls this once the selection's JSON is wired (plan step 4.4, next slice).
-#[allow(dead_code)]
 mod clipboard;
 mod clock;
 mod event_loop;
@@ -22,6 +18,7 @@ mod keymap;
 mod layout;
 #[allow(dead_code)]
 mod msg;
+mod session;
 mod startup;
 mod style;
 mod terminal;
@@ -43,7 +40,9 @@ use llm_discovery::Providers;
 
 use crate::app::App;
 use crate::cli::Cli;
+use crate::clock::SystemClock;
 use crate::event_loop::Starter;
+use crate::session::Session;
 use crate::startup::{Start, configure};
 use crate::style::{Styles, resolve_color};
 use crate::terminal::{TerminalGuard, install_panic_hook};
@@ -61,12 +60,26 @@ fn list_providers() {
     }
 }
 
+/// `--clear-cache`: removes the hint cache and the last copied JSON, then the program ends.
+fn clear_cache() -> anyhow::Result<()> {
+    let Some(dir) = cache::default_dir() else {
+        println!("no cache directory on this system; nothing to clear");
+        return Ok(());
+    };
+    cache::clear(&dir).with_context(|| format!("clearing {}", dir.display()))?;
+    println!("cleared the hint cache in {}", dir.display());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if cli.list_providers {
         list_providers();
         return Ok(());
+    }
+    if cli.clear_cache {
+        return clear_cache();
     }
     if !stdout().is_terminal() || cli.json.is_some() {
         bail!("headless mode is not available yet");
@@ -83,6 +96,12 @@ async fn main() -> anyhow::Result<()> {
             .error(ErrorKind::ValueValidation, message)
             .exit(),
     };
+    // After `configure`, so the cached rows know whether Hints is on. A cache that cannot be used is
+    // a footer notice, not an error: the scan does not need it.
+    let clock = SystemClock;
+    if let Some(notice) = session::setup(&mut app, &cli, &clock) {
+        app.status = Some(view::render_safe(&notice).into_owned());
+    }
 
     install_panic_hook();
     let mut guard = TerminalGuard::enter().context("preparing the terminal")?;
@@ -96,12 +115,14 @@ async fn main() -> anyhow::Result<()> {
     // Starting a scan is wired once the library driver exists (plan step 3.3).
     let mut starter: Box<Starter<'_>> =
         Box::new(|_, _, _| Err("starting a scan is not wired yet".to_owned()));
-    let result = event_loop::run(
+    let mut hooks = Session::new(clock);
+    let result = event_loop::run_with(
         guard.terminal(),
         &mut app,
         styles,
         EventStream::new(),
         &mut *starter,
+        &mut hooks,
         start == Start::Auto,
     )
     .await;

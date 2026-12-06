@@ -212,6 +212,7 @@ impl Cache {
     }
 
     /// The cache directory.
+    #[cfg(test)]
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir

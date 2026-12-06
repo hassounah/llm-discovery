@@ -2,6 +2,7 @@
 //! tick. The screen is redrawn on a tick, and only when the state is dirty.
 
 use std::io;
+use std::time::Instant;
 
 use crossterm::event::Event;
 use futures_util::{Stream, StreamExt};
@@ -10,7 +11,8 @@ use ratatui::backend::Backend;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::app::{App, Effect};
+use crate::app::{App, CopyPayload, Effect};
+use crate::clipboard::Toast;
 use crate::forwarder::TICK;
 use crate::msg::{CHANNEL_CAPACITY, Envelope};
 use crate::style::Styles;
@@ -27,6 +29,30 @@ pub struct ScanHandle {
 pub type Starter<'a> =
     dyn FnMut(&App, mpsc::Sender<Envelope>, u64) -> Result<ScanHandle, String> + 'a;
 
+/// What the loop asks of the outside world besides starting scans: the clipboard and the cache.
+pub trait Hooks {
+    /// Copies `payload` and says what happened.
+    fn copy(&mut self, app: &App, payload: &CopyPayload) -> Toast;
+    /// A scan ended, by finishing or failing. Remembers what should be remembered.
+    fn scan_ended(&mut self, app: &mut App);
+}
+
+/// Hooks that do nothing: a copy fails with a toast, and nothing is remembered.
+#[cfg(test)]
+pub struct NoHooks;
+
+#[cfg(test)]
+impl Hooks for NoHooks {
+    fn copy(&mut self, _: &App, _: &CopyPayload) -> Toast {
+        Toast {
+            text: "copy is not available".to_owned(),
+            sticky: false,
+        }
+    }
+
+    fn scan_ended(&mut self, _: &mut App) {}
+}
+
 /// What the loop did, for tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
@@ -40,12 +66,44 @@ pub struct Stats {
 /// # Errors
 ///
 /// Returns terminal I/O errors.
+#[cfg(test)]
 pub async fn run<B, E>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    styles: Styles,
+    events: E,
+    start: &mut Starter<'_>,
+    auto_start: bool,
+) -> io::Result<Stats>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    E: Stream<Item = io::Result<Event>> + Unpin,
+{
+    run_with(
+        terminal,
+        app,
+        styles,
+        events,
+        start,
+        &mut NoHooks,
+        auto_start,
+    )
+    .await
+}
+
+/// [`run`] with `hooks` for the copy key and for what a finished scan leaves behind.
+///
+/// # Errors
+///
+/// Returns terminal I/O errors.
+pub async fn run_with<B, E>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     styles: Styles,
     mut events: E,
     start: &mut Starter<'_>,
+    hooks: &mut dyn Hooks,
     auto_start: bool,
 ) -> io::Result<Stats>
 where
@@ -74,18 +132,33 @@ where
                             (h.cancel)();
                         }
                     }
+                    Effect::Copy => match app.copy_payload() {
+                        Ok(payload) => {
+                            let toast = hooks.copy(app, &payload);
+                            app.set_toast(&toast, Instant::now());
+                        }
+                        Err(message) => app.set_toast(
+                            &Toast { text: message.to_owned(), sticky: false },
+                            Instant::now(),
+                        ),
+                    },
                     Effect::None => {}
                 },
                 Some(Ok(Event::Resize(width, height))) => app.resize(width, height),
                 Some(Ok(_)) => {}
             },
             Some(envelope) = rx.recv() => {
+                let was_scanning = app.scanning();
                 app.on_msg(envelope);
                 if !app.scanning() {
                     handle = None;
+                    if was_scanning {
+                        hooks.scan_ended(app);
+                    }
                 }
             }
             _ = tick.tick() => {
+                app.expire_toast(Instant::now());
                 if app.dirty {
                     terminal
                         .draw(|frame| ui::draw(frame, app, &styles))
@@ -319,6 +392,145 @@ mod tests {
             !cancelled.load(Ordering::SeqCst),
             "a finished scan has nothing left to cancel"
         );
+    }
+
+    /// Hooks that record what the loop asked of them.
+    #[derive(Default)]
+    struct Recorder {
+        copied: Vec<String>,
+        ended: u32,
+    }
+
+    impl Hooks for Recorder {
+        fn copy(&mut self, _: &App, payload: &CopyPayload) -> Toast {
+            self.copied.push(payload.label.clone());
+            Toast {
+                text: format!("Copied {} (1 B) to clipboard", payload.label),
+                sticky: false,
+            }
+        }
+
+        fn scan_ended(&mut self, _: &mut App) {
+            self.ended += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_copy_key_reaches_the_hook_and_its_toast_is_shown() {
+        use crate::app::SelectionKey;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(async move {
+            tx.send(key('c')).expect("send");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(key('q')).expect("send");
+        });
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        let mut app = App::new(100, 30);
+        // Nothing selected: refused with a toast, and the hook is not called.
+        let mut hooks = Recorder::default();
+        let mut starter = no_scan();
+        run_with(
+            &mut terminal,
+            &mut app,
+            Styles::new(ColorMode::Plain),
+            feed(rx),
+            &mut starter,
+            &mut hooks,
+            false,
+        )
+        .await
+        .expect("run");
+        driver.await.expect("driver");
+        assert!(hooks.copied.is_empty());
+        assert_eq!(app.status.as_deref(), Some(crate::view::COPY_NOTHING));
+
+        // With a model selected, the hook gets its id.
+        let ep = serde_json::json!({
+            "base_url": "http://10.0.0.5:11434", "host": {"ip": "10.0.0.5"}, "port": 11434,
+            "provider": "ollama", "provider_name": "Ollama",
+            "identification": {"confidence": "confirmed"}, "auth": "not_required",
+            "tls": {"kind": "none"}, "source": "target"});
+        let found: ScanEvent = serde_json::from_value(serde_json::json!({
+            "event": "model_found", "model": {"schema_version": 1, "endpoint": ep,
+            "card": {"id": "llama3", "load_state": "unknown", "enriched": false}}}))
+        .expect("event");
+        app.scan_started(1);
+        app.on_msg(Envelope {
+            generation: 1,
+            msg: crate::msg::AppMsg::Event(Box::new(found)),
+        });
+        app.selection = Some(SelectionKey::Model(
+            "http://10.0.0.5:11434".to_owned(),
+            "llama3".to_owned(),
+        ));
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(key('c')).expect("send");
+        tx.send(key('q')).expect("send");
+        run_with(
+            &mut terminal,
+            &mut app,
+            Styles::new(ColorMode::Plain),
+            feed(rx),
+            &mut starter,
+            &mut hooks,
+            false,
+        )
+        .await
+        .expect("run");
+        assert_eq!(hooks.copied, ["llama3"]);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Copied llama3 (1 B) to clipboard")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_scan_ended_hook_runs_once_when_a_scan_finishes() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut starter = |_: &App, out: mpsc::Sender<Envelope>, generation: u64| {
+            let events = vec![
+                serde_json::json!({"event": "started", "scan_id": "s1", "targets": ["10.0.0.0/24"],
+                    "hosts": 1, "ports": [1], "capabilities": ["identify"],
+                    "permits": {"connect": 1, "http": 1}}),
+                serde_json::json!({"event": "finished", "scan_id": "s1", "duration_ms": 1,
+                    "hosts": 1, "ports_probed": 1, "ports_open": 0, "endpoints": 0,
+                    "endpoints_auth_required": 0, "endpoints_tls_failed": 0, "models": 0,
+                    "warnings": 0, "cancelled": false, "deadline_exceeded": false,
+                    "permits": {"connect": 1, "http": 1}}),
+            ];
+            tokio::spawn(async move {
+                for e in events {
+                    let ev: ScanEvent = serde_json::from_value(e).expect("event");
+                    let msg = crate::msg::AppMsg::Event(Box::new(ev));
+                    let _ = out.send(Envelope { generation, msg }).await;
+                }
+            });
+            Ok(ScanHandle {
+                cancel: Box::new(|| {}),
+            })
+        };
+        let driver = tokio::spawn(async move {
+            tx.send(key('s')).expect("send");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            tx.send(key('q')).expect("send");
+        });
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        let mut app = App::new(100, 30);
+        let mut hooks = Recorder::default();
+        run_with(
+            &mut terminal,
+            &mut app,
+            Styles::new(ColorMode::Plain),
+            feed(rx),
+            &mut starter,
+            &mut hooks,
+            false,
+        )
+        .await
+        .expect("run");
+        driver.await.expect("driver");
+        assert_eq!(hooks.ended, 1);
     }
 
     #[tokio::test]

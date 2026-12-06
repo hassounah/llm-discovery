@@ -1,0 +1,237 @@
+//! The hint cache and the clipboard as the app uses them (plan 4.4, TRD 3.7).
+//!
+//! At start the cache is opened and its entries become cached rows. When Hints is on they are also
+//! offered to the scan as `cached_hints`, which never receive a credential (decision D3). After a
+//! scan the endpoints it confirmed are merged into the cache and saved.
+
+use std::io::stdout;
+use std::net::IpAddr;
+use std::time::Instant;
+
+use llm_discovery::{
+    Capability, Credentials, DiscoveredEndpoint, Hint, ProviderId, Providers, ScanOptions,
+};
+use serde_json::json;
+
+use crate::app::{App, CachedInfo, CopyPayload, EndpointView};
+use crate::cache::{self, Cache, CacheEntry, MAX_ID_BYTES, MAX_MODEL_IDS, Notice};
+use crate::cli::Cli;
+use crate::clipboard::{self, System, Toast};
+use crate::clock::Clock;
+use crate::event_loop::Hooks;
+use crate::view;
+
+/// The words for a cache notice. The cache is off, or part of it was ignored, and the scan goes on.
+#[must_use]
+pub fn notice_text(notice: &Notice) -> String {
+    match notice {
+        Notice::NoDirectory => "hint cache off: no cache directory (no home directory)".to_owned(),
+        Notice::UnsafeDirectory(why) => format!("hint cache off: the directory is unsafe: {why}"),
+        Notice::UnsafeFile(why) => format!("hint cache ignored: {why}"),
+        Notice::Ignored(why) => format!("hint cache ignored: {why}"),
+    }
+}
+
+/// Opens the cache and shows what it holds as cached rows. Does nothing with `--no-cache`.
+///
+/// Returns the notice to show when the cache could not be used or was partly ignored.
+pub fn setup(app: &mut App, cli: &Cli, clock: &dyn Clock) -> Option<String> {
+    app.now_unix = clock.now_unix();
+    if cli.no_cache {
+        return None;
+    }
+    let notice = match cache::default_dir() {
+        None => Some(Notice::NoDirectory),
+        Some(dir) => match Cache::open(&dir) {
+            Err(notice) => Some(notice),
+            Ok(cache) => {
+                let loaded = cache.load(app.now_unix);
+                app.cache_path = Some(cache.path().display().to_string());
+                app.cache = Some(cache);
+                load_rows(app, &loaded.entries);
+                app.cached_entries = loaded.entries;
+                loaded.notice
+            }
+        },
+    };
+    notice.as_ref().map(notice_text)
+}
+
+/// Adds a cached row for each entry whose origin is an address. A name cannot be a row key before
+/// it is resolved, so a hint by name is still offered to the scan but is not shown until it answers.
+pub fn load_rows(app: &mut App, entries: &[CacheEntry]) {
+    let rechecked = app.rechecks_cached();
+    for entry in entries {
+        if let Some((key, view)) = cached_view(entry, rechecked) {
+            app.endpoints.entry(key).or_insert(view);
+        }
+    }
+    app.dirty = true;
+}
+
+/// The row for one cache entry, with its key. `None` when the origin is not an address.
+fn cached_view(entry: &CacheEntry, rechecked: bool) -> Option<((IpAddr, u16), EndpointView)> {
+    let origin = entry.hint.origin();
+    let ip = origin
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .ok()?
+        .to_canonical();
+    let port = origin.port_or_known_default()?;
+    let mut value = json!({
+        "base_url": origin.as_str().trim_end_matches('/'),
+        "host": {"ip": ip.to_string()},
+        "port": port,
+        "identification": {"confidence": "unidentified"},
+        "auth": "unknown",
+        "tls": {"kind": if origin.scheme() == "https" { "unverified" } else { "none" }},
+        "source": "hint",
+    });
+    if let Some(id) = entry.hint.provider() {
+        value["provider"] = json!(id.as_str());
+        if let Some(def) = Providers::builtin().enabled().find(|d| d.id() == id) {
+            value["provider_name"] = json!(def.display_name());
+        }
+    }
+    let endpoint: DiscoveredEndpoint = serde_json::from_value(value).ok()?;
+    let mut view = EndpointView::new(endpoint);
+    view.cached = Some(CachedInfo {
+        last_seen_unix: entry.last_seen_unix,
+        rechecked,
+    });
+    Some(((ip, port), view))
+}
+
+/// The hints to offer the scan: the cache's entries, and only when Hints is on (OI-21). Without
+/// Hints the library would ignore them and warn; the rows are shown either way.
+#[must_use]
+pub fn cached_hints(app: &App) -> Vec<Hint> {
+    if !app.capabilities.contains(Capability::Hints) {
+        return Vec::new();
+    }
+    app.cached_entries.iter().map(|e| e.hint.clone()).collect()
+}
+
+/// The entries for what this scan confirmed: every endpoint it identified, with the models it
+/// served. Cached rows it did not confirm are not here; [`cache::merge`] keeps them.
+#[must_use]
+pub fn confirmed_entries(app: &App, now_unix: u64) -> Vec<CacheEntry> {
+    let models = app.models.models();
+    app.endpoints
+        .values()
+        .filter(|v| v.cached.is_none())
+        .filter_map(|v| {
+            let provider = v.endpoint.provider.clone()?;
+            let hint = Hint::new(v.endpoint.base_url.clone())
+                .ok()?
+                .with_provider(provider);
+            let model_ids = models
+                .iter()
+                .filter(|m| {
+                    (m.endpoint.host.ip, m.endpoint.port) == (v.endpoint.host.ip, v.endpoint.port)
+                })
+                .map(|m| m.id().to_owned())
+                .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
+                .take(MAX_MODEL_IDS)
+                .collect();
+            Some(CacheEntry {
+                hint,
+                last_seen_unix: now_unix,
+                model_ids,
+            })
+        })
+        .collect()
+}
+
+/// The scan options the starter uses: the capabilities and providers on screen, the cached hints,
+/// and the credentials from the environment.
+///
+/// # Errors
+///
+/// The library's message when the options do not validate.
+// The scan starter calls this once the library's `scan_stream_with` exists (plan step 3.3b).
+#[allow(dead_code)]
+pub fn scan_options(app: &App, cli: &Cli) -> Result<ScanOptions, String> {
+    let mut builder = ScanOptions::builder()
+        .capabilities(app.capabilities)
+        .cached_hints(cached_hints(app))
+        .credentials(Credentials::from_env())
+        .allow_public_targets(app.allow_public)
+        .accept_invalid_certs(cli.insecure)
+        .raise_fd_limit(!cli.no_raise_fd_limit);
+    if let Some(path) = &cli.ca_file {
+        builder = builder.ca_file(path);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// The providers a scan looks for: those ticked in the providers panel.
+///
+/// # Errors
+///
+/// The library's message when none can be selected.
+// Used by the scan starter, like [`scan_options`].
+#[allow(dead_code)]
+pub fn scan_providers(app: &App) -> Result<Providers, String> {
+    let ids: Vec<ProviderId> = app.enabled_providers();
+    Providers::only(ids).map_err(|e| e.to_string())
+}
+
+/// The real hooks: the system clipboard, the terminal for OSC 52, and the cache.
+pub struct Session<C: Clock> {
+    clipboard: System,
+    clock: C,
+}
+
+impl<C: Clock> Session<C> {
+    /// Hooks that tell time with `clock`.
+    pub fn new(clock: C) -> Self {
+        Self {
+            clipboard: System::default(),
+            clock,
+        }
+    }
+}
+
+impl<C: Clock> Hooks for Session<C> {
+    fn copy(&mut self, app: &App, payload: &CopyPayload) -> Toast {
+        let label = view::render_safe(&payload.label);
+        let size = view::bytes_label(u64::try_from(payload.json.len()).unwrap_or(u64::MAX));
+        let (_, toast) = clipboard::copy(
+            &payload.json,
+            &label,
+            &size,
+            &mut self.clipboard,
+            &mut stdout(),
+            app.cache.as_ref(),
+        );
+        toast
+    }
+
+    fn scan_ended(&mut self, app: &mut App) {
+        app.now_unix = self.clock.now_unix();
+        app.mark_cached_not_found();
+        let Some(cache) = app.cache.clone() else {
+            return;
+        };
+        let confirmed = confirmed_entries(app, app.now_unix);
+        if confirmed.is_empty() {
+            return;
+        }
+        let merged = cache::merge(app.cached_entries.clone(), confirmed, app.now_unix);
+        match cache.save(&merged) {
+            Ok(()) => app.cached_entries = merged,
+            Err(e) => {
+                let toast = Toast {
+                    text: format!("hint cache not saved: {e}"),
+                    sticky: false,
+                };
+                app.set_toast(&toast, Instant::now());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
