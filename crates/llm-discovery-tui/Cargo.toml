@@ -19,9 +19,6 @@ include = [
     "LICENSE-APACHE",
 ]
 
-[package.metadata.docs.rs]
-all-features = true
-
 [[bin]]
 name = "llm-discovery-tui"
 path = "src/main.rs"
