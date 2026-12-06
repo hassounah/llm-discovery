@@ -23,7 +23,7 @@ use crate::credentials::Credential;
 use crate::event::{ScanEvent, StageStats};
 use crate::http::transport::Origin;
 use crate::model::{DiscoveredEndpoint, ModelCard};
-use crate::target::{Hint, HostRef};
+use crate::target::HostRef;
 
 /// Channel capacity for hosts.
 pub(crate) const HOST_CHANNEL: usize = 256;
@@ -169,19 +169,13 @@ pub(crate) struct EndpointCtx {
     pub(crate) credential: Option<Credential>,
 }
 
-/// T0: emits `HintFound` for every hint, then forwards hints that need probing.
-pub(crate) async fn run_hints(ctx: StageCtx<Hint, Hint>) {
-    let _ = ctx;
-    unimplemented!("the Hints stage lands in plan step 3.4")
-}
-
 /// T1: checks which hosts answer (ICMP, with a TCP fallback).
 pub(crate) async fn run_alive(ctx: StageCtx<IpAddr, HostRef>) {
     let _ = ctx;
     unimplemented!("the HostAlive stage lands in plan step 3.4")
 }
 
-// T2, the port sweep, lives in `pipeline::sweep` (`run_sweep`). T3 and T4 live in
+// T0 lives in `pipeline::hints`, T2 in `pipeline::sweep` (`run_sweep`), and T3 and T4 in
 // `pipeline::stages` (`run_identify`, `run_enrich`).
 
 #[cfg(test)]

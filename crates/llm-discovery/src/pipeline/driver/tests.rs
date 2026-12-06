@@ -94,23 +94,9 @@ impl Connector for Scripted {
     }
 }
 
-/// T0 stand-in: reports every hint and forwards it.
-fn fake_hints() -> HintsFn {
-    Arc::new(|mut ctx| {
-        Box::pin(async move {
-            while let Some(hint) = ctx.input.recv().await {
-                ctx.stats.update(|s| s.items_in += 1);
-                let found = ScanEvent::HintFound { hint: hint.clone() };
-                if !ctx.events.send(found).await {
-                    return;
-                }
-                ctx.stats.update(|s| s.items_out += 1);
-                if ctx.output.send(hint).await.is_err() {
-                    return;
-                }
-            }
-        })
-    })
+/// The real T0 stage.
+fn real_hints() -> HintsFn {
+    Arc::new(|ctx| Box::pin(run_hints(ctx)))
 }
 
 /// T1 stand-in: every address answers on port 22.
@@ -184,7 +170,7 @@ impl Harness {
                 in_flight: Arc::clone(&self.in_flight),
             }),
             connector,
-            hints: fake_hints(),
+            hints: real_hints(),
             alive: fake_alive(),
         }
     }
@@ -650,15 +636,14 @@ async fn hint_preparation_tags_guards_and_resolves() {
     ]);
     let p = prepare_hints(&o, &plan, &resolver, true).await;
 
+    // Only accepted hints are reported: the metadata address and the failed name are not.
     let origins: Vec<&str> = p.feed.iter().map(|h| h.origin().as_str()).collect();
     assert_eq!(
         origins,
         [
             "http://10.0.0.5:11434/",
             "https://10.0.0.7:8443/",
-            "http://169.254.169.254/",
             "http://box.lan:8000/",
-            "http://gone.lan:8000/",
             "http://10.0.0.8:3000/"
         ]
     );
@@ -747,6 +732,55 @@ async fn hint_preparation_does_not_resolve_when_no_stage_will_connect() {
     assert_eq!(p.feed.len(), 1);
     assert!(p.targets.is_empty());
     assert!(resolver.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_address_literal_hint_still_meets_the_guard_when_nothing_connects() {
+    let mut o = options(Capabilities::NONE.with(Capability::Hints));
+    o.hints = vec![
+        hint("http://10.0.0.5:8000"),
+        hint("http://8.8.8.8:8000"),
+        hint("http://169.254.169.254:80"),
+        hint("http://box.lan:8000"),
+    ];
+    let plan = prepare(
+        &Targets::parse("10.0.0.5").unwrap(),
+        &options(Capabilities::ALL),
+        &FakeResolver::with(&[]),
+    )
+    .await
+    .unwrap();
+    let resolver = FakeResolver::with(&[]);
+    let p = prepare_hints(&o, &plan, &resolver, false).await;
+    let origins: Vec<&str> = p.feed.iter().map(|h| h.origin().as_str()).collect();
+    assert_eq!(origins, ["http://10.0.0.5:8000/", "http://box.lan:8000/"]);
+    let refused: Vec<&str> = p
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            ScanWarning::OutOfScope { target, .. } => Some(target.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, ["http://8.8.8.8:8000/", "http://169.254.169.254/"]);
+    assert!(
+        resolver.calls.lock().unwrap().is_empty(),
+        "the name was not looked up"
+    );
+}
+
+#[tokio::test]
+async fn a_public_hint_is_dropped_before_any_hint_event() {
+    let h = Harness::new();
+    let mut o = options(Capabilities::NONE.with(Capability::Hints));
+    o.hints = vec![hint("http://8.8.8.8:8000"), hint("http://10.0.0.5:8000")];
+    let r = run(&h, o, HOST).await;
+    assert_eq!(count_of(&r, "hint"), 1);
+    assert!(r.events.iter().any(|e| matches!(
+        e,
+        ScanEvent::Warning(ScanWarning::OutOfScope { target, .. }) if target.contains("8.8.8.8")
+    )));
+    assert_eq!(h.connects(), 0, "a terminal hint opens no connection");
 }
 
 // ---- limits ----------------------------------------------------------------------------------
@@ -978,7 +1012,7 @@ fn real_backends(budget: &MemoryBudget, body_cap: usize) -> Backends {
         .with_caps(64 * 1024, body_cap)
         .with_memory_budget(budget.clone());
     let mut backends = Backends::real(Arc::new(scan));
-    backends.hints = fake_hints();
+    backends.hints = real_hints();
     backends
 }
 

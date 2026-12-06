@@ -29,12 +29,13 @@ use tracing::Instrument;
 use url::{Host, Url};
 
 use super::caps::{HintLane, Wiring, wiring};
+use super::hints::run_hints;
 use super::ledger::{Ledger, PROGRESS_INTERVAL};
 use super::limits::{open_fd_count, plan as plan_pools, raise_fd_limit, soft_fd_limit};
 use super::rtt::RttTable;
 use super::stage::{
     ENDPOINT_CHANNEL, EndpointCtx, EventSink, HOST_CHANNEL, HostMap, PORT_CHANNEL, StageCtx,
-    StageStatsHandle, run_alive, run_hints,
+    StageStatsHandle, run_alive,
 };
 use super::stages::{
     AliasTable, IdentifyParts, Seen, Shared, drain, run_enrich, run_expander, run_identify,
@@ -105,7 +106,8 @@ fn count(n: u128) -> u64 {
 /// The hints of a scan, ready for the network stages.
 #[derive(Debug, Default)]
 pub(crate) struct PreparedHints {
-    /// Each distinct origin once, in the order supplied, for T0.
+    /// Each distinct accepted origin once, in the order supplied, for T0. A hint the scope guard
+    /// refused, or whose name did not resolve, is not here (its warning is in `warnings`).
     pub(crate) feed: Vec<Hint>,
     /// The target for each origin that passed the guard, by origin.
     pub(crate) targets: HashMap<Url, Target>,
@@ -146,7 +148,27 @@ pub(crate) async fn prepare_hints<R: Resolve>(
         feed,
         ..PreparedHints::default()
     };
+    let allow_public = options.allow_public_targets();
     if !resolve {
+        // Nothing connects, so names are not looked up. An address literal is still checked, and a
+        // hint the guard refuses is neither reported nor kept (TRD 3.6.1).
+        out.feed.retain(|hint| {
+            let literal = match hint.origin().host() {
+                Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip).to_canonical()),
+                Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip).to_canonical()),
+                _ => None,
+            };
+            match literal {
+                Some(ip) if !is_in_scope(ip, allow_public) => {
+                    out.warnings.push(ScanWarning::OutOfScope {
+                        target: hint.origin().to_string(),
+                        count: 1,
+                    });
+                    false
+                }
+                _ => true,
+            }
+        });
         return out;
     }
 
@@ -165,7 +187,6 @@ pub(crate) async fn prepare_hints<R: Resolve>(
         looked_up.insert(r.name, r.result);
     }
 
-    let allow_public = options.allow_public_targets();
     for hint in &out.feed {
         let origin = hint.origin();
         let kind = kinds.get(origin).copied().unwrap_or(HintKind::Explicit);
@@ -242,6 +263,9 @@ pub(crate) async fn prepare_hints<R: Resolve>(
             },
         );
     }
+    // Only a hint that was accepted is reported and forwarded. The others raised a warning above.
+    out.feed
+        .retain(|hint| out.targets.contains_key(hint.origin()));
     out
 }
 
