@@ -23,7 +23,6 @@ const ALLOWED_TYPES: &[(&str, &str)] = &[
     ("url", "Url"),
     ("ipnet", "IpNet"),
     ("futures_core", "Stream"),
-    ("futures_util", "StreamExt"),
     // serde's own traits are how every serializable public type is expressed; serde is 1.x.
     ("serde", "Serialize"),
     ("serde", "Deserialize"),

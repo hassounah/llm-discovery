@@ -123,7 +123,7 @@ fn compile_time_assertions_hold() {
 }
 
 #[test]
-fn stream_ext_is_reexported() {
-    fn needs_stream_ext<S: llm_discovery::StreamExt>() {}
-    needs_stream_ext::<ScanStream>();
+fn the_stream_is_a_futures_core_stream() {
+    fn needs_stream<S: futures_core::Stream>() {}
+    needs_stream::<ScanStream>();
 }

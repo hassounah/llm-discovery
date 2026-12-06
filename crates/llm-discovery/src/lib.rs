@@ -48,7 +48,6 @@ pub use event::{
     AliveMethod, CredentialOutcome, Permits, Progress, ScanEvent, ScanFailure, ScanSummary,
     ScanWarning, StageStats,
 };
-pub use futures_util::StreamExt;
 pub use model::{
     AuthStatus, Confidence, DiscoveredEndpoint, DiscoveredModel, Identification, LoadState,
     ModelCard, ModelFeature, Source, TlsStatus,
