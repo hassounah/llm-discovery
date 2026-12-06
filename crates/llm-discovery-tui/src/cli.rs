@@ -58,7 +58,8 @@ pub enum JsonMode {
 
 /// Discover self-hosted LLM servers on localhost or a network range.
 #[derive(Debug, Parser)]
-#[command(name = "llm-discovery-tui", version, about, after_help = AFTER_HELP)]
+// `bin_name` is fixed so the usage line is the same everywhere (Windows would add `.exe`).
+#[command(name = "llm-discovery-tui", bin_name = "llm-discovery-tui", version, about, after_help = AFTER_HELP)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Cli {
     /// Addresses, ranges, CIDRs or hostnames, comma- or whitespace-separated. Default: this host.

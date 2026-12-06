@@ -292,11 +292,11 @@ fn list_providers_matches_the_library_port_plan_and_the_generated_table() {
     }
 }
 
-/// A stable version, so the snapshot does not change on a release, and the program name without
-/// the `.exe` that Windows adds to the usage line.
+/// A stable version, so the snapshot does not change on a release. Line endings are normalised so a
+/// Windows checkout of the snapshot cannot differ.
 fn without_version(s: &str) -> String {
     s.replace(env!("CARGO_PKG_VERSION"), "<version>")
-        .replace("llm-discovery-tui.exe", "llm-discovery-tui")
+        .replace("\r\n", "\n")
 }
 
 #[test]
