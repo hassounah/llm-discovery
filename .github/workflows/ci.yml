@@ -225,6 +225,22 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
       - run: cargo package -p llm-discovery -p llm-discovery-tui --locked
+      # The release workflow compares package digests between two jobs. Prove the digest does not
+      # depend on file times: package again after touching sources, and the digests must match.
+      - name: Package digests are stable
+        run: |
+          first=$(bash .github/scripts/package-digest.sh)
+          echo "$first"
+          sleep 2
+          touch crates/llm-discovery/src/lib.rs crates/llm-discovery-tui/src/main.rs
+          rm -f target/package/*.crate
+          cargo package -p llm-discovery -p llm-discovery-tui --locked --no-verify
+          second=$(bash .github/scripts/package-digest.sh)
+          if [ "$first" != "$second" ]; then
+            echo "::error::the package digests changed after touching the sources"
+            echo "$second"
+            exit 1
+          fi
       - run: cargo xtask check-package
 
   api-scan:
