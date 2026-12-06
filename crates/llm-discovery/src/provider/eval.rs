@@ -350,6 +350,7 @@ mod tests {
             status,
             headers: vec![("server".into(), "llama.cpp".into())],
             body: Arc::new(body),
+            charge: None,
             tls: TlsStatus::None,
         }
     }

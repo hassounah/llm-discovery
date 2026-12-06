@@ -107,6 +107,7 @@ impl Canned {
             status: self.status,
             headers: self.headers,
             body: Arc::new(body),
+            charge: None,
             tls: TlsStatus::None,
         }
     }

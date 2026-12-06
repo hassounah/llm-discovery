@@ -988,6 +988,61 @@ async fn a_four_mib_array_of_zeros_cannot_fit_the_memory_budget() {
 }
 
 #[tokio::test]
+async fn a_parsed_body_is_charged_until_its_response_is_dropped() {
+    let budget = MemoryBudget::new(1024 * 1024);
+    let total = budget.total_bytes();
+    let scan = plain_scan().with_memory_budget(budget.clone());
+    let body = br#"{"a":[1,2,3],"b":"text"}"#;
+    let server = RawServer::start(Behaviour::Static(http_response("200 OK", &[], body))).await;
+    let origin = ip_origin(false, server.addr.port());
+
+    let first = fetch(&scan, &origin, "/", None, 5 * SECOND).await.unwrap();
+    let charged = total - budget.available_bytes();
+    assert!(charged > 0, "the body is charged while it is alive");
+    // A clone shares the one charge, and the last drop releases it.
+    let second = first.clone();
+    drop(first);
+    assert_eq!(total - budget.available_bytes(), charged);
+    drop(second);
+    assert_eq!(budget.available_bytes(), total);
+    assert_eq!(budget.peak_charged_bytes(), charged);
+
+    // An empty body costs nothing.
+    let empty = RawServer::start(Behaviour::Static(http_response("200 OK", &[], b""))).await;
+    let r = fetch(
+        &scan,
+        &ip_origin(false, empty.addr.port()),
+        "/",
+        None,
+        5 * SECOND,
+    )
+    .await
+    .unwrap();
+    assert!(r.charge.is_none());
+}
+
+#[tokio::test]
+async fn a_full_budget_makes_the_next_body_wait_and_time_out_instead_of_hanging() {
+    let budget = MemoryBudget::new(64 * 1024);
+    let hold = budget.try_charge(budget.total_bytes()).expect("all of it");
+    let scan = plain_scan().with_memory_budget(budget.clone());
+    let server = RawServer::start(Behaviour::Static(http_response(
+        "200 OK",
+        &[],
+        br#"{"a":1}"#,
+    )))
+    .await;
+    let origin = ip_origin(false, server.addr.port());
+    let err = fetch(&scan, &origin, "/", None, Duration::from_millis(300))
+        .await
+        .expect_err("no room for the body");
+    assert_eq!(err.kind(), "timeout");
+    // Once room appears, the same fetch succeeds.
+    drop(hold);
+    assert!(fetch(&scan, &origin, "/", None, 5 * SECOND).await.is_ok());
+}
+
+#[tokio::test]
 async fn response_headers_are_lowercased_sanitized_and_bounded() {
     let mut headers = vec![
         // A tab is a legal header byte and a Cc character, so it is the one that reaches the sanitizer.
@@ -1066,6 +1121,7 @@ impl Transport for FlakyFds {
                 status: 200,
                 headers: Vec::new(),
                 body: Arc::new(ParsedBody::Empty),
+                charge: None,
                 tls: TlsStatus::None,
             })
         })

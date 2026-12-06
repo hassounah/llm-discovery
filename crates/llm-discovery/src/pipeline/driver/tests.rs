@@ -1000,6 +1000,7 @@ async fn sixty_four_large_endpoints_stay_within_the_memory_budget_and_finish() {
     assert_eq!(summary.models, 64);
     let peak = budget.peak_charged_bytes();
     assert!(peak <= total, "peak charged {peak} of {total}");
+    assert!(peak >= BODY, "the bodies were charged: peak {peak}");
     assert_eq!(budget.available_bytes(), total, "nothing is left charged");
 }
 

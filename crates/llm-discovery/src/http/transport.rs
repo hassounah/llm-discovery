@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::credentials::Credential;
 use crate::model::TlsStatus;
+use crate::pipeline::limits::MemPermit;
 
 /// The URL scheme of an origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,6 +81,10 @@ pub(crate) struct Fetched {
     /// Lower-cased names of the headers the library cares about, with their values.
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Arc<ParsedBody>,
+    /// The memory-budget charge for `body`, released when the last clone of this response drops,
+    /// so the budget bounds the bodies that are alive. `None` without a budget, and for canned
+    /// responses in tests.
+    pub(crate) charge: Option<Arc<MemPermit>>,
     /// The TLS state of the connection that produced this response: `None` for plain HTTP,
     /// `Verified`, or `Unverified` under `accept_invalid_certs`. Failures are `FetchError::Tls`.
     pub(crate) tls: TlsStatus,
