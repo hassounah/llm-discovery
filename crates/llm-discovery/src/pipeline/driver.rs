@@ -204,7 +204,19 @@ pub(crate) async fn prepare_hints<R: Resolve>(
             });
             continue;
         };
-        let covered = plan.set.contains(first);
+        // A name that resolves partly inside the targets is pinned to the covered addresses only,
+        // so a hint can never reach an address the user did not target. One that resolves wholly
+        // outside them keeps its in-scope addresses and is marked out of target.
+        let covered_ips: Vec<IpAddr> = kept
+            .iter()
+            .copied()
+            .filter(|ip| plan.set.contains(*ip))
+            .collect();
+        let covered = !covered_ips.is_empty();
+        let (first, kept) = match covered_ips.first().copied() {
+            Some(c) => (c, covered_ips),
+            None => (first, kept),
+        };
         let Some(port) = origin.port_or_known_default() else {
             continue;
         };

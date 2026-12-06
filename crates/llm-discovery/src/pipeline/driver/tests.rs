@@ -695,6 +695,40 @@ async fn hint_preparation_tags_guards_and_resolves() {
 }
 
 #[tokio::test]
+async fn a_name_resolving_partly_outside_the_targets_is_pinned_to_the_covered_addresses() {
+    let mut o = options(Capabilities::ALL);
+    o.hints = vec![
+        hint("http://a.lan:1"),
+        hint("http://b.lan:1"),
+        hint("http://c.lan:1"),
+    ];
+    let plan = prepare(
+        &Targets::parse("10.0.0.5").unwrap(),
+        &o,
+        &FakeResolver::with(&[]),
+    )
+    .await
+    .unwrap();
+    let resolver = FakeResolver::with(&[
+        ("a.lan", Ok(vec!["10.0.0.5", "10.0.0.9"])),
+        ("b.lan", Ok(vec!["10.0.0.9", "10.0.0.5"])),
+        ("c.lan", Ok(vec!["10.0.0.9", "10.0.0.10"])),
+    ]);
+    let p = prepare_hints(&o, &plan, &resolver, true).await;
+    let target = |origin: &str| p.targets.get(&Url::parse(origin).unwrap()).unwrap();
+
+    for name in ["http://a.lan:1", "http://b.lan:1"] {
+        let t = target(name);
+        assert_eq!(t.pin, [ip("10.0.0.5")], "{name}: only the covered address");
+        assert_eq!(t.host.ip, ip("10.0.0.5"));
+        assert!(!t.out_of_target && t.in_scope);
+    }
+    let none = target("http://c.lan:1");
+    assert!(none.out_of_target);
+    assert_eq!(none.pin, [ip("10.0.0.9"), ip("10.0.0.10")]);
+}
+
+#[tokio::test]
 async fn hint_preparation_does_not_resolve_when_no_stage_will_connect() {
     let mut o = options(Capabilities::ALL);
     o.hints = vec![hint("http://box.lan:8000")];
