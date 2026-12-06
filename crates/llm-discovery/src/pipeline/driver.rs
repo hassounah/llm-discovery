@@ -765,19 +765,59 @@ async fn run<R: Resolve>(
     } = input;
     let wire = wiring(options.capabilities);
 
-    // 1. Everything that can fail before `Started`.
+    // The scan deadline starts with the scan, before any name is resolved, and fires the token.
+    let deadline_hit = Arc::new(AtomicBool::new(false));
+    let deadline_task = options.scan_deadline.map(|limit| {
+        let flag = Arc::clone(&deadline_hit);
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(limit) => {
+                    flag.store(true, Ordering::Release);
+                    token.cancel();
+                }
+                () = token.cancelled() => {}
+            }
+        })
+    });
+
+    // 1. Everything that can fail before `Started`. Name resolution is raced against the token, so
+    //    a cancel or the deadline ends the scan instead of waiting for a slow resolver.
     let hint_lane_connects = matches!(wire.hint_lane, Some(HintLane::Identify | HintLane::Sweep));
-    let prepared = match prepare(&targets, &options, resolver).await {
-        Ok(plan) => prepare_hints(&options, &plan, resolver, hint_lane_connects)
-            .await
-            .map(|hints| (plan, hints)),
-        Err(error) => Err(error),
+    let preparing = async {
+        match prepare(&targets, &options, resolver).await {
+            Ok(plan) => prepare_hints(&options, &plan, resolver, hint_lane_connects)
+                .await
+                .map(|hints| (plan, hints)),
+            Err(error) => Err(error),
+        }
+    };
+    let prepared = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let deadline = deadline_hit.load(Ordering::Acquire);
+            let (models, warnings) = (Vec::new(), Vec::new());
+            Err(if deadline {
+                ScanError::DeadlineExceeded { models, warnings }
+            } else {
+                ScanError::Cancelled { models, warnings }
+            })
+        }
+        prepared = preparing => prepared,
     };
     let (plan, hints) = match prepared {
         Ok(both) => both,
         Err(error) => {
             tracing::debug!(code = error.code(), "scan failed before Started");
-            let summary = empty_summary(scan_id, started, Some(failure_of(&error)));
+            if let Some(task) = deadline_task {
+                task.abort();
+            }
+            let mut summary = empty_summary(scan_id, started, Some(failure_of(&error)));
+            match &error {
+                ScanError::Cancelled { .. } => summary.cancelled = true,
+                ScanError::DeadlineExceeded { .. } => summary.deadline_exceeded = true,
+                _ => {}
+            }
             state.set_error(error);
             state.set_summary(summary);
             return;
@@ -838,22 +878,6 @@ async fn run<R: Resolve>(
     for warning in warnings {
         ok = ok && sink.send(ScanEvent::Warning(warning)).await;
     }
-
-    // The deadline fires the scan's token.
-    let deadline_hit = Arc::new(AtomicBool::new(false));
-    let deadline_task = options.scan_deadline.map(|limit| {
-        let flag = Arc::clone(&deadline_hit);
-        let token = cancel.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = tokio::time::sleep(limit) => {
-                    flag.store(true, Ordering::Release);
-                    token.cancel();
-                }
-                () = token.cancelled() => {}
-            }
-        })
-    });
 
     let stats: Vec<(Capability, StageStatsHandle)> = [
         Capability::Hints,

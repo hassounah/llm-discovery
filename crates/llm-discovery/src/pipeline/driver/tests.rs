@@ -1085,6 +1085,69 @@ async fn cancelling_before_the_scan_starts_still_yields_a_summary() {
 }
 
 #[tokio::test]
+async fn cancelling_during_name_resolution_ends_the_scan_without_waiting_for_the_resolver() {
+    let h = Harness::new();
+    let resolver = FakeResolver {
+        delay: Some(Duration::from_secs(2)),
+        ..FakeResolver::with(&[("slow.test", Ok(vec![HOST]))])
+    };
+    let cancel = CancelToken::new();
+    let canceller = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ms(100)).await;
+            cancel.cancel();
+        })
+    };
+    let began = std::time::Instant::now();
+    let r = run_with(
+        &h,
+        options(Capabilities::STANDARD),
+        "slow.test",
+        cancel,
+        &resolver,
+    )
+    .await;
+    canceller.await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(r.events.is_empty(), "no Started: {:?}", kinds(&r));
+    assert!(
+        matches!(r.error, Some(ScanError::Cancelled { .. })),
+        "{:?}",
+        r.error
+    );
+    assert!(r.summary.cancelled && !r.summary.deadline_exceeded);
+    assert_eq!(h.connects(), 0);
+}
+
+#[tokio::test]
+async fn the_scan_deadline_also_covers_name_resolution() {
+    let h = Harness::new();
+    let resolver = FakeResolver {
+        delay: Some(Duration::from_secs(2)),
+        ..FakeResolver::with(&[("slow.test", Ok(vec![HOST]))])
+    };
+    let mut o = options(Capabilities::STANDARD);
+    o.scan_deadline = Some(ms(150));
+    let began = std::time::Instant::now();
+    let r = run_with(&h, o, "slow.test", CancelToken::new(), &resolver).await;
+    assert!(
+        began.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        matches!(r.error, Some(ScanError::DeadlineExceeded { .. })),
+        "{:?}",
+        r.error
+    );
+    assert!(r.summary.deadline_exceeded && !r.summary.cancelled);
+}
+#[tokio::test]
 async fn the_scan_deadline_fires_the_token_and_is_reported_as_a_deadline() {
     let mut h = Harness::new();
     h.delay = Duration::from_secs(30);

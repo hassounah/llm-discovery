@@ -13,6 +13,12 @@ use futures_util::stream;
 
 /// How many lookups run at once.
 pub(crate) const MAX_CONCURRENT_LOOKUPS: usize = 16;
+/// The most names looked up in one list (targets, or hints). The rest are reported as failed, so a
+/// hostile or careless list cannot start thousands of lookups.
+pub(crate) const MAX_NAMES: usize = 256;
+/// The most addresses kept from one answer, in sorted order. A name that resolves to more is
+/// pinned to the first of them only, so an answer cannot grow the pin lists without bound.
+pub(crate) const MAX_ADDRS_PER_NAME: usize = 32;
 /// How long one lookup may take.
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// The longest failure reason kept.
@@ -70,7 +76,8 @@ async fn resolve_with_timeout<R: Resolve>(
     names: &[String],
     timeout: Duration,
 ) -> Vec<Resolution> {
-    stream::iter(names.iter().cloned())
+    let (lookups, skipped) = names.split_at(names.len().min(MAX_NAMES));
+    let mut out: Vec<Resolution> = stream::iter(lookups.iter().cloned())
         .map(|name| async move {
             let outcome = tokio::time::timeout(timeout, resolver.lookup(&name)).await;
             let result = match outcome {
@@ -81,6 +88,7 @@ async fn resolve_with_timeout<R: Resolve>(
                         ips.into_iter().map(|ip| ip.to_canonical()).collect();
                     ips.sort();
                     ips.dedup();
+                    ips.truncate(MAX_ADDRS_PER_NAME);
                     if ips.is_empty() {
                         Err("no addresses returned".to_owned())
                     } else {
@@ -92,7 +100,14 @@ async fn resolve_with_timeout<R: Resolve>(
         })
         .buffered(MAX_CONCURRENT_LOOKUPS)
         .collect()
-        .await
+        .await;
+    out.extend(skipped.iter().map(|name| Resolution {
+        name: name.clone(),
+        result: Err(format!(
+            "not looked up: more than {MAX_NAMES} host names in one list"
+        )),
+    }));
+    out
 }
 
 #[cfg(test)]
@@ -220,6 +235,43 @@ mod tests {
     fn the_documented_limits_are_16_lookups_and_3_seconds() {
         assert_eq!(MAX_CONCURRENT_LOOKUPS, 16);
         assert_eq!(LOOKUP_TIMEOUT, Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn names_beyond_the_cap_are_not_looked_up_and_say_so() {
+        let names: Vec<String> = (0..MAX_NAMES + 3).map(|i| format!("h{i}.test")).collect();
+        let answers: Vec<(&str, Result<Vec<&str>, &str>)> = names
+            .iter()
+            .map(|n| (n.as_str(), Ok(vec!["10.0.0.1"])))
+            .collect();
+        let resolver = FakeResolver::with(&answers);
+        let got = resolve_all(&resolver, &names).await;
+        assert_eq!(
+            got.len(),
+            names.len(),
+            "every name gets an answer, in order"
+        );
+        assert_eq!(resolver.calls().len(), MAX_NAMES);
+        for r in got.iter().take(MAX_NAMES) {
+            assert!(r.result.is_ok(), "{r:?}");
+        }
+        for r in got.iter().skip(MAX_NAMES) {
+            let reason = r.result.as_ref().unwrap_err();
+            assert!(reason.contains("more than 256 host names"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_answer_is_kept_to_the_first_addresses_in_sorted_order() {
+        let many: Vec<String> = (1..=MAX_ADDRS_PER_NAME + 10)
+            .map(|i| format!("10.0.0.{i}"))
+            .collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let resolver = FakeResolver::with(&[("wide.test", Ok(refs))]);
+        let got = resolve_all(&resolver, &["wide.test".to_owned()]).await;
+        let ips = got[0].result.as_ref().unwrap();
+        assert_eq!(ips.len(), MAX_ADDRS_PER_NAME);
+        assert!(ips.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]
