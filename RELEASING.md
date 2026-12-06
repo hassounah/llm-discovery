@@ -50,11 +50,13 @@ These are repository-owner actions. Nothing in the repository can do them.
    git tag -a v0.1.0 -m "v0.1.0" <commit>
    git push origin v0.1.0
    ```
-5. **Approve.** The `verify` job runs without secrets: it checks the tag is on `main`, the versions,
-   `cargo test --workspace --all-features --locked` on the tagged commit, advisories, `check-deps`,
-   `check-actions`, semver-checks and packaging. It prints a content digest of each package (a hash of the
-   path and content of every file inside it, not of the tarball) in the job summary. The `publish` job then waits for the reviewer of the `release` environment. Approve it only
-   after reading the `verify` output. Only one release workflow runs at a time (`concurrency: release`).
+5. **Approve.** Two jobs run without secrets. `verify` checks the tag is on `main`, the versions,
+   advisories, `check-deps`, `check-actions`, semver-checks and packaging, and prints a content digest of
+   each package (a hash of the path and content of every file inside it, not of the tarball) in the job
+   summary. `test` runs `cargo test --workspace --all-features --locked` on the tagged commit in a job of
+   its own with no outputs, so test code and build scripts cannot touch the digests. The `publish` job
+   needs both, then waits for the reviewer of the `release` environment. Approve it only after reading
+   their output. Only one release workflow runs at a time (`concurrency: release`).
 6. **Publish.** The job first re-packages both crates and compares their content digests with the
    `verify` job's (`.github/scripts/package-digest.sh`; CI proves it does not change with file times);
    any difference stops the release, and the job log lists every file's hash to show which differs. It then publishes `llm-discovery`, then

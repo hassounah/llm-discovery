@@ -86,13 +86,23 @@ jobs:
             echo "$sums"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      # The tagged commit must be green on its own, not only on the pull request that merged it.
-      # Last on purpose: packaging needs a clean tree, and a test must not be able to dirty it first.
+
+  # The tagged commit must be green on its own, not only on the pull request that merged it. A
+  # separate job with no outputs: test code and dependency build scripts run here, so nothing they
+  # write (to $GITHUB_OUTPUT or the tree) can reach the digests that `publish` trusts.
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
       - run: cargo test --workspace --all-features --locked
 
   publish:
     name: publish
-    needs: verify
+    needs: [verify, test]
     runs-on: ubuntu-latest
     # Requires the reviewer configured on the environment. The registry token is scoped to it.
     environment: release
