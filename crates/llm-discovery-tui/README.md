@@ -44,6 +44,51 @@ served, and when it was last seen. Entries older than 30 days are dropped. It ho
 - If the clipboard is unavailable, the `c` key writes the JSON to `last-copied.json` next to the
   cache (also private to you), and the footer says where.
 
+## Headless mode
+
+`--json` (or standard output not being a terminal) runs the scan without the interface. It reads no
+cache and writes none.
+
+| Option | Standard output |
+|---|---|
+| `--json` or `--json events` | One JSON event per line (NDJSON), the library's `ScanEvent` shapes. `Progress` events are left out unless you pass `--progress`. |
+| `--json models` | One JSON array of models, written when the scan ends. |
+
+When you did not pass `--json` and output is piped, a one-line `note: stdout is not a terminal ...`
+goes to standard error so the format is not a surprise.
+
+Standard error carries one sanitized line per diagnostic, as `error[<code>]: <message>` or
+`warning[<kind>]: <message>`. The `<code>` is the library's stable error code, each explained in the
+[troubleshooting guide](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The scan completed, including with zero models. |
+| 1 | A runtime error (`http_client`, `no_runtime`), a scan deadline that passed, a cancelled scan, SIGINT, or output that could not be written. |
+| 2 | A usage error: bad arguments, the token rule below, or `options`, `target`, `no_hosts`, `out_of_scope`, `too_many_hosts`, `identify_required`. |
+
+A scan that fails before it starts still ends with a final `finished` event whose `error` field has
+the `code` and `message`, so a script reading only standard output sees why.
+
+On SIGINT (Ctrl-C) the scan is cancelled and what was found is still written: the remaining events
+and a final `finished` event with `"cancelled": true`, or the partial array. Standard error says
+`scan cancelled` and the exit code is 1.
+
+**Schema.** Every model object has a `schema_version` field (currently `1`). Fields are only added
+within a version, so ignore ones you do not know.
+
+**The `--yes` rule.** If any `LLM_DISCOVERY_TOKEN*` variable is set and you give no targets, the scan
+would offer the key to servers on every local network, so headless mode refuses with exit code 2.
+Name the targets, or pass `--yes` if you mean it.
+
+```text
+# The ids of every model found on a range
+llm-discovery-tui 192.168.1.0/24 --json models | jq -r '.[].card.id'
+
+# The address of each server as it is identified, while the scan runs
+llm-discovery-tui 192.168.1.0/24 --json | jq -r 'select(.event == "provider_identified") | .endpoint.base_url'
+```
+
 ## Keys
 
 In the text modes (editing targets, editing the filter) every key is literal text, global keys are

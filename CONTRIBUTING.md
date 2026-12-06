@@ -1,13 +1,67 @@
 # Contributing
 
-This file is a skeleton and is completed in a later step.
+## Getting started
 
-## Development
+Clone the repository and run `cargo test --workspace --all-features --locked`. Tests use loopback
+listeners only; never point a test at a real network.
 
-- Toolchain: stable Rust. The library supports Rust 1.85 and the TUI supports Rust 1.88.
-- Before opening a pull request run `cargo fmt --check`, `cargo clippy --workspace --all-targets
-  --all-features -- -D warnings` and `cargo test --workspace`.
-- Tests use loopback listeners only. Never point tests at a real network.
+### Toolchains
+
+- **Stable** (pinned in `rust-toolchain.toml`) for everyday work.
+- **1.85**, the minimum Rust version of the library: `rustup toolchain install 1.85`.
+- **1.88**, the minimum Rust version of the terminal UI: `rustup toolchain install 1.88`.
+- **The pinned nightly** named in `.github/workflows/ci.yml` (search for `nightly-`), used only by
+  the docs.rs build check and the public API scan.
+
+### Tools
+
+| Tool | Install | Used for |
+|---|---|---|
+| cargo-insta | `cargo install --locked cargo-insta` | reviewing snapshot changes |
+| cargo-hack | `cargo install --locked --version 0.6.47 cargo-hack` | the feature powerset check |
+| cargo-deny | `cargo install --locked --version 0.22.3 cargo-deny` | licences, bans, sources, advisories |
+| cargo-semver-checks | `cargo install --locked cargo-semver-checks` | API compatibility, once a baseline tag exists |
+| gitleaks | see its releases page | the secret scan CI runs over the full history |
+
+### Running each CI job locally
+
+| Job | Command |
+|---|---|
+| fmt | `cargo fmt --check` |
+| clippy | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
+| test | `cargo test --workspace --all-features --locked` |
+| test (no default features) | `cargo test -p llm-discovery --no-default-features --locked` |
+| doctest | `cargo test --doc --workspace --all-features --locked` |
+| msrv-lib | `cargo +1.85 check -p llm-discovery --all-features --locked` |
+| msrv-tui | `cargo +1.88 check -p llm-discovery-tui --all-features --locked` |
+| deny | `cargo deny check bans sources licenses` (and `cargo deny check advisories`) |
+| check-deps, check-actions | `cargo xtask check-deps`, `cargo xtask check-actions` |
+| gitleaks | `gitleaks git --config .gitleaks.toml --redact .` |
+| hack | `cargo hack --feature-powerset --no-dev-deps -p llm-discovery check` |
+| docs-stable | `cargo doc --no-deps --workspace --locked` |
+| docs-nightly | `cargo +<pinned nightly> doc --no-deps -p llm-discovery --all-features --locked` |
+| package | `cargo package -p llm-discovery --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
+| api-scan | `cargo xtask api-scan` |
+| docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
+
+Set `CARGO_INCREMENTAL=0` if disk space is tight: incremental caches grow to many gigabytes.
+
+### Snapshots
+
+Snapshot tests use [insta](https://insta.rs). When one fails because the output changed on
+purpose, run `cargo insta review`, read each diff, and accept only the ones you meant. Commit the
+`.snap` files with the change that caused them.
+
+### The `docs/` directory
+
+`docs/` at the repository root is gitignored: it holds planning notes that are not part of the
+project. The documentation that ships is under `crates/llm-discovery/docs/` (the troubleshooting
+guide and the generated provider table) and in the READMEs.
+
+### Pull requests
+
+Keep a change focused, add tests, and make sure every CI job above is green. A new public item needs
+a doc comment. Library code does not use `unwrap`, `expect` or `unsafe`.
 
 ## Terminal smoke tests
 
