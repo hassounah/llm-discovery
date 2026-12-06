@@ -4,7 +4,8 @@ Find what you saw, then read the section. The `###` headings in the first four s
 exact messages the terminal UI shows, so a search for what is on screen finds the explanation. A
 test in `llm-discovery-tui` keeps them identical. `<ID>` is the provider id in upper case, and
 `<NAME>` is its display name. The last section has one `##` heading for each error code that
-`ScanError::code()` and `ProbeError` produce, and a test keeps that list complete.
+`ScanError::code()` and `ProbeError` produce, and a test keeps that list complete. The terminal UI
+adds two more, `usage` and `io`, at the end.
 
 Contents: [an endpoint answered but lists no models](#an-endpoint-answered-but-lists-no-models) ·
 [open ports](#open-ports) · [nothing found](#nothing-found) · [slow scans and timeouts](#slow-scans-and-timeouts) ·
@@ -58,11 +59,12 @@ The usual causes, most likely first:
   port is reported as timed out and nothing is found. Allow the port from the scanning machine and
   scan again.
 - **The server is on a port the provider does not use by default.** The table in
-  [providers.md](providers.md) lists the default ports. To check another one, add it:
+  [provider table](https://docs.rs/llm-discovery/latest/llm_discovery/providers/index.html) lists the
+  default ports. To check another one, add it:
   `Providers::builtin().add_ports(ProviderId::OLLAMA, [8080])?`. A target is a host, so
   `192.168.1.20:8080` is refused with a message saying so; to look at one URL use `probe`.
 - **The server wants a key.** It is listed, with no models, and its row says so. See
-  [requires API key](#requires-api-key--set-llm_discovery_token_id-and-press-s).
+  [an endpoint answered but lists no models](#an-endpoint-answered-but-lists-no-models).
 - **The address is not in scope.** Public addresses are not scanned unless the scan is told to.
   See [out_of_scope](#out_of_scope).
 - **HostAlive found nothing.** A host that answers neither a ping nor a connection on one of the
@@ -104,6 +106,11 @@ message names the setting. Fix it and build the options again.
 
 A target could not be parsed. The message names the text and, when it can, suggests the likely
 intent. A target is a host, a range or a name, never a URL or an `address:port`.
+
+An address with a port, such as `192.168.1.20:11434`, is refused with the message "targets are hosts".
+To sweep a port that a provider does not use by default, add it to the provider
+(`Providers::builtin().add_ports(ProviderId::OLLAMA, [11434])?`, or `--add-port ollama=11434` in the
+terminal UI). To look at one URL, use `probe("http://192.168.1.20:11434")`.
 
 ## no_hosts
 
@@ -182,3 +189,17 @@ this provider.
 
 (Probe.) Something answered over HTTP, but nothing matched a known provider. If it is a server you
 expect, it may be a newer version, behind a proxy that rewrites paths, or not an LLM server.
+
+## usage
+
+(Terminal UI.) The command line was wrong, so no scan ran and nothing was written to standard output.
+The message says what: an unknown option or provider id (with a "did you mean"), a target or
+`--add-port` that does not parse, or credentials in the environment with no targets and no `--yes`
+(the key would be offered to every local network; name the targets, or pass `--yes` if you mean it).
+The exit code is 2.
+
+## io
+
+(Terminal UI, headless mode.) The output could not be written, for example because the disk is full
+or the output file is unwritable. The scan is cancelled and the exit code is 1. A pipe closed by the
+reader (`| head`) is not an error and is silent.
