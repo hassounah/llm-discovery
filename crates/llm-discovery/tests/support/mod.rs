@@ -124,3 +124,32 @@ pub fn ollama_routes() -> Vec<(String, Vec<u8>)> {
 pub fn ollama() -> Behaviour {
     Behaviour::Routes(ollama_routes())
 }
+
+// ---- end-to-end helpers (plan step 3.6) ---------------------------------------------------------
+
+/// Providers with only Ollama enabled, on `ports`, so a loopback scan reaches only the test servers
+/// and never a real service on the machine running the tests.
+pub fn ollama_on(ports: impl IntoIterator<Item = u16>) -> llm_discovery::Providers {
+    llm_discovery::Providers::only([llm_discovery::ProviderId::OLLAMA])
+        .unwrap()
+        .set_ports(llm_discovery::ProviderId::OLLAMA, ports)
+        .unwrap()
+}
+
+/// The targets `127.0.0.1`.
+pub fn loopback() -> llm_discovery::Targets {
+    "127.0.0.1".parse().unwrap()
+}
+
+/// Every event of a stream, with a bound so a hang fails the test instead of the run.
+pub async fn drain(stream: &mut llm_discovery::ScanStream) -> Vec<llm_discovery::ScanEvent> {
+    let mut out = Vec::new();
+    while let Some(event) =
+        tokio::time::timeout(std::time::Duration::from_secs(60), stream.next_event())
+            .await
+            .expect("the stream ended within a minute")
+    {
+        out.push(event);
+    }
+    out
+}

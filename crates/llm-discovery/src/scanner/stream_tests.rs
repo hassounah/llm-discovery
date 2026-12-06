@@ -11,6 +11,7 @@ use crate::capability::Capabilities;
 use crate::error::NoHostsReason;
 use crate::pipeline::driver::HintsFn;
 use crate::pipeline::hints::run_hints;
+use crate::pipeline::stage::EVENT_CHANNEL;
 use crate::pipeline::sweep::{ConnectFuture, ConnectResult, Connector};
 use crate::pipeline::test_rig::{HOST, Rig};
 use crate::target::resolve::fake::FakeResolver;
@@ -495,4 +496,73 @@ mod collector {
             [("10.0.0.1".to_owned(), 90), ("10.0.0.9".to_owned(), 80)]
         );
     }
+}
+
+// ---- backpressure ----------------------------------------------------------------------------
+
+/// A consumer that falls behind leaves at most `EVENT_CHANNEL` events buffered, loses none of them
+/// when it catches up, and the scan simply waits. (In-crate: it needs the buffer's length.)
+#[tokio::test]
+async fn a_slow_consumer_leaves_at_most_the_channel_capacity_buffered_and_loses_nothing() {
+    let alive: crate::pipeline::driver::AliveFn = Arc::new(|mut ctx, _config| {
+        Box::pin(async move {
+            while let Some(addr) = ctx.input.recv().await {
+                let host = crate::target::HostRef::from_ip(addr);
+                let event = ScanEvent::HostAlive {
+                    host: host.clone(),
+                    method: crate::event::AliveMethod::Tcp { port: 22 },
+                };
+                if !ctx.events.send(event).await {
+                    return;
+                }
+                if ctx.output.send(host).await.is_err() {
+                    return;
+                }
+            }
+        })
+    });
+    let mut backends = backends(Rig::new());
+    backends.alive = alive;
+    let mut options = ScanOptions::standard();
+    options.capabilities = Capabilities::NONE.with(Capability::HostAlive);
+    let input = ScanInput {
+        providers: Providers::builtin(),
+        options,
+        targets: Targets::parse("10.0.0.0/21").unwrap(),
+    };
+    let mut stream = ScanStream::spawn(input, backends, FakeResolver::with(&[]), None).unwrap();
+
+    // Consume slowly for a while, then check what is buffered.
+    let mut seen = 0_u64;
+    for _ in 0..20 {
+        if let Some(ScanEvent::HostAlive { .. }) = stream.next_event().await {
+            seen += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        stream.events.len() <= EVENT_CHANNEL,
+        "{}",
+        stream.events.len()
+    );
+    assert!(
+        stream.events.len() >= EVENT_CHANNEL / 2,
+        "the scan ran ahead and then paused: {}",
+        stream.events.len()
+    );
+
+    // Catch up: every host is delivered exactly once.
+    let events = drain(&mut stream).await;
+    let delivered = seen
+        + events
+            .iter()
+            .filter(|e| matches!(e, ScanEvent::HostAlive { .. }))
+            .count() as u64;
+    let Some(ScanEvent::Finished(summary)) = events.last() else {
+        panic!("no Finished")
+    };
+    assert_eq!(delivered, summary.hosts);
+    assert!(summary.hosts > EVENT_CHANNEL as u64);
+    assert!(matches!(events.last(), Some(ScanEvent::Finished(_))));
 }

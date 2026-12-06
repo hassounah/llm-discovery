@@ -27,3 +27,15 @@ jobs:
       - run: rustup toolchain install --profile minimal
       - run: cargo install --locked --version 0.22.3 cargo-deny
       - run: cargo deny check advisories
+
+  # Peak RSS of a 64-endpoint scan with near-cap bodies (plan step 3.6). It reads the process
+  # high-water mark, so the test is `#[ignore]` and runs alone.
+  rss:
+    name: rss (64 endpoints)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo test -p llm-discovery --locked --test rss -- --ignored --nocapture
