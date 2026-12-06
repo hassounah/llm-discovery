@@ -8,10 +8,10 @@ DNS lookup failed
 no route to host
 --
 invalid URL "http://***@10.0.0.1": userinfo is not allowed
-http://10.0.0.1:8000/ is outside private/local address ranges; set ScanOptions::allow_public_targets(true)
+http://10.0.0.1:8000/ is outside private/local address ranges; to allow public addresses, build options with ScanOptions::builder().allow_public_targets(true) and call probe_with
 could not connect to http://10.0.0.1:8000/: connection refused
-TLS verification failed for http://10.0.0.1:8000/: unknown issuer; add the CA with ScanOptions::ca_pem/ca_file (recommended) or use accept_invalid_certs
-http://10.0.0.1:8000/ requires credentials (looks like vllm); pass them with ScanOptions::credentials (e.g. Credentials::from_env())
+TLS verification failed for http://10.0.0.1:8000/: unknown issuer; add the CA with ScanOptions::builder().ca_pem(..) or .ca_file(..) (recommended), or use .accept_invalid_certs(true), and call probe_with
+http://10.0.0.1:8000/ requires credentials (looks like vllm); pass them with ScanOptions::builder().credentials(Credentials::from_env()) and call probe_with
 credentials were rejected by http://10.0.0.1:8000/
 no known provider answered at http://10.0.0.1:8000/ (HTTP responded, but no fingerprint matched)
 probe deadline exceeded for http://10.0.0.1:8000/

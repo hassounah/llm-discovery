@@ -155,7 +155,7 @@ pub enum ScanError {
     },
     /// Every target was outside the private and local address ranges.
     #[error(
-        "all targets are outside private/local address ranges (e.g. {example}); set ScanOptions::allow_public_targets(true) to scan public addresses"
+        "all targets are outside private/local address ranges (e.g. {example}); to scan public addresses, build options with ScanOptions::builder().allow_public_targets(true) and pass them to scan_with or scan_stream_with"
     )]
     OutOfScope {
         /// One example of an out-of-scope address.
@@ -231,7 +231,7 @@ pub enum ProbeError {
     },
     /// The URL is outside the private and local address ranges.
     #[error(
-        "{url} is outside private/local address ranges; set ScanOptions::allow_public_targets(true)"
+        "{url} is outside private/local address ranges; to allow public addresses, build options with ScanOptions::builder().allow_public_targets(true) and call probe_with"
     )]
     OutOfScope {
         /// The probed URL.
@@ -254,7 +254,7 @@ pub enum ProbeError {
     /// the root store or a configured CA cannot be loaded). `reason` then says the client could
     /// not be set up, and `url` is the origin that was to be probed.
     #[error(
-        "TLS verification failed for {url}: {reason}; add the CA with ScanOptions::ca_pem/ca_file (recommended) or use accept_invalid_certs"
+        "TLS verification failed for {url}: {reason}; add the CA with ScanOptions::builder().ca_pem(..) or .ca_file(..) (recommended), or use .accept_invalid_certs(true), and call probe_with"
     )]
     Tls {
         /// The probed URL.
@@ -263,7 +263,7 @@ pub enum ProbeError {
         reason: String,
     },
     /// The endpoint requires credentials.
-    #[error("{url} requires credentials{}; pass them with ScanOptions::credentials (e.g. Credentials::from_env())", guess_suffix(.provider_guess))]
+    #[error("{url} requires credentials{}; pass them with ScanOptions::builder().credentials(Credentials::from_env()) and call probe_with", guess_suffix(.provider_guess))]
     AuthRequired {
         /// The probed URL.
         url: Url,

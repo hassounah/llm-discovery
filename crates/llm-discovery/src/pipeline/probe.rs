@@ -70,7 +70,7 @@ pub(crate) fn parse_probe_url(input: &str) -> Result<ParsedProbe, ProbeError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(invalid(
             input,
-            "a URL with a user name or password is not accepted; pass credentials with ScanOptions::credentials",
+            "a URL with a user name or password is not accepted; pass credentials with ScanOptions::builder().credentials(..) and call probe_with",
         ));
     }
     if url.query().is_some() || url.fragment().is_some() {

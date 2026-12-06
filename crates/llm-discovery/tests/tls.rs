@@ -42,7 +42,10 @@ async fn an_untrusted_certificate_is_a_tls_error_that_names_the_remedy() {
     .unwrap_err();
     assert!(matches!(err, ProbeError::Tls { .. }), "{err:?}");
     let shown = err.to_string();
-    assert!(shown.contains("ca_pem/ca_file"), "{shown}");
+    assert!(
+        shown.contains("ca_pem(..)") && shown.contains("ca_file(..)"),
+        "{shown}"
+    );
     assert!(shown.contains("accept_invalid_certs"), "{shown}");
     // The client refused the certificate, so no request was ever sent over it.
     assert!(server.requests().is_empty(), "{:?}", server.requests());
