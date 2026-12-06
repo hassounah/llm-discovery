@@ -28,6 +28,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 use url::{Host, Url};
 
+use super::alive::{AliveConfig, PingBackend, run_alive};
 use super::caps::{HintLane, Wiring, wiring};
 use super::hints::run_hints;
 use super::ledger::{Ledger, PROGRESS_INTERVAL};
@@ -35,7 +36,7 @@ use super::limits::{open_fd_count, plan as plan_pools, raise_fd_limit, soft_fd_l
 use super::rtt::RttTable;
 use super::stage::{
     ENDPOINT_CHANNEL, EndpointCtx, EventSink, HOST_CHANNEL, HostMap, PORT_CHANNEL, StageCtx,
-    StageStatsHandle, run_alive,
+    StageStatsHandle,
 };
 use super::stages::{
     AliasTable, IdentifyParts, Seen, Shared, drain, run_enrich, run_expander, run_identify,
@@ -60,9 +61,9 @@ use crate::target::{Hint, HostRef, Targets};
 
 /// T0, replaceable so the driver can be tested before the real stage exists.
 pub(crate) type HintsFn = Arc<dyn Fn(StageCtx<Hint, Hint>) -> BoxFuture<'static, ()> + Send + Sync>;
-/// T1, replaceable like [`HintsFn`].
+/// T1, replaceable like [`HintsFn`]. The driver builds the [`AliveConfig`].
 pub(crate) type AliveFn =
-    Arc<dyn Fn(StageCtx<IpAddr, HostRef>) -> BoxFuture<'static, ()> + Send + Sync>;
+    Arc<dyn Fn(StageCtx<IpAddr, HostRef>, AliveConfig) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// What a scan runs against. Tests put fakes here.
 pub(crate) struct Backends {
@@ -70,6 +71,8 @@ pub(crate) struct Backends {
     pub(crate) connector: Arc<dyn Connector>,
     pub(crate) hints: HintsFn,
     pub(crate) alive: AliveFn,
+    /// ICMP for HostAlive. `None` runs it TCP-only, with an `IcmpUnavailable` warning.
+    pub(crate) ping: Option<Arc<dyn PingBackend>>,
 }
 
 impl Backends {
@@ -79,9 +82,22 @@ impl Backends {
             transport,
             connector: Arc::new(super::sweep::TcpConnector),
             hints: Arc::new(|ctx| Box::pin(run_hints(ctx))),
-            alive: Arc::new(|ctx| Box::pin(run_alive(ctx))),
+            alive: Arc::new(|ctx, config| Box::pin(run_alive(ctx, config))),
+            ping: real_ping(),
         }
     }
+}
+
+/// The ICMP backend of this build.
+#[cfg(feature = "ping")]
+fn real_ping() -> Option<Arc<dyn PingBackend>> {
+    Some(Arc::new(super::alive::icmp::SurgeBackend::new()))
+}
+
+/// Without the `ping` feature there is no ICMP, and HostAlive is TCP-only.
+#[cfg(not(feature = "ping"))]
+fn real_ping() -> Option<Arc<dyn PingBackend>> {
+    None
 }
 
 /// The caller's side of a scan.
@@ -439,9 +455,20 @@ fn spawn_stages(
         let (host_tx, host_rx) = mpsc::channel::<HostRef>(HOST_CHANNEL);
         let ctx = w.ctx(Capability::HostAlive, ip_rx, alive_tx);
         let stage = Arc::clone(&backends.alive);
+        let options = &w.shared.options;
+        let config = AliveConfig {
+            ports: options.limits.alive_ports.clone(),
+            ping_timeout: options.ping_timeout,
+            ping_concurrency: options.limits.ping_concurrency,
+            ping_rate_per_sec: options.limits.ping_rate_per_sec,
+            rtt: Arc::clone(&w.rtt),
+            pool: Arc::clone(&w.pool),
+            connector: Arc::clone(&w.connector),
+            ping: backends.ping.clone(),
+        };
         let w2 = Arc::clone(w);
         set.spawn(async move {
-            stage(ctx).await;
+            stage(ctx, config).await;
             w2.complete(Capability::HostAlive).await;
         });
         set.spawn(relabel(

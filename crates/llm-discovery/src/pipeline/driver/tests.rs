@@ -101,7 +101,7 @@ fn real_hints() -> HintsFn {
 
 /// T1 stand-in: every address answers on port 22.
 fn fake_alive() -> AliveFn {
-    Arc::new(|mut ctx| {
+    Arc::new(|mut ctx, _config| {
         Box::pin(async move {
             while let Some(addr) = ctx.input.recv().await {
                 ctx.stats.update(|s| s.items_in += 1);
@@ -172,6 +172,7 @@ impl Harness {
             connector,
             hints: real_hints(),
             alive: fake_alive(),
+            ping: None,
         }
     }
 
@@ -553,6 +554,68 @@ async fn with_host_alive_the_sweep_knows_its_hosts_are_up() {
     assert_eq!(completed(&r)[0], Capability::HostAlive);
 }
 
+#[tokio::test]
+async fn the_real_host_alive_stage_counts_a_listener_and_a_refusal_as_alive() {
+    // One port with a listener, one that was open a moment ago and now refuses.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listening = listener.local_addr().unwrap().port();
+    let closed = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    for (port, expect_listener) in [(listening, true), (closed, false)] {
+        let h = Harness::new();
+        let mut o = options(Capabilities::NONE.with(Capability::HostAlive));
+        o.limits.alive_ports = vec![port];
+        let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL);
+        let state = Arc::new(SummaryState::default());
+        let input = ScanInput {
+            providers: Providers::builtin(),
+            options: o,
+            targets: Targets::parse("127.0.0.1").unwrap(),
+        };
+        let mut backends = Backends::real(h.ft.clone());
+        backends.ping = None;
+        let resolver = FakeResolver::with(&[]);
+        let collect = async {
+            let mut events = Vec::new();
+            while let Some(e) = rx.recv().await {
+                events.push(e);
+            }
+            events
+        };
+        let scan = run_scan(
+            input,
+            backends,
+            &resolver,
+            tx,
+            CancelToken::new(),
+            Arc::clone(&state),
+        );
+        let (_, events) = tokio::join!(scan, collect);
+        let alive: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ScanEvent::HostAlive { host, method } => Some((host.ip, method.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            alive,
+            [(ip("127.0.0.1"), AliveMethod::Tcp { port })],
+            "listener={expect_listener}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::Warning(ScanWarning::IcmpUnavailable { .. }))),
+            "no ICMP backend, so TCP-only is announced"
+        );
+        assert_eq!(state.take_summary().unwrap().hosts_alive, Some(1));
+    }
+    drop(listener);
+}
+
 // ---- hints -----------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -583,6 +646,19 @@ async fn a_hint_is_identified_once_even_when_the_sweep_finds_it_too() {
     let r = run(&h, o, HOST).await;
     assert_eq!(count_of(&r, "identified"), 1);
     assert_eq!(count_of(&r, "found"), 1);
+}
+
+#[tokio::test]
+async fn a_hint_by_name_for_two_swept_addresses_is_identified_once() {
+    let h = Harness::new();
+    // The name resolves to the host that answers and to a second, silent one; both are swept.
+    let mut o = options(Capabilities::STANDARD.with(Capability::Hints));
+    o.hints = vec![hint(&format!("http://box.lan:{OLLAMA}"))];
+    let resolver = FakeResolver::with(&[("box.lan", Ok(vec![HOST, "10.0.0.6"]))]);
+    let r = run_with(&h, o, "10.0.0.5-10.0.0.6", CancelToken::new(), &resolver).await;
+    assert_eq!(count_of(&r, "hint"), 1);
+    assert_eq!(count_of(&r, "identified"), 1, "{:?}", kinds(&r));
+    assert_eq!(r.summary.endpoints, 1);
 }
 
 #[tokio::test]
