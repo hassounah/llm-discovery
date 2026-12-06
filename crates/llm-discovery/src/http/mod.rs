@@ -3,7 +3,6 @@
 
 #![deny(clippy::indexing_slicing)]
 
-pub(crate) mod cache;
 pub(crate) mod classify;
 pub(crate) mod client;
 pub(crate) mod fetch;

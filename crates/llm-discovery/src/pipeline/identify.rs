@@ -183,6 +183,7 @@ pub(crate) async fn identify_endpoint(
         budget: limits.identify_request_budget,
         timeout: env.options.identify_timeout,
         retries: limits.retries,
+        cache_bytes: limits.endpoint_cache_bytes,
     };
     let first = target.scheme.unwrap_or(if target.port == 443 {
         Scheme::Https
@@ -214,6 +215,13 @@ pub(crate) async fn identify_endpoint(
             }
             .sanitized(),
         ));
+    }
+    if let Some(url) = origin_url(base.origin()) {
+        events.extend(
+            base.pressure_warnings(&url, Capability::Identify)
+                .into_iter()
+                .map(ScanEvent::Warning),
+        );
     }
     IdentifyReport {
         result,

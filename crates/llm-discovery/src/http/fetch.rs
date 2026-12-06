@@ -98,34 +98,94 @@ impl ScanTransport {
         }))
     }
 
-    /// Charges the memory budget for the parsed form of `bytes`: the parse charge for JSON, its
-    /// length otherwise. Nothing is charged without a budget or for an empty body.
+    /// Adds `extra` bytes to the charge `held` for the body being read.
     ///
     /// A body that cannot fit even an empty budget is refused as too large. When the budget is
     /// merely full this never waits and returns [`FetchError::BudgetExhausted`]: the caller may
     /// already hold other bodies' charges (Identify keeps a model list while Enrich fetches), so
     /// a wait could deadlock tasks on each other (rule P5, no hold-and-wait). No fetch path
-    /// blocks on the budget; the only blocking charge is the response cache's, which evicts its
-    /// own entries first and so holds no permits while it waits.
-    fn charge_body(&self, bytes: &[u8]) -> Result<Option<Arc<MemPermit>>, FetchError> {
+    /// blocks on the budget.
+    fn grow_charge(&self, held: &mut Option<MemPermit>, extra: usize) -> Result<(), FetchError> {
         let Some(budget) = &self.memory else {
-            return Ok(None);
+            return Ok(());
         };
-        if bytes.is_empty() {
-            return Ok(None);
+        if extra == 0 {
+            return Ok(());
         }
-        let cost = if looks_like_json(bytes) {
-            parse_charge(bytes)
-        } else {
-            bytes.len()
-        };
-        if !budget.fits(cost) {
+        let so_far = held.as_ref().map_or(0, MemPermit::bytes);
+        let total = so_far.saturating_add(extra);
+        if !budget.fits(total) {
             return Err(FetchError::BodyTooLarge);
         }
-        budget
-            .try_charge(cost)
-            .map(|permit| Some(Arc::new(permit)))
-            .ok_or(FetchError::BudgetExhausted)
+        match held {
+            Some(permit) => {
+                if !budget.try_grow(permit, total) {
+                    return Err(FetchError::BudgetExhausted);
+                }
+            }
+            None => {
+                *held = Some(
+                    budget
+                        .try_charge(total)
+                        .ok_or(FetchError::BudgetExhausted)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses a body that has been read and settles the charge it keeps alive. `held` is what the
+    /// read already charged (at least the body's length).
+    ///
+    /// While a body is parsed the raw bytes and the parsed form exist together, so both are
+    /// charged for that moment: the raw charge `held`, plus a second charge for the parsed form.
+    /// Afterwards the raw bytes are gone and only the charge for what is kept remains:
+    ///
+    /// * JSON that parses: the parse charge (length plus 48 bytes per structural token);
+    /// * bytes that are not UTF-8: three times the length, the most a lossy copy can take;
+    /// * text: the raw charge itself, because UTF-8 text is converted in place.
+    ///
+    /// Nothing is charged without a budget or for an empty body. If the budget has no room for the
+    /// second charge this never waits (see [`Self::grow_charge`]).
+    fn settle_body(
+        &self,
+        body: Vec<u8>,
+        held: Option<MemPermit>,
+    ) -> Result<(ParsedBody, Option<Arc<MemPermit>>), FetchError> {
+        let Some(budget) = &self.memory else {
+            return Ok((self.parse_body(body)?, None));
+        };
+        if body.is_empty() {
+            return Ok((self.parse_body(body)?, None));
+        }
+        let valid = std::str::from_utf8(&body).is_ok();
+        let parsed_cost = if !valid {
+            body.len().saturating_mul(3)
+        } else if looks_like_json(&body) {
+            parse_charge(&body)
+        } else {
+            0
+        };
+        let raw = held.as_ref().map_or(0, MemPermit::bytes);
+        let second = if parsed_cost == 0 {
+            None
+        } else {
+            if !budget.fits(raw.saturating_add(parsed_cost)) {
+                return Err(FetchError::BodyTooLarge);
+            }
+            Some(
+                budget
+                    .try_charge(parsed_cost)
+                    .ok_or(FetchError::BudgetExhausted)?,
+            )
+        };
+        let parsed = self.parse_body(body)?;
+        // A JSON body that did not parse stays text, in place, and keeps the raw charge.
+        let keep = match (&parsed, valid) {
+            (ParsedBody::Json(_), _) | (ParsedBody::Text(_), false) => second.or(held),
+            _ => held,
+        };
+        Ok((parsed, keep.map(Arc::new)))
     }
 
     fn tls_status(&self, origin: &Origin) -> TlsStatus {
@@ -209,18 +269,30 @@ impl ScanTransport {
             {
                 return Err(FetchError::BodyTooLarge);
             }
+            // Charge the budget before the bytes arrive, for the most the body can come to: its
+            // declared length (already within the cap, checked above), or the cap when the length
+            // is unknown. The buffer is allocated once at that size, so a slow or hostile server
+            // cannot hold more memory than the budget was told about, and a body that grows
+            // never reallocates.
+            let declared = resp.content_length().and_then(|n| usize::try_from(n).ok());
+            let first = declared.unwrap_or(cap).min(cap);
+            let mut held = None;
             let mut body = Vec::new();
+            if first > 0 {
+                self.grow_charge(&mut held, first)?;
+                body.reserve_exact(first);
+            }
             while let Some(chunk) = resp.chunk().await.map_err(|e| classify(&e))? {
                 if body.len().saturating_add(chunk.len()) > cap {
                     return Err(FetchError::BodyTooLarge);
                 }
                 body.extend_from_slice(&chunk);
             }
-            let charge = self.charge_body(&body)?;
+            let (parsed, charge) = self.settle_body(body, held)?;
             return Ok(Fetched {
                 status: status.as_u16(),
                 headers: collect_headers(resp.headers()),
-                body: Arc::new(self.parse_body(body)?),
+                body: Arc::new(parsed),
                 charge,
                 tls: self.tls_status(origin),
             });

@@ -128,10 +128,6 @@ pub(crate) fn shrink_pool(pool: &Semaphore, size: &AtomicUsize) -> usize {
     forgotten
 }
 
-/// Why a charge was refused: it cannot fit the budget even when the budget is empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CannotFit;
-
 /// Bytes held against the memory budget. Dropping releases them.
 #[derive(Debug)]
 pub(crate) struct MemPermit {
@@ -209,25 +205,24 @@ impl MemoryBudget {
         })
     }
 
-    /// Charges `bytes`, waiting for room. The caller must hold no byte permits while it waits (P5).
-    ///
-    /// # Errors
-    ///
-    /// [`CannotFit`] when `bytes` exceeds the whole budget.
-    pub(crate) async fn charge(&self, bytes: usize) -> Result<MemPermit, CannotFit> {
-        if !self.fits(bytes) {
-            return Err(CannotFit);
+    /// Raises `permit` to cover `new_total` bytes if that is possible without waiting. Only the
+    /// units beyond those it already holds are taken, so growing in small steps costs no more than
+    /// one charge of the total. On failure the permit is unchanged.
+    pub(crate) fn try_grow(&self, permit: &mut MemPermit, new_total: usize) -> bool {
+        let have = units(permit.bytes);
+        let need = units(new_total);
+        if need > have {
+            let Ok(extra) = u32::try_from(need - have) else {
+                return false;
+            };
+            let Ok(more) = Arc::clone(&self.sem).try_acquire_many_owned(extra) else {
+                return false;
+            };
+            self.note_charge();
+            permit._permit.merge(more);
         }
-        let n = u32::try_from(units(bytes)).map_err(|_| CannotFit)?;
-        let permit = Arc::clone(&self.sem)
-            .acquire_many_owned(n)
-            .await
-            .map_err(|_| CannotFit)?;
-        self.note_charge();
-        Ok(MemPermit {
-            _permit: permit,
-            bytes,
-        })
+        permit.bytes = new_total.max(permit.bytes);
+        true
     }
 }
 
@@ -371,18 +366,17 @@ mod tests {
         let charge = parse_charge(&body);
         assert!(charge > budget.total_bytes(), "{charge}");
         assert!(!budget.fits(charge));
-        assert_eq!(budget.charge(charge).await.unwrap_err(), CannotFit);
         assert!(budget.try_charge(charge).is_none());
     }
 
-    #[tokio::test]
-    async fn charges_round_up_and_release_on_drop() {
+    #[test]
+    fn charges_round_up_and_release_on_drop() {
         let b = MemoryBudget::new(10 * BYTES_PER_UNIT);
         assert_eq!(b.total_bytes(), 10 * BYTES_PER_UNIT);
         let p = b.try_charge(1).unwrap();
         assert_eq!(p.bytes(), 1);
         assert_eq!(b.available_bytes(), 9 * BYTES_PER_UNIT);
-        let q = b.charge(BYTES_PER_UNIT + 1).await.unwrap();
+        let q = b.try_charge(BYTES_PER_UNIT + 1).unwrap();
         assert_eq!(b.available_bytes(), 7 * BYTES_PER_UNIT);
         drop((p, q));
         assert_eq!(b.available_bytes(), 10 * BYTES_PER_UNIT);
@@ -391,17 +385,21 @@ mod tests {
         assert!(!b.fits(10 * BYTES_PER_UNIT + 1));
     }
 
-    #[tokio::test]
-    async fn waiting_charges_proceed_when_room_appears() {
+    #[test]
+    fn a_full_budget_refuses_without_waiting_and_growth_reuses_the_last_unit() {
         let b = MemoryBudget::new(4 * BYTES_PER_UNIT);
-        let held = b.try_charge(4 * BYTES_PER_UNIT).unwrap();
-        let waiter = {
-            let b = b.clone();
-            tokio::spawn(async move { b.charge(2 * BYTES_PER_UNIT).await.map(|p| p.bytes()) })
-        };
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
+        let mut held = b.try_charge(10).unwrap();
+        assert!(b.try_grow(&mut held, 20), "still inside the first unit");
+        assert_eq!(b.available_bytes(), 3 * BYTES_PER_UNIT);
+        assert!(b.try_grow(&mut held, 3 * BYTES_PER_UNIT));
+        assert_eq!(held.bytes(), 3 * BYTES_PER_UNIT);
+        assert_eq!(b.available_bytes(), BYTES_PER_UNIT);
+        assert!(
+            !b.try_grow(&mut held, 5 * BYTES_PER_UNIT),
+            "refused, not queued"
+        );
+        assert_eq!(held.bytes(), 3 * BYTES_PER_UNIT, "unchanged on failure");
         drop(held);
-        assert_eq!(waiter.await.unwrap(), Ok(2 * BYTES_PER_UNIT));
+        assert_eq!(b.available_bytes(), 4 * BYTES_PER_UNIT);
     }
 }

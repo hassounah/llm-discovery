@@ -225,6 +225,16 @@ async fn memory_pressure_never_reads_as_a_closed_or_non_provider_endpoint() {
     assert!(report.counters.budget_exhausted);
     // No https fallback was tried on pressure, and nothing was retried.
     assert_eq!(rig.ft.requests().len(), 1);
+    // And it is visible: one warning names the endpoint and the stage.
+    let warnings: Vec<&str> = report
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            ScanEvent::Warning(w) => Some(w.kind()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings, ["memory_budget_exhausted"]);
 }
 
 #[tokio::test]

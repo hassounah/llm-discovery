@@ -566,6 +566,7 @@ mod tests {
             timed_out: 1,
             emfile: 3,
             budget_exhausted: true,
+            too_large: false,
             deadline_hit: true,
         };
         add_counters(&stats, &c);

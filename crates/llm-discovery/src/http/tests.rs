@@ -1006,7 +1006,8 @@ async fn a_parsed_body_is_charged_until_its_response_is_dropped() {
     assert_eq!(total - budget.available_bytes(), charged);
     drop(second);
     assert_eq!(budget.available_bytes(), total);
-    assert_eq!(budget.peak_charged_bytes(), charged);
+    // While the body was parsed the raw bytes were charged as well.
+    assert!(budget.peak_charged_bytes() >= charged);
 
     // An empty body costs nothing.
     let empty = RawServer::start(Behaviour::Static(http_response("200 OK", &[], b""))).await;
@@ -1049,14 +1050,15 @@ async fn a_full_budget_refuses_the_next_body_at_once_instead_of_waiting() {
 async fn two_fetches_each_holding_a_body_and_asking_for_another_both_fail_promptly() {
     use crate::pipeline::limits::BYTES_PER_UNIT;
 
-    // Room for exactly two small bodies. Each task keeps the response it already has (and so its
+    // Room for exactly two small bodies (plain text, so there is no second charge for a parsed form).
+    // Each task keeps the response it already has (and so its
     // charge) and asks for a second one: with a blocking charge they would wait on each other.
     let budget = MemoryBudget::new(2 * BYTES_PER_UNIT);
     let scan = Arc::new(plain_scan().with_memory_budget(budget.clone()));
     let server = RawServer::start(Behaviour::Static(http_response(
         "200 OK",
         &[],
-        br#"{"a":1}"#,
+        b"plain text",
     )))
     .await;
     let origin = ip_origin(false, server.addr.port());
@@ -1086,6 +1088,184 @@ async fn two_fetches_each_holding_a_body_and_asking_for_another_both_fail_prompt
     // as resource pressure, never as a timeout.
     assert_eq!([a, b], [Err("budget-exhausted"), Err("budget-exhausted")]);
     assert_eq!(budget.available_bytes(), budget.total_bytes());
+}
+
+#[tokio::test]
+async fn a_declared_body_is_charged_before_its_first_byte_arrives() {
+    // The server promises 1 MiB and sends none of it. The budget must already be charged for it,
+    // otherwise many such servers could each hold a megabyte that the budget never saw.
+    let budget = MemoryBudget::new(4 * 1024 * 1024);
+    let scan = Arc::new(plain_scan().with_memory_budget(budget.clone()));
+    let server = RawServer::start(Behaviour::DeclaredLengthHeadersOnly(1024 * 1024)).await;
+    let origin = ip_origin(false, server.addr.port());
+    let pending = {
+        let scan = Arc::clone(&scan);
+        tokio::spawn(async move {
+            fetch(&scan, &origin, "/", None, 30 * SECOND)
+                .await
+                .map(|_| ())
+        })
+    };
+    for _ in 0..200 {
+        if budget.available_bytes() <= budget.total_bytes() - 1024 * 1024 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        budget.available_bytes() <= budget.total_bytes() - 1024 * 1024,
+        "{} bytes free of {}",
+        budget.available_bytes(),
+        budget.total_bytes()
+    );
+    pending.abort();
+    let _ = pending.await;
+    assert_eq!(budget.available_bytes(), budget.total_bytes(), "released");
+}
+
+#[tokio::test]
+async fn a_declared_body_that_does_not_fit_is_refused_before_it_is_read() {
+    let budget = MemoryBudget::new(64 * 1024);
+    let scan = plain_scan().with_memory_budget(budget.clone());
+    // Fits an empty budget, not the one that is left.
+    let _held = budget.try_charge(48 * 1024).unwrap();
+    let server = RawServer::start(Behaviour::DeclaredLengthHeadersOnly(32 * 1024)).await;
+    let started = Instant::now();
+    let err = fetch(
+        &scan,
+        &ip_origin(false, server.addr.port()),
+        "/",
+        None,
+        30 * SECOND,
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!(err.kind(), "budget-exhausted");
+    assert!(started.elapsed() < 5 * SECOND, "never waited for the body");
+}
+
+#[tokio::test]
+async fn a_body_of_unknown_length_is_charged_at_the_cap_before_it_streams() {
+    // No Content-Length: the size is not known, so the most it can come to is charged up front and
+    // the buffer is allocated once at that size.
+    const CAP: usize = 4 * 1024 * 1024;
+    let budget = MemoryBudget::new(8 * 1024 * 1024);
+    let scan = Arc::new(
+        plain_scan()
+            .with_caps(CAP, CAP)
+            .with_memory_budget(budget.clone()),
+    );
+    let server = RawServer::start(Behaviour::EndlessChunked).await;
+    let origin = ip_origin(false, server.addr.port());
+    let pending = {
+        let scan = Arc::clone(&scan);
+        let origin = origin.clone();
+        tokio::spawn(async move {
+            fetch(&scan, &origin, "/", None, 30 * SECOND)
+                .await
+                .map(|_| ())
+        })
+    };
+    for _ in 0..200 {
+        if budget.available_bytes() <= budget.total_bytes() - CAP {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(budget.available_bytes() <= budget.total_bytes() - CAP);
+    // A second such body no longer fits, and is refused rather than waited for.
+    let _first_again = budget.try_charge(CAP - 1024).unwrap();
+    let err = fetch(&scan, &origin, "/", None, 30 * SECOND)
+        .await
+        .expect_err("refused");
+    assert_eq!(err.kind(), "budget-exhausted");
+    pending.abort();
+    let _ = pending.await;
+}
+
+#[tokio::test]
+async fn a_slow_drip_body_is_charged_while_it_trickles_in_and_released_after() {
+    // The response arrives one byte at a time. The charge is taken when the headers arrive, long
+    // before the last byte, so slowness does not buy memory the budget never saw.
+    let budget = MemoryBudget::new(64 * 1024);
+    let scan = Arc::new(plain_scan().with_memory_budget(budget.clone()));
+    let server = RawServer::start(Behaviour::DripFeed {
+        delay: Duration::from_millis(5),
+    })
+    .await;
+    let origin = ip_origin(false, server.addr.port());
+    let pending = {
+        let scan = Arc::clone(&scan);
+        tokio::spawn(async move { fetch(&scan, &origin, "/", None, 30 * SECOND).await })
+    };
+    let mut seen_charged = false;
+    for _ in 0..400 {
+        if budget.available_bytes() < budget.total_bytes() {
+            seen_charged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(seen_charged, "charged before the body was complete");
+    assert!(!pending.is_finished(), "still trickling");
+    let got = pending.await.unwrap();
+    drop(got);
+    assert_eq!(budget.available_bytes(), budget.total_bytes(), "released");
+}
+
+#[tokio::test]
+async fn text_that_is_not_utf8_is_charged_three_times_its_length() {
+    // The lossy copy can triple the bytes; the raw bytes are charged too while it is made.
+    let body = vec![0xFF_u8; 2000];
+    let server = RawServer::start(Behaviour::Static(http_response("200 OK", &[], &body))).await;
+    let origin = ip_origin(false, server.addr.port());
+
+    let roomy = plain_scan().with_memory_budget(MemoryBudget::new(64 * 1024));
+    let got = fetch(&roomy, &origin, "/", None, 30 * SECOND)
+        .await
+        .unwrap();
+    assert_eq!(got.charge.as_ref().unwrap().bytes(), 6000);
+
+    // The raw bytes and their lossy copy (8000 in all) fit an empty budget of 10 KiB, but not once 4 KiB of it is taken: the
+    // raw bytes were read, the lossy copy cannot be paid for, and that is pressure, not size.
+    let budget = MemoryBudget::new(10 * 1024);
+    let _taken = budget.try_charge(4 * 1024).unwrap();
+    let tight = plain_scan().with_memory_budget(budget);
+    let err = fetch(&tight, &origin, "/", None, 30 * SECOND)
+        .await
+        .expect_err("refused");
+    assert_eq!(err.kind(), "budget-exhausted");
+}
+
+#[tokio::test]
+async fn valid_text_is_charged_its_length_and_json_its_parse_charge() {
+    let json = br#"{"a":[1,2]}"#;
+    let server = RawServer::start(Behaviour::Static(http_response("200 OK", &[], json))).await;
+    let scan = plain_scan().with_memory_budget(MemoryBudget::new(64 * 1024));
+    let got = fetch(
+        &scan,
+        &ip_origin(false, server.addr.port()),
+        "/",
+        None,
+        30 * SECOND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        got.charge.as_ref().unwrap().bytes(),
+        crate::pipeline::limits::parse_charge(json)
+    );
+    let text = RawServer::start(Behaviour::Static(http_response("200 OK", &[], b"plain"))).await;
+    let got = fetch(
+        &scan,
+        &ip_origin(false, text.addr.port()),
+        "/",
+        None,
+        30 * SECOND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.charge.as_ref().unwrap().bytes(), 5);
 }
 
 #[tokio::test]

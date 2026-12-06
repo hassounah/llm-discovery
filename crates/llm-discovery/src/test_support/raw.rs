@@ -54,12 +54,17 @@ pub(crate) enum Behaviour {
     Sequence(Vec<Vec<u8>>),
     /// Send headers declaring a huge body, then send nothing.
     HugeContentLengthHeadersOnly,
+    /// Send headers declaring a body of this many bytes, then send nothing.
+    DeclaredLengthHeadersOnly(usize),
     /// Send a chunked 200 and stream chunks forever.
     EndlessChunked,
     /// Send a response head with a header value of the given size.
     HugeHeader(usize),
     /// Answer by request path (the query is ignored). Unlisted paths get an empty `404`.
     Routes(Vec<(String, Vec<u8>)>),
+    /// Like `Routes`, with bodies shared between servers, so many servers can serve one large
+    /// response without each holding a copy.
+    SharedRoutes(Vec<(String, Arc<Vec<u8>>)>),
     /// Answer every request with whatever the responder builds from its head, so a response can
     /// depend on a header (such as `Authorization`).
     Respond(Responder),
@@ -243,6 +248,17 @@ async fn serve(
                 drain(&mut stream).await;
             }
         }
+        Behaviour::DeclaredLengthHeadersOnly(len) => {
+            if let Some(head) = read_head(&mut stream).await {
+                lock(&requests).push(head);
+                let _ = stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").as_bytes(),
+                    )
+                    .await;
+                drain(&mut stream).await;
+            }
+        }
         Behaviour::EndlessChunked => {
             if let Some(head) = read_head(&mut stream).await {
                 lock(&requests).push(head);
@@ -279,6 +295,25 @@ async fn serve(
         }
         Behaviour::Routes(routes) => {
             let not_found = http_response("404 Not Found", &[], b"");
+            while let Some(head) = read_head(&mut stream).await {
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|target| target.split('?').next())
+                    .unwrap_or("")
+                    .to_owned();
+                lock(&requests).push(head);
+                let resp = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map_or(&not_found, |(_, r)| r);
+                if stream.write_all(resp).await.is_err() {
+                    return;
+                }
+            }
+        }
+        Behaviour::SharedRoutes(routes) => {
+            let not_found = Arc::new(http_response("404 Not Found", &[], b""));
             while let Some(head) = read_head(&mut stream).await {
                 let path = head
                     .split_whitespace()

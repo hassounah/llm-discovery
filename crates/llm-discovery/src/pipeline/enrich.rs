@@ -16,6 +16,7 @@ use url::Url;
 use super::fetcher::{Bounds, Counters, Failure, Fetcher, Resp};
 use super::identify::{Env, request_spec};
 use super::stage::EndpointCtx;
+use crate::capability::Capability;
 use crate::event::{ScanEvent, ScanWarning};
 use crate::http::transport::{BodyClass, Fetched, ParsedBody, RequestSpec};
 use crate::model::{DiscoveredModel, LoadState, ModelCard};
@@ -117,6 +118,7 @@ pub(crate) async fn enrich_endpoint<'a>(env: &Env<'a>, ctx: &'a EndpointCtx) -> 
         budget: options.limits.enrich_request_budget,
         timeout: options.enrich_timeout,
         retries: options.limits.retries,
+        cache_bytes: options.limits.endpoint_cache_bytes,
     };
     let base = Fetcher::new(
         env.transport,
@@ -197,6 +199,11 @@ pub(crate) async fn enrich_endpoint<'a>(env: &Env<'a>, ctx: &'a EndpointCtx) -> 
             .sanitized(),
         ));
     }
+    events.extend(
+        view.pressure_warnings(&ctx.endpoint.base_url, Capability::Enrich)
+            .into_iter()
+            .map(ScanEvent::Warning),
+    );
     EnrichReport {
         models: cards,
         events,

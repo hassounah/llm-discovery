@@ -320,6 +320,16 @@ pub enum ScanWarning {
         /// The request path.
         path: String,
     },
+    /// The scan's memory budget had no room for a response from this endpoint, so the endpoint's
+    /// stage ended early. Raised at most once per endpoint and stage. The endpoint is neither
+    /// closed nor "not a provider": it was not fully examined.
+    MemoryBudgetExhausted {
+        /// The endpoint.
+        #[serde(with = "url_serde")]
+        url: Url,
+        /// The stage that was cut short.
+        stage: Capability,
+    },
     /// The model list was cut short.
     ModelsTruncated {
         /// The endpoint.
@@ -413,6 +423,7 @@ impl ScanWarning {
             Self::FdLimitClamped { .. }
             | Self::ModelsTruncated { .. }
             | Self::EnrichTruncated { .. }
+            | Self::MemoryBudgetExhausted { .. }
             | Self::CredentialPresented { .. }
             | Self::NoModelsButEndpoints { .. }
             | Self::HintsIgnored { .. } => {}
@@ -432,6 +443,7 @@ impl ScanWarning {
             Self::LocalSubnetsUnavailable { .. } => "local_subnets_unavailable",
             Self::TlsFailed { .. } => "tls_failed",
             Self::ResponseTooLarge { .. } => "response_too_large",
+            Self::MemoryBudgetExhausted { .. } => "memory_budget_exhausted",
             Self::ModelsTruncated { .. } => "models_truncated",
             Self::ModelsDropped { .. } => "models_dropped",
             Self::EnrichTruncated { .. } => "enrich_truncated",
@@ -492,6 +504,10 @@ impl fmt::Display for ScanWarning {
                     "{url}: the response to {path} was larger than the allowed size and was discarded"
                 )
             }
+            Self::MemoryBudgetExhausted { url, stage } => write!(
+                f,
+                "{url}: the scan ran out of memory budget during the {stage:?} stage, so this endpoint was not fully examined"
+            ),
             Self::ModelsTruncated { url, kept } => {
                 write!(f, "{url}: the model list was cut short after {kept} models")
             }
@@ -744,6 +760,10 @@ mod tests {
             ScanWarning::ResponseTooLarge {
                 url: url("http://10.0.0.1:80"),
                 path: "/v1/models".into(),
+            },
+            ScanWarning::MemoryBudgetExhausted {
+                url: url("http://10.0.0.1:80"),
+                stage: Capability::Identify,
             },
             ScanWarning::ModelsTruncated {
                 url: url("http://10.0.0.1:80"),

@@ -14,12 +14,16 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
+use url::Url;
 
 use super::stage::HostCtx;
 use crate::cancel::CancelToken;
+use crate::capability::Capability;
 use crate::credentials::Credential;
+use crate::event::ScanWarning;
 use crate::http::transport::{
-    BodyClass, ConnectKind, FetchError, Fetched, Origin, RequestSpec, TlsFailure, Transport,
+    BodyClass, ConnectKind, FetchError, Fetched, Origin, ParsedBody, RequestSpec, TlsFailure,
+    Transport,
 };
 
 /// The first pause after an out-of-descriptors error. It doubles up to [`EMFILE_BACKOFF_MAX`].
@@ -38,6 +42,8 @@ pub(crate) struct Bounds {
     pub(crate) timeout: Duration,
     /// How many times a retryable failure is tried again.
     pub(crate) retries: u8,
+    /// The most bytes of responses kept in the cache (`Limits::endpoint_cache_bytes`).
+    pub(crate) cache_bytes: usize,
 }
 
 /// Why a request produced no response.
@@ -147,6 +153,8 @@ pub(crate) struct Counters {
     pub(crate) emfile: u64,
     /// The budget ran out.
     pub(crate) budget_exhausted: bool,
+    /// A response exceeded its byte cap.
+    pub(crate) too_large: bool,
     /// The deadline passed.
     pub(crate) deadline_hit: bool,
 }
@@ -160,6 +168,12 @@ struct Inner {
     /// a credential is accepted. An endpoint therefore sends at most twice its budget.
     used_authenticated: u16,
     cache: HashMap<String, Resp>,
+    /// Bytes retained by the cached responses, against `Bounds::cache_bytes`.
+    cache_held: usize,
+    /// The path of the first response that exceeded its cap, for the one warning per endpoint.
+    too_large_path: Option<String>,
+    /// The scan's memory budget, not this endpoint's request budget, ran out.
+    exhausted_by_memory: bool,
     counters: Counters,
 }
 
@@ -170,6 +184,19 @@ impl Inner {
         } else {
             &mut self.used
         }
+    }
+}
+
+/// The bytes a response keeps alive: its memory charge, or an estimate when it has none (canned
+/// responses in tests, scans without a budget).
+fn retained_bytes(fetched: &Fetched) -> usize {
+    if let Some(charge) = &fetched.charge {
+        return charge.bytes();
+    }
+    match &*fetched.body {
+        ParsedBody::Empty => 0,
+        ParsedBody::Text(text) => text.len(),
+        ParsedBody::Json(value) => value.to_string().len(),
     }
 }
 
@@ -303,10 +330,47 @@ impl<'a> Fetcher<'a> {
             return hit.clone();
         }
         let resp = self.send_with_retries(req, class, retry).await;
-        if matches!(resp, Resp::Ok(_) | Resp::Failed(_)) {
-            self.lock().cache.insert(key, resp.clone());
+        match &resp {
+            Resp::Ok(fetched) => {
+                // The cache holds at most `cache_bytes` of bodies per endpoint, so one hostile
+                // endpoint cannot pin the scan's whole memory budget. A response that does not fit
+                // is returned but not kept; asking for it again costs a request, and nothing else.
+                let size = retained_bytes(fetched);
+                let mut inner = self.lock();
+                if inner.cache_held.saturating_add(size) <= self.bounds.cache_bytes {
+                    inner.cache_held += size;
+                    inner.cache.insert(key, resp.clone());
+                }
+            }
+            Resp::Failed(_) => {
+                self.lock().cache.insert(key, resp.clone());
+            }
+            Resp::Exhausted | Resp::DeadlinePassed | Resp::Cancelled => {}
         }
         resp
+    }
+
+    /// The warnings for resource limits this endpoint hit: one for a response over its cap and
+    /// one for the scan's memory budget running out. Each is raised at most once per endpoint.
+    pub(crate) fn pressure_warnings(&self, url: &Url, stage: Capability) -> Vec<ScanWarning> {
+        let inner = self.lock();
+        let mut out = Vec::new();
+        if let Some(path) = &inner.too_large_path {
+            out.push(
+                ScanWarning::ResponseTooLarge {
+                    url: url.clone(),
+                    path: path.clone(),
+                }
+                .sanitized(),
+            );
+        }
+        if inner.counters.budget_exhausted && inner.exhausted_by_memory {
+            out.push(ScanWarning::MemoryBudgetExhausted {
+                url: url.clone(),
+                stage,
+            });
+        }
+        out
     }
 
     async fn send_with_retries(&self, req: &RequestSpec, class: BodyClass, retry: bool) -> Resp {
@@ -378,6 +442,7 @@ impl<'a> Fetcher<'a> {
                     let pool = inner.pool(authed);
                     *pool = pool.saturating_sub(1);
                     inner.counters.budget_exhausted = true;
+                    inner.exhausted_by_memory = true;
                     return Resp::Exhausted;
                 }
                 Sent::Done(Err(e)) => {
@@ -388,6 +453,10 @@ impl<'a> Fetcher<'a> {
                     }
                     let mut inner = self.lock();
                     inner.counters.errors += 1;
+                    if failure == Failure::TooLarge {
+                        inner.counters.too_large = true;
+                        inner.too_large_path.get_or_insert_with(|| req.path.clone());
+                    }
                     if failure == Failure::Timeout {
                         inner.counters.timed_out += 1;
                     }
@@ -463,6 +532,7 @@ mod tests {
             budget,
             timeout: Duration::from_millis(500),
             retries,
+            cache_bytes: 1 << 20,
         }
     }
 
@@ -544,6 +614,61 @@ mod tests {
         assert!(f.counters().budget_exhausted);
     }
 
+    #[tokio::test]
+    async fn the_cache_keeps_at_most_cache_bytes_of_bodies_per_endpoint() {
+        let ft = FakeTransport::new();
+        ft.route(route("/a").respond(Canned::text(200, "a".repeat(600))));
+        ft.route(route("/b").respond(Canned::text(200, "b".repeat(600))));
+        let cancel = CancelToken::new();
+        let f = fetcher(
+            &ft,
+            &cancel,
+            Bounds {
+                cache_bytes: 1000,
+                ..bounds(8, 0)
+            },
+        );
+        assert!(
+            f.fetch(&get("/a"), BodyClass::Fingerprint, false)
+                .await
+                .success()
+                .is_some()
+        );
+        // 600 more would pass 1000: answered, but not kept.
+        assert!(
+            f.fetch(&get("/b"), BodyClass::Fingerprint, false)
+                .await
+                .success()
+                .is_some()
+        );
+        assert_eq!(f.cache_len(), 1);
+        // The first is still served from the cache; the second goes out again.
+        f.fetch(&get("/a"), BodyClass::Fingerprint, false).await;
+        f.fetch(&get("/b"), BodyClass::Fingerprint, false).await;
+        assert_eq!(ft.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_too_large_response_and_memory_pressure_each_warn_once_per_endpoint() {
+        let ft = FakeTransport::new();
+        ft.route(route("/big").fail(Scripted::BodyTooLarge));
+        ft.route(route("/m1").fail(Scripted::BudgetExhausted));
+        ft.route(route("/m2").fail(Scripted::BudgetExhausted));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(8, 0));
+        let url = Url::parse("http://10.0.0.5:8000").unwrap();
+        assert!(f.pressure_warnings(&url, Capability::Identify).is_empty());
+        for path in ["/big", "/big", "/m1", "/m2"] {
+            f.fetch(&get(path), BodyClass::Fingerprint, false).await;
+        }
+        let warnings = f.pressure_warnings(&url, Capability::Identify);
+        let kinds: Vec<_> = warnings.iter().map(ScanWarning::kind).collect();
+        assert_eq!(kinds, ["response_too_large", "memory_budget_exhausted"]);
+        assert!(matches!(
+            warnings.first(),
+            Some(ScanWarning::ResponseTooLarge { path, .. }) if path == "/big"
+        ));
+    }
     #[tokio::test]
     async fn retries_are_charged_to_the_budget() {
         let ft = FakeTransport::new();
