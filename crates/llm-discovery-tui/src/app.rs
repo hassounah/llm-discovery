@@ -240,6 +240,8 @@ pub struct App {
     pub scope_warning: bool,
     /// Whether public addresses may be scanned (affects the scope preview).
     pub allow_public: bool,
+    /// Extra ports to sweep for a provider (`--add-port ID=PORT`).
+    pub extra_ports: Vec<(ProviderId, u16)>,
     /// How many warnings were dropped after [`MAX_WARNINGS`].
     pub warnings_dropped: u64,
     /// The generation of the current (or last) scan; messages from other generations are stale.
@@ -326,6 +328,7 @@ impl App {
             banners: Banners::default(),
             scope_warning: false,
             allow_public: false,
+            extra_ports: Vec::new(),
             warnings_dropped: 0,
             generation: 0,
             dirty: true,

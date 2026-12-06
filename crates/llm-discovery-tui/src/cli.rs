@@ -10,14 +10,31 @@ ENVIRONMENT:
   LLM_DISCOVERY_TOKEN_<ID>      Credential for one provider (for example LLM_DISCOVERY_TOKEN_SGLANG)
   NO_COLOR                      Disable colours when set and non-empty
 
+TOKEN RULE:
+  With any LLM_DISCOVERY_TOKEN* set and no targets given, the scope would be every local network,
+  so a scan never starts by itself: press s in the interface, or pass --yes in headless mode.
+
+HINT CACHE:
+  Servers found are remembered for 30 days (addresses, ports, providers and model ids; never keys)
+  in $XDG_CACHE_HOME/llm-discovery or ~/.cache/llm-discovery (~/Library/Caches/llm-discovery on
+  macOS, %LOCALAPPDATA%\\llm-discovery on Windows). --no-cache skips it, --clear-cache deletes it.
+
+HEADLESS:
+  --json (or stdout not being a terminal) writes NDJSON events, or one array with --json models.
+  Diagnostics go to stderr as error[<code>]: <message> and warning[<kind>]: <message>.
+
 EXIT CODES:
   0  the scan completed (including with zero models)
   1  runtime error, cancellation or SIGINT
-  2  usage error
+  2  usage error (bad arguments, the token rule without --yes, bad targets or options,
+     nothing in scope)
 
 EXAMPLES:
   llm-discovery-tui 192.168.1.0/24,gpu1
-  llm-discovery-tui --json models | jq '.[].id'";
+  llm-discovery-tui --json models | jq '.[].id'
+
+TROUBLESHOOTING:
+  https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md";
 
 /// A preset of capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

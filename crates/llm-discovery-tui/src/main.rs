@@ -11,6 +11,7 @@ mod clock;
 mod event_loop;
 mod forwarder;
 mod groups;
+mod headless;
 mod input;
 mod keymap;
 mod layout;
@@ -28,9 +29,10 @@ mod ui;
 mod view;
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, stdout};
+use std::io::{IsTerminal, Write, stdout};
+use std::process::ExitCode;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use crossterm::event::EventStream;
 use crossterm::terminal::size;
@@ -47,14 +49,19 @@ use crate::terminal::{TerminalGuard, install_panic_hook};
 
 /// `--list-providers`: the id table.
 fn list_providers() {
+    let mut out = stdout().lock();
     for def in Providers::builtin().enabled() {
         let ports: Vec<String> = def.default_ports().iter().map(u16::to_string).collect();
-        println!(
+        let line = format!(
             "{:<20} {:<24} {}",
             def.id(),
             def.display_name(),
             ports.join(",")
         );
+        // A closed pipe (`| head`) is the reader's choice, not an error worth a panic.
+        if writeln!(out, "{}", line.trim_end()).is_err() {
+            return;
+        }
     }
 }
 
@@ -70,19 +77,21 @@ fn clear_cache() -> anyhow::Result<()> {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     if cli.list_providers {
         list_providers();
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if cli.clear_cache {
-        return clear_cache();
-    }
-    if !stdout().is_terminal() || cli.json.is_some() {
-        bail!("headless mode is not available yet");
+        clear_cache()?;
+        return Ok(ExitCode::SUCCESS);
     }
     let vars: BTreeMap<String, String> = std::env::vars().collect();
+    if !stdout().is_terminal() || cli.json.is_some() {
+        let code = headless::run(&cli, &vars).await;
+        return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+    }
     let styles = Styles::new(resolve_color(&vars, cli.no_color));
 
     let (width, height) = size().context("reading the terminal size")?;
@@ -125,5 +134,5 @@ async fn main() -> anyhow::Result<()> {
     .await;
     drop(guard);
     result.context("running the interface")?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

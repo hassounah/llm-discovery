@@ -175,7 +175,50 @@ pub fn scan_options(app: &App, cli: &Cli) -> Result<ScanOptions, String> {
 /// The library's message when none can be selected.
 pub fn scan_providers(app: &App) -> Result<Providers, String> {
     let ids: Vec<ProviderId> = app.enabled_providers();
-    Providers::only(ids).map_err(|e| e.to_string())
+    let mut providers = Providers::only(ids).map_err(|e| e.to_string())?;
+    for (id, port) in &app.extra_ports {
+        providers = providers
+            .add_ports(id.clone(), [*port])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(providers)
+}
+
+/// Why a scan could not be started: the library's stable code and its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartError {
+    /// The `ScanError::code()` string, or `options` or `target` for what is checked here.
+    pub code: String,
+    /// The message to show.
+    pub message: String,
+}
+
+impl StartError {
+    fn new(code: &str, message: impl ToString) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.to_string(),
+        }
+    }
+}
+
+/// Opens the library's event stream for what is on screen. No targets means this machine's
+/// networks. Must run inside the tokio runtime.
+///
+/// # Errors
+///
+/// A [`StartError`] for bad options, providers or targets, or a client that cannot be built.
+pub fn open_stream(app: &App, cli: &Cli) -> Result<llm_discovery::ScanStream, StartError> {
+    let options = scan_options(app, cli).map_err(|m| StartError::new("options", m))?;
+    let providers = scan_providers(app).map_err(|m| StartError::new("options", m))?;
+    let text = app.targets_text.trim();
+    let targets = if text.is_empty() {
+        Targets::from(Target::local())
+    } else {
+        Targets::parse(text).map_err(|e| StartError::new("target", e))?
+    };
+    llm_discovery::scan_stream_with(&providers, targets, &options)
+        .map_err(|e| StartError::new(e.code(), e))
 }
 
 /// Starts a scan from what is on screen: builds the options and providers, starts the library's
@@ -192,16 +235,7 @@ pub fn start_scan(
     tx: mpsc::Sender<Envelope>,
     generation: u64,
 ) -> Result<ScanHandle, String> {
-    let options = scan_options(app, cli)?;
-    let providers = scan_providers(app)?;
-    let text = app.targets_text.trim();
-    let targets = if text.is_empty() {
-        Targets::from(Target::local())
-    } else {
-        Targets::parse(text).map_err(|e| e.to_string())?
-    };
-    let stream = llm_discovery::scan_stream_with(&providers, targets, &options)
-        .map_err(|e| e.to_string())?;
+    let stream = open_stream(app, cli).map_err(|e| e.message)?;
     let token = stream.cancel_token();
     tokio::spawn(forwarder::forward(stream, tx, forwarder::TICK, generation));
     Ok(ScanHandle {

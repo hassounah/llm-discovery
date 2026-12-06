@@ -121,6 +121,21 @@ pub fn decide(i: &StartInputs) -> Start {
     }
 }
 
+/// One `--add-port ID=PORT`.
+fn parse_add_port(spec: &str) -> Result<(ProviderId, u16), String> {
+    let (id, port) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--add-port expects ID=PORT, got '{spec}'"))?;
+    let id = ProviderId::from_str(id.trim()).map_err(|e| e.to_string())?;
+    let port: u16 = port
+        .trim()
+        .parse()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("--add-port: '{}' is not a port (1-65535)", port.trim()))?;
+    Ok((id, port))
+}
+
 /// Applies the command line and the environment to a fresh `app` and decides how the scan starts.
 /// `headless` is false: headless mode has its own flow.
 ///
@@ -133,8 +148,8 @@ pub fn configure(
     cli: &Cli,
     vars: &BTreeMap<String, String>,
 ) -> Result<Start, String> {
-    if !cli.add_ports.is_empty() {
-        return Err("--add-port is not supported yet".to_owned());
+    for spec in &cli.add_ports {
+        app.extra_ports.push(parse_add_port(spec)?);
     }
     if !cli.providers.is_empty() {
         let ids = cli
@@ -399,8 +414,29 @@ mod tests {
         );
         let (_, start) = configured(&["10.0.0.0/99"], &[]);
         assert!(start.is_err());
-        let (_, start) = configured(&["--add-port", "ollama=1"], &[]);
-        assert!(start.is_err());
+        for bad in ["ollama", "ollama=0", "ollama=70000", "ollama=x", "ollma=5"] {
+            let (_, start) = configured(&["--add-port", bad], &[]);
+            assert!(start.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn add_port_is_kept_for_the_providers_a_scan_uses() {
+        let (app, start) = configured(
+            &["--add-port", "ollama=11500", "--add-port", "vllm=8001"],
+            &[],
+        );
+        assert_eq!(start, Ok(Start::Manual));
+        assert_eq!(
+            app.extra_ports,
+            [(ProviderId::OLLAMA, 11500), (ProviderId::VLLM, 8001)]
+        );
+        let providers = crate::session::scan_providers(&app).expect("providers");
+        let ollama = providers
+            .enabled()
+            .find(|d| d.id() == &ProviderId::OLLAMA)
+            .expect("ollama");
+        assert!(ollama.default_ports().contains(&11500));
     }
 
     #[test]
