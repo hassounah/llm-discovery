@@ -78,11 +78,7 @@ pub fn error_line(code: &str, message: &str) -> String {
 /// `warning[<kind>]: <text>`, sanitized to one line.
 #[must_use]
 pub fn warning_line(w: &llm_discovery::ScanWarning) -> String {
-    let kind = serde_json::to_value(w)
-        .ok()
-        .and_then(|v| v.get("kind").and_then(|k| k.as_str().map(str::to_owned)))
-        .unwrap_or_else(|| "unknown".to_owned());
-    format!("warning[{}]: {}", one_line(&kind), view::warning_text(w))
+    one_line(&format!("warning[{}]: {w}", w.kind()))
 }
 
 /// Control characters (newlines included) and format characters become nothing, so a diagnostic is

@@ -298,11 +298,10 @@ pub fn checkbox(checked: bool, name: &str) -> String {
     format!("[{}] {name}", if checked { 'x' } else { ' ' })
 }
 
-/// One warning as a sanitized line: its JSON, which starts with its kind.
+/// One warning as a sanitized line: `<kind>: <readable text>`.
 #[must_use]
 pub fn warning_text(w: &llm_discovery::ScanWarning) -> String {
-    let json = serde_json::to_string(w).unwrap_or_else(|_| "warning".to_owned());
-    render_safe(&json).into_owned()
+    render_safe(&format!("{}: {w}", w.kind())).into_owned()
 }
 
 /// `done/total` for a stage's progress.
@@ -485,13 +484,34 @@ mod tests {
     }
 
     #[test]
-    fn warnings_are_rendered_as_sanitized_json_starting_with_their_kind() {
+    fn warnings_are_rendered_as_sanitized_text_starting_with_their_kind() {
         let w: llm_discovery::ScanWarning = serde_json::from_value(
             serde_json::json!({"kind": "icmp_unavailable", "reason": "no\u{1b}[31m raw socket"}),
         )
         .expect("warning");
         let text = warning_text(&w);
-        assert!(text.contains("icmp_unavailable"), "{text}");
+        assert!(
+            text.starts_with("icmp_unavailable: ICMP is unavailable"),
+            "{text}"
+        );
+        assert!(
+            !text.contains('{') && !text.contains('"'),
+            "not JSON: {text}"
+        );
         assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+
+    #[test]
+    fn a_credential_warning_says_cleartext() {
+        let w: llm_discovery::ScanWarning = serde_json::from_value(serde_json::json!({
+            "kind": "credential_presented", "url": "http://10.0.0.5:8000/", "tier": "global",
+            "plaintext": true, "outcome": "authenticated"
+        }))
+        .expect("warning");
+        assert!(
+            warning_text(&w).contains("cleartext"),
+            "{}",
+            warning_text(&w)
+        );
     }
 }

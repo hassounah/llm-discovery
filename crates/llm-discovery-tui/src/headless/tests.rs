@@ -237,6 +237,9 @@ async fn warnings_are_one_sanitized_line_on_stderr() {
         r.err
     );
     assert!(!r.err.contains('\u{1b}'), "{:?}", r.err);
+    // Readable text, not the JSON of the warning.
+    assert!(r.err.contains("ICMP is unavailable"), "{}", r.err);
+    assert!(!r.err.contains('{'), "{}", r.err);
     // The event itself stays on stdout as JSON.
     assert!(r.out.contains("\"event\":\"warning\""));
 }
