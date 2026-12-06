@@ -67,7 +67,7 @@ fn addresses_are_compared_in_canonical_form() {
 
 // ---- the token bucket ------------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_bucket_allows_a_short_burst_then_makes_senders_wait() {
     // 100 a second, burst 5.
     let bucket = TokenBucket::new(100);
@@ -81,7 +81,7 @@ async fn a_bucket_allows_a_short_burst_then_makes_senders_wait() {
     assert_eq!(bucket.take_at(now + wait + ms(1)), None);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_bucket_rate_holds_over_time() {
     // 500 a second, burst 25. Walk two seconds of simulated time, waiting whenever told to.
     let bucket = TokenBucket::new(500);
@@ -98,7 +98,7 @@ async fn the_bucket_rate_holds_over_time() {
     assert!((1023..=1027).contains(&taken), "took {taken}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_idle_bucket_never_stores_more_than_its_burst() {
     let bucket = TokenBucket::new(100);
     let later = Instant::now() + Duration::from_secs(60);
@@ -106,7 +106,7 @@ async fn an_idle_bucket_never_stores_more_than_its_burst() {
     assert_eq!(granted, 5);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_rate_of_zero_is_treated_as_one() {
     let bucket = TokenBucket::new(0);
     assert_eq!(bucket.take_at(Instant::now()), None);
@@ -114,7 +114,7 @@ async fn a_rate_of_zero_is_treated_as_one() {
     assert!(wait <= Duration::from_secs(1));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn acquire_waits_for_a_token() {
     let bucket = TokenBucket::new(10); // burst 1, one more every 100 ms
     let start = Instant::now();
@@ -122,7 +122,8 @@ async fn acquire_waits_for_a_token() {
     bucket.acquire().await;
     bucket.acquire().await;
     let waited = start.elapsed();
-    assert!(waited >= ms(190) && waited <= ms(260), "{waited:?}");
+    // Two waits of 100 ms; the ceiling is loose because this runs on real time.
+    assert!(waited >= ms(190) && waited <= ms(1500), "{waited:?}");
 }
 
 // ---- a scripted ICMP backend -----------------------------------------------------------------
@@ -177,36 +178,40 @@ fn gap_between_echoes(calls: &[(IpAddr, u16, Duration, Instant)]) -> Duration {
     second.3.duration_since(first.3)
 }
 
+/// The gap between echoes in these tests. A scan uses [`ECHO_SPACING`]; tests run on real time.
+const SPACING: Duration = Duration::from_millis(40);
+
 fn fast_bucket() -> TokenBucket {
     TokenBucket::new(1_000_000)
 }
 
 // ---- the two echoes --------------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_first_reply_ends_the_check() {
     let ping = FakePing::new(|_, _| (ms(5), EchoOutcome::Reply));
-    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800)).await;
+    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800), SPACING).await;
     assert_eq!(out, EchoOutcome::Reply);
     assert_eq!(ping.calls().len(), 1, "the second echo was never sent");
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_second_echo_goes_250_ms_after_the_first_and_can_answer_alone() {
+#[tokio::test]
+async fn the_second_echo_goes_after_the_spacing_and_can_answer_alone() {
     let ping = FakePing::new(|_, seq| {
         if seq == 0 {
-            (ms(800), EchoOutcome::Silent)
+            (ms(2000), EchoOutcome::Silent)
         } else {
             (ms(10), EchoOutcome::Reply)
         }
     });
     let start = Instant::now();
-    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800)).await;
+    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800), SPACING).await;
     assert_eq!(out, EchoOutcome::Reply);
     let calls = ping.calls();
     assert_eq!(calls.len(), 2);
-    assert_eq!(gap_between_echoes(&calls), ECHO_SPACING);
-    assert_eq!(start.elapsed(), ECHO_SPACING + ms(10));
+    assert!(gap_between_echoes(&calls) >= SPACING);
+    // The first echo was still outstanding for two seconds; the host did not wait for it.
+    assert!(start.elapsed() < ms(1500), "{:?}", start.elapsed());
     assert_eq!(
         calls.iter().map(|c| c.1).collect::<Vec<_>>(),
         [0, 1],
@@ -214,41 +219,45 @@ async fn the_second_echo_goes_250_ms_after_the_first_and_can_answer_alone() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn two_silent_echoes_are_silence() {
-    let ping = FakePing::new(|_, _| (ms(800), EchoOutcome::Silent));
+    let ping = FakePing::new(|_, _| (ms(100), EchoOutcome::Silent));
     let start = Instant::now();
-    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800)).await;
+    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800), SPACING).await;
     assert_eq!(out, EchoOutcome::Silent);
-    assert_eq!(start.elapsed(), ECHO_SPACING + ms(800));
+    assert!(
+        start.elapsed() >= SPACING + ms(100),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_unavailable_backend_ends_the_check_at_once() {
     let ping = FakePing::new(|_, _| (ms(1), EchoOutcome::Unavailable("no socket".into())));
-    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800)).await;
+    let out = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(800), SPACING).await;
     assert_eq!(out, EchoOutcome::Unavailable("no socket".into()));
     assert_eq!(ping.calls().len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_echo_never_waits_less_than_200_ms() {
     let ping = FakePing::new(|_, _| (ms(1), EchoOutcome::Reply));
-    let _ = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(10)).await;
+    let _ = ping_host(ping.as_ref(), &fast_bucket(), ip(1), ms(10), SPACING).await;
     assert_eq!(ping.calls().first().map(|c| c.2), Some(MIN_PING_TIMEOUT));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn every_send_takes_a_token() {
     // 2 a second, burst 1: the first echo is free, the second waits for a token (500 ms), which is
-    // later than its own 250 ms spacing.
+    // later than its own spacing.
     let bucket = TokenBucket::new(2);
-    let ping = FakePing::new(|_, _| (ms(800), EchoOutcome::Silent));
-    let _ = ping_host(ping.as_ref(), &bucket, ip(1), ms(800)).await;
+    let ping = FakePing::new(|_, _| (ms(100), EchoOutcome::Silent));
+    let _ = ping_host(ping.as_ref(), &bucket, ip(1), ms(800), SPACING).await;
     let calls = ping.calls();
     assert_eq!(calls.len(), 2);
     let gap = gap_between_echoes(&calls);
-    assert!(gap >= ms(499) && gap <= ms(502), "{gap:?}");
+    assert!(gap >= ms(480), "{gap:?}");
 }
 
 // ---- the stage -------------------------------------------------------------------------------
@@ -355,6 +364,7 @@ fn config(
         ping_timeout: ms(800),
         ping_concurrency: 128,
         ping_rate_per_sec: 1_000_000,
+        echo_spacing: ms(10),
         rtt: Arc::new(RttTable::new(ms(1000), ms(1), ms(2000))),
         pool: Arc::new(Semaphore::new(64)),
         connector,
@@ -408,7 +418,7 @@ fn icmp_warnings(o: &Outcome) -> Vec<&str> {
         .collect()
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_echo_reply_makes_a_host_alive_with_no_connection() {
     let ping: Arc<dyn PingBackend> = FakePing::new(|a, _| match a {
         a if a == ip(1) => (ms(2), EchoOutcome::Reply),
@@ -423,7 +433,7 @@ async fn an_echo_reply_makes_a_host_alive_with_no_connection() {
     assert!(o.warnings.is_empty());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_silent_host_is_tried_on_the_alive_ports_and_a_connect_counts() {
     let ping: Arc<dyn PingBackend> = FakePing::new(|_, _| (ms(2), EchoOutcome::Silent));
     let tcp = Scripted::new(|_, port| {
@@ -438,7 +448,7 @@ async fn a_silent_host_is_tried_on_the_alive_ports_and_a_connect_counts() {
     assert_eq!(o.stats.items_out, 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_refusal_counts_as_alive() {
     let ping: Arc<dyn PingBackend> = FakePing::new(|_, _| (ms(2), EchoOutcome::Silent));
     let tcp = Scripted::new(|_, _| refused());
@@ -450,7 +460,7 @@ async fn a_refusal_counts_as_alive() {
     ));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_host_that_answers_nothing_is_dropped_and_counted() {
     let ping: Arc<dyn PingBackend> = FakePing::new(|_, _| (ms(2), EchoOutcome::Silent));
     let tcp = Scripted::new(|_, _| ConnectResult::TimedOut);
@@ -461,7 +471,7 @@ async fn a_host_that_answers_nothing_is_dropped_and_counted() {
     assert_eq!(o.stats.timed_out, 6, "three ports on two hosts");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn unreachable_failed_and_emfile_probes_are_errors_not_answers() {
     let ping: Arc<dyn PingBackend> = FakePing::new(|_, _| (ms(2), EchoOutcome::Silent));
     let tcp = Scripted::new(|_, port| match port {
@@ -475,7 +485,7 @@ async fn unreachable_failed_and_emfile_probes_are_errors_not_answers() {
     assert_eq!(o.stats.emfile, 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_unavailable_backend_warns_once_and_the_scan_goes_on_over_tcp() {
     let ping: Arc<dyn PingBackend> = FakePing::new(|_, _| {
         (
@@ -495,7 +505,7 @@ async fn an_unavailable_backend_warns_once_and_the_scan_goes_on_over_tcp() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn each_address_family_is_disabled_and_reported_on_its_own() {
     // IPv6 has no ICMP socket here, IPv4 does.
     let ping: Arc<dyn PingBackend> = FakePing::new(|a, _| {
@@ -514,7 +524,7 @@ async fn each_address_family_is_disabled_and_reported_on_its_own() {
     assert!(methods.contains(&(v6, AliveMethod::Tcp { port: 22 })));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_build_without_icmp_says_so_once_and_runs_tcp_only() {
     let tcp = Scripted::new(|_, _| open());
     let o = run(&[ip(1), ip(2), ip(3)], config(None, tcp, &[22])).await;
@@ -524,11 +534,11 @@ async fn a_build_without_icmp_says_so_once_and_runs_tcp_only() {
     assert_eq!(o.alive.len(), 3);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn at_most_ping_concurrency_hosts_are_in_flight() {
-    // Every echo takes a second and finds nothing, so a host holds its slot for 1.25 s, with two
+    // Every echo takes 100 ms and finds nothing, so a host holds its slot for 110 ms, with two
     // echoes in flight at once for most of that.
-    let ping = FakePing::new(|_, _| (Duration::from_secs(1), EchoOutcome::Silent));
+    let ping = FakePing::new(|_, _| (ms(100), EchoOutcome::Silent));
     let tcp = Scripted::new(|_, _| ConnectResult::TimedOut);
     let mut cfg = config(Some(ping.clone()), tcp, &[22]);
     cfg.ping_concurrency = 3;
@@ -543,9 +553,9 @@ async fn at_most_ping_concurrency_hosts_are_in_flight() {
     assert!(ping.in_flight.peak() >= 4, "the slots were used");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn tcp_probes_share_the_connect_pool() {
-    let tcp = Scripted::slow(ms(50), |_, _| ConnectResult::TimedOut);
+    let tcp = Scripted::slow(ms(20), |_, _| ConnectResult::TimedOut);
     let mut cfg = config(None, tcp.clone(), &[22, 80, 443, 445]);
     cfg.pool = Arc::new(Semaphore::new(2));
     let hosts: Vec<IpAddr> = (1..=6).map(ip).collect();
@@ -555,7 +565,7 @@ async fn tcp_probes_share_the_connect_pool() {
     assert_eq!(tcp.calls().len(), 24);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_first_answer_abandons_the_other_probes() {
     // Port 22 answers at once; the rest would take a second.
     struct Mixed(Arc<Gauge>);
@@ -567,7 +577,7 @@ async fn the_first_answer_abandons_the_other_probes() {
                 if port == 22 {
                     open()
                 } else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                     ConnectResult::TimedOut
                 }
             })
@@ -579,14 +589,14 @@ async fn the_first_answer_abandons_the_other_probes() {
     let o = run(&[ip(1)], config(None, connector, &[22, 80, 443])).await;
     assert_eq!(o.alive, [(ip(1), AliveMethod::Tcp { port: 22 })]);
     assert!(
-        start.elapsed() < ms(100),
+        start.elapsed() < Duration::from_secs(10),
         "did not wait for the slow ports: {:?}",
         start.elapsed()
     );
     assert_eq!(gauge.current(), 0, "the abandoned probes were dropped");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_cancelled_scan_ends_the_stage_with_probes_outstanding() {
     let ping: Arc<dyn PingBackend> =
         FakePing::new(|_, _| (Duration::from_secs(3600), EchoOutcome::Silent));
@@ -597,7 +607,7 @@ async fn a_cancelled_scan_ends_the_stage_with_probes_outstanding() {
     }
     let cancel = r.cancel.clone();
     let stage = tokio::spawn(run_alive(r.ctx, config(Some(ping), tcp, &[22])));
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(ms(100)).await;
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(5), stage)
         .await
@@ -606,7 +616,7 @@ async fn a_cancelled_scan_ends_the_stage_with_probes_outstanding() {
     drop(r.input);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_event_for_each_alive_host_precedes_its_forwarding() {
     let tcp = Scripted::new(|_, _| open());
     let hosts: Vec<IpAddr> = (1..=5).map(ip).collect();

@@ -563,7 +563,14 @@ async fn the_real_host_alive_stage_counts_a_listener_and_a_refusal_as_alive() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
     };
-    for (port, expect_listener) in [(listening, true), (closed, false)] {
+    // Windows does not answer a refused loopback connect promptly, so it reads as a timeout there
+    // (the S06 classifier table records this variance). Only the listener is asserted on Windows.
+    let cases: &[(u16, bool)] = if cfg!(windows) {
+        &[(listening, true)]
+    } else {
+        &[(listening, true), (closed, false)]
+    };
+    for &(port, expect_listener) in cases {
         let h = Harness::new();
         let mut o = options(Capabilities::NONE.with(Capability::HostAlive));
         o.limits.alive_ports = vec![port];
@@ -710,7 +717,7 @@ async fn hint_preparation_tags_guards_and_resolves() {
         ("box.lan", Ok(vec!["10.0.0.5"])),
         ("gone.lan", Err("no such host")),
     ]);
-    let p = prepare_hints(&o, &plan, &resolver, true).await;
+    let p = prepare_hints(&o, &plan, &resolver, true).await.unwrap();
 
     // Only accepted hints are reported: the metadata address and the failed name are not.
     let origins: Vec<&str> = p.feed.iter().map(|h| h.origin().as_str()).collect();
@@ -778,7 +785,7 @@ async fn a_name_resolving_partly_outside_the_targets_is_pinned_to_the_covered_ad
         ("b.lan", Ok(vec!["10.0.0.9", "10.0.0.5"])),
         ("c.lan", Ok(vec!["10.0.0.9", "10.0.0.10"])),
     ]);
-    let p = prepare_hints(&o, &plan, &resolver, true).await;
+    let p = prepare_hints(&o, &plan, &resolver, true).await.unwrap();
     let target = |origin: &str| p.targets.get(&Url::parse(origin).unwrap()).unwrap();
 
     for name in ["http://a.lan:1", "http://b.lan:1"] {
@@ -804,10 +811,75 @@ async fn hint_preparation_does_not_resolve_when_no_stage_will_connect() {
     .await
     .unwrap();
     let resolver = FakeResolver::with(&[("box.lan", Ok(vec!["10.0.0.5"]))]);
-    let p = prepare_hints(&o, &plan, &resolver, false).await;
+    let p = prepare_hints(&o, &plan, &resolver, false).await.unwrap();
     assert_eq!(p.feed.len(), 1);
     assert!(p.targets.is_empty());
     assert!(resolver.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hints_count_toward_max_hosts() {
+    // Two target hosts, a cap of three, and two hint hosts outside the targets: five.
+    let mut o = options(Capabilities::ALL);
+    o.max_hosts = 3;
+    o.hints = vec![hint("http://10.0.1.1:8000"), hint("http://10.0.1.2:8000")];
+    let plan = prepare(
+        &Targets::parse("10.0.0.5,10.0.0.6").unwrap(),
+        &o,
+        &FakeResolver::with(&[]),
+    )
+    .await
+    .unwrap();
+    let err = prepare_hints(&o, &plan, &FakeResolver::with(&[]), true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScanError::TooManyHosts {
+                requested: 4,
+                max: 3
+            }
+        ),
+        "{err:?}"
+    );
+
+    // One hint host fits, and a hint inside the targets adds nothing.
+    o.hints = vec![hint("http://10.0.1.1:8000"), hint("http://10.0.0.5:9000")];
+    assert!(
+        prepare_hints(&o, &plan, &FakeResolver::with(&[]), true)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn more_hints_than_max_hosts_fail_before_any_lookup() {
+    let mut o = options(Capabilities::ALL);
+    o.max_hosts = 4;
+    o.hints = (0..3)
+        .map(|n| hint(&format!("http://h{n}.lan:80")))
+        .collect();
+    o.cached_hints = (3..6)
+        .map(|n| hint(&format!("http://h{n}.lan:80")))
+        .collect();
+    let plan = prepare(
+        &Targets::parse("10.0.0.5").unwrap(),
+        &o,
+        &FakeResolver::with(&[]),
+    )
+    .await
+    .unwrap();
+    let resolver = FakeResolver::with(&[]);
+    let err = prepare_hints(&o, &plan, &resolver, true).await.unwrap_err();
+    assert!(
+        matches!(err, ScanError::TooManyHosts { max: 4, .. }),
+        "{err:?}"
+    );
+    assert!(
+        resolver.calls.lock().unwrap().is_empty(),
+        "no lookup was made"
+    );
 }
 
 #[tokio::test]
@@ -827,7 +899,7 @@ async fn an_address_literal_hint_still_meets_the_guard_when_nothing_connects() {
     .await
     .unwrap();
     let resolver = FakeResolver::with(&[]);
-    let p = prepare_hints(&o, &plan, &resolver, false).await;
+    let p = prepare_hints(&o, &plan, &resolver, false).await.unwrap();
     let origins: Vec<&str> = p.feed.iter().map(|h| h.origin().as_str()).collect();
     assert_eq!(origins, ["http://10.0.0.5:8000/", "http://box.lan:8000/"]);
     let refused: Vec<&str> = p
@@ -1201,6 +1273,11 @@ fn sent_authorization(server: &RawServer) -> bool {
 
 /// A scan of one hinted server that answers 401 to everything, with a global key set.
 async fn scan_gated(cached: bool) -> (RawServer, Vec<ScanEvent>) {
+    scan_gated_with(cached, false).await
+}
+
+/// As [`scan_gated`], and with the sweep on when `sweep` is set, so it finds the hinted server too.
+async fn scan_gated_with(cached: bool, sweep: bool) -> (RawServer, Vec<ScanEvent>) {
     let gate = http_response(
         "401 Unauthorized",
         &[("www-authenticate", "Bearer")],
@@ -1208,11 +1285,13 @@ async fn scan_gated(cached: bool) -> (RawServer, Vec<ScanEvent>) {
     );
     let server = RawServer::start(Behaviour::Static(gate)).await;
     let origin = hint(&format!("http://127.0.0.1:{}", server.addr.port()));
-    let mut o = options(
-        Capabilities::NONE
-            .with(Capability::Hints)
-            .with(Capability::Identify),
-    );
+    let mut caps = Capabilities::NONE
+        .with(Capability::Hints)
+        .with(Capability::Identify);
+    if sweep {
+        caps = caps.with(Capability::PortSweep);
+    }
+    let mut o = options(caps);
     o.credentials = Credentials::bearer("tok-cached-hint");
     if cached {
         o.cached_hints = vec![origin];
@@ -1277,4 +1356,18 @@ async fn a_cached_hint_inside_the_targets_never_gets_a_credential_on_the_wire() 
     let (cached, events) = scan_gated(true).await;
     assert!(!sent_authorization(&cached), "{:?}", cached.requests());
     assert_eq!(endpoint_auth(&events), [AuthStatus::Required]);
+}
+
+#[tokio::test]
+async fn a_sweep_hit_cannot_take_a_cached_hints_endpoint_and_its_credential() {
+    // The sweep finds the same address and port as the cached hint. The endpoint is identified once,
+    // as the cached hint, so no credential is sent to it.
+    let (cached, events) = scan_gated_with(true, true).await;
+    assert!(!sent_authorization(&cached), "{:?}", cached.requests());
+    assert_eq!(endpoint_auth(&events), [AuthStatus::Required]);
+
+    // Control: as an explicit hint it is still identified once, and is offered the key.
+    let (explicit, events) = scan_gated_with(false, true).await;
+    assert!(sent_authorization(&explicit));
+    assert_eq!(endpoint_auth(&events).len(), 1);
 }

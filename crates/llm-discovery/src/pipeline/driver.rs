@@ -15,7 +15,7 @@
 //!
 //! Cancellation and `scan_deadline` act through the one cancel token, and every send races it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 use url::{Host, Url};
 
-use super::alive::{AliveConfig, PingBackend, run_alive};
+use super::alive::{AliveConfig, ECHO_SPACING, PingBackend, run_alive};
 use super::caps::{HintLane, Wiring, wiring};
 use super::hints::run_hints;
 use super::ledger::{Ledger, PROGRESS_INTERVAL};
@@ -136,12 +136,31 @@ pub(crate) struct PreparedHints {
 /// Where an origin is in both lists, the cached tag wins (least trust, OI-29). A hint host outside
 /// the target intervals is kept and marked `out_of_target`. `resolve` is false when no stage will
 /// connect to a hint, so no lookup is made for nothing.
+///
+/// # Errors
+///
+/// `TooManyHosts` when `hints` and `cached_hints` together hold more than `max_hosts` entries (checked
+/// before any lookup), or when the hosts the hints add to the targets push the total over
+/// `max_hosts` (hints count toward the cap, TRD 3.6.1).
 pub(crate) async fn prepare_hints<R: Resolve>(
     options: &ScanOptions,
     plan: &HostPlan,
     resolver: &R,
     resolve: bool,
-) -> PreparedHints {
+) -> Result<PreparedHints, ScanError> {
+    let max = options.max_hosts();
+    let listed = options
+        .hints
+        .len()
+        .saturating_add(options.cached_hints.len());
+    if u128::try_from(listed).unwrap_or(u128::MAX) > u128::from(max) {
+        return Err(ScanError::TooManyHosts {
+            requested: plan
+                .unique()
+                .saturating_add(u128::try_from(listed).unwrap_or(u128::MAX)),
+            max,
+        });
+    }
     let mut feed: Vec<Hint> = Vec::new();
     let mut kinds: HashMap<Url, HintKind> = HashMap::new();
     for hint in &options.hints {
@@ -185,15 +204,16 @@ pub(crate) async fn prepare_hints<R: Resolve>(
                 _ => true,
             }
         });
-        return out;
+        return Ok(out);
     }
 
     // Names the targets did not already resolve are looked up once each.
     let mut unknown: Vec<String> = Vec::new();
+    let mut queued: HashSet<String> = HashSet::new();
     for hint in &out.feed {
         if let Some(Host::Domain(name)) = hint.origin().host() {
             let name = name.to_ascii_lowercase();
-            if !plan.pins.contains_key(&name) && !unknown.contains(&name) {
+            if !plan.pins.contains_key(&name) && queued.insert(name.clone()) {
                 unknown.push(name);
             }
         }
@@ -282,7 +302,28 @@ pub(crate) async fn prepare_hints<R: Resolve>(
     // Only a hint that was accepted is reported and forwarded. The others raised a warning above.
     out.feed
         .retain(|hint| out.targets.contains_key(hint.origin()));
-    out
+
+    // Hints count toward `max_hosts`: the addresses they add to the targets are connected to too.
+    let mut added: HashSet<IpAddr> = HashSet::new();
+    for target in out.targets.values().filter(|t| t.out_of_target) {
+        added.extend(
+            target
+                .pin
+                .iter()
+                .copied()
+                .filter(|ip| !plan.set.contains(*ip)),
+        );
+    }
+    let total = plan
+        .unique()
+        .saturating_add(u128::try_from(added.len()).unwrap_or(u128::MAX));
+    if total > u128::from(max) {
+        return Err(ScanError::TooManyHosts {
+            requested: total,
+            max,
+        });
+    }
+    Ok(out)
 }
 
 /// The `RttTable` for a connect-timeout policy.
@@ -461,6 +502,7 @@ fn spawn_stages(
             ping_timeout: options.ping_timeout,
             ping_concurrency: options.limits.ping_concurrency,
             ping_rate_per_sec: options.limits.ping_rate_per_sec,
+            echo_spacing: ECHO_SPACING,
             rtt: Arc::clone(&w.rtt),
             pool: Arc::clone(&w.pool),
             connector: Arc::clone(&w.connector),
@@ -556,7 +598,13 @@ fn spawn_stages(
     if wire.identify {
         let input = ports_rx.take().unwrap_or_else(|| mpsc::channel(1).1);
         let (ep_tx, ep_rx) = mpsc::channel::<EndpointCtx>(ENDPOINT_CHANNEL);
+        let seen = Arc::new(Seen::default());
         let hints = (wire.hint_lane == Some(HintLane::Identify)).then(|| {
+            // Every hint endpoint is held for the hint lane before the sweep can find it, so a
+            // cached hint keeps its tag (and so its no-credentials rule) whoever is faster.
+            for target in &hint_targets {
+                seen.reserve(&target.host, target.port);
+            }
             let (tx, rx) = mpsc::channel::<Target>(HOST_CHANNEL);
             let cancel = w.cancel.clone();
             let targets = hint_targets;
@@ -576,7 +624,7 @@ fn spawn_stages(
         let parts = IdentifyParts {
             shared: Arc::clone(&w.shared),
             hints,
-            seen: Arc::new(Seen::default()),
+            seen,
             aliases: Arc::new(AliasTable::new(w.plan.own_addrs.clone())),
             forward: wire.enrich,
             slots: w.http_slots,
@@ -698,8 +746,15 @@ async fn run<R: Resolve>(
     let wire = wiring(options.capabilities);
 
     // 1. Everything that can fail before `Started`.
-    let plan = match prepare(&targets, &options, resolver).await {
-        Ok(plan) => plan,
+    let hint_lane_connects = matches!(wire.hint_lane, Some(HintLane::Identify | HintLane::Sweep));
+    let prepared = match prepare(&targets, &options, resolver).await {
+        Ok(plan) => prepare_hints(&options, &plan, resolver, hint_lane_connects)
+            .await
+            .map(|hints| (plan, hints)),
+        Err(error) => Err(error),
+    };
+    let (plan, hints) = match prepared {
+        Ok(both) => both,
         Err(error) => {
             tracing::debug!(code = error.code(), "scan failed before Started");
             let summary = empty_summary(scan_id, started, Some(failure_of(&error)));
@@ -708,8 +763,6 @@ async fn run<R: Resolve>(
             return;
         }
     };
-    let hint_lane_connects = matches!(wire.hint_lane, Some(HintLane::Identify | HintLane::Sweep));
-    let hints = prepare_hints(&options, &plan, resolver, hint_lane_connects).await;
     let soft = if options.raise_fd_limit {
         raise_fd_limit().or_else(soft_fd_limit)
     } else {

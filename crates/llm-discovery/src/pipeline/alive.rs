@@ -137,13 +137,15 @@ impl TokenBucket {
 
 /// Sends the two echoes of one host and returns as soon as one answers.
 ///
-/// The second echo goes [`ECHO_SPACING`] after the first, whether or not the first has timed out.
-/// Each send takes a token from `bucket`. `Unavailable` from either echo ends the check at once.
+/// The second echo goes `spacing` ([`ECHO_SPACING`] in a real scan) after the first, whether or not
+/// the first has timed out. Each send takes a token from `bucket`. `Unavailable` from either echo
+/// ends the check at once. No echo waits less than [`MIN_PING_TIMEOUT`].
 pub(crate) async fn ping_host(
     backend: &dyn PingBackend,
     bucket: &TokenBucket,
     target: IpAddr,
     timeout: Duration,
+    spacing: Duration,
 ) -> EchoOutcome {
     let timeout = timeout.max(MIN_PING_TIMEOUT);
     let first: BoxFuture<'_, EchoOutcome> = Box::pin(async move {
@@ -151,7 +153,7 @@ pub(crate) async fn ping_host(
         backend.echo(target, 0, timeout).await
     });
     let second: BoxFuture<'_, EchoOutcome> = Box::pin(async move {
-        tokio::time::sleep(ECHO_SPACING).await;
+        tokio::time::sleep(spacing).await;
         bucket.acquire().await;
         backend.echo(target, 1, timeout).await
     });
@@ -173,6 +175,9 @@ pub(crate) struct AliveConfig {
     pub(crate) ping_concurrency: usize,
     /// `ping_rate_per_sec`.
     pub(crate) ping_rate_per_sec: u32,
+    /// The gap between a host's two echoes: [`ECHO_SPACING`] in a scan, shorter in tests, which
+    /// run on real time.
+    pub(crate) echo_spacing: Duration,
     /// The adaptive timeout estimators, shared with the sweep.
     pub(crate) rtt: Arc<RttTable>,
     /// The connect pool, shared with the sweep.
@@ -317,7 +322,15 @@ impl AliveShared {
     /// How `ip` answered, or `None` when it did not.
     async fn check(&self, ip: IpAddr) -> Option<AliveMethod> {
         if let (true, Some(backend)) = (self.icmp_usable(ip), &self.config.ping) {
-            match ping_host(backend.as_ref(), &self.bucket, ip, self.config.ping_timeout).await {
+            let outcome = ping_host(
+                backend.as_ref(),
+                &self.bucket,
+                ip,
+                self.config.ping_timeout,
+                self.config.echo_spacing,
+            )
+            .await;
+            match outcome {
                 EchoOutcome::Reply => return Some(AliveMethod::Icmp),
                 EchoOutcome::Unavailable(reason) => self.disable_icmp(ip, reason),
                 EchoOutcome::Silent => {}

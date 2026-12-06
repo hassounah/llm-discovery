@@ -75,21 +75,54 @@ enum SeenKey {
 /// hostname. An endpoint is admitted only when neither key is present, and both are inserted on
 /// admission. A hint by name plus a sweep of the same address is therefore one endpoint, and so are
 /// `localhost` at `127.0.0.1` and at `::1`. One mutex covers both keys.
+///
+/// Every hint endpoint is **reserved** before the network stages start. A sweep hit is refused at a
+/// reserved endpoint, so the hint, and the trust tag it carries (a cached hint never gets
+/// credentials), always wins the race against the sweep finding the same address and port. Only the
+/// hint lane may admit a reserved endpoint.
 #[derive(Debug, Default)]
-pub(crate) struct Seen(Mutex<HashSet<SeenKey>>);
+pub(crate) struct Seen(Mutex<SeenState>);
+
+#[derive(Debug, Default)]
+struct SeenState {
+    admitted: HashSet<SeenKey>,
+    reserved: HashSet<SeenKey>,
+}
+
+fn keys_of(host: &HostRef, port: u16) -> Vec<SeenKey> {
+    let mut keys = vec![SeenKey::Ip(host.ip.to_canonical(), port)];
+    if let Some(name) = &host.hostname {
+        keys.push(SeenKey::Name(name.to_ascii_lowercase(), port));
+    }
+    keys
+}
 
 impl Seen {
-    /// Admits `(host, port)` when it is new.
+    /// Admits `(host, port)` from the sweep lane when it is new and no hint holds it.
     pub(crate) fn admit(&self, host: &HostRef, port: u16) -> bool {
-        let mut keys = vec![SeenKey::Ip(host.ip.to_canonical(), port)];
-        if let Some(name) = &host.hostname {
-            keys.push(SeenKey::Name(name.to_ascii_lowercase(), port));
-        }
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if keys.iter().any(|k| seen.contains(k)) {
+        self.admit_from(host, port, false)
+    }
+
+    /// Admits `(host, port)` from the hint lane when it is new. A reservation is its own.
+    pub(crate) fn admit_hint(&self, host: &HostRef, port: u16) -> bool {
+        self.admit_from(host, port, true)
+    }
+
+    /// Holds `(host, port)` for the hint lane before any sweep result can arrive.
+    pub(crate) fn reserve(&self, host: &HostRef, port: u16) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.reserved.extend(keys_of(host, port));
+    }
+
+    fn admit_from(&self, host: &HostRef, port: u16, hint: bool) -> bool {
+        let keys = keys_of(host, port);
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = keys.iter().any(|k| state.admitted.contains(k));
+        let held = !hint && keys.iter().any(|k| state.reserved.contains(k));
+        if taken || held {
             return false;
         }
-        seen.extend(keys);
+        state.admitted.extend(keys);
         true
     }
 }
@@ -207,25 +240,30 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
         if !hints_open && !sweep_open {
             break;
         }
-        let target = tokio::select! {
+        let (target, from_hint) = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => break,
             hint = recv_hint(&mut hints), if hints_open => match hint {
-                Some(target) => target,
+                Some(target) => (target, true),
                 None => {
                     hints_open = false;
                     continue;
                 }
             },
             open = ctx.input.recv(), if sweep_open => match open {
-                Some(open) => target_of(&open),
+                Some(open) => (target_of(&open), false),
                 None => {
                     sweep_open = false;
                     continue;
                 }
             },
         };
-        if !seen.admit(&target.host, target.port) {
+        let admitted = if from_hint {
+            seen.admit_hint(&target.host, target.port)
+        } else {
+            seen.admit(&target.host, target.port)
+        };
+        if !admitted {
             continue;
         }
         ctx.stats.update(|s| s.items_in += 1);
@@ -426,6 +464,28 @@ mod tests {
         assert!(!seen.admit(&host("::1", Some("LOCALHOST")), 3000));
         // The same name on another port is another endpoint.
         assert!(seen.admit(&host("::1", Some("localhost")), 3001));
+    }
+
+    #[test]
+    fn a_reserved_endpoint_goes_to_the_hint_lane_not_the_sweep() {
+        let seen = Seen::default();
+        seen.reserve(&host("10.0.0.5", Some("Box.LAN")), 11434);
+        // The sweep finds the same address first, by address or by name: refused.
+        assert!(!seen.admit(&host("10.0.0.5", None), 11434));
+        assert!(!seen.admit(&host("10.0.0.5", Some("box.lan")), 11434));
+        // The hint lane takes it once; a second try (or the sweep afterwards) is refused.
+        assert!(seen.admit_hint(&host("10.0.0.5", Some("Box.LAN")), 11434));
+        assert!(!seen.admit_hint(&host("10.0.0.5", Some("Box.LAN")), 11434));
+        assert!(!seen.admit(&host("10.0.0.5", None), 11434));
+        // Another port is not reserved.
+        assert!(seen.admit(&host("10.0.0.5", None), 8080));
+    }
+
+    #[test]
+    fn a_reservation_matches_an_ipv4_mapped_address() {
+        let seen = Seen::default();
+        seen.reserve(&host("10.0.0.5", None), 80);
+        assert!(!seen.admit(&host("::ffff:10.0.0.5", None), 80));
     }
 
     #[test]
