@@ -513,10 +513,9 @@ fn the_help_modal_shows_where_the_cache_lives() {
     use crate::style::{ColorMode, Styles};
     use crate::test_render::render;
 
-    let dir = tempfile::tempdir().expect("dir");
     let mut app = App::new(140, 40);
-    let cache = Cache::open(&dir.path().join("c")).expect("cache");
-    app.cache_path = Some(cache.path().display().to_string());
+    // Short and fixed, so the line does not wrap on any platform.
+    app.cache_path = Some("/c/last-scan.json".to_owned());
     app.mode = InputMode::Modal(Modal::Help);
     let screen = render(&app, &Styles::new(ColorMode::Plain), 140, 40);
     assert!(screen.contains("Hint cache: "), "{screen}");

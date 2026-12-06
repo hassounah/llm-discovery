@@ -92,7 +92,7 @@ where
     .await
 }
 
-/// [`run`] with `hooks` for the copy key and for what a finished scan leaves behind.
+/// `run` with `hooks` for the copy key and for what a finished scan leaves behind.
 ///
 /// # Errors
 ///

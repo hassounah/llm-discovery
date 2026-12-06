@@ -548,37 +548,55 @@ fn env_of(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsS
 
 #[test]
 fn the_cache_directory_follows_each_platforms_convention() {
-    let unix = |pairs: &[(&'static str, &'static str)]| dir_for(Platform::Unix, env_of(pairs));
-    assert_eq!(
-        unix(&[("XDG_CACHE_HOME", "/x"), ("HOME", "/home/u")]),
-        Some(PathBuf::from("/x/llm-discovery"))
-    );
-    assert_eq!(
-        unix(&[("HOME", "/home/u")]),
-        Some(PathBuf::from("/home/u/.cache/llm-discovery"))
-    );
-    assert_eq!(
-        dir_for(Platform::MacOs, env_of(&[("HOME", "/Users/u")])),
-        Some(PathBuf::from("/Users/u/Library/Caches/llm-discovery"))
-    );
-    // An absolute path on every host, so this holds on Windows too.
+    // An absolute path on every host ("/x" is not absolute on Windows).
     let base = std::env::temp_dir();
-    let from_base = |name: &str| (name == "LOCALAPPDATA").then(|| base.clone().into_os_string());
+    let x = base.join("x");
+    let home = base.join("home");
     assert_eq!(
-        dir_for(Platform::Windows, from_base),
+        dir_for(
+            Platform::Unix,
+            env_with(&[("XDG_CACHE_HOME", &x), ("HOME", &home)])
+        ),
+        Some(x.join("llm-discovery"))
+    );
+    assert_eq!(
+        dir_for(Platform::Unix, env_with(&[("HOME", &home)])),
+        Some(home.join(".cache").join("llm-discovery"))
+    );
+    assert_eq!(
+        dir_for(Platform::MacOs, env_with(&[("HOME", &home)])),
+        Some(home.join("Library").join("Caches").join("llm-discovery"))
+    );
+    assert_eq!(
+        dir_for(Platform::Windows, env_with(&[("LOCALAPPDATA", &base)])),
         Some(base.join("llm-discovery"))
     );
+}
+
+fn env_with(pairs: &[(&'static str, &Path)]) -> impl Fn(&str) -> Option<OsString> {
+    let pairs: Vec<(&'static str, OsString)> = pairs
+        .iter()
+        .map(|(k, v)| (*k, v.as_os_str().to_owned()))
+        .collect();
+    move |name| {
+        pairs
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.clone())
+    }
 }
 
 #[test]
 fn a_relative_or_missing_base_gives_no_cache_directory() {
     // A relative XDG_CACHE_HOME is ignored (the spec says so); HOME is then used.
+    let home = std::env::temp_dir().join("h");
     assert_eq!(
-        dir_for(
-            Platform::Unix,
-            env_of(&[("XDG_CACHE_HOME", "rel"), ("HOME", "/h")])
-        ),
-        Some(PathBuf::from("/h/.cache/llm-discovery"))
+        dir_for(Platform::Unix, |name: &str| match name {
+            "XDG_CACHE_HOME" => Some(OsString::from("rel")),
+            "HOME" => Some(home.clone().into_os_string()),
+            _ => None,
+        }),
+        Some(home.join(".cache").join("llm-discovery"))
     );
     assert_eq!(dir_for(Platform::Unix, env_of(&[("HOME", "rel")])), None);
     assert_eq!(dir_for(Platform::Unix, env_of(&[])), None);
