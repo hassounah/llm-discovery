@@ -34,11 +34,13 @@ The first release. `llm-discovery` and `llm-discovery-tui` share this version. P
   `unstable-provider-dsl` and is outside the semver promise.
 - Enriched model cards: context length, capabilities, quantisation, loaded state and whether the
   server requires authentication.
-- Credentials in five tiers (endpoint, host, network, provider and global), sent only after a
-  401 or 403 challenge. Global and provider keys go only to hosts inside your targets. Keys you
-  scope to an endpoint, host or network go wherever that matcher matches, including explicit hints
-  outside the targets. No key is ever sent to a cached hint, a cloud-metadata address or (by
-  default) a public address.
+- Credentials in five tiers (endpoint, host, network, provider and global). Keys are sent only after
+  a server answers 401 or 403, only to that origin, and never across a redirect. Over `http://` they
+  cross the network in cleartext, to whichever device answered. Global and provider keys go only to
+  hosts inside your targets, and not over unverified TLS unless you opt in. Keys you attach to an
+  endpoint, host or network go wherever that matcher matches, including hints outside your targets.
+  No key is ever sent to a cached hint, a cloud-metadata address, or a public address you did not
+  allow.
 - TLS through rustls with the `ring` provider: HTTP first with an HTTPS fallback, verification on by
   default, `ca_pem` for private CAs and an explicit opt-in to accept invalid certificates.
 - Safe defaults: a bounded request pool, response size, time and memory budgets, redirects not

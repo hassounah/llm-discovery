@@ -6,8 +6,8 @@ llm-discovery  done
 ┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────┐
 │  [x] TabbyAPI              ││done: 2 endpoints, 2 models                                         │
 │  [x] Kob┌Warnings──────────────────────────────────────────────────────────────────────┐· auth   │
-│  [x] Loc│icmp_unavailable: ICMP is unavailable (no raw socket); using TCP to check     │         │
-│  [x] Lit│which hosts are alive                                                         │         │
+│  [x] Loc│warning[icmp_unavailable]: ICMP is unavailable (no raw socket); using TCP to  │         │
+│  [x] Lit│check which hosts are alive                                                   │         │
 │  [x] Xin│                                                                              │         │
 │  [x] SGL│                                                                              │rtening  │
 │  [x] Tex│                                                                              │         │

@@ -26,7 +26,7 @@ llm-discovery  done
 ┌Mode─────│terminal)                                                                     │         │
 │Preset: S│                                                                              │         │
 │  [ ] Hin│Scope: private, loopback and link-local addresses only unless --allow-public; │         │
-│  [ ] Hos│global and provider keys go only to servers in this scope that ask for them   │         │
+│  [ ] Hos│keys go only to servers that ask; global/provider keys only within this scope │         │
 │  [x] Por│Hint cache: /home/u/.cache/llm-discovery/hints.json                           │         │
 │  [x] Ide└Esc to close──────────────────────────────────────────────────────────────────┘         │
 │  [x] Enrich                ││                                                                    │

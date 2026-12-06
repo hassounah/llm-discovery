@@ -23,6 +23,6 @@ expression: text
 │terminal)                                                                     │
 │                                                                              │
 │Scope: private, loopback and link-local addresses only unless --allow-public; │
-│global and provider keys go only to servers in this scope that ask for them   │
+│keys go only to servers that ask; global/provider keys only within this scope │
 │Hint cache: /home/u/.cache/llm-discovery/hints.json                           │
 └Esc to close──────────────────────────────────────────────────────────────────┘

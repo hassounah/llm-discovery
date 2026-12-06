@@ -53,7 +53,7 @@ pub const GROUP_CLOSED: &str = "[+]";
 /// A cached endpoint that the scan with Hints on did not find again.
 pub const NOT_FOUND: &str = "(not found this scan)";
 /// The scope rules line of the help modal.
-pub const HELP_SCOPE: &str = "Scope: private, loopback and link-local addresses only unless --allow-public; global and provider keys go only to servers in this scope that ask for them";
+pub const HELP_SCOPE: &str = "Scope: private, loopback and link-local addresses only unless --allow-public; keys go only to servers that ask; global/provider keys only within this scope";
 /// The prefix of the cache line in the help modal.
 pub const HELP_CACHE: &str = "Hint cache: ";
 /// The help modal's cache line when no cache is used.
@@ -298,10 +298,10 @@ pub fn checkbox(checked: bool, name: &str) -> String {
     format!("[{}] {name}", if checked { 'x' } else { ' ' })
 }
 
-/// One warning as a sanitized line: `<kind>: <readable text>`.
+/// One warning as a sanitized line: `warning[<kind>]: <readable text>`.
 #[must_use]
 pub fn warning_text(w: &llm_discovery::ScanWarning) -> String {
-    render_safe(&format!("{}: {w}", w.kind())).into_owned()
+    render_safe(&format!("warning[{}]: {w}", w.kind())).into_owned()
 }
 
 /// `done/total` for a stage's progress.
@@ -491,7 +491,7 @@ mod tests {
         .expect("warning");
         let text = warning_text(&w);
         assert!(
-            text.starts_with("icmp_unavailable: ICMP is unavailable"),
+            text.starts_with("warning[icmp_unavailable]: ICMP is unavailable"),
             "{text}"
         );
         assert!(
