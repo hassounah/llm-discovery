@@ -6,6 +6,14 @@ use tokio::sync::mpsc;
 
 use super::*;
 
+#[test]
+fn the_default_scope_is_announced_only_without_targets() {
+    let note = default_scope_note(false).expect("a note without targets");
+    assert!(note.contains("no targets given") && note.contains("every network"));
+    assert!(!note.contains('\n'));
+    assert_eq!(default_scope_note(true), None);
+}
+
 fn event(value: Value) -> ScanEvent {
     serde_json::from_value(value).expect("event")
 }

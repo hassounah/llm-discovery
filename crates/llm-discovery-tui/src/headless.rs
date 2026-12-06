@@ -32,7 +32,17 @@ pub const EXIT_USAGE: i32 = 2;
 
 /// Printed to stderr when headless mode was chosen only because stdout is not a terminal.
 pub const NOT_A_TERMINAL_NOTE: &str =
-    "note: stdout is not a terminal; writing NDJSON events (use --json models for one array)";
+    "note: stdout is not a terminal; writing NDJSON events (use --json=models for one array)";
+
+/// Printed to stderr when no targets were given, so the scope of the scan is never a surprise.
+pub const DEFAULT_SCOPE_NOTE: &str =
+    "note: no targets given; scanning loopback and every network this host is attached to";
+
+/// The note for a run with (`explicit_targets`) or without targets on the command line.
+#[must_use]
+pub fn default_scope_note(explicit_targets: bool) -> Option<&'static str> {
+    (!explicit_targets).then_some(DEFAULT_SCOPE_NOTE)
+}
 
 /// Printed to stderr on SIGINT.
 pub const CANCELLED_LINE: &str = "scan cancelled";
@@ -210,6 +220,9 @@ pub async fn run(cli: &Cli, vars: &BTreeMap<String, String>) -> i32 {
             ),
         );
         return EXIT_USAGE;
+    }
+    if let Some(note) = default_scope_note(inputs.explicit_targets) {
+        let _ = write_line(&mut err, note);
     }
     if cli.json.is_none() {
         let _ = write_line(&mut err, NOT_A_TERMINAL_NOTE);

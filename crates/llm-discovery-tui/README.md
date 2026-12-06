@@ -1,6 +1,6 @@
 # llm-discovery-tui
 
-A terminal UI demo for [`llm-discovery`](../llm-discovery): scan localhost or a network range for
+A terminal UI demo for [`llm-discovery`](https://crates.io/crates/llm-discovery): scan localhost or a network range for
 self-hosted LLM providers and browse the models they serve.
 
 - MSRV: Rust 1.88 (`cargo install --locked llm-discovery-tui`). The library itself needs 1.85.
@@ -11,7 +11,7 @@ self-hosted LLM providers and browse the models they serve.
 
 ```text
 cargo install --locked llm-discovery-tui
-llm-discovery-tui                       # scan this machine's networks
+llm-discovery-tui                       # loopback plus every network this machine is attached to
 llm-discovery-tui 192.168.1.0/24,gpu1   # scan a range and a host name
 llm-discovery-tui --list-providers      # ids, names and default ports
 ```
@@ -51,11 +51,15 @@ cache and writes none.
 
 | Option | Standard output |
 |---|---|
-| `--json` or `--json events` | One JSON event per line (NDJSON), the library's `ScanEvent` shapes. `Progress` events are left out unless you pass `--progress`. |
-| `--json models` | One JSON array of models, written when the scan ends. |
+| `--json` or `--json=events` | One JSON event per line (NDJSON), the library's `ScanEvent` shapes. `Progress` events are left out unless you pass `--progress`. |
+| `--json=models` | One JSON array of models, written when the scan ends. |
+
+The format needs the `=`, so that `--json 192.168.1.0/24` is the flag followed by a target.
 
 When you did not pass `--json` and output is piped, a one-line `note: stdout is not a terminal ...`
-goes to standard error so the format is not a surprise.
+goes to standard error so the format is not a surprise. When you gave no targets, a line
+`note: no targets given; scanning loopback and every network this host is attached to` says what the
+scan covers.
 
 Standard error carries one sanitized line per diagnostic, as `error[<code>]: <message>` or
 `warning[<kind>]: <message>`. The `<code>` is the library's stable error code, each explained in the
@@ -67,8 +71,10 @@ Standard error carries one sanitized line per diagnostic, as `error[<code>]: <me
 | 1 | A runtime error (`http_client`, `no_runtime`), a scan deadline that passed, a cancelled scan, SIGINT, or output that could not be written. |
 | 2 | A usage error: bad arguments, the token rule below, or `options`, `target`, `no_hosts`, `out_of_scope`, `too_many_hosts`, `identify_required`. |
 
-A scan that fails before it starts still ends with a final `finished` event whose `error` field has
-the `code` and `message`, so a script reading only standard output sees why.
+A scan the library rejects before it starts (for example `out_of_scope` or `no_hosts`) still ends
+with a final `finished` event whose `error` field has the `code` and `message`, so a script reading
+only standard output sees why. Argument errors (`usage`) and output that cannot be written (`io`)
+are reported on standard error only.
 
 On SIGINT (Ctrl-C) the scan is cancelled and what was found is still written: the remaining events
 and a final `finished` event with `"cancelled": true`, or the partial array. Standard error says
@@ -83,7 +89,7 @@ Name the targets, or pass `--yes` if you mean it.
 
 ```text
 # The ids of every model found on a range
-llm-discovery-tui 192.168.1.0/24 --json models | jq -r '.[].card.id'
+llm-discovery-tui 192.168.1.0/24 --json=models | jq -r '.[].card.id'
 
 # The address of each server as it is identified, while the scan runs
 llm-discovery-tui 192.168.1.0/24 --json | jq -r 'select(.event == "provider_identified") | .endpoint.base_url'
@@ -98,7 +104,8 @@ suppressed, Enter commits, and Esc cancels. Ctrl-C quits in every mode.
 
 | Key | Action |
 |---|---|
-| Tab / Shift-Tab, p | Cycle focus / toggle the left overlay (narrow layout) |
+| Tab / Shift-Tab | Cycle focus |
+| p | Toggle the left overlay (narrow layout) |
 | ↑/↓ k/j, PgUp/PgDn, Home/End | Move |
 | Enter / → / ← | Expand or collapse the endpoint group |
 | Space | Toggle a provider or capability checkbox |

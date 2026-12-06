@@ -69,14 +69,14 @@ fn without_json_the_non_terminal_note_is_printed_to_stderr() {
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(
         text(&o.stderr),
-        "note: stdout is not a terminal; writing NDJSON events (use --json models for one array)\n"
+        "note: stdout is not a terminal; writing NDJSON events (use --json=models for one array)\n"
     );
     assert_eq!(last_json_line(&text(&o.stdout))["event"], "finished");
 }
 
 #[test]
 fn json_models_is_a_single_array_even_with_no_models() {
-    let o = run(&["127.0.0.1", "--no-cache", "--json", "models"], &[]);
+    let o = run(&["127.0.0.1", "--no-cache", "--json=models"], &[]);
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(text(&o.stdout), "[]\n");
 }
@@ -102,7 +102,7 @@ fn usage_errors_exit_2() {
         &["--provider", "ollma", "--json"],
         &["not a target!", "--json"],
         &["127.0.0.1", "--add-port", "ollama", "--json"],
-        &["127.0.0.1", "--json", "csv"],
+        &["127.0.0.1", "--json=csv"],
     ] {
         let o = run(args, &[]);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o.stderr));
@@ -203,6 +203,7 @@ fn the_headless_canary_is_absent_from_stdout_and_stderr() {
     for mode in ["events", "models"] {
         let (port, seen) = challenging_server();
         let spec = format!("ollama={port}");
+        let json = format!("--json={mode}");
         let o = run(
             &[
                 "127.0.0.1",
@@ -211,8 +212,7 @@ fn the_headless_canary_is_absent_from_stdout_and_stderr() {
                 "ollama",
                 "--add-port",
                 &spec,
-                "--json",
-                mode,
+                &json,
             ],
             &envs,
         );

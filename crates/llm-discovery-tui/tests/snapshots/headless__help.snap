@@ -8,7 +8,7 @@ Usage: llm-discovery-tui [OPTIONS] [TARGETS]...
 
 Arguments:
   [TARGETS]...
-          Addresses, ranges, CIDRs or hostnames, comma- or whitespace-separated. Default: this host
+          Addresses, ranges, CIDRs or hostnames, comma- or whitespace-separated. Default: loopback plus every network this host is attached to
 
 Options:
       --preset <PRESET>
@@ -28,8 +28,8 @@ Options:
       --scan
           Start scanning immediately
 
-      --json [<FORMAT>]
-          Headless mode: write NDJSON events (default) or one array of models
+      --json[=<FORMAT>]
+          Headless mode: write NDJSON events (default) or, with --json=models, one array of models
 
           Possible values:
           - events: One NDJSON `ScanEvent` per line
@@ -89,7 +89,7 @@ HINT CACHE:
   macOS, %LOCALAPPDATA%\llm-discovery on Windows). --no-cache skips it, --clear-cache deletes it.
 
 HEADLESS:
-  --json (or stdout not being a terminal) writes NDJSON events, or one array with --json models.
+  --json (or stdout not being a terminal) writes NDJSON events, or one array with --json=models.
   Diagnostics go to stderr as error[<code>]: <message> and warning[<kind>]: <message>.
 
 EXIT CODES:
@@ -101,7 +101,7 @@ EXIT CODES:
 
 EXAMPLES:
   llm-discovery-tui 192.168.1.0/24,gpu1
-  llm-discovery-tui --json models | jq '.[].card.id'
+  llm-discovery-tui --json=models | jq '.[].card.id'
 
 TROUBLESHOOTING:
   https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md

@@ -20,7 +20,7 @@ HINT CACHE:
   macOS, %LOCALAPPDATA%\\llm-discovery on Windows). --no-cache skips it, --clear-cache deletes it.
 
 HEADLESS:
-  --json (or stdout not being a terminal) writes NDJSON events, or one array with --json models.
+  --json (or stdout not being a terminal) writes NDJSON events, or one array with --json=models.
   Diagnostics go to stderr as error[<code>]: <message> and warning[<kind>]: <message>.
 
 EXIT CODES:
@@ -32,7 +32,7 @@ EXIT CODES:
 
 EXAMPLES:
   llm-discovery-tui 192.168.1.0/24,gpu1
-  llm-discovery-tui --json models | jq '.[].card.id'
+  llm-discovery-tui --json=models | jq '.[].card.id'
 
 TROUBLESHOOTING:
   https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md";
@@ -63,7 +63,7 @@ pub enum JsonMode {
 #[command(name = "llm-discovery-tui", bin_name = "llm-discovery-tui", version, about, after_help = AFTER_HELP)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Cli {
-    /// Addresses, ranges, CIDRs or hostnames, comma- or whitespace-separated. Default: this host.
+    /// Addresses, ranges, CIDRs or hostnames, comma- or whitespace-separated. Default: loopback plus every network this host is attached to.
     #[arg(value_name = "TARGETS")]
     pub targets: Vec<String>,
 
@@ -83,8 +83,8 @@ pub struct Cli {
     #[arg(long)]
     pub scan: bool,
 
-    /// Headless mode: write NDJSON events (default) or one array of models.
-    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "events", value_name = "FORMAT")]
+    /// Headless mode: write NDJSON events (default) or, with --json=models, one array of models.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "events", value_name = "FORMAT")]
     pub json: Option<JsonMode>,
 
     /// Include Progress events in headless NDJSON.
@@ -181,14 +181,18 @@ mod tests {
             Some(JsonMode::Events)
         );
         assert_eq!(
-            parse(&["--json", "models"]).expect("parse").json,
+            parse(&["--json=models"]).expect("parse").json,
             Some(JsonMode::Models)
         );
+        // The format needs `=`, so a bare `--json` never swallows the target after it.
+        let cli = parse(&["--json", "192.168.1.0/24"]).expect("parse");
+        assert_eq!(cli.json, Some(JsonMode::Events));
+        assert_eq!(cli.targets, ["192.168.1.0/24"]);
         assert_eq!(
             parse(&["--json=events"]).expect("parse").json,
             Some(JsonMode::Events)
         );
-        assert!(parse(&["--json", "csv"]).is_err());
+        assert!(parse(&["--json=csv"]).is_err());
     }
 
     #[test]
