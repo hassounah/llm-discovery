@@ -138,6 +138,26 @@ fn dropping_the_iterator_cancels_the_scan_and_frees_its_tasks() {
 }
 
 #[cfg(feature = "__test-support")]
+#[test]
+fn dropping_an_iterator_that_has_been_idle_frees_its_tasks_too() {
+    let _g = serial();
+    let rt = Runtime::new().unwrap();
+    let server = serve(&rt, Behaviour::AcceptNeverAnswer);
+    let _ = blocking::alive_tasks();
+    let baseline = settled(None);
+
+    let mut iter =
+        blocking::scan_iter_with(&providers_on(&server), local(), &ScanOptions::default()).unwrap();
+    assert!(matches!(iter.next(), Some(ScanEvent::Started { .. })));
+    // The scan is waiting on a server that never answers: no counter moves for several progress
+    // intervals, then the iterator goes away.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(blocking::alive_tasks() > baseline, "the scan is running");
+    drop(iter);
+    assert_eq!(settled(Some(baseline)), baseline, "every task ended");
+}
+
+#[cfg(feature = "__test-support")]
 /// Polls the live task count until it stops changing (or reaches `target`), for at most about 4 s.
 fn settled(target: Option<usize>) -> usize {
     let mut last = blocking::alive_tasks();

@@ -453,6 +453,10 @@ async fn tick_progress(
             () = stop.cancelled() => return,
             () = tokio::time::sleep(PROGRESS_INTERVAL) => {}
         }
+        // Nobody is listening any more (the stream was dropped): stop instead of ticking forever.
+        if sink.is_closed() {
+            return;
+        }
         for (stage, stats, total) in &stages {
             let s = stats.snapshot();
             let done = match stage {
@@ -923,7 +927,9 @@ async fn run<R: Resolve>(
                 watched.push((stage, wired.stats(stage), None));
             }
         }
-        let stop = CancelToken::new();
+        // A child of the scan token: when the scan is cancelled or dropped the ticker ends with it,
+        // and the driver ending its stages first stops it by cancelling just this child.
+        let stop = cancel.child();
         let handle = tokio::spawn(tick_progress(watched, sink.clone(), stop.clone()));
         (stop, handle)
     });

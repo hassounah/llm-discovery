@@ -72,6 +72,42 @@ fn dropping_the_stream_aborts_every_task() {
     );
 }
 
+#[test]
+fn dropping_a_stream_that_has_been_idle_for_a_while_aborts_every_task() {
+    // After the counters stop changing the progress ticker has nothing to report. It must still end
+    // with the scan: a ticker left behind wakes ten times a second for the life of the process.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let stall = rt.block_on(RawServer::start(Behaviour::AcceptNeverAnswer));
+    let providers = ollama_on([stall.addr.port()]);
+    let metrics = rt.metrics();
+    let baseline = settled(&metrics, None);
+
+    let mut stream = {
+        let _enter = rt.enter();
+        scan_stream_with(&providers, loopback(), &ScanOptions::default()).unwrap()
+    };
+    rt.block_on(async {
+        while let Some(event) = stream.next_event().await {
+            if matches!(event, ScanEvent::PortOpen { .. }) {
+                break;
+            }
+        }
+        // Several progress intervals with nothing changing.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+    assert!(metrics.num_alive_tasks() > baseline, "the scan is running");
+    drop(stream);
+    assert_eq!(
+        settled(&metrics, Some(baseline)),
+        baseline,
+        "every task ended, the ticker included"
+    );
+}
+
 /// Polls the live-task count until it reaches `target` (or stops changing), for about 4 s.
 fn settled(metrics: &tokio::runtime::RuntimeMetrics, target: Option<usize>) -> usize {
     let mut last = metrics.num_alive_tasks();

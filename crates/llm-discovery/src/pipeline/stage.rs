@@ -121,6 +121,11 @@ impl EventSink {
         }
     }
 
+    /// Whether the receiving side has been dropped.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Sends `event`. Returns `false` when the scan was cancelled or the receiver is gone.
     ///
     /// A tap may drop the event or add events after it. Those are sent in order, and the result is
@@ -132,8 +137,11 @@ impl EventSink {
         };
         for event in events {
             let sent = tokio::select! {
-                sent = self.tx.send(event) => sent.is_ok(),
+                // Cancellation first: a send on a cancelled scan fails the same way every time, even
+                // when the channel has room.
+                biased;
                 () = self.cancel.cancelled() => false,
+                sent = self.tx.send(event) => sent.is_ok(),
             };
             if !sent {
                 return false;
