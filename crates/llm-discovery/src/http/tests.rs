@@ -1185,6 +1185,8 @@ async fn a_body_of_unknown_length_is_charged_as_it_grows_not_at_the_cap() {
 async fn an_endless_body_of_unknown_length_stops_when_the_budget_cannot_grow() {
     // The server never stops. The charge doubles with the body and is refused at the budget.
     let budget = MemoryBudget::new(512 * 1024);
+    // Another fetch holds 300 KiB, so the endless body can only grow by what is left.
+    let other = budget.try_charge(300 * 1024).expect("room");
     let scan = plain_scan()
         .with_caps(4 * 1024 * 1024, 4 * 1024 * 1024)
         .with_memory_budget(budget.clone());
@@ -1198,12 +1200,15 @@ async fn an_endless_body_of_unknown_length_stops_when_the_budget_cannot_grow() {
     )
     .await
     .expect_err("refused");
+    // Only a refused growth charge can end it: if nothing were charged as chunks arrived, the body
+    // would run to the 4 MiB cap and fail as body-too-large instead.
+    assert_eq!(err.kind(), "budget-exhausted");
     assert!(
-        matches!(err.kind(), "budget-exhausted" | "body-too-large"),
-        "{}",
-        err.kind()
+        budget.peak_charged_bytes() > 0,
+        "chunks were charged as they arrived"
     );
     assert!(budget.peak_charged_bytes() <= 512 * 1024);
+    drop(other);
     assert_eq!(budget.available_bytes(), budget.total_bytes(), "released");
 }
 
