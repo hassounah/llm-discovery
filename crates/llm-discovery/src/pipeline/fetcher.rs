@@ -53,8 +53,6 @@ pub(crate) enum Failure {
     Timeout,
     /// The body exceeded its cap.
     TooLarge,
-    /// The scan's memory budget had no room for the body. Not retried: others must release first.
-    MemoryPressure,
     /// A redirect that policy refuses.
     Redirect,
     /// Any other transport error.
@@ -69,10 +67,11 @@ impl From<FetchError> for Failure {
             FetchError::Protocol => Self::Protocol,
             FetchError::Timeout => Self::Timeout,
             FetchError::BodyTooLarge => Self::TooLarge,
-            FetchError::BudgetExhausted => Self::MemoryPressure,
             FetchError::Redirect => Self::Redirect,
-            // Emfile is retried inside the fetcher and never surfaces; the rest is opaque.
-            FetchError::Emfile | FetchError::Other(_) => Self::Other,
+            // Emfile is retried inside the fetcher and never surfaces, and neither does
+            // `BudgetExhausted`: it becomes the inconclusive `Resp::Exhausted` and is never a
+            // `Failure`, so resource pressure cannot read as "not this provider".
+            FetchError::Emfile | FetchError::BudgetExhausted | FetchError::Other(_) => Self::Other,
         }
     }
 }
@@ -370,6 +369,17 @@ impl<'a> Fetcher<'a> {
                     tokio::time::sleep(backoff.min(self.remaining())).await;
                     backoff = (backoff * 2).min(EMFILE_BACKOFF_MAX);
                 }
+                Sent::Done(Err(FetchError::BudgetExhausted)) => {
+                    // Resource pressure, not an answer about the endpoint: the same inconclusive,
+                    // uncached outcome as a spent request budget. The request is taken back from
+                    // its pool, since it produced nothing.
+                    let mut inner = self.lock();
+                    let authed = self.auth.is_some();
+                    let pool = inner.pool(authed);
+                    *pool = pool.saturating_sub(1);
+                    inner.counters.budget_exhausted = true;
+                    return Resp::Exhausted;
+                }
                 Sent::Done(Err(e)) => {
                     let failure = Failure::from(e);
                     if failure.retryable() && attempt + 1 < attempts {
@@ -515,6 +525,23 @@ mod tests {
         assert!(f.counters().budget_exhausted);
         // An exhausted answer is not cached: it says nothing about the path.
         assert_eq!(f.cache_len(), 2);
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_is_inconclusive_uncached_and_never_a_failure() {
+        let ft = FakeTransport::new();
+        ft.route(route("/m").fail(Scripted::BudgetExhausted));
+        let cancel = CancelToken::new();
+        let f = fetcher(&ft, &cancel, bounds(5, 3));
+        for _ in 0..2 {
+            let got = f.fetch(&get("/m"), BodyClass::Fingerprint, true).await;
+            // Not `Failed`: a gate would read that as "not this provider".
+            assert!(matches!(got, Resp::Exhausted), "{got:?}");
+        }
+        // Not retried, and the second ask reached the transport again: nothing was cached.
+        assert_eq!(ft.requests().len(), 2);
+        assert_eq!(f.cache_len(), 0);
+        assert!(f.counters().budget_exhausted);
     }
 
     #[tokio::test]

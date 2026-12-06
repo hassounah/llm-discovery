@@ -210,6 +210,24 @@ async fn a_port_that_never_answers_costs_two_requests_at_most() {
 }
 
 #[tokio::test]
+async fn memory_pressure_never_reads_as_a_closed_or_non_provider_endpoint() {
+    let rig = Rig::new();
+    rig.ft
+        .route(RouteBuilder::get(HOST, 8000, "/").fail(Scripted::BudgetExhausted));
+    let report = identify(&rig, &target(8000)).await;
+    // Inconclusive: the endpoint is neither "nothing answered" nor "answered, not a provider".
+    // Mapping this back to `Closed` would make a busy scan call a live provider absent.
+    let ended = report.result.unwrap_err();
+    assert!(
+        !matches!(ended, Ended::NoResponse(_) | Ended::NotIdentified),
+        "{ended:?}"
+    );
+    assert!(report.counters.budget_exhausted);
+    // No https fallback was tried on pressure, and nothing was retried.
+    assert_eq!(rig.ft.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn a_protocol_error_or_a_400_triggers_one_https_attempt() {
     let rig = Rig::new();
     rig.ft

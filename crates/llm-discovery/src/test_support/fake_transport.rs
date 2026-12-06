@@ -27,6 +27,8 @@ pub(crate) enum Failure {
     Timeout,
     Emfile,
     Redirect,
+    /// The scan's memory budget has no room for the body.
+    BudgetExhausted,
 }
 
 impl Failure {
@@ -38,6 +40,7 @@ impl Failure {
             Self::Timeout => FetchError::Timeout,
             Self::Emfile => FetchError::Emfile,
             Self::Redirect => FetchError::Redirect,
+            Self::BudgetExhausted => FetchError::BudgetExhausted,
         }
     }
 }
