@@ -12,6 +12,7 @@
 //! 7. `Finished` is always last, including after cancellation or a deadline.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -418,6 +419,138 @@ impl ScanWarning {
         }
         self
     }
+
+    /// The machine-readable kind of this warning: the `kind` tag of its JSON form.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::IcmpUnavailable { .. } => "icmp_unavailable",
+            Self::FdLimitClamped { .. } => "fd_limit_clamped",
+            Self::DnsFailed { .. } => "dns_failed",
+            Self::OutOfScope { .. } => "out_of_scope",
+            Self::LocalSubnetClamped { .. } => "local_subnet_clamped",
+            Self::LocalSubnetsUnavailable { .. } => "local_subnets_unavailable",
+            Self::TlsFailed { .. } => "tls_failed",
+            Self::ResponseTooLarge { .. } => "response_too_large",
+            Self::ModelsTruncated { .. } => "models_truncated",
+            Self::ModelsDropped { .. } => "models_dropped",
+            Self::EnrichTruncated { .. } => "enrich_truncated",
+            Self::EndpointError { .. } => "endpoint_error",
+            Self::CredentialPresented { .. } => "credential_presented",
+            Self::NoModelsButEndpoints { .. } => "no_models_but_endpoints",
+            Self::HintsIgnored { .. } => "hints_ignored",
+        }
+    }
+}
+
+/// A one-line, human-readable form of the warning, without its kind.
+///
+/// Free text inside it was sanitized when the warning was built. The text is meant for logs and
+/// terminals; match on [`ScanWarning::kind`] or the variant, not on this text.
+impl fmt::Display for ScanWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IcmpUnavailable { reason } => {
+                write!(
+                    f,
+                    "ICMP is unavailable ({reason}); using TCP to check which hosts are alive"
+                )
+            }
+            Self::FdLimitClamped {
+                requested,
+                effective,
+                soft_limit,
+                open_fds,
+            } => write!(
+                f,
+                "concurrency lowered from {requested} to {effective} to fit the file-descriptor \
+                 limit ({soft_limit}, {open_fds} already open)"
+            ),
+            Self::DnsFailed { name, reason } => write!(f, "could not resolve {name}: {reason}"),
+            Self::OutOfScope { target, count } => write!(
+                f,
+                "{count} address(es) of {target} are outside the allowed address ranges and were not scanned"
+            ),
+            Self::LocalSubnetClamped {
+                interface,
+                from,
+                to,
+            } => write!(
+                f,
+                "local network {from} on {interface} was narrowed to {to}"
+            ),
+            Self::LocalSubnetsUnavailable { reason } => {
+                write!(
+                    f,
+                    "could not list local networks ({reason}); only loopback is scanned"
+                )
+            }
+            Self::TlsFailed { url, reason } => write!(f, "TLS failed for {url}: {reason}"),
+            Self::ResponseTooLarge { url, path } => {
+                write!(
+                    f,
+                    "{url}: the response to {path} was larger than the allowed size and was discarded"
+                )
+            }
+            Self::ModelsTruncated { url, kept } => {
+                write!(f, "{url}: the model list was cut short after {kept} models")
+            }
+            Self::ModelsDropped { url, count, reason } => {
+                write!(f, "{url}: dropped {count} model(s): {reason}")
+            }
+            Self::EnrichTruncated {
+                url,
+                enriched,
+                remaining,
+            } => write!(
+                f,
+                "{url}: enriched {enriched} model(s); {remaining} left without details"
+            ),
+            Self::EndpointError {
+                url,
+                stage,
+                message,
+            } => write!(f, "{url}: the {stage:?} stage failed: {message}"),
+            Self::CredentialPresented {
+                url,
+                tier,
+                plaintext,
+                outcome,
+            } => {
+                let tier = match tier {
+                    CredentialTier::Endpoint => "endpoint",
+                    CredentialTier::Host => "host",
+                    CredentialTier::Net => "network",
+                    CredentialTier::Provider => "provider",
+                    CredentialTier::Global => "global",
+                };
+                let outcome = match outcome {
+                    CredentialOutcome::Authenticated => "accepted",
+                    CredentialOutcome::Rejected => "not accepted",
+                };
+                let transport = if *plaintext {
+                    "sent in cleartext over plain HTTP"
+                } else {
+                    "sent over TLS"
+                };
+                write!(
+                    f,
+                    "a {tier} credential was {transport} to {url} ({outcome})"
+                )
+            }
+            Self::NoModelsButEndpoints {
+                auth_required,
+                tls_failed,
+            } => write!(
+                f,
+                "no models found, but {auth_required} endpoint(s) require credentials and {tls_failed} failed TLS"
+            ),
+            Self::HintsIgnored { count } => write!(
+                f,
+                "{count} hint(s) were ignored because the Hints capability is off"
+            ),
+        }
+    }
 }
 
 /// Whether a presented credential was accepted.
@@ -552,6 +685,33 @@ mod tests {
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn kind_matches_the_json_tag_and_display_is_one_line_without_the_kind() {
+        for w in every_warning() {
+            let v = serde_json::to_value(&w).unwrap();
+            assert_eq!(v["kind"], w.kind(), "{w:?}");
+            let text = w.to_string();
+            assert!(!text.is_empty() && !text.contains('\n'), "{text:?}");
+            assert!(!text.contains(w.kind()), "{text:?} repeats its kind");
+        }
+    }
+
+    #[test]
+    fn a_presented_credential_says_cleartext_when_it_was() {
+        let mut w = ScanWarning::CredentialPresented {
+            url: url("http://10.0.0.1:8000"),
+            tier: CredentialTier::Global,
+            plaintext: true,
+            outcome: CredentialOutcome::Rejected,
+        };
+        assert!(w.to_string().contains("sent in cleartext"), "{w}");
+        assert!(w.to_string().contains("not accepted"), "{w}");
+        if let ScanWarning::CredentialPresented { plaintext, .. } = &mut w {
+            *plaintext = false;
+        }
+        assert!(!w.to_string().contains("cleartext"), "{w}");
     }
 
     fn every_warning() -> Vec<ScanWarning> {

@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", model.id());
     }
     for warning in &report.warnings {
-        eprintln!("warning: {warning:?}");
+        eprintln!("warning[{}]: {warning}", warning.kind());
     }
     Ok(())
 }

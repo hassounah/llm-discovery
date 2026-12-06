@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("found {name} at {}", endpoint.base_url);
             }
             ScanEvent::ModelFound { model } => println!("model {model}"),
-            ScanEvent::Warning(warning) => eprintln!("warning: {warning:?}"),
+            ScanEvent::Warning(warning) => eprintln!("warning[{}]: {warning}", warning.kind()),
             ScanEvent::Finished(summary) => {
                 if let Some(failure) = &summary.error {
                     eprintln!("scan failed: {}", failure.message);
