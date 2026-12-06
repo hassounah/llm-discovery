@@ -15,7 +15,7 @@
 //! - The credentials used for scanning are not forwarded to a discovered endpoint. A key for the
 //!   server you pick is a separate decision that you make, for that one server.
 //!
-//! The request is printed, not sent, because this crate has no HTTP client of its own to offer.
+//! The request is printed, not sent, because this crate's public API does not expose an HTTP client.
 
 use llm_discovery::{Providers, Targets, scan};
 use serde_json::json;

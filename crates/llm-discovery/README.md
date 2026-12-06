@@ -61,12 +61,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The library scans only the targets you give it. An empty list is an error, and `Target::local()` asks for
 this machine's networks explicitly.
 
+## Scan a range with options
+
+```rust,no_run
+use llm_discovery::{Providers, ScanOptions, Targets, scan_with};
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+// A range and a host name, with only the port sweep and identification.
+let targets = Targets::parse("192.168.1.0/24,gpu1")?;
+let models = scan_with(&Providers::builtin(), targets, &ScanOptions::quick()).await?;
+println!("{} models", models.len());
+# Ok(())
+# }
+```
+
+## Which entry point?
+
+- `scan` / `scan_with`: you want the list of models and nothing else. Simplest.
+- `scan_stream` / `scan_stream_with`: you want events as they happen (progress, each server found), the
+  endpoints that have no models, or the warnings. See [Streaming events](#streaming-events).
+- `probe` / `probe_with`: you already know the URL and want to know what runs there and which models it lists.
+- `Scanner`: the same, with a client and its connection pools reused across several scans.
+- `llm_discovery::blocking`: the same functions for code without an async runtime.
+
+```rust,no_run
+use llm_discovery::probe;
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let report = probe("http://127.0.0.1:11434").await?;
+println!("{} models", report.models.len());
+# Ok(())
+# }
+```
+
 ## What `scan()` returns, and what it does not
 
 Returns the models found. An empty vector does not mean "nothing is there": servers that require credentials, or whose TLS certificate was rejected, have no models and are not in this list. Use `scan_stream(..).collect_all()` to get those endpoints and the warnings, or enable a `tracing` subscriber: such cases are always logged at WARN.
 
 `scan()` requires the Identify capability (`ScanError::IdentifyRequired` otherwise). Results are
 deduplicated, collapsed across the same machine's addresses and sorted by (host IP, port, model id).
+
+A cancelled scan or one that passes its `scan_deadline` is an error, `ScanError::Cancelled` or
+`ScanError::DeadlineExceeded`, but it is not empty-handed: both carry the `models` and `warnings` found
+so far. With a stream, the final `Finished` event says the same through its `cancelled` and
+`deadline_exceeded` fields.
 
 ## Capabilities and presets
 
