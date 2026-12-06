@@ -496,3 +496,22 @@ async fn a_successful_accept_invalid_probe_reports_unverified_tls() {
     assert_eq!(report.endpoint.provider, Some(ProviderId::OLLAMA));
     drop((Arc::new(()), TestPki::new()));
 }
+
+#[tokio::test]
+async fn a_server_that_gates_everything_is_read_at_the_default_budget() {
+    // The anonymous pass runs every provider's rules (about 17 of the default 24 requests); the
+    // authenticated pass draws from its own pool, so the version and the model list still fit.
+    let server = gated_ollama().await;
+    let providers = providers_on(ProviderId::OLLAMA, &server);
+    let opts = ScanOptions::builder()
+        .credentials(Credentials::bearer(KEY))
+        .build()
+        .unwrap();
+
+    let report = probe_with(&url(&server), &providers, &opts).await.unwrap();
+    assert_eq!(report.endpoint.auth, AuthStatus::Authenticated);
+    assert_eq!(report.models.len(), 1, "{report:?}");
+    assert_eq!(report.endpoint.version.as_deref(), Some("0.12.6"));
+    let total = server.requests().len();
+    assert!(total <= 48, "at most twice the budget: {total}");
+}

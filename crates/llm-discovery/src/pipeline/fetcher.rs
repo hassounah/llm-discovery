@@ -154,9 +154,24 @@ pub(crate) struct Counters {
 
 #[derive(Default)]
 struct Inner {
+    /// Requests sent without a credential.
     used: u16,
+    /// Requests sent with one. They draw from their own pool of the same size, so a server that
+    /// gates everything (and spends most of `used` on the anonymous pass) can still be read once
+    /// a credential is accepted. An endpoint therefore sends at most twice its budget.
+    used_authenticated: u16,
     cache: HashMap<String, Resp>,
     counters: Counters,
+}
+
+impl Inner {
+    fn pool(&mut self, authenticated: bool) -> &mut u16 {
+        if authenticated {
+            &mut self.used_authenticated
+        } else {
+            &mut self.used
+        }
+    }
 }
 
 enum Sent {
@@ -314,11 +329,12 @@ impl<'a> Fetcher<'a> {
             }
             {
                 let mut inner = self.lock();
-                if inner.used >= self.bounds.budget {
+                let authed = self.auth.is_some();
+                if *inner.pool(authed) >= self.bounds.budget {
                     inner.counters.budget_exhausted = true;
                     return Resp::Exhausted;
                 }
-                inner.used += 1;
+                *inner.pool(authed) += 1;
                 inner.counters.requests += 1;
                 if self.auth.is_some() {
                     inner.counters.authenticated += 1;
@@ -341,7 +357,9 @@ impl<'a> Fetcher<'a> {
                     // Out of descriptors: back off and retry without charging the budget.
                     {
                         let mut inner = self.lock();
-                        inner.used = inner.used.saturating_sub(1);
+                        let authed = self.auth.is_some();
+                        let pool = inner.pool(authed);
+                        *pool = pool.saturating_sub(1);
                         inner.counters.requests = inner.counters.requests.saturating_sub(1);
                         if self.auth.is_some() {
                             inner.counters.authenticated =
@@ -593,7 +611,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_views_share_the_budget_but_not_the_cache() {
+    async fn authenticated_views_have_their_own_pool_and_cache() {
         let secret = Credential::bearer("tok");
         let ft = FakeTransport::new();
         ft.route(route("/a").requires(&secret).respond(Canned::status(200)));
@@ -608,13 +626,28 @@ mod tests {
             .await;
         assert!(again.success().is_some());
         assert_eq!(f.counters().requests, 2);
-        // The budget of two is spent by both views together.
+        // The anonymous pool of two is not spent by the one anonymous request so far, and the
+        // authenticated pool has its own two: each view can send two before it is refused.
+        let b = get("/b");
+        assert!(!matches!(
+            f.fetch(&b, BodyClass::Fingerprint, false).await,
+            Resp::Exhausted
+        ));
+        assert!(matches!(
+            f.fetch(&get("/c"), BodyClass::Fingerprint, false).await,
+            Resp::Exhausted
+        ));
+        assert!(!matches!(
+            authed.fetch(&b, BodyClass::Fingerprint, false).await,
+            Resp::Exhausted
+        ));
         assert!(matches!(
             authed
-                .fetch(&get("/b"), BodyClass::Fingerprint, false)
+                .fetch(&get("/c"), BodyClass::Fingerprint, false)
                 .await,
             Resp::Exhausted
         ));
+        assert_eq!(f.counters().requests, 4);
     }
 
     #[tokio::test]

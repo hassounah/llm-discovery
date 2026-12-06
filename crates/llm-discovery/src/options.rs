@@ -967,6 +967,11 @@ impl Limits {
     }
 
     /// Sets the per-endpoint request budget for Identify.
+    ///
+    /// Requests that carry a credential draw from a second pool of the same size, so an endpoint
+    /// that gates everything (and uses much of the first pool on the anonymous pass) can still be
+    /// read once a credential is accepted. An endpoint therefore sends at most twice this many
+    /// requests.
     #[must_use]
     pub fn identify_request_budget(mut self, n: u16) -> Self {
         self.identify_request_budget = n;
