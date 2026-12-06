@@ -430,6 +430,127 @@ mod tests {
         }
     }
 
+    /// The anchors of the packaged troubleshooting guide: the text of each `## ` and `### ` heading.
+    fn guide_headings() -> Vec<&'static str> {
+        include_str!("../docs/troubleshooting.md")
+            .lines()
+            .filter_map(|l| l.strip_prefix("### ").or_else(|| l.strip_prefix("## ")))
+            .collect()
+    }
+
+    /// `InvalidUrl { .. }` is `invalid_url`.
+    fn snake_case_variant(debug: &str) -> String {
+        let name: String = debug
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let mut out = String::new();
+        for (i, c) in name.chars().enumerate() {
+            if c.is_ascii_uppercase() {
+                if i > 0 {
+                    out.push('_');
+                }
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_error_code_has_an_anchor_in_the_troubleshooting_guide() {
+        let url = Url::parse("http://10.0.0.5:1").unwrap();
+        let scan_errors: Vec<ScanError> = vec![
+            ScanError::Options(OptionsError::NoCapabilities),
+            ScanError::Target(TargetParseError::UseTargetsForLists {
+                input: "a,b".into(),
+            }),
+            ScanError::NoHosts {
+                reason: NoHostsReason::EmptyTargets,
+            },
+            ScanError::OutOfScope {
+                example: "8.8.8.8".into(),
+            },
+            ScanError::TooManyHosts {
+                requested: 2,
+                max: 1,
+            },
+            ScanError::IdentifyRequired,
+            ScanError::HttpClient("x".into()),
+            ScanError::Cancelled {
+                models: vec![],
+                warnings: vec![],
+            },
+            ScanError::DeadlineExceeded {
+                models: vec![],
+                warnings: vec![],
+            },
+            ScanError::NoRuntime,
+        ];
+        let probe_errors: Vec<ProbeError> = vec![
+            ProbeError::InvalidUrl {
+                input: "x".into(),
+                reason: "r",
+            },
+            ProbeError::OutOfScope { url: url.clone() },
+            ProbeError::Unreachable {
+                url: url.clone(),
+                kind: UnreachableKind::Refused,
+                source: None,
+            },
+            ProbeError::Tls {
+                url: url.clone(),
+                reason: "r".into(),
+            },
+            ProbeError::AuthRequired {
+                url: url.clone(),
+                provider_guess: None,
+            },
+            ProbeError::CredentialsRejected { url: url.clone() },
+            ProbeError::NotIdentified { url: url.clone() },
+            ProbeError::DeadlineExceeded { url },
+            ProbeError::Options(OptionsError::NoCapabilities),
+            ProbeError::Cancelled,
+        ];
+        // A new variant fails to compile here until it is listed above and given an anchor.
+        for e in &scan_errors {
+            match e {
+                ScanError::Options(_)
+                | ScanError::Target(_)
+                | ScanError::NoHosts { .. }
+                | ScanError::OutOfScope { .. }
+                | ScanError::TooManyHosts { .. }
+                | ScanError::IdentifyRequired
+                | ScanError::HttpClient(_)
+                | ScanError::Cancelled { .. }
+                | ScanError::DeadlineExceeded { .. }
+                | ScanError::NoRuntime => {}
+            }
+        }
+        let mut codes: Vec<String> = scan_errors.iter().map(|e| e.code().to_owned()).collect();
+        codes.extend(
+            probe_errors
+                .iter()
+                .map(|e| snake_case_variant(&format!("{e:?}"))),
+        );
+        let headings = guide_headings();
+        for code in &codes {
+            assert!(
+                headings.contains(&code.as_str()),
+                "docs/troubleshooting.md has no `## {code}` heading"
+            );
+        }
+        // And each of those is a `##` heading, as linked from elsewhere.
+        let text = include_str!("../docs/troubleshooting.md");
+        for code in &codes {
+            assert!(
+                text.lines().any(|l| l.strip_prefix("## ") == Some(code)),
+                "`{code}` is not an h2"
+            );
+        }
+    }
+
     #[test]
     fn cancelled_message_counts_models() {
         let e = ScanError::Cancelled {

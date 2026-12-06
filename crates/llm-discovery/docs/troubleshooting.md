@@ -1,8 +1,14 @@
 # Troubleshooting
 
-This guide is extended in plan step 5.1b. The lines below are the exact messages the terminal UI
-shows, so a search for what you see on screen finds the explanation. A test in `llm-discovery-tui`
-keeps them identical. `<ID>` is the provider id in upper case, and `<NAME>` is its display name.
+Find what you saw, then read the section. The `###` headings in the first four sections are the
+exact messages the terminal UI shows, so a search for what is on screen finds the explanation. A
+test in `llm-discovery-tui` keeps them identical. `<ID>` is the provider id in upper case, and
+`<NAME>` is its display name. The last section has one `##` heading for each error code that
+`ScanError::code()` and `ProbeError` produce, and a test keeps that list complete.
+
+Contents: [an endpoint answered but lists no models](#an-endpoint-answered-but-lists-no-models) ·
+[open ports](#open-ports) · [nothing found](#nothing-found) · [slow scans and timeouts](#slow-scans-and-timeouts) ·
+[error codes](#error-codes)
 
 ## An endpoint answered but lists no models
 
@@ -42,3 +48,137 @@ Identify.
 
 Add the machine's address as a target, press `3` to run every stage, and check that the server
 listens on all interfaces rather than only on loopback.
+
+The usual causes, most likely first:
+
+- **The server listens on 127.0.0.1 only.** A scan of another machine's address cannot reach it.
+  LM Studio does this unless "Serve on Local Network" is on, and Ollama does it unless
+  `OLLAMA_HOST=0.0.0.0` is set. Scan the machine itself (`127.0.0.1`) to confirm the server is up.
+- **A firewall drops the connection.** A dropped packet looks like silence, not a refusal, so the
+  port is reported as timed out and nothing is found. Allow the port from the scanning machine and
+  scan again.
+- **The server is on a port the provider does not use by default.** The table in
+  [providers.md](providers.md) lists the default ports. To check another one, add it:
+  `Providers::builtin().add_ports(ProviderId::OLLAMA, [8080])?`. A target is a host, so
+  `192.168.1.20:8080` is refused with a message saying so; to look at one URL use `probe`.
+- **The server wants a key.** It is listed, with no models, and its row says so. See
+  [requires API key](#requires-api-key--set-llm_discovery_token_id-and-press-s).
+- **The address is not in scope.** Public addresses are not scanned unless the scan is told to.
+  See [out_of_scope](#out_of_scope).
+- **HostAlive found nothing.** A host that answers neither a ping nor a connection on one of the
+  alive ports is skipped. Without permission to send unprivileged pings the scan warns once
+  (`IcmpUnavailable`) and uses TCP only. On Linux, ping needs the group to be in
+  `net.ipv4.ping_group_range` (and `net.ipv6.ping_group_range` for IPv6). Turn HostAlive off to
+  try every port of every host.
+
+## Slow scans and timeouts
+
+Every stage reports counters when it ends, in the `StageComplete` event's `stats`
+(`StageStats`). They say where the time went:
+
+- `timed_out` is high on the port sweep: many hosts did not answer. That is normal on a large,
+  mostly empty network. Fewer hosts, a shorter `connect_timeout`, or HostAlive on (which skips the
+  silent ones) make it faster.
+- `emfile` is not zero: the process ran out of file descriptors. The scan slowed itself down and
+  warns with `FdLimitClamped`. Raise the limit (`ulimit -n`), or set `raise_fd_limit(true)` (the
+  terminal UI does this by default).
+- `errors` or `retries` is high on Identify: the servers answer badly or drop connections.
+- `deadline_hits` or `budget_exhausted` is not zero: an endpoint took too long, or sent more than
+  the per-endpoint request budget, and was cut short. Its models may be missing.
+
+A whole-scan limit is `scan_deadline`. When it passes, the scan ends with
+[`deadline_exceeded`](#deadline_exceeded) and keeps the models found so far.
+
+## Error codes
+
+Every error has a stable code: `ScanError::code()` for a scan, and the variant name in snake case
+for a probe. Both are shown as `error[<code>]` by the terminal UI and in the `code` field of a
+`finished` event.
+
+## options
+
+The options did not validate (a value out of range, or settings that contradict each other). The
+message names the setting. Fix it and build the options again.
+
+## target
+
+A target could not be parsed. The message names the text and, when it can, suggests the likely
+intent. A target is a host, a range or a name, never a URL or an `address:port`.
+
+## no_hosts
+
+There was nothing to scan: no targets, every hostname failed to resolve, or this machine has no
+usable network interface. Pass `Target::local()` for the local networks, or a range such as
+`192.168.1.0/24`. For names that do not resolve, check the spelling and the resolver.
+
+## out_of_scope
+
+Every target is outside the private and local address ranges. Scans stay on the local network
+unless you opt in: `ScanOptions::builder().allow_public_targets(true)` (the terminal UI has
+`--allow-public`). Only scan networks you are allowed to scan. For a probe, the URL's host is the
+address that was outside the ranges.
+
+## too_many_hosts
+
+The deduplicated number of hosts (hints included) is over `max_hosts`, 4096 by default. A /20 fits;
+a /16 does not. List specific addresses or use a longer prefix. An IPv6 prefix needs to be /116 or
+longer. To scan more on purpose, raise `max_hosts`.
+
+## identify_required
+
+`scan()` returns models, and models come from the Identify stage, so it needs Identify in the
+capability set. Use `scan_stream()` for sets without it (a sweep alone, for example).
+
+## http_client
+
+The HTTP or TLS client could not be built, for instance because the root store or the CA file could
+not be loaded. The message carries the cause. Check the `ca_file` path and its contents.
+
+## cancelled
+
+The scan was cancelled. The error holds the models and warnings found up to then, so nothing seen
+is lost.
+
+## deadline_exceeded
+
+The scan ran past `scan_deadline` (or the probe past its deadline). For a scan the error holds the
+models and warnings found so far. Raise the deadline, shrink the scan, or see
+[slow scans and timeouts](#slow-scans-and-timeouts).
+
+## no_runtime
+
+An async entry point was called outside a tokio runtime. Call it from inside one, or use the
+blocking functions (the `blocking` feature).
+
+## invalid_url
+
+(Probe.) The URL was rejected. Use `http://host:port` or `https://host:port`, or `host:port`. Any
+path is ignored. A password in the URL is shown as `***` in the message.
+
+## unreachable
+
+(Probe.) The connection failed. The message says how: refused (nothing listens there, or the
+server is on another interface), timed out (a firewall or a wrong address), DNS failed, or no
+route. See [nothing found](#nothing-found).
+
+## tls
+
+(Probe.) The TLS certificate did not verify. Pass the CA that signed it with `ca_pem` or `ca_file`
+(best), or `accept_invalid_certs` on a network you trust. The same message is given when the TLS
+client itself cannot be set up.
+
+## auth_required
+
+(Probe.) The server wants credentials. Pass them with `ScanOptions::credentials`, for example
+`Credentials::from_env()` with `LLM_DISCOVERY_TOKEN_<ID>` set. The message says which provider it
+looks like, when it can tell.
+
+## credentials_rejected
+
+(Probe.) The server refused the credentials it was given. Check the key, and that it was meant for
+this provider.
+
+## not_identified
+
+(Probe.) Something answered over HTTP, but nothing matched a known provider. If it is a server you
+expect, it may be a newer version, behind a proxy that rewrites paths, or not an LLM server.
