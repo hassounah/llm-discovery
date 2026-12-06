@@ -24,15 +24,11 @@ use support::{
 const KEY: &str = "tok-global-7f3a";
 const PROVIDER_KEY: &str = "tok-provider-91c2";
 
-/// Options with a request budget wide enough for a server that gates everything: its anonymous
-/// pass runs every provider's rules before any credential is tried, so the default budget of 24
-/// leaves nothing for the authenticated pass. The budget is not what these tests are about.
+/// Options for these tests. The default budget is enough: the authenticated pass has its own pool (#109).
 fn options(
     f: impl FnOnce(llm_discovery::ScanOptionsBuilder) -> llm_discovery::ScanOptionsBuilder,
 ) -> ScanOptions {
-    f(ScanOptions::builder().limits(Limits::default().identify_request_budget(96)))
-        .build()
-        .unwrap()
+    f(ScanOptions::builder()).build().unwrap()
 }
 
 /// Built-ins with `id` claiming the server's port, so the server is a port guess for it.
@@ -514,4 +510,26 @@ async fn a_server_that_gates_everything_is_read_at_the_default_budget() {
     assert_eq!(report.endpoint.version.as_deref(), Some("0.12.6"));
     let total = server.requests().len();
     assert!(total <= 48, "at most twice the budget: {total}");
+}
+
+#[tokio::test]
+async fn an_endpoint_that_challenges_every_request_gets_at_most_twice_the_budget() {
+    // A hostile server answers 401 to everything, credential or not. Whatever the pools do, the
+    // requests one endpoint receives stay within two budgets.
+    const BUDGET: u16 = 24;
+    let server = RawServer::start(Behaviour::Static(unauthorized())).await;
+    let providers = providers_on(ProviderId::OLLAMA, &server);
+    let opts = ScanOptions::builder()
+        .limits(Limits::default().identify_request_budget(BUDGET))
+        .credentials(Credentials::bearer(KEY))
+        .build()
+        .unwrap();
+
+    let _ = probe_with(&url(&server), &providers, &opts).await;
+    let total = server.requests().len();
+    assert!(total > 0);
+    assert!(
+        total <= 2 * usize::from(BUDGET),
+        "at most twice the budget: {total}"
+    );
 }

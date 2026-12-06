@@ -18,7 +18,7 @@ use std::hash::BuildHasher;
 use std::time::Instant;
 
 use llm_discovery::{
-    Credential, Credentials, Limits, ProbeError, ProviderId, Providers, ScanOptions, probe_with,
+    Credential, Credentials, ProbeError, ProviderId, Providers, ScanOptions, probe_with,
 };
 use support::logcap::capture_global;
 use support::{
@@ -54,11 +54,7 @@ fn unique(tag: &str) -> String {
 }
 
 fn options(creds: Credentials) -> ScanOptions {
-    ScanOptions::builder()
-        .limits(Limits::default().identify_request_budget(96))
-        .credentials(creds)
-        .build()
-        .unwrap()
+    ScanOptions::builder().credentials(creds).build().unwrap()
 }
 
 fn on(id: ProviderId, server: &RawServer) -> Providers {
