@@ -85,11 +85,13 @@ jobs:
       - run: rustup toolchain install --profile minimal
       # The token is set on the two publish steps only. v0.1.0 uses the environment-scoped token;
       # later releases switch to trusted publishing (see RELEASING.md).
+      # `--no-verify`: the verify build would run dependency build scripts with the token in the
+      # environment. The token-less `verify` job already built both tarballs from this commit.
       - name: Publish llm-discovery
-        run: cargo publish -p llm-discovery --locked
+        run: cargo publish -p llm-discovery --locked --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       - name: Publish llm-discovery-tui
-        run: cargo publish -p llm-discovery-tui --locked
+        run: cargo publish -p llm-discovery-tui --locked --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

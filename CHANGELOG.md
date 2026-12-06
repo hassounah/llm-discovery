@@ -34,8 +34,8 @@ The first release. `llm-discovery` and `llm-discovery-tui` share this version. P
   `unstable-provider-dsl` and is outside the semver promise.
 - Enriched model cards: context length, capabilities, quantisation, loaded state and whether the
   server requires authentication.
-- Credentials at three levels (global, per provider, per host), sent only after a server
-  challenges, never to an out-of-scope host and never from cached hints.
+- Credentials in five tiers (endpoint, host, network, provider and global), sent only after a
+  server challenges, never to an out-of-scope host and never from cached hints.
 - TLS through rustls with the `ring` provider: HTTP first with an HTTPS fallback, verification on by
   default, `ca_pem` for private CAs and an explicit opt-in to accept invalid certificates.
 - Safe defaults: a bounded request pool, response size, time and memory budgets, redirects not

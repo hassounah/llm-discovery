@@ -56,7 +56,11 @@ These are repository-owner actions. Nothing in the repository can do them.
    output.
 6. **Publish.** The job publishes `llm-discovery`, then `llm-discovery-tui`. If the first step
    succeeds and the second fails, fix the cause and publish only the TUI by hand with the same
-   command. Never re-tag.
+   command. Never re-tag. Both publish steps use `--no-verify` on purpose: the verify build would
+   run dependency build scripts with `CARGO_REGISTRY_TOKEN` in the environment. The token-less
+   `verify` job has already built both tarballs from the same commit, and the `publish` job checks
+   out that tag. Do the same if you publish by hand: run the dry run first, then
+   `cargo publish --no-verify`.
 7. **Verify.** Check both crates pages and the docs.rs build (default features plus `blocking`), then
    `cargo install --locked llm-discovery-tui` in a clean directory and run it with `--version`.
 8. **Announce.** Create a GitHub release from the tag with the changelog entry.
