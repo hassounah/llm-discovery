@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
-use super::raw::read_head;
+use super::raw::{Reply, read_head};
 
 /// The ring provider. This file is also included by `tests/support`, so it uses no crate items.
 #[allow(deprecated)]
@@ -136,7 +136,20 @@ impl TlsServer {
 
     /// Starts on an already bound listener.
     pub(crate) fn start_on(listener: TcpListener, leaf: &Leaf, response: Vec<u8>) -> Self {
-        let response = Arc::new(response);
+        Self::start_with(listener, leaf, Arc::new(move |_: &str| response.clone()))
+    }
+
+    /// Starts on `127.0.0.1` answering each request with what `respond` builds from its head, so
+    /// a response can depend on a header (such as `Authorization`).
+    pub(crate) async fn start_responding(
+        leaf: &Leaf,
+        respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        Self::start_with(listener, leaf, Arc::new(respond))
+    }
+
+    fn start_with(listener: TcpListener, leaf: &Leaf, response: Reply) -> Self {
         let addr = listener.local_addr().expect("local_addr");
         let config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
@@ -170,8 +183,9 @@ impl TlsServer {
                         let sni = tls.get_ref().1.server_name().map(str::to_owned);
                         lock(&accepts).push(TlsAccept { peer, sni });
                         while let Some(head) = read_head(&mut tls).await {
+                            let reply = response(&head);
                             lock(&requests).push(head);
-                            if tls.write_all(&response).await.is_err() {
+                            if tls.write_all(&reply).await.is_err() {
                                 return;
                             }
                         }

@@ -4,7 +4,7 @@
 //! returned guard. `#[tokio::test]` runs on one thread, so it covers everything the test awaits.
 
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -82,6 +82,25 @@ pub(crate) fn capture() -> (DefaultGuard, Captured) {
     let captured = Captured::default();
     let guard = tracing::subscriber::set_default(Collector(captured.clone()));
     (guard, captured)
+}
+
+/// Installs a capturing subscriber for the whole process, once, and returns what it collects.
+/// For a test binary that checks every thread (the black-box canary); later calls share it.
+#[allow(dead_code)] // used by `tests/canary.rs`, which includes this file by path
+pub(crate) fn capture_global() -> Captured {
+    static CAPTURED: OnceLock<Captured> = OnceLock::new();
+    CAPTURED
+        .get_or_init(|| {
+            let captured = Captured::default();
+            // Another subscriber may already be set; then nothing is collected here and the
+            // caller's assertions on the captured text would be vacuous, so say so loudly.
+            assert!(
+                tracing::subscriber::set_global_default(Collector(captured.clone())).is_ok(),
+                "a global tracing subscriber was already installed"
+            );
+            captured
+        })
+        .clone()
 }
 
 #[cfg(test)]

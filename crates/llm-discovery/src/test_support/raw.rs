@@ -9,6 +9,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+/// A function from a request head to the raw response.
+pub(crate) type Reply = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
+
+/// Builds the response to one request from its head (the request line and headers).
+#[derive(Clone)]
+pub(crate) struct Responder(pub(crate) Reply);
+
+impl Responder {
+    pub(crate) fn new(f: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl std::fmt::Debug for Responder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Responder(..)")
+    }
+}
+
 /// What the listener does with an accepted connection.
 #[derive(Clone, Debug)]
 pub(crate) enum Behaviour {
@@ -41,6 +60,9 @@ pub(crate) enum Behaviour {
     HugeHeader(usize),
     /// Answer by request path (the query is ignored). Unlisted paths get an empty `404`.
     Routes(Vec<(String, Vec<u8>)>),
+    /// Answer every request with whatever the responder builds from its head, so a response can
+    /// depend on a header (such as `Authorization`).
+    Respond(Responder),
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -270,6 +292,15 @@ async fn serve(
                     .find(|(p, _)| *p == path)
                     .map_or(&not_found, |(_, r)| r);
                 if stream.write_all(resp).await.is_err() {
+                    return;
+                }
+            }
+        }
+        Behaviour::Respond(responder) => {
+            while let Some(head) = read_head(&mut stream).await {
+                let resp = (responder.0)(&head);
+                lock(&requests).push(head);
+                if stream.write_all(&resp).await.is_err() {
                     return;
                 }
             }

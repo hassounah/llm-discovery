@@ -324,13 +324,17 @@ impl FakeTransport {
         if route.latency > timeout {
             return Err(FetchError::Timeout);
         }
+        // A route that requires a credential answers `unauthorized` without it, whatever its
+        // outcome is: a failure scripted behind a credential happens only after it is presented.
+        let accepted = match (&route.requires, &presented) {
+            (Some(want), Some(got)) => want == got,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
         let canned = match &route.outcome {
+            _ if !accepted => route.unauthorized.clone(),
             Outcome::Fail(f) => return Err(f.to_error()),
-            Outcome::Respond(c) => match (&route.requires, &presented) {
-                (Some(want), Some(got)) if want == got => c.clone(),
-                (Some(_), _) => route.unauthorized.clone(),
-                (None, _) => c.clone(),
-            },
+            Outcome::Respond(c) => c.clone(),
         };
         if canned.size() > self.cap(class) {
             return Err(FetchError::BodyTooLarge);

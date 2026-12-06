@@ -574,12 +574,32 @@ fn identification(
     }
 }
 
+/// The audit record of a credential being presented: the `CredentialPresented` warning, and the
+/// always-on log line in the fixed format `credential presented: tier=<tier> plaintext=<bool>
+/// outcome=<..>`. The line names the tier and outcome only; the URL is a structured field and the
+/// credential itself is never passed to the logger.
 fn presented(facts: &Facts<'_>, tier: CredentialTier, outcome: CredentialOutcome) -> ScanEvent {
+    let plaintext = facts.origin.scheme == Scheme::Http;
+    let tier_name = match tier {
+        CredentialTier::Endpoint => "endpoint",
+        CredentialTier::Host => "host",
+        CredentialTier::Net => "net",
+        CredentialTier::Provider => "provider",
+        CredentialTier::Global => "global",
+    };
+    let outcome_name = match outcome {
+        CredentialOutcome::Authenticated => "authenticated",
+        CredentialOutcome::Rejected => "rejected",
+    };
+    tracing::warn!(
+        url = %facts.url,
+        "credential presented: tier={tier_name} plaintext={plaintext} outcome={outcome_name}"
+    );
     ScanEvent::Warning(
         ScanWarning::CredentialPresented {
             url: facts.url.clone(),
             tier,
-            plaintext: facts.origin.scheme == Scheme::Http,
+            plaintext,
             outcome,
         }
         .sanitized(),

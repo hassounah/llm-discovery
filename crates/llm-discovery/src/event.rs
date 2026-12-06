@@ -427,7 +427,9 @@ impl ScanWarning {
 pub enum CredentialOutcome {
     /// The endpoint accepted the credential.
     Authenticated,
-    /// The endpoint rejected the credential.
+    /// The endpoint did not accept the credential: it answered 401 or 403, or answered the
+    /// authenticated request inconclusively (an error status, a redirect, an unusable list, a
+    /// transport failure). Either way nothing more is sent to that endpoint.
     Rejected,
 }
 

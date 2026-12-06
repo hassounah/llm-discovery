@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::capability::Capabilities;
+use crate::credentials::Credentials;
 use crate::error::NoHostsReason;
 use crate::event::AliveMethod;
 use crate::http::client::{HttpTransport, TransportConfig};
@@ -20,11 +21,13 @@ use crate::http::tls::TrustMode;
 use crate::http::transport::{
     BodyClass, FetchFuture, Origin, RequestSpec, Transport as TransportTrait,
 };
+use crate::model::AuthStatus;
 use crate::options::HostOrder;
 use crate::pipeline::limits::MemoryBudget;
 use crate::pipeline::stage::EVENT_CHANNEL;
 use crate::pipeline::sweep::{ConnectFuture, ConnectResult};
 use crate::pipeline::test_rig::{HOST, Rig};
+use crate::provider::ProviderId;
 use crate::target::resolve::fake::FakeResolver;
 use crate::test_support::fake_transport::{Canned, FakeTransport, RouteBuilder};
 use crate::test_support::gauges::Gauge;
@@ -1073,4 +1076,95 @@ async fn a_stalled_consumer_holds_no_memory_permit() {
     tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(scan, drain) })
         .await
         .expect("reading resumes the scan");
+}
+
+// ---- credentials on the wire -----------------------------------------------------------------
+
+/// Whether any request head carries an `Authorization` header.
+fn sent_authorization(server: &RawServer) -> bool {
+    server.requests().iter().any(|head| {
+        head.lines()
+            .skip(1)
+            .any(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+    })
+}
+
+/// A scan of one hinted server that answers 401 to everything, with a global key set.
+async fn scan_gated(cached: bool) -> (RawServer, Vec<ScanEvent>) {
+    let gate = http_response(
+        "401 Unauthorized",
+        &[("www-authenticate", "Bearer")],
+        br#"{"error":"unauthorized"}"#,
+    );
+    let server = RawServer::start(Behaviour::Static(gate)).await;
+    let origin = hint(&format!("http://127.0.0.1:{}", server.addr.port()));
+    let mut o = options(
+        Capabilities::NONE
+            .with(Capability::Hints)
+            .with(Capability::Identify),
+    );
+    o.credentials = Credentials::bearer("tok-cached-hint");
+    if cached {
+        o.cached_hints = vec![origin];
+    } else {
+        o.hints = vec![origin];
+    }
+    let providers = Providers::builtin()
+        .set_ports(ProviderId::LITELLM, [server.addr.port()])
+        .unwrap();
+    let budget = MemoryBudget::new(8 * 1024 * 1024);
+    let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL);
+    let input = ScanInput {
+        providers,
+        options: o,
+        targets: Targets::parse("127.0.0.1").unwrap(),
+    };
+    let resolver = FakeResolver::with(&[]);
+    let collect = async {
+        let mut events = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        events
+    };
+    let scan = run_scan(
+        input,
+        real_backends(&budget, 1024 * 1024),
+        &resolver,
+        tx,
+        CancelToken::new(),
+        Arc::new(SummaryState::default()),
+    );
+    let (_, events) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(scan, collect)
+    })
+    .await
+    .expect("the scan finishes");
+    (server, events)
+}
+
+fn endpoint_auth(events: &[ScanEvent]) -> Vec<AuthStatus> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ScanEvent::ProviderIdentified { endpoint } => Some(endpoint.auth),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_cached_hint_inside_the_targets_never_gets_a_credential_on_the_wire() {
+    // Positive control: the same server as an explicit hint is offered the global key.
+    let (explicit, events) = scan_gated(false).await;
+    assert!(
+        sent_authorization(&explicit),
+        "an explicit hint inside the targets gets the key"
+    );
+    assert!(!endpoint_auth(&events).is_empty());
+
+    // As a cached hint, no request carries any Authorization, and the endpoint says why.
+    let (cached, events) = scan_gated(true).await;
+    assert!(!sent_authorization(&cached), "{:?}", cached.requests());
+    assert_eq!(endpoint_auth(&events), [AuthStatus::Required]);
 }

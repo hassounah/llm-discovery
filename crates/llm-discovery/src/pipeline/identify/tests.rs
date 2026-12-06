@@ -867,3 +867,42 @@ fn dsl_requests_become_transport_requests() {
     assert_eq!(post.method, Method::PostJson);
     assert_eq!(post.body.as_deref(), Some(br#"{"k":1}"#.as_slice()));
 }
+
+#[tokio::test]
+async fn a_transport_error_after_the_credential_went_out_is_reported_once_and_never_resent() {
+    // The credential is sent to the gated list and the connection then fails: that is as
+    // inconclusive as a 500, so it is one Rejected presentation and the key is not sent again.
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::bearer("tok-test");
+    rig.options.limits = Limits::default().retries(0);
+    rig.get(
+        8080,
+        "/health",
+        Canned::json(200, json!({"status": "ok"})).header("Server", "llama.cpp"),
+    );
+    rig.get(8080, "/", Canned::text(200, "ok"));
+    rig.ft.route(
+        RouteBuilder::get(HOST, 8080, "/models")
+            .requires(&secret)
+            .fail(Scripted::Protocol),
+    );
+    rig.ft.route(
+        RouteBuilder::get(HOST, 8080, "/v1/models")
+            .requires(&secret)
+            .respond(Canned::json(200, json!({"data": [{"id": "m"}]}))),
+    );
+    let report = identify(&rig, &target(8080)).await;
+    let got = found(&report);
+    assert_eq!(got.endpoint.auth, AuthStatus::Required);
+    assert!(got.models.is_empty());
+    assert_eq!(presentations(&report), [CredentialOutcome::Rejected]);
+    let authed: Vec<String> = rig
+        .ft
+        .requests()
+        .into_iter()
+        .filter(|r| r.auth.is_some())
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(authed, ["/models"], "{authed:?}");
+}
