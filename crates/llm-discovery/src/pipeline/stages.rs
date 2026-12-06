@@ -500,6 +500,7 @@ mod tests {
         let stats = StageStatsHandle::new();
         let c = Counters {
             requests: 5,
+            authenticated: 0,
             retries: 1,
             errors: 2,
             timed_out: 1,
