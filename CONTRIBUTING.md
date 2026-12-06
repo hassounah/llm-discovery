@@ -40,7 +40,7 @@ listeners only; never point a test at a real network.
 | hack | `cargo hack --feature-powerset --no-dev-deps -p llm-discovery check` |
 | docs-stable | `cargo doc --no-deps --workspace --locked` |
 | docs-nightly | `cargo +<pinned nightly> doc --no-deps -p llm-discovery --all-features --locked` |
-| package | `cargo package -p llm-discovery --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
+| package | `cargo package -p llm-discovery -p llm-discovery-tui --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
 | api-scan | `cargo xtask api-scan` |
 | docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
 

@@ -1,7 +1,7 @@
 [package]
 name = "llm-discovery"
 version = "0.1.0"
-description = "Discover self-hosted LLM providers (Ollama, vLLM, SGLang, llama.cpp, LM Studio and more) on localhost or a network range and list their models."
+description = "Discover self-hosted LLM servers (Ollama, vLLM, SGLang, llama.cpp, LM Studio, …) on localhost or a private network and list their models"
 edition.workspace = true
 rust-version = "1.85"
 license.workspace = true
@@ -9,10 +9,24 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/llm-discovery"
 readme = "README.md"
-keywords = ["llm", "discovery", "ollama", "vllm", "network"]
-categories = ["network-programming"]
-# Recorded and synthetic fixtures are test data only; `cargo xtask check-package` enforces this.
-exclude = ["tests/fixtures/"]
+keywords = ["llm", "ollama", "vllm", "discovery", "scanner"]
+categories = ["network-programming", "development-tools"]
+# An allow-list: sources, examples, the README (the crate-root rustdoc), the shipped docs and the
+# licences. Tests and their fixtures are not published (several need the recorded or synthetic
+# fixtures, which must never ship); `cargo xtask check-package` enforces the resulting file list.
+include = [
+    "src/**",
+    "!src/**/snapshots/**",
+    "examples/**",
+    "docs/**",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["ping", "local-subnets"]

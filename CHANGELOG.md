@@ -10,6 +10,52 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.0] - unreleased
+
+The first release. `llm-discovery` and `llm-discovery-tui` share this version. Pre-releases
+(`v0.1.0-alpha.1`, `v0.1.0-beta`) were git tags only and were never published.
+
 ### Added
 
-- Initial workspace skeleton: `llm-discovery` library, `llm-discovery-tui` demo and `xtask`.
+`llm-discovery` (library, MSRV 1.85):
+
+- `scan`, `scan_with`, `scan_stream`, `scan_stream_with` and `probe`, with a `blocking` feature that
+  mirrors them for synchronous callers.
+- Targets: a single IP, a CIDR block, a range, a hostname or IPv6, or the machine's local subnets
+  (feature `local-subnets`). A target is required; the library never scans by default. Public
+  addresses are refused unless `allow_public_targets` is set.
+- Composable scan capabilities run in a fixed order: `Hints`, `HostAlive` (unprivileged ICMP with a
+  TCP fallback, feature `ping`), `PortSweep`, `Identify` and `Enrich`. Presets `QUICK`, `STANDARD`
+  (the default) and `ALL`.
+- Eleven built-in providers (Ollama, vLLM, SGLang, llama.cpp, LM Studio, KoboldCpp, TabbyAPI,
+  LocalAI, Xinference, Text Generation Inference, LiteLLM) and a generic OpenAI-compatible
+  fallback, described by a declarative table. `Providers::without` and
+  `ProviderDef::openai_compatible` customise it; the provider DSL is behind
+  `unstable-provider-dsl` and is outside the semver promise.
+- Enriched model cards: context length, capabilities, quantisation, loaded state and whether the
+  server requires authentication.
+- Credentials at three levels (global, per provider, per host), sent only after a server
+  challenges, never to an out-of-scope host and never from cached hints.
+- TLS through rustls with the `ring` provider: HTTP first with an HTTPS fallback, verification on by
+  default, `ca_pem` for private CAs and an explicit opt-in to accept invalid certificates.
+- Safe defaults: a bounded request pool, response size, time and memory budgets, redirects not
+  followed, DNS answers pinned per request, and sanitised server text.
+- `ScanStream` for event-by-event results, `ModelAccumulator` and `StageStats` for diagnostics.
+- Examples (`scan_localhost`, `scan_cidr_stream`, `probe`, `custom_provider`, `harness_openai`,
+  `blocking`, `bench_sweep`) and a troubleshooting guide.
+
+`llm-discovery-tui` (binary, MSRV 1.88):
+
+- A terminal UI that scans, groups models by provider and shows each card; `c` copies the selected
+  card as JSON.
+- Headless mode (`--json events|models`, or whenever stdout is not a terminal) that writes
+  NDJSON events or a models array, with documented exit codes (0 completed; 1 runtime error,
+  deadline, cancellation or unwritable output; 2 usage).
+- A hint cache, `--clear-cache`, `--no-cache`, `--list-providers` and `--add-port`.
+- A token-safety rule: when `LLM_DISCOVERY_TOKEN*` variables are set, the TUI does not auto-start
+  and headless mode needs `--yes`.
+
+### Behaviour that is part of the 0.1 contract
+
+- The shape of the JSON output (the model card and the event types) and the built-in provider
+  table. Changes to either are listed here.

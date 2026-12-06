@@ -1,4 +1,5 @@
-//! `cargo xtask check-package`: asserts what `cargo package -p llm-discovery` would publish.
+//! `cargo xtask check-package`: asserts what `cargo package` would publish for `llm-discovery` and
+//! `llm-discovery-tui`.
 //!
 //! Fixtures, snapshots, recorded TUI data, spikes and anything unexpected must never be packaged.
 
@@ -33,20 +34,27 @@ fn is_test_source(path: &str) -> bool {
     path.starts_with("tests/") && Path::new(path).extension().is_some_and(|ext| ext == "rs")
 }
 
-/// Checks a file list (one path per line, as printed by `cargo package --list`).
-pub fn check_list(list: &str) -> Vec<String> {
+/// The published packages and the entry point each must contain.
+const PACKAGES: &[(&str, &str)] = &[
+    ("llm-discovery", "src/lib.rs"),
+    ("llm-discovery-tui", "src/main.rs"),
+];
+
+/// Checks a file list (one path per line, as printed by `cargo package --list`) against the
+/// package's entry point (`src/lib.rs` or `src/main.rs`).
+pub fn check_list(list: &str, entry: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let mut has_manifest = false;
-    let mut has_lib = false;
+    let mut has_entry = false;
     for path in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let path = path.replace('\\', "/");
         if path == "Cargo.toml" {
             has_manifest = true;
         }
-        if path == "src/lib.rs" {
-            has_lib = true;
+        if path == entry {
+            has_entry = true;
         }
-        if FORBIDDEN_PREFIXES.iter().any(|p| path.starts_with(p)) {
+        if FORBIDDEN_PREFIXES.iter().any(|p| path.starts_with(p)) || path.contains("/snapshots/") {
             problems.push(format!("`{path}` must not be packaged"));
             continue;
         }
@@ -60,32 +68,43 @@ pub fn check_list(list: &str) -> Vec<String> {
     if !has_manifest {
         problems.push("Cargo.toml is missing from the package".to_owned());
     }
-    if !has_lib {
-        problems.push("src/lib.rs is missing from the package".to_owned());
+    if !has_entry {
+        problems.push(format!("{entry} is missing from the package"));
     }
     problems
 }
 
-/// Lists the files of the `llm-discovery` package and checks them.
+/// Lists the files of both published packages and checks them, then builds both from their own
+/// tarballs.
+///
+/// The TUI depends on a library version that is not on crates.io before the first release, so the
+/// two are packaged together: cargo resolves the library from the other tarball.
 ///
 /// # Errors
 ///
-/// Returns a message when `cargo package --list` fails or the package does not build from its own
-/// tarball (`cargo package` verifies by default).
+/// Returns a message when `cargo package --list` fails or the packages do not build from their own
+/// tarballs (`cargo package` verifies by default).
 pub fn run(root: &Path) -> Result<Vec<String>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(&cargo)
-        .current_dir(root)
-        .args(["package", "-p", "llm-discovery", "--locked", "--list"])
-        .output()
-        .map_err(|e| format!("failed to run cargo package: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo package --list failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    let mut problems = Vec::new();
+    for (name, entry) in PACKAGES {
+        let output = Command::new(&cargo)
+            .current_dir(root)
+            .args(["package", "-p", name, "--locked", "--list"])
+            .output()
+            .map_err(|e| format!("failed to run cargo package: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cargo package --list failed for {name}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        problems.extend(
+            check_list(&String::from_utf8_lossy(&output.stdout), entry)
+                .into_iter()
+                .map(|p| format!("{name}: {p}")),
+        );
     }
-    let problems = check_list(&String::from_utf8_lossy(&output.stdout));
     if !problems.is_empty() {
         return Ok(problems);
     }
@@ -95,6 +114,8 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
             "package",
             "-p",
             "llm-discovery",
+            "-p",
+            "llm-discovery-tui",
             "--locked",
             "--allow-dirty",
         ])
@@ -117,7 +138,22 @@ mod tests {
 
     #[test]
     fn expected_list_passes() {
-        assert!(check_list(GOOD).is_empty());
+        assert!(check_list(GOOD, "src/lib.rs").is_empty());
+    }
+
+    #[test]
+    fn a_binary_package_needs_main_rs() {
+        let problems = check_list(GOOD, "src/main.rs");
+        assert_eq!(problems, vec!["src/main.rs is missing from the package"]);
+    }
+
+    #[test]
+    fn snapshots_under_src_are_rejected() {
+        let problems = check_list(
+            &format!("{GOOD}src/provider/snapshots/a.snap\n"),
+            "src/lib.rs",
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]
@@ -128,7 +164,7 @@ mod tests {
             "tests/data/run.ndjson",
             "spikes/transport-spike/Cargo.toml",
         ] {
-            let problems = check_list(&format!("{GOOD}{bad}\n"));
+            let problems = check_list(&format!("{GOOD}{bad}\n"), "src/lib.rs");
             assert_eq!(problems.len(), 1, "{bad}: {problems:?}");
             assert!(problems[0].contains("must not be packaged"));
         }
@@ -136,32 +172,35 @@ mod tests {
 
     #[test]
     fn unexpected_files_are_rejected() {
-        let problems = check_list(&format!("{GOOD}.env\nscripts/x.sh\n"));
+        let problems = check_list(&format!("{GOOD}.env\nscripts/x.sh\n"), "src/lib.rs");
         assert_eq!(problems.len(), 2);
     }
 
     #[test]
     fn missing_manifest_or_lib_is_reported() {
-        let problems = check_list("README.md\n");
+        let problems = check_list("README.md\n", "src/lib.rs");
         assert_eq!(problems.len(), 2);
     }
 
     #[test]
     fn non_rust_files_under_tests_are_rejected() {
-        let problems = check_list(&format!("{GOOD}tests/other/big.bin\ntests/x.json\n"));
+        let problems = check_list(
+            &format!("{GOOD}tests/other/big.bin\ntests/x.json\n"),
+            "src/lib.rs",
+        );
         assert_eq!(problems.len(), 2, "{problems:?}");
     }
 
     #[test]
     fn parent_directory_paths_are_rejected() {
-        let problems = check_list(&format!("{GOOD}../secret.txt\n"));
+        let problems = check_list(&format!("{GOOD}../secret.txt\n"), "src/lib.rs");
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("must not be packaged"));
     }
 
     #[test]
     fn windows_separators_are_normalised() {
-        let problems = check_list(&format!("{GOOD}tests\\fixtures\\a.json\n"));
+        let problems = check_list(&format!("{GOOD}tests\\fixtures\\a.json\n"), "src/lib.rs");
         assert_eq!(problems.len(), 1);
     }
 }

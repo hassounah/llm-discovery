@@ -224,7 +224,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
-      - run: cargo package -p llm-discovery --locked
+      - run: cargo package -p llm-discovery -p llm-discovery-tui --locked
       - run: cargo xtask check-package
 
   api-scan:

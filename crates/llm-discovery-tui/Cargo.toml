@@ -8,8 +8,19 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
-keywords = ["llm", "tui", "discovery", "ollama"]
-categories = ["command-line-utilities"]
+keywords = ["llm", "ollama", "vllm", "discovery", "tui"]
+categories = ["command-line-utilities", "network-programming"]
+# Tests and snapshots are not published.
+include = [
+    "src/**",
+    "!src/**/snapshots/**",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [[bin]]
 name = "llm-discovery-tui"
