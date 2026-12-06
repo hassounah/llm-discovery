@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
+use tokio::sync::Barrier;
 
 use super::classify::UnpinnedHost;
 use super::client::{HttpTransport, ScanTransport, TransportConfig};
@@ -1059,15 +1060,15 @@ async fn two_fetches_each_holding_a_body_and_asking_for_another_both_fail_prompt
     )))
     .await;
     let origin = ip_origin(false, server.addr.port());
-    let gates = Arc::new([tokio::sync::Barrier::new(2), tokio::sync::Barrier::new(2)]);
+    let gates = Arc::new((Barrier::new(2), Barrier::new(2)));
 
-    let task = |scan: Arc<ScanTransport>, origin: Origin, gates: Arc<[tokio::sync::Barrier; 2]>| async move {
+    let task = |scan: Arc<ScanTransport>, origin: Origin, gates: Arc<(Barrier, Barrier)>| async move {
         let held = fetch(&scan, &origin, "/", None, 30 * SECOND).await.unwrap();
         // Both tasks hold their first body before either asks for the second...
-        gates[0].wait().await;
+        gates.0.wait().await;
         let second = fetch(&scan, &origin, "/", None, 30 * SECOND).await;
         // ...and neither lets go of it until both second requests have been answered.
-        gates[1].wait().await;
+        gates.1.wait().await;
         drop(held);
         second.map(|_| ()).map_err(|e| e.kind())
     };
