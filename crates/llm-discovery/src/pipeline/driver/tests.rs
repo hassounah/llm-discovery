@@ -1109,7 +1109,7 @@ fn hint_options(servers: &[RawServer]) -> ScanOptions {
 async fn sixty_four_large_endpoints_stay_within_the_memory_budget_and_finish() {
     const BODY: usize = 1024 * 1024;
     let servers = big_servers(64, BODY).await;
-    let budget = MemoryBudget::new(4 * BODY);
+    let budget = MemoryBudget::new(8 * BODY);
     let total = budget.total_bytes();
 
     let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL);

@@ -36,6 +36,7 @@ impl FetchError {
             Self::Protocol => "protocol",
             Self::Timeout => "timeout",
             Self::BodyTooLarge => "body-too-large",
+            Self::BudgetExhausted => "budget-exhausted",
             Self::Emfile => "emfile",
             Self::Redirect => "redirect",
             Self::Other(_) => "other",

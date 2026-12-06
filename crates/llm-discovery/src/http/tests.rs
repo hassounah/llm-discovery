@@ -1022,7 +1022,7 @@ async fn a_parsed_body_is_charged_until_its_response_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_full_budget_makes_the_next_body_wait_and_time_out_instead_of_hanging() {
+async fn a_full_budget_refuses_the_next_body_at_once_instead_of_waiting() {
     let budget = MemoryBudget::new(64 * 1024);
     let hold = budget.try_charge(budget.total_bytes()).expect("all of it");
     let scan = plain_scan().with_memory_budget(budget.clone());
@@ -1033,13 +1033,58 @@ async fn a_full_budget_makes_the_next_body_wait_and_time_out_instead_of_hanging(
     )))
     .await;
     let origin = ip_origin(false, server.addr.port());
-    let err = fetch(&scan, &origin, "/", None, Duration::from_millis(300))
+    let started = Instant::now();
+    let err = fetch(&scan, &origin, "/", None, 30 * SECOND)
         .await
         .expect_err("no room for the body");
-    assert_eq!(err.kind(), "timeout");
+    assert_eq!(err.kind(), "budget-exhausted", "{err:?}");
+    assert!(started.elapsed() < 5 * SECOND, "it did not wait for room");
     // Once room appears, the same fetch succeeds.
     drop(hold);
     assert!(fetch(&scan, &origin, "/", None, 5 * SECOND).await.is_ok());
+}
+
+#[tokio::test]
+async fn two_fetches_each_holding_a_body_and_asking_for_another_both_fail_promptly() {
+    use crate::pipeline::limits::BYTES_PER_UNIT;
+
+    // Room for exactly two small bodies. Each task keeps the response it already has (and so its
+    // charge) and asks for a second one: with a blocking charge they would wait on each other.
+    let budget = MemoryBudget::new(2 * BYTES_PER_UNIT);
+    let scan = Arc::new(plain_scan().with_memory_budget(budget.clone()));
+    let server = RawServer::start(Behaviour::Static(http_response(
+        "200 OK",
+        &[],
+        br#"{"a":1}"#,
+    )))
+    .await;
+    let origin = ip_origin(false, server.addr.port());
+    let gates = Arc::new([tokio::sync::Barrier::new(2), tokio::sync::Barrier::new(2)]);
+
+    let task = |scan: Arc<ScanTransport>, origin: Origin, gates: Arc<[tokio::sync::Barrier; 2]>| async move {
+        let held = fetch(&scan, &origin, "/", None, 30 * SECOND).await.unwrap();
+        // Both tasks hold their first body before either asks for the second...
+        gates[0].wait().await;
+        let second = fetch(&scan, &origin, "/", None, 30 * SECOND).await;
+        // ...and neither lets go of it until both second requests have been answered.
+        gates[1].wait().await;
+        drop(held);
+        second.map(|_| ()).map_err(|e| e.kind())
+    };
+    let started = Instant::now();
+    let (a, b) = tokio::time::timeout(5 * SECOND, async {
+        tokio::join!(
+            task(Arc::clone(&scan), origin.clone(), Arc::clone(&gates)),
+            task(Arc::clone(&scan), origin.clone(), Arc::clone(&gates))
+        )
+    })
+    .await
+    .expect("neither task waits on the other");
+    assert!(started.elapsed() < 5 * SECOND);
+    // Both budgets units were held by the first bodies, so both second fetches are refused, and
+    // as resource pressure, never as a timeout.
+    assert_eq!([a, b], [Err("budget-exhausted"), Err("budget-exhausted")]);
+    assert_eq!(budget.available_bytes(), budget.total_bytes());
 }
 
 #[tokio::test]

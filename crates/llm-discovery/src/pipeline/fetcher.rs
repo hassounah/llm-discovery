@@ -53,6 +53,8 @@ pub(crate) enum Failure {
     Timeout,
     /// The body exceeded its cap.
     TooLarge,
+    /// The scan's memory budget had no room for the body. Not retried: others must release first.
+    MemoryPressure,
     /// A redirect that policy refuses.
     Redirect,
     /// Any other transport error.
@@ -67,6 +69,7 @@ impl From<FetchError> for Failure {
             FetchError::Protocol => Self::Protocol,
             FetchError::Timeout => Self::Timeout,
             FetchError::BodyTooLarge => Self::TooLarge,
+            FetchError::BudgetExhausted => Self::MemoryPressure,
             FetchError::Redirect => Self::Redirect,
             // Emfile is retried inside the fetcher and never surfaces; the rest is opaque.
             FetchError::Emfile | FetchError::Other(_) => Self::Other,

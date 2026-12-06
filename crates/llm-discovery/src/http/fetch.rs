@@ -102,13 +102,12 @@ impl ScanTransport {
     /// length otherwise. Nothing is charged without a budget or for an empty body.
     ///
     /// A body that cannot fit even an empty budget is refused as too large. When the budget is
-    /// merely full this waits for room, but only until `deadline`: the caller may hold other
-    /// bodies' charges, so an unbounded wait could never be told from a deadlock (P5).
-    async fn charge_body(
-        &self,
-        bytes: &[u8],
-        deadline: Instant,
-    ) -> Result<Option<Arc<MemPermit>>, FetchError> {
+    /// merely full this never waits and returns [`FetchError::BudgetExhausted`]: the caller may
+    /// already hold other bodies' charges (Identify keeps a model list while Enrich fetches), so
+    /// a wait could deadlock tasks on each other (rule P5, no hold-and-wait). No fetch path
+    /// blocks on the budget; the only blocking charge is the response cache's, which evicts its
+    /// own entries first and so holds no permits while it waits.
+    fn charge_body(&self, bytes: &[u8]) -> Result<Option<Arc<MemPermit>>, FetchError> {
         let Some(budget) = &self.memory else {
             return Ok(None);
         };
@@ -123,15 +122,10 @@ impl ScanTransport {
         if !budget.fits(cost) {
             return Err(FetchError::BodyTooLarge);
         }
-        if let Some(permit) = budget.try_charge(cost) {
-            return Ok(Some(Arc::new(permit)));
-        }
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(wait, budget.charge(cost)).await {
-            Ok(Ok(permit)) => Ok(Some(Arc::new(permit))),
-            Ok(Err(_)) => Err(FetchError::BodyTooLarge),
-            Err(_) => Err(FetchError::Timeout),
-        }
+        budget
+            .try_charge(cost)
+            .map(|permit| Some(Arc::new(permit)))
+            .ok_or(FetchError::BudgetExhausted)
     }
 
     fn tls_status(&self, origin: &Origin) -> TlsStatus {
@@ -222,7 +216,7 @@ impl ScanTransport {
                 }
                 body.extend_from_slice(&chunk);
             }
-            let charge = self.charge_body(&body, deadline).await?;
+            let charge = self.charge_body(&body)?;
             return Ok(Fetched {
                 status: status.as_u16(),
                 headers: collect_headers(resp.headers()),

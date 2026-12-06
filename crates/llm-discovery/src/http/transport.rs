@@ -123,6 +123,10 @@ pub(crate) enum FetchError {
     Timeout,
     #[error("response body exceeded its limit")]
     BodyTooLarge,
+    /// The scan's memory budget has no room for the body right now. Resource pressure, not a
+    /// fault of the server: nothing waits for room, so tasks holding bodies cannot deadlock.
+    #[error("the scan's memory budget is exhausted")]
+    BudgetExhausted,
     /// Out of file descriptors. Triggers backoff and a retry that does not count against budgets.
     #[error("out of file descriptors")]
     Emfile,
