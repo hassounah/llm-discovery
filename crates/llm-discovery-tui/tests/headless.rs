@@ -123,6 +123,68 @@ fn credentials_without_targets_are_a_usage_error_and_never_printed() {
     }
 }
 
+/// Standard base64, for the forms a credential takes inside an `Authorization` header.
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A loopback server that challenges every request without an `Authorization` header (401 with a
+/// `WWW-Authenticate: Basic` challenge) and answers 404 to one that has it. Returns its port and a
+/// flag that turns true once a credential has been seen.
+fn challenging_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let seen = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let lower = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let reply = if lower.contains("\r\nauthorization:") {
+                    flag.store(true, Ordering::SeqCst);
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Basic realm=\"x\"\r\n\
+                     content-length: 0\r\nconnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            });
+        }
+    });
+    (port, seen)
+}
+
 #[test]
 fn the_headless_canary_is_absent_from_stdout_and_stderr() {
     let canary = "canary-0b8e44a7c1d95f23";
@@ -130,14 +192,66 @@ fn the_headless_canary_is_absent_from_stdout_and_stderr() {
         ("LLM_DISCOVERY_TOKEN", canary),
         ("LLM_DISCOVERY_TOKEN_OLLAMA", canary),
     ];
+    // Every shape the credential can take on the wire or in a log line.
+    let forms = [
+        canary.to_owned(),
+        base64(canary.as_bytes()),
+        base64(format!(":{canary}").as_bytes()),
+        base64(format!("{canary}:").as_bytes()),
+        base64(format!("user:{canary}").as_bytes()),
+    ];
     for mode in ["events", "models"] {
-        let o = run(&["127.0.0.1", "--no-cache", "--json", mode], &envs);
-        assert_eq!(o.status.code(), Some(0), "{mode}");
+        let (port, seen) = challenging_server();
+        let spec = format!("ollama={port}");
+        let o = run(
+            &[
+                "127.0.0.1",
+                "--no-cache",
+                "--provider",
+                "ollama",
+                "--add-port",
+                &spec,
+                "--json",
+                mode,
+            ],
+            &envs,
+        );
         let (out, err) = (text(&o.stdout), text(&o.stderr));
-        assert!(!out.contains(canary) && !err.contains(canary), "{mode}");
-        // Nor the Basic form of it.
+        // The test only means something if the credential really was presented.
+        assert!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            "{mode}: the server never saw a credential\n{out}\n{err}"
+        );
+        if mode == "events" {
+            assert!(
+                out.contains("\"credential_presented\""),
+                "no credential_presented event:\n{out}"
+            );
+        }
+        for form in &forms {
+            assert!(!out.contains(form.as_str()), "{mode}: stdout has {form}");
+            assert!(!err.contains(form.as_str()), "{mode}: stderr has {form}");
+        }
         assert!(!out.contains("Basic ") && !err.contains("Basic "), "{mode}");
+        assert!(
+            !out.contains("Bearer ") && !err.contains("Bearer "),
+            "{mode}"
+        );
     }
+}
+
+#[test]
+fn list_providers_with_a_closed_stdout_ends_quietly() {
+    let mut child = command(&["--list-providers"], &[])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    // The reader goes away before the program writes: every write fails with a broken pipe.
+    drop(child.stdout.take());
+    let o = child.wait_with_output().expect("wait");
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(text(&o.stderr), "", "no panic message");
 }
 
 #[test]

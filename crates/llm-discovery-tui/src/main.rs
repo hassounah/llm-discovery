@@ -48,7 +48,10 @@ use crate::style::{Styles, resolve_color};
 use crate::terminal::{TerminalGuard, install_panic_hook};
 
 /// `--list-providers`: the id table.
-fn list_providers() {
+///
+/// A closed pipe (`| head`) is the reader's choice and ends quietly with exit code 0. Any other
+/// write error is reported on stderr and gives exit code 1.
+fn list_providers() -> ExitCode {
     let mut out = stdout().lock();
     for def in Providers::builtin().enabled() {
         let ports: Vec<String> = def.default_ports().iter().map(u16::to_string).collect();
@@ -58,11 +61,15 @@ fn list_providers() {
             def.display_name(),
             ports.join(",")
         );
-        // A closed pipe (`| head`) is the reader's choice, not an error worth a panic.
-        if writeln!(out, "{}", line.trim_end()).is_err() {
-            return;
+        if let Err(e) = writeln!(out, "{}", line.trim_end()) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("error[io]: cannot write the output: {e}");
+            return ExitCode::FAILURE;
         }
     }
+    ExitCode::SUCCESS
 }
 
 /// `--clear-cache`: removes the hint cache and the last copied JSON, then the program ends.
@@ -80,8 +87,7 @@ fn clear_cache() -> anyhow::Result<()> {
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     if cli.list_providers {
-        list_providers();
-        return Ok(ExitCode::SUCCESS);
+        return Ok(list_providers());
     }
     if cli.clear_cache {
         clear_cache()?;
