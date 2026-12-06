@@ -25,6 +25,8 @@ ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+# The system clipboard for the copy key (plan 4.4). Text only: no image support is wanted.
+arboard = { version = "3.7", default-features = false }
 # The hint cache (plan 4.4): an atomic 0600 write. Its directory is found by hand (cache::dir_for);
 # the `directories` crate pulls in an MPL-2.0 dependency the licence policy does not allow.
 tempfile = "3"

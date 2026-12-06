@@ -74,4 +74,10 @@ allow = [
 ]
 # foldhash is Zlib-licensed (permissive, OSI approved). It reaches the library through reqwest, h2,
 # indexmap and hashbrown, and the TUI through ratatui. Allowed for that one crate only.
-exceptions = [{ allow = ["Zlib"], crate = "foldhash" }]
+# clipboard-win and error-code are BSL-1.0 (the Boost licence: permissive, OSI approved). They are
+# Windows-only, and reach the TUI through arboard (the copy key). Allowed for those two crates only.
+exceptions = [
+    { allow = ["Zlib"], crate = "foldhash" },
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
+]

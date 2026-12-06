@@ -8,6 +8,9 @@ mod app;
 #[allow(dead_code)]
 mod cache;
 mod cli;
+// The copy key calls this once the selection's JSON is wired (plan step 4.4, next slice).
+#[allow(dead_code)]
+mod clipboard;
 mod clock;
 mod event_loop;
 mod groups;

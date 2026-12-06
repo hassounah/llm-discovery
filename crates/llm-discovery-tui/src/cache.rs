@@ -264,15 +264,27 @@ impl Cache {
             }
             keep = keep.saturating_sub(keep.div_ceil(4));
         };
+        self.write_private(FILE, &bytes).map(|_| ())
+    }
+
+    /// Writes `bytes` to `name` in the cache directory: a temporary file (mode `0600` on unix),
+    /// then an atomic rename, so a symlink at `name` is replaced and never written through.
+    /// Returns the path written.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the temporary file cannot be written or renamed.
+    pub fn write_private(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
         // `tempfile` creates the file with mode 0600 on unix.
         let mut file = Builder::new()
-            .prefix(".last-scan.")
+            .prefix(".llm-discovery.")
             .suffix(".tmp")
             .tempfile_in(&self.dir)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.flush()?;
-        file.persist(self.path()).map_err(|e| e.error)?;
-        Ok(())
+        let path = self.dir.join(name);
+        file.persist(&path).map_err(|e| e.error)?;
+        Ok(path)
     }
 }
 
