@@ -188,6 +188,62 @@ impl ScanTransport {
         Ok((parsed, keep.map(Arc::new)))
     }
 
+    /// Reads a body whose length the server declared. The whole length is charged before the first
+    /// byte arrives (a slow or hostile server cannot hold memory the budget never saw), and the
+    /// buffer is allocated once at that size.
+    async fn read_declared(
+        &self,
+        resp: &mut reqwest::Response,
+        declared: usize,
+        cap: usize,
+    ) -> Result<(Vec<u8>, Option<MemPermit>), FetchError> {
+        let mut held = None;
+        let mut body = Vec::new();
+        if declared > 0 {
+            self.grow_charge(&mut held, declared)?;
+            body.reserve_exact(declared);
+        }
+        while let Some(chunk) = resp.chunk().await.map_err(|e| classify(&e))? {
+            if body.len().saturating_add(chunk.len()) > cap {
+                return Err(FetchError::BodyTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((body, held))
+    }
+
+    /// Reads a body with no declared length. Chunks are kept as they arrive and charged as they
+    /// arrive, so nothing is reserved for the cap and nothing is copied while the body grows. At the
+    /// end they are joined into one buffer, which is charged on top of the chunks while both exist.
+    async fn read_undeclared(
+        &self,
+        resp: &mut reqwest::Response,
+        cap: usize,
+    ) -> Result<(Vec<u8>, Option<MemPermit>), FetchError> {
+        let mut chunks = Vec::new();
+        let mut total = 0usize;
+        let mut pieces = None;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| classify(&e))? {
+            total = total.saturating_add(chunk.len());
+            if total > cap {
+                return Err(FetchError::BodyTooLarge);
+            }
+            self.grow_charge(&mut pieces, chunk.len())?;
+            // A copy, not the chunk itself: a chunk can pin the much larger read buffer it came from.
+            chunks.push(chunk.to_vec());
+        }
+        let mut joined = None;
+        self.grow_charge(&mut joined, total)?;
+        let mut body = Vec::with_capacity(total);
+        for chunk in &chunks {
+            body.extend_from_slice(chunk);
+        }
+        // The chunks and their charge go; the joined buffer and its charge stay.
+        drop(chunks);
+        drop(pieces);
+        Ok((body, joined))
+    }
+
     fn tls_status(&self, origin: &Origin) -> TlsStatus {
         match (origin.scheme, self.unverified) {
             (Scheme::Http, _) => TlsStatus::None,
@@ -269,25 +325,13 @@ impl ScanTransport {
             {
                 return Err(FetchError::BodyTooLarge);
             }
-            // Charge the budget before the bytes arrive, for the most the body can come to: its
-            // declared length (already within the cap, checked above), or the cap when the length
-            // is unknown. The buffer is allocated once at that size, so a slow or hostile server
-            // cannot hold more memory than the budget was told about, and a body that grows
-            // never reallocates.
-            let declared = resp.content_length().and_then(|n| usize::try_from(n).ok());
-            let first = declared.unwrap_or(cap).min(cap);
-            let mut held = None;
-            let mut body = Vec::new();
-            if first > 0 {
-                self.grow_charge(&mut held, first)?;
-                body.reserve_exact(first);
-            }
-            while let Some(chunk) = resp.chunk().await.map_err(|e| classify(&e))? {
-                if body.len().saturating_add(chunk.len()) > cap {
-                    return Err(FetchError::BodyTooLarge);
+            let (body, held) = match resp.content_length().and_then(|n| usize::try_from(n).ok()) {
+                Some(declared) => {
+                    self.read_declared(&mut resp, declared.min(cap), cap)
+                        .await?
                 }
-                body.extend_from_slice(&chunk);
-            }
+                None => self.read_undeclared(&mut resp, cap).await?,
+            };
             let (parsed, charge) = self.settle_body(body, held)?;
             return Ok(Fetched {
                 status: status.as_u16(),

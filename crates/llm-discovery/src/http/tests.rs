@@ -1145,42 +1145,66 @@ async fn a_declared_body_that_does_not_fit_is_refused_before_it_is_read() {
 }
 
 #[tokio::test]
-async fn a_body_of_unknown_length_is_charged_at_the_cap_before_it_streams() {
-    // No Content-Length: the size is not known, so the most it can come to is charged up front and
-    // the buffer is allocated once at that size.
-    const CAP: usize = 4 * 1024 * 1024;
-    let budget = MemoryBudget::new(8 * 1024 * 1024);
-    let scan = Arc::new(
-        plain_scan()
-            .with_caps(CAP, CAP)
-            .with_memory_budget(budget.clone()),
-    );
-    let server = RawServer::start(Behaviour::EndlessChunked).await;
-    let origin = ip_origin(false, server.addr.port());
-    let pending = {
-        let scan = Arc::clone(&scan);
-        let origin = origin.clone();
-        tokio::spawn(async move {
-            fetch(&scan, &origin, "/", None, 30 * SECOND)
-                .await
-                .map(|_| ())
-        })
-    };
-    for _ in 0..200 {
-        if budget.available_bytes() <= budget.total_bytes() - CAP {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+async fn a_body_of_unknown_length_is_charged_as_it_grows_not_at_the_cap() {
+    // 10 KB in chunks, no Content-Length, against a cap of 4 MiB: the charge is what arrived,
+    // not the cap, so many small chunked responses do not exhaust the budget.
+    let body = vec![b'a'; 10_000];
+    let mut wire = Vec::new();
+    for piece in body.chunks(1000) {
+        wire.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+        wire.extend_from_slice(piece);
+        wire.extend_from_slice(b"\r\n");
     }
-    assert!(budget.available_bytes() <= budget.total_bytes() - CAP);
-    // A second such body no longer fits, and is refused rather than waited for.
-    let _first_again = budget.try_charge(CAP - 1024).unwrap();
-    let err = fetch(&scan, &origin, "/", None, 30 * SECOND)
-        .await
-        .expect_err("refused");
-    assert_eq!(err.kind(), "budget-exhausted");
-    pending.abort();
-    let _ = pending.await;
+    wire.extend_from_slice(b"0\r\n\r\n");
+    let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    raw.extend_from_slice(&wire);
+    let server = RawServer::start(Behaviour::Static(raw)).await;
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let scan = plain_scan()
+        .with_caps(4 * 1024 * 1024, 4 * 1024 * 1024)
+        .with_memory_budget(budget.clone());
+    let got = fetch(
+        &scan,
+        &ip_origin(false, server.addr.port()),
+        "/",
+        None,
+        30 * SECOND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.charge.as_ref().unwrap().bytes(), 10_000);
+    // The chunks and the joined copy were charged together for a moment, and not more.
+    assert!(
+        budget.peak_charged_bytes() <= 24 * 1024,
+        "{}",
+        budget.peak_charged_bytes()
+    );
+}
+
+#[tokio::test]
+async fn an_endless_body_of_unknown_length_stops_when_the_budget_cannot_grow() {
+    // The server never stops. The charge doubles with the body and is refused at the budget.
+    let budget = MemoryBudget::new(512 * 1024);
+    let scan = plain_scan()
+        .with_caps(4 * 1024 * 1024, 4 * 1024 * 1024)
+        .with_memory_budget(budget.clone());
+    let server = RawServer::start(Behaviour::EndlessChunked).await;
+    let err = fetch(
+        &scan,
+        &ip_origin(false, server.addr.port()),
+        "/",
+        None,
+        30 * SECOND,
+    )
+    .await
+    .expect_err("refused");
+    assert!(
+        matches!(err.kind(), "budget-exhausted" | "body-too-large"),
+        "{}",
+        err.kind()
+    );
+    assert!(budget.peak_charged_bytes() <= 512 * 1024);
+    assert_eq!(budget.available_bytes(), budget.total_bytes(), "released");
 }
 
 #[tokio::test]
