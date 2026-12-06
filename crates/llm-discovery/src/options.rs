@@ -929,7 +929,10 @@ impl Limits {
         self
     }
 
-    /// Sets the byte cap for model-list and enrich bodies.
+    /// Sets the byte cap for model-list and enrich bodies (default 4 MiB).
+    ///
+    /// A body with no declared length is charged this much against the memory budget while it is
+    /// read, so it must be at most half of [`memory_budget_bytes`](Self::memory_budget_bytes).
     #[must_use]
     pub fn max_response_bytes(mut self, n: usize) -> Self {
         self.max_response_bytes = n;
@@ -943,14 +946,27 @@ impl Limits {
         self
     }
 
-    /// Sets the per-endpoint response cache size.
+    /// Sets the most bytes of responses kept in one endpoint's cache (default 8 MiB).
+    ///
+    /// A response that would pass it is still used, but not kept, so asking for it again costs one
+    /// more request. It stops a single endpoint from holding the scan's whole
+    /// [`memory_budget_bytes`](Self::memory_budget_bytes). Must be at least `max_response_bytes`.
     #[must_use]
     pub fn endpoint_cache_bytes(mut self, n: usize) -> Self {
         self.endpoint_cache_bytes = n;
         self
     }
 
-    /// Sets the global per-scan memory budget (1 MiB to 4 GiB).
+    /// Sets the global per-scan memory budget (1 MiB to 4 GiB; default 64 MiB).
+    ///
+    /// Every response body is charged against it when its headers arrive: its declared length, or
+    /// `max_response_bytes` when it has none. While a body is parsed it is charged a second time for
+    /// the parsed form (about three times its length for text that is not UTF-8). Charges never
+    /// wait. When the budget has no room, that request ends as inconclusive, the endpoint is not
+    /// reported as absent, and one `MemoryBudgetExhausted` warning names it. A scan of many large
+    /// endpoints therefore reads fewer of them at once rather than using more memory. Peak memory
+    /// is about this budget plus connection buffers and the retained results
+    /// (`max_retained_bytes`).
     #[must_use]
     pub fn memory_budget_bytes(mut self, n: usize) -> Self {
         self.memory_budget_bytes = n;

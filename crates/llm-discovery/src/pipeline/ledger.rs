@@ -99,7 +99,7 @@ impl EventTap for Ledger {
                         st.totals.internal_errors += 1;
                     }
                 }
-                vec![ScanEvent::Warning(w)]
+                vec![warning(w)]
             }
             ScanEvent::ProviderIdentified { endpoint } => {
                 st.totals.endpoints += 1;
@@ -213,6 +213,33 @@ mod tests {
                 _ => "other",
             })
             .collect()
+    }
+
+    #[test]
+    fn every_warning_that_passes_the_ledger_is_sanitized() {
+        let ledger = Ledger::new(1 << 20);
+        let hostile = "bad\n\u{1b}[31mred\u{200b}";
+        let sent = [
+            ScanWarning::DnsFailed {
+                name: hostile.into(),
+                reason: hostile.into(),
+            },
+            ScanWarning::IcmpUnavailable {
+                reason: hostile.into(),
+            },
+        ];
+        for w in sent {
+            let out = ledger.observe(ScanEvent::Warning(w));
+            let [ScanEvent::Warning(clean)] = out.as_slice() else {
+                panic!("{out:?}");
+            };
+            let text = format!("{clean}");
+            assert!(
+                !text.contains('\n') && !text.contains('\u{1b}') && !text.contains('\u{200b}'),
+                "{text:?}"
+            );
+        }
+        assert_eq!(ledger.totals().warnings, 2);
     }
 
     #[test]

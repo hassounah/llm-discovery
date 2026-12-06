@@ -153,6 +153,17 @@ metadata into a prompt as instructions. `sanitize_display` is the same sanitizer
 | `blocking` | no | The `llm_discovery::blocking` module, for callers without an async runtime. |
 | `unstable-provider-dsl` | no | The provider DSL types. Outside the semver promise. |
 
+## Memory limits
+
+Response bodies are the large thing a scan holds, and `Limits` bounds them. Each body is charged
+against `memory_budget_bytes` (default 64 MiB) when its headers arrive, and again while it is
+parsed. No single endpoint keeps more than `endpoint_cache_bytes` (default 8 MiB) of cached
+responses. Charges never wait: when the budget is full, that request ends as inconclusive instead
+of queuing, the endpoint is not reported as absent, and the scan raises one `memory_budget_exhausted`
+warning for it. A scan of many large endpoints therefore reads fewer of them at once, and says so,
+rather than using more memory. Peak memory is about the budget plus connection buffers and the
+retained results (`max_retained_bytes`).
+
 ## Responsible use
 
 Scan only networks you own or are authorised to test. Sweeps, and the HostAlive probes on ports 22 and
