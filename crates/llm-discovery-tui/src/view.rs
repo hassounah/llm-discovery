@@ -53,7 +53,7 @@ pub const GROUP_CLOSED: &str = "[+]";
 /// A cached endpoint that the scan with Hints on did not find again.
 pub const NOT_FOUND: &str = "(not found this scan)";
 /// The scope rules line of the help modal.
-pub const HELP_SCOPE: &str = "Scope: private, loopback and link-local addresses only unless --allow-public; keys go only to servers in the scan's scope";
+pub const HELP_SCOPE: &str = "Scope: private, loopback and link-local addresses only unless --allow-public; global and provider keys go only to servers in this scope that ask for them";
 /// The prefix of the cache line in the help modal.
 pub const HELP_CACHE: &str = "Hint cache: ";
 /// The help modal's cache line when no cache is used.

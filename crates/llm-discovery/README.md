@@ -132,9 +132,9 @@ use llm_discovery::{Credential, Credentials, HostMatcher, ScanOptions};
 // `LLM_DISCOVERY_TOKEN` (global) and `LLM_DISCOVERY_TOKEN_<ID>` (per provider).
 let from_env = Credentials::from_env();
 
-// Or per host, which is what to prefer on a network you do not fully trust.
+// Or for one endpoint, by IP address, which is what to prefer on a network you do not fully trust.
 let creds = Credentials::new().for_host(
-    HostMatcher::Host("gpu1.lan".into()),
+    HostMatcher::Endpoint { host: "192.168.1.20".into(), port: 8000 },
     Credential::bearer("sk-example"),
 );
 Ok(ScanOptions::builder().credentials(creds).build()?)
@@ -142,15 +142,20 @@ Ok(ScanOptions::builder().credentials(creds).build()?)
 ```
 
 Credentials are tried from the most to the least specific tier: endpoint, host, network, provider, then
-global. They are sent only after a server challenges with `401` or `403`, only to the same origin, and
-never across a redirect. Every presentation raises a `CredentialPresented` warning, so it can be audited.
+global. Every presentation raises a `CredentialPresented` warning, so it can be audited.
 
-- A global key is presented to **any in-scope host that challenges**. On networks you don't fully trust,
-  prefer per-host credentials (`for_host`).
-- Cached hints (`cached_hints`) receive no credentials at all.
-- A provider key is withheld when the identification is ambiguous, and when the provider was only a port
-  guess.
-- Over unverified TLS the global and provider keys are withheld unless you opt in.
+Keys are sent only after a server answers `401` or `403`, only to that origin, and never across a
+redirect. Over `http://` they cross the network **in cleartext**, to whichever device answered. Global and
+provider keys go only to hosts inside your targets, and not over unverified TLS unless you opt in. Keys you
+attach to an endpoint, host or network go wherever that matcher matches, including hints outside your
+targets. No key is ever sent to a cached hint (`cached_hints`), a cloud-metadata address, or a public
+address you did not allow. A provider key is also withheld when the identification is ambiguous, and when
+the provider was only a port guess.
+
+On networks you don't fully trust, scope keys with `HostMatcher::Endpoint` on an IP address, or use https
+with a verified certificate. A host-name matcher trusts name resolution, which other devices on a LAN can
+answer (mDNS, LLMNR), and a network matcher offers the key to every host in that range. Hint lookups by
+name use the same system resolver.
 
 ## TLS
 

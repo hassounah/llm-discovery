@@ -35,7 +35,10 @@ The first release. `llm-discovery` and `llm-discovery-tui` share this version. P
 - Enriched model cards: context length, capabilities, quantisation, loaded state and whether the
   server requires authentication.
 - Credentials in five tiers (endpoint, host, network, provider and global), sent only after a
-  server challenges, never to an out-of-scope host and never from cached hints.
+  401 or 403 challenge. Global and provider keys go only to hosts inside your targets. Keys you
+  scope to an endpoint, host or network go wherever that matcher matches, including explicit hints
+  outside the targets. No key is ever sent to a cached hint, a cloud-metadata address or (by
+  default) a public address.
 - TLS through rustls with the `ring` provider: HTTP first with an HTTPS fallback, verification on by
   default, `ca_pem` for private CAs and an explicit opt-in to accept invalid certificates.
 - Safe defaults: a bounded request pool, response size, time and memory budgets, redirects not
