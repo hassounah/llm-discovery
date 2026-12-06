@@ -87,6 +87,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.85 --profile minimal
       - run: cargo +1.85 check -p llm-discovery --all-features --locked
+      - run: cargo +1.85 check -p llm-discovery --no-default-features --locked
 
   msrv-tui:
     name: msrv-tui

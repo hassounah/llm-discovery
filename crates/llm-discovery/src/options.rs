@@ -404,6 +404,11 @@ impl ScanOptionsBuilder {
     }
 
     /// Sets the number of concurrent TCP connects (HostAlive fallback and PortSweep).
+    ///
+    /// Scans that run at the same time do not share this number. Each sizes its pools from the
+    /// whole file-descriptor budget of the process, so two scans together can open about twice as
+    /// many sockets as one. When you run scans concurrently, give each a share of the descriptors
+    /// you can spare, here and in [`identify_concurrency`](Self::identify_concurrency).
     #[must_use]
     pub fn connect_concurrency(mut self, n: usize) -> Self {
         self.connect_concurrency = Some(n);

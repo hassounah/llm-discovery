@@ -190,6 +190,10 @@ fn shared_transport(options: &ScanOptions) -> Result<Arc<HttpTransport>, ScanErr
 }
 
 /// Runs scans with one reusable, immutable client, registry and option set.
+///
+/// Scans started from one `Scanner` (or from several) at the same time each size their pools from
+/// the process's whole file-descriptor budget, so they compete for descriptors instead of
+/// sharing a plan. Split `connect_concurrency` and `identify_concurrency` between them.
 #[derive(Clone)]
 pub struct Scanner {
     inner: Arc<ScannerInner>,
