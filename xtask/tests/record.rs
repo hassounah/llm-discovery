@@ -506,10 +506,15 @@ fn probe_paths_cover_every_builtin_get_path() {
 
 #[tokio::test]
 async fn an_unreachable_server_is_an_error_with_nothing_written() {
-    // A loopback port that was bound and then released: nothing listens on it.
+    // A loopback listener kept bound for the whole test, so no parallel test can be handed its port,
+    // that closes every connection without answering: no request can succeed.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
     let root = temp_dir("down");
     let err = record(&Options {
         url,
