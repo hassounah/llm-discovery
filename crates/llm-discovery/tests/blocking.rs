@@ -116,6 +116,7 @@ fn the_iterator_yields_started_first_and_finished_last_exactly_once() {
     );
 }
 
+#[cfg(feature = "__test-support")]
 #[test]
 fn dropping_the_iterator_cancels_the_scan_and_frees_its_tasks() {
     let _g = serial();
@@ -136,6 +137,7 @@ fn dropping_the_iterator_cancels_the_scan_and_frees_its_tasks() {
     assert_eq!(settled(Some(baseline)), baseline, "every task ended");
 }
 
+#[cfg(feature = "__test-support")]
 /// Polls the live task count until it stops changing (or reaches `target`), for at most about 4 s.
 fn settled(target: Option<usize>) -> usize {
     let mut last = blocking::alive_tasks();

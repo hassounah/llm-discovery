@@ -203,7 +203,8 @@ pub fn probe_with(
     rx.recv().unwrap_or(Err(ProbeError::Cancelled))
 }
 
-/// The number of tasks alive on the private runtime. For tests.
+/// The number of tasks alive on the private runtime. Test hook, behind the `__test-support` feature.
+#[cfg(feature = "__test-support")]
 #[doc(hidden)]
 #[must_use]
 pub fn alive_tasks() -> usize {

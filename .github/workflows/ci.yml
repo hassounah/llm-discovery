@@ -248,10 +248,17 @@ jobs:
       - run: rustup toolchain install --profile minimal
       - run: cargo xtask docs --check
 
-  # Disabled until step 3.7 creates the baseline tag.
+  # The baseline is the v0.1.0-beta tag. Features: default plus blocking, never unstable-provider-dsl
+  # (outside the semver promise) and never the __test-support hooks.
   semver:
-    name: semver (disabled until 3.7)
-    if: false
+    name: semver
     runs-on: ubuntu-latest
     steps:
-      - run: echo "cargo-semver-checks is enabled at plan step 3.7"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - run: rustup toolchain install --profile minimal
+      - run: cargo install --locked --version 0.52.0 cargo-semver-checks
+      - run: cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta --default-features --features blocking

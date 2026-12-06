@@ -20,6 +20,8 @@ ping = ["dep:surge-ping", "dep:socket2"]
 local-subnets = ["dep:if-addrs"]
 blocking = ["tokio/rt-multi-thread"]
 unstable-provider-dsl = []
+# Test hooks for the integration suite. Not part of the public API and not covered by semver.
+__test-support = ["blocking"]
 
 [dependencies]
 tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
