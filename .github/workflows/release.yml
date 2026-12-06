@@ -31,13 +31,13 @@ defaults:
 # THE RULE: no job whose outputs `publish` consumes may run cargo build, test, install or xtask, nor
 # anything else that executes third-party code (build scripts, proc macros, test code). Such code
 # could leave a background process that rewrites the job's $GITHUB_OUTPUT file and forge the digests
-# `publish` trusts. The `package` job is the only one with an output, and it only packages (no
+# `publish` trusts. The `digest` job is the only one with an output, and it only packages (no
 # compilation) and hashes files. `verify` and `test` compile and run code, and have no outputs.
 jobs:
   # The content digests of both packages, for `publish` to compare against. `--no-verify` means no
   # compilation and no build scripts run here.
-  package:
-    name: package
+  digest:
+    name: digest
     runs-on: ubuntu-latest
     outputs:
       sums: ${{ steps.sums.outputs.sums }}
@@ -121,7 +121,7 @@ jobs:
 
   publish:
     name: publish
-    needs: [package, verify, test]
+    needs: [digest, verify, test]
     runs-on: ubuntu-latest
     # Requires the reviewer configured on the environment. The registry token is scoped to it.
     environment: release
@@ -144,7 +144,7 @@ jobs:
       # so only a real difference stops the release.
       - name: The packages must match the ones verify inspected
         env:
-          EXPECTED: ${{ needs.package.outputs.sums }}
+          EXPECTED: ${{ needs.digest.outputs.sums }}
         run: |
           cargo package -p llm-discovery -p llm-discovery-tui --locked --no-verify
           actual=$(DIGEST_VERBOSE=1 bash .github/scripts/package-digest.sh)

@@ -50,7 +50,7 @@ These are repository-owner actions. Nothing in the repository can do them.
    git tag -a v0.1.0 -m "v0.1.0" <commit>
    git push origin v0.1.0
    ```
-5. **Approve.** Three jobs run without secrets. `package` only packages both crates (no compilation)
+5. **Approve.** Three jobs run without secrets. `digest` only packages both crates (no compilation)
    and prints a content digest of each (a hash of the path and content of every file inside it, not of
    the tarball) in the job summary; it is the only job with an output. `verify` checks the tag is on
    `main`, the versions, advisories, `check-deps`, `check-actions`, semver-checks and packaging with a
@@ -61,7 +61,7 @@ These are repository-owner actions. Nothing in the repository can do them.
    of the `release` environment. Approve it only after reading their output. Only one release
    workflow runs at a time (`concurrency: release`).
 6. **Publish.** The job first re-packages both crates and compares their content digests with the
-   `package` job's (`.github/scripts/package-digest.sh`; CI proves it does not change with file times);
+   `digest` job's (`.github/scripts/package-digest.sh`; CI proves it does not change with file times);
    any difference stops the release, and the job log lists every file's hash to show which differs. It then publishes `llm-discovery`, then
    `llm-discovery-tui`. A crate that is already on crates.io counts as done (only the "already exists"
    error is accepted, nothing else), so if the first publish succeeded and the second failed, fix the
