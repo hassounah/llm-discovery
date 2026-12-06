@@ -9,6 +9,159 @@ or across a network range, and list the models they serve.
 
 > Status: early development.
 
+## Quick start
+
+```sh
+cargo add llm-discovery
+cargo add tokio --features macros,rt-multi-thread
+```
+
+```rust,no_run
+use llm_discovery::{Providers, Target, scan};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Scan this machine's own networks with every built-in provider.
+    let models = scan(&Providers::builtin(), Target::local()).await?;
+    for model in &models {
+        println!("{model}");
+    }
+    if models.is_empty() {
+        eprintln!("no models found (see the troubleshooting page if you expected some)");
+    }
+    Ok(())
+}
+```
+
+Each line is `provider  OpenAI-compatible base URL  model id`:
+
+```text
+ollama  http://127.0.0.1:11434/v1  llama3.2:latest
+llama_cpp  http://192.168.1.20:8080/v1  qwen2.5-7b-instruct-q4_k_m.gguf
+```
+
+Without an async runtime, enable the `blocking` feature and call the same functions from
+`llm_discovery::blocking`:
+
+```rust,ignore
+use llm_discovery::{Providers, Target, blocking};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    for model in blocking::scan(&Providers::builtin(), Target::local())? {
+        println!("{model}");
+    }
+    Ok(())
+}
+```
+
+The library scans only the targets you give it. An empty list is an error, and `Target::local()` asks for
+this machine's networks explicitly.
+
+## What `scan()` returns, and what it does not
+
+Returns the models found. An empty vector does not mean "nothing is there": servers that require credentials, or whose TLS certificate was rejected, have no models and are not in this list. Use `scan_stream(..).collect_all()` to get those endpoints and the warnings, or enable a `tracing` subscriber: such cases are always logged at WARN.
+
+`scan()` requires the Identify capability (`ScanError::IdentifyRequired` otherwise). Results are
+deduplicated, collapsed across the same machine's addresses and sorted by (host IP, port, model id).
+
+## Capabilities and presets
+
+A scan is a fixed pipeline of stages you can switch on and off: **Hints**, **HostAlive**, **PortSweep**,
+**Identify** and **Enrich**. `ScanOptions::quick()` is PortSweep and Identify, `ScanOptions::standard()`
+(the default) adds Enrich, and `ScanOptions::all()` runs everything. Enrich needs Identify.
+
+## Streaming events
+
+```rust,no_run
+use llm_discovery::{ModelAccumulator, Providers, ScanEvent, Target, scan_stream};
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let mut stream = scan_stream(&Providers::builtin(), Target::local())?;
+let mut models = ModelAccumulator::default();
+while let Some(event) = stream.next_event().await {
+    if models.push(&event) {
+        println!("{} models so far", models.models().len());
+    }
+    if let ScanEvent::Finished(summary) = event {
+        println!("done in {} ms", summary.duration_ms);
+    }
+}
+# Ok(())
+# }
+```
+
+**Poll the stream, or the scan pauses**: events are back-pressured, and dropping the stream cancels the
+scan. `collect_models()` and `collect_all()` consume a stream for you; `collect_all()` also returns the
+endpoints with no models, the open ports and the warnings.
+
+## Treat results as untrusted
+
+Everything a scanned server says is untrusted input: model ids, names, versions and error strings can
+carry text meant to confuse a terminal or to inject instructions into an LLM that reads them. The
+library drops ids containing control or format characters and strips them from other strings, and caps
+lengths, but it cannot make the content trustworthy. Escape what you render, and never paste model
+metadata into a prompt as instructions. `sanitize_display` is the same sanitizer, for text you render.
+
+## Responsible use
+
+Scan only networks you own or are authorised to test. Sweeps, and the HostAlive probes on ports 22 and
+445, may trigger IDS or EDR alerts. Hosts are scanned in shuffled order, a host cap (`max_hosts`)
+prevents accidents, and public addresses are refused unless you opt in with `allow_public_targets`. Cloud
+metadata addresses are never scanned. The User-Agent identifies this crate. Never install a program
+that uses it setuid or with `cap_net_raw`: ICMP is only ever sent through unprivileged sockets.
+
+## Credentials
+
+```rust,no_run
+use llm_discovery::{Credential, Credentials, HostMatcher, ScanOptions};
+
+# fn options() -> Result<ScanOptions, Box<dyn std::error::Error>> {
+// `LLM_DISCOVERY_TOKEN` (global) and `LLM_DISCOVERY_TOKEN_<ID>` (per provider).
+let from_env = Credentials::from_env();
+
+// Or per host, which is what to prefer on a network you do not fully trust.
+let creds = Credentials::new().for_host(
+    HostMatcher::Host("gpu1.lan".into()),
+    Credential::bearer("sk-example"),
+);
+Ok(ScanOptions::builder().credentials(creds).build()?)
+# }
+```
+
+Credentials are tried from the most to the least specific tier: endpoint, host, network, provider, then
+global. They are sent only after a server challenges with `401` or `403`, only to the same origin, and
+never across a redirect. Every presentation raises a `CredentialPresented` warning, so it can be audited.
+
+- A global key is presented to **any in-scope host that challenges**. On networks you don't fully trust,
+  prefer per-host credentials (`for_host`).
+- Cached hints (`cached_hints`) receive no credentials at all.
+- A provider key is withheld when the identification is ambiguous, and when the provider was only a port
+  guess.
+- Over unverified TLS the global and provider keys are withheld unless you opt in.
+
+## TLS
+
+Certificates are verified by default. To trust a private CA, pass it with `ScanOptions::builder().ca_pem(..)`
+(or `ca_file`). That is the recommended fix for a self-signed server. `accept_invalid_certs` exists, is
+marked on every result it affects, and restricts credentials.
+
+## Custom providers
+
+```rust
+use llm_discovery::{ProviderDef, ProviderId, Providers};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+// A gateway that speaks the OpenAI API on port 9000.
+let gateway = ProviderDef::openai_compatible(ProviderId::custom("my-gateway")?, "My gateway", [9000])?;
+let providers = Providers::builtin()
+    .with(gateway)
+    // TGI is not swept on port 80 by default.
+    .add_ports(ProviderId::TGI, [80])?;
+assert!(providers.port_plan().ports().contains(&9000));
+# Ok(())
+# }
+```
+
 ## Supported providers
 
 The table is generated from the built-in provider definitions by `cargo xtask docs`.
@@ -29,6 +182,28 @@ The table is generated from the built-in provider definitions by `cargo xtask do
 | `litellm` | LiteLLM | 4000 | `GET /health/liveliness` |
 | `openai_compatible` | OpenAI-compatible | none (fallback) | none: needs credentials |
 <!-- xtask:providers:end -->
+
+Anything else that answers `/v1/models` is reported as the generic OpenAI-compatible provider.
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| **Target** | Where to look: a CIDR, range, IP, hostname or `Target::local()`. Targets are hosts, not endpoints. |
+| **Hint** | A previously known endpoint origin (`scheme://host:port`) supplied by the caller. The library never persists hints. |
+| **Endpoint** | A discovered server origin (host and port) that has been identified, or at least reported because it needs auth or failed TLS. |
+| **Model** | One model served by an endpoint. Its descriptive data is the model card. |
+| **Capability** | A scan stage: Hints, HostAlive, PortSweep, Identify or Enrich. |
+| **Preset** | A named capability set: quick, standard or all. |
+| **Feature** (model) | What a model can do (`ModelFeature`): chat, vision, tools and so on. Unrelated to Cargo features. |
+| **In-scope** | An address covered by the caller's targets that also passes the address-class guard. Hints outside the targets are probed but get no credentials beyond endpoint, host and network keys. |
+| **Provider** | A server software family (Ollama, vLLM, ...) described by a `ProviderDef`. |
+
+## Troubleshooting
+
+Nothing found? The `troubleshooting` module of the API documentation (the same text as
+`docs/troubleshooting.md`) has one section per error code and covers servers bound to `127.0.0.1`,
+firewalls, authentication, ports, TLS, scope and timeouts.
 
 ## License
 

@@ -356,6 +356,17 @@ impl Providers {
     }
 
     /// The deduplicated, sorted ports to sweep, with each port's provider affinity.
+    ///
+    /// ```
+    /// use llm_discovery::Providers;
+    ///
+    /// let plan = Providers::builtin().port_plan();
+    /// // The ports of the provider table in the crate documentation.
+    /// assert_eq!(
+    ///     plan.ports(),
+    ///     [1234, 3000, 4000, 5000, 5001, 8000, 8080, 9931, 9997, 11434, 30000]
+    /// );
+    /// ```
     #[must_use]
     pub fn port_plan(&self) -> PortPlan {
         let mut affinity: BTreeMap<u16, Vec<(u16, ProviderId)>> = BTreeMap::new();

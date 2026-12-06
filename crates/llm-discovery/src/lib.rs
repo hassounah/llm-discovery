@@ -1,8 +1,4 @@
-//! Discover self-hosted LLM providers on localhost or a network range and list their models.
-//!
-//! This crate is under early development; the scan logic is added step by step. The public type
-//! shape declared here is frozen at plan step 1.0.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -72,3 +68,15 @@ pub use scanner::{
     scan_with,
 };
 pub use target::{Hint, HostRef, Target, Targets, TargetsPreview};
+
+/// Troubleshooting: why a scan found nothing, with one section per error code.
+#[cfg(doc)]
+// The page quotes TUI strings such as `<ID>` and `<NAME>` as placeholders, not as HTML.
+#[allow(rustdoc::invalid_html_tags)]
+#[doc = include_str!("../docs/troubleshooting.md")]
+pub mod troubleshooting {}
+
+/// The built-in providers, their default ports and their public fingerprints.
+#[cfg(doc)]
+#[doc = include_str!("../docs/providers.md")]
+pub mod providers {}

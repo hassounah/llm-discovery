@@ -36,9 +36,7 @@ use crate::provider::Providers;
 use crate::target::Targets;
 use crate::target::resolve::{Resolve, SystemResolver};
 
-/// Returns the models found.
-///
-/// An empty vector does not mean "nothing is there": servers that require credentials, or whose TLS
+/// Returns the models found. An empty vector does not mean "nothing is there": servers that require credentials, or whose TLS
 /// certificate was rejected, have no models and are not in this list. Use
 /// `scan_stream(..).collect_all()` to get those endpoints and the warnings, or enable a `tracing`
 /// subscriber: such cases are always logged at WARN.
