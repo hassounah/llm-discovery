@@ -161,6 +161,16 @@ pub(crate) fn origin_url(origin: &Origin) -> Option<Url> {
     Url::parse(&format!("{scheme}://{host}:{}/", origin.port)).ok()
 }
 
+/// The URL an Identify task works on, for reports about it. `None` when the host is unusable.
+pub(crate) fn target_url(target: &Target) -> Option<Url> {
+    let scheme = target.scheme.unwrap_or(if target.port == 443 {
+        Scheme::Https
+    } else {
+        Scheme::Http
+    });
+    origin_url(&origin_for(target, scheme))
+}
+
 /// The sanitized text of a TLS failure.
 pub(crate) fn tls_reason(failure: &TlsFailure) -> String {
     match failure {

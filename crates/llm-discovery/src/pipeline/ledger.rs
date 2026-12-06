@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::capability::Capability;
-use crate::event::{ScanEvent, ScanWarning};
+use crate::event::{INTERNAL_ERROR, ScanEvent, ScanWarning};
 use crate::model::{AuthStatus, TlsStatus};
 use crate::outcome::retained_bytes;
 
@@ -39,6 +39,7 @@ pub(crate) struct Totals {
     pub(crate) tls_failed: u64,
     pub(crate) models: u64,
     pub(crate) warnings: u64,
+    pub(crate) internal_errors: u64,
     /// Bytes charged against the retained-results cap.
     pub(crate) retained: usize,
 }
@@ -93,6 +94,11 @@ impl EventTap for Ledger {
         match event {
             ScanEvent::Warning(w) => {
                 st.totals.warnings += 1;
+                if let ScanWarning::EndpointError { message, .. } = &w {
+                    if message == INTERNAL_ERROR {
+                        st.totals.internal_errors += 1;
+                    }
+                }
                 vec![ScanEvent::Warning(w)]
             }
             ScanEvent::ProviderIdentified { endpoint } => {

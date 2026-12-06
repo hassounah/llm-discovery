@@ -25,6 +25,10 @@ use crate::outcome::OpenPort;
 use crate::sanitize::sanitize_warning;
 use crate::target::{Hint, HostRef};
 
+/// The message of the `EndpointError` warning raised when a stage task panics. The scan summary
+/// counts these in `ScanSummary::internal_errors`.
+pub(crate) const INTERNAL_ERROR: &str = "internal error";
+
 /// One event of a running scan.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +209,10 @@ impl StageStats {
     }
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// The final summary of a scan.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +240,10 @@ pub struct ScanSummary {
     pub models: u64,
     /// Warnings raised.
     pub warnings: u64,
+    /// Endpoint tasks that panicked. Each also raised an `EndpointError` warning whose message is
+    /// "internal error". Non-zero means a bug in this library: the results may be missing endpoints.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub internal_errors: u64,
     /// Whether the scan was cancelled.
     pub cancelled: bool,
     /// Whether the scan deadline was exceeded.
@@ -599,6 +611,7 @@ mod tests {
             endpoints_tls_failed: 0,
             models: 0,
             warnings: 0,
+            internal_errors: 0,
             cancelled: false,
             deadline_exceeded: false,
             permits: Permits {

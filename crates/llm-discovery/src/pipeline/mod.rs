@@ -87,6 +87,7 @@ mod tests {
             endpoints_tls_failed: 0,
             models: 0,
             warnings: 0,
+            internal_errors: 0,
             cancelled: false,
             deadline_exceeded: false,
             permits: Permits {

@@ -29,6 +29,8 @@ pub(crate) enum Failure {
     Redirect,
     /// The body exceeds its cap.
     BodyTooLarge,
+    /// The transport panics, as a bug in a stage task would.
+    Panic,
     /// The scan's memory budget has no room for the body.
     BudgetExhausted,
 }
@@ -44,6 +46,7 @@ impl Failure {
             Self::Redirect => FetchError::Redirect,
             Self::BudgetExhausted => FetchError::BudgetExhausted,
             Self::BodyTooLarge => FetchError::BodyTooLarge,
+            Self::Panic => FetchError::Other("scripted panic".into()),
         }
     }
 }
@@ -339,6 +342,7 @@ impl FakeTransport {
         };
         let canned = match &route.outcome {
             _ if !accepted => route.unauthorized.clone(),
+            Outcome::Fail(Failure::Panic) => panic!("scripted panic"),
             Outcome::Fail(f) => return Err(f.to_error()),
             Outcome::Respond(c) => c.clone(),
         };

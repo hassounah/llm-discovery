@@ -15,7 +15,7 @@ use super::*;
 use crate::capability::Capabilities;
 use crate::credentials::Credentials;
 use crate::error::NoHostsReason;
-use crate::event::AliveMethod;
+use crate::event::{AliveMethod, ScanWarning};
 use crate::http::client::{HttpTransport, TransportConfig};
 use crate::http::tls::TrustMode;
 use crate::http::transport::{
@@ -137,11 +137,27 @@ impl Harness {
 
     /// Like [`Harness::new`], listing `tags` (an `/api/tags` body) instead of the one model.
     fn with_tags(tags: Option<serde_json::Value>) -> Self {
+        Self::build(|rig| {
+            if let Some(body) = tags {
+                rig.json(OLLAMA, "/api/tags", body);
+            }
+        })
+    }
+
+    /// Like [`Harness::new`], with the transport panicking on a GET of `path`.
+    fn panicking_on(path: &str) -> Self {
+        Self::build(|rig| {
+            rig.ft.route(
+                RouteBuilder::get(HOST, OLLAMA, path)
+                    .fail(crate::test_support::fake_transport::Failure::Panic),
+            );
+        })
+    }
+
+    fn build(overrides: impl FnOnce(&Rig)) -> Self {
         let rig = Rig::new();
-        // Earlier routes win, so the override goes in first.
-        if let Some(body) = tags {
-            rig.json(OLLAMA, "/api/tags", body);
-        }
+        // Earlier routes win, so the overrides go in first.
+        overrides(&rig);
         rig.ollama(OLLAMA);
         rig.json(OLLAMA, "/api/ps", json!({"models": []}));
         rig.ft.route(
@@ -293,6 +309,38 @@ fn hint(origin: &str) -> Hint {
 
 // ---- a whole scan ----------------------------------------------------------------------------
 
+#[tokio::test]
+async fn a_panicking_endpoint_task_is_reported_not_swallowed() {
+    // The transport panics while Identify fetches the model list. The scan still finishes, and
+    // says so: one internal-error warning for the endpoint, counted in the summary.
+    let h = Harness::panicking_on("/api/tags");
+    let r = run(&h, options(Capabilities::STANDARD), HOST).await;
+    let internal: Vec<&ScanWarning> = r
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            ScanEvent::Warning(w) => Some(w),
+            _ => None,
+        })
+        .filter(|w| matches!(w, ScanWarning::EndpointError { message, .. } if message == "internal error"))
+        .collect();
+    assert_eq!(internal.len(), 1, "{:?}", kinds(&r));
+    assert!(matches!(
+        internal[0],
+        ScanWarning::EndpointError { stage: Capability::Identify, url, .. } if url.port() == Some(OLLAMA)
+    ));
+    assert_eq!(r.summary.internal_errors, 1);
+    assert!(r.summary.warnings >= 1);
+}
+
+#[tokio::test]
+async fn a_scan_without_a_panic_reports_no_internal_errors() {
+    let h = Harness::new();
+    let r = run(&h, options(Capabilities::STANDARD), HOST).await;
+    assert_eq!(r.summary.internal_errors, 0);
+    let json = serde_json::to_value(&r.summary).unwrap();
+    assert!(json.get("internal_errors").is_none(), "absent when zero");
+}
 #[tokio::test]
 async fn a_standard_scan_runs_the_stages_and_reports_in_contract_order() {
     let h = Harness::new();

@@ -721,6 +721,7 @@ pub(crate) fn empty_summary(
         endpoints_tls_failed: 0,
         models: 0,
         warnings: 0,
+        internal_errors: 0,
         cancelled: false,
         deadline_exceeded: false,
         permits: Permits {
@@ -963,6 +964,7 @@ async fn run<R: Resolve>(
         endpoints_tls_failed: totals.tls_failed,
         models: totals.models,
         warnings: totals.warnings,
+        internal_errors: totals.internal_errors,
         cancelled: cancel.is_cancelled() && !deadline_exceeded,
         deadline_exceeded,
         permits,

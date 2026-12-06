@@ -6,7 +6,7 @@
 //! are gone, and only then is the context handed on.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::future::pending;
+use std::future::{Future, pending};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,11 +16,12 @@ use url::Url;
 
 use super::enrich::enrich_endpoint;
 use super::fetcher::Counters;
-use super::identify::{Ended, Env, Target, identify_endpoint};
+use super::identify::{Ended, Env, Target, identify_endpoint, target_url};
 use super::stage::{EndpointCtx, EventSink, HostMap, StageCtx, StageStatsHandle};
 use crate::cancel::CancelToken;
+use crate::capability::Capability;
 use crate::credentials::HintKind;
-use crate::event::ScanEvent;
+use crate::event::{INTERNAL_ERROR, ScanEvent, ScanWarning};
 use crate::http::transport::Transport;
 use crate::model::{DiscoveredEndpoint, Source};
 use crate::options::ScanOptions;
@@ -234,7 +235,7 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
     let slots = Arc::new(Semaphore::new(slots.max(1)));
     let mut hints_open = hints.is_some();
     let mut sweep_open = true;
-    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut tasks = Supervised::new(Capability::Identify, ctx.events.clone());
     loop {
         // The cancel branch below is always enabled, so `else` could never fire: end here.
         if !hints_open && !sweep_open {
@@ -279,13 +280,81 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
             aliases: Arc::clone(&aliases),
             output: forward.then(|| ctx.output.clone()),
         };
-        tasks.spawn(async move {
+        let url = target_url(&target);
+        tasks.spawn(url, async move {
             job.run(target).await;
             drop(permit);
         });
-        while tasks.try_join_next().is_some() {}
+        tasks.reap().await;
     }
-    while tasks.join_next().await.is_some() {}
+    tasks.finish().await;
+}
+
+/// The per-endpoint tasks of a stage. A task that panics is reported instead of swallowed: the
+/// endpoint gets an "internal error" warning (which the summary counts), so a bug cannot turn into
+/// a scan that quietly reports success with missing endpoints.
+struct Supervised {
+    tasks: JoinSet<()>,
+    urls: HashMap<tokio::task::Id, Url>,
+    stage: Capability,
+    events: EventSink,
+}
+
+impl Supervised {
+    fn new(stage: Capability, events: EventSink) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            urls: HashMap::new(),
+            stage,
+            events,
+        }
+    }
+
+    /// Starts `task` for the endpoint at `url`.
+    fn spawn(&mut self, url: Option<Url>, task: impl Future<Output = ()> + Send + 'static) {
+        let id = self.tasks.spawn(task).id();
+        if let Some(url) = url {
+            self.urls.insert(id, url);
+        }
+    }
+
+    /// Settles the tasks that have already finished.
+    async fn reap(&mut self) {
+        while let Some(done) = self.tasks.try_join_next_with_id() {
+            self.settle(done).await;
+        }
+    }
+
+    /// Waits for every task.
+    async fn finish(&mut self) {
+        while let Some(done) = self.tasks.join_next_with_id().await {
+            self.settle(done).await;
+        }
+    }
+
+    async fn settle(&mut self, done: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
+        match done {
+            Ok((id, ())) => {
+                self.urls.remove(&id);
+            }
+            Err(error) if error.is_panic() => {
+                let url = self.urls.remove(&error.id());
+                tracing::error!(stage = ?self.stage, ?url, "a stage task panicked");
+                if let Some(url) = url {
+                    let warning = ScanWarning::EndpointError {
+                        url,
+                        stage: self.stage,
+                        message: INTERNAL_ERROR.to_owned(),
+                    };
+                    let _ = self.events.send(ScanEvent::Warning(warning)).await;
+                }
+            }
+            // Cancelled: the task was aborted, which is how a scan is stopped.
+            Err(error) => {
+                self.urls.remove(&error.id());
+            }
+        }
+    }
 }
 
 /// One endpoint's Identify task.
@@ -354,7 +423,7 @@ pub(crate) async fn run_enrich(
     slots: usize,
 ) {
     let slots = Arc::new(Semaphore::new(slots.max(1)));
-    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut tasks = Supervised::new(Capability::Enrich, ctx.events.clone());
     loop {
         let next = tokio::select! {
             biased;
@@ -372,7 +441,8 @@ pub(crate) async fn run_enrich(
         let stats = ctx.stats.clone();
         let events = ctx.events.clone();
         let cancel = ctx.cancel.clone();
-        tasks.spawn(async move {
+        let url = Some(endpoint.endpoint.base_url.clone());
+        tasks.spawn(url, async move {
             let report = {
                 let env = shared.env(&cancel);
                 enrich_endpoint(&env, &endpoint).await
@@ -387,9 +457,9 @@ pub(crate) async fn run_enrich(
             stats.update(|s| s.items_out += 1);
             drop(permit);
         });
-        while tasks.try_join_next().is_some() {}
+        tasks.reap().await;
     }
-    while tasks.join_next().await.is_some() {}
+    tasks.finish().await;
 }
 
 /// The host x port-plan expander, used when PortSweep is off and Identify is on.
