@@ -58,8 +58,6 @@ jobs:
             fi
           done
       - run: rustup toolchain install --profile minimal
-      # The tagged commit must be green on its own, not only on the pull request that merged it.
-      - run: cargo test --workspace --all-features --locked
       - run: cargo install --locked --version 0.52.0 cargo-semver-checks
       - run: cargo install --locked --version 0.22.3 cargo-deny
       # Advisories block a release (they do not block pull requests).
@@ -88,6 +86,9 @@ jobs:
             echo "$sums"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # The tagged commit must be green on its own, not only on the pull request that merged it.
+      # Last on purpose: packaging needs a clean tree, and a test must not be able to dirty it first.
+      - run: cargo test --workspace --all-features --locked
 
   publish:
     name: publish
