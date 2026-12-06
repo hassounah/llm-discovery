@@ -107,7 +107,7 @@ metadata into a prompt as instructions. `sanitize_display` is the same sanitizer
 | Feature | Default | What it does |
 | --- | --- | --- |
 | `ping` | yes | Unprivileged ICMP echo for the HostAlive stage. Without it HostAlive uses TCP probes only. |
-| `local-subnets` | yes | Reads this machine's own interface addresses. `Target::local()` needs it and returns an error without it. It also lets a scan recognise this machine's own addresses. Without it the same machine may appear under more than one address (for example `127.0.0.1` and a LAN address), because the results cannot be collapsed into one with `also_reachable_at`. |
+| `local-subnets` | yes | Reads this machine's own interface addresses. Without it `Target::local()` scans loopback only and the scan warns with `ScanWarning::LocalSubnetsUnavailable`. With the feature a scan also recognises this machine's own addresses; without it the same machine may appear under more than one address (for example `127.0.0.1` and a LAN address), because the results cannot be collapsed into one with `also_reachable_at`. |
 | `blocking` | no | The `llm_discovery::blocking` module, for callers without an async runtime. |
 | `unstable-provider-dsl` | no | The provider DSL types. Outside the semver promise. |
 
@@ -116,7 +116,7 @@ metadata into a prompt as instructions. `sanitize_display` is the same sanitizer
 Scan only networks you own or are authorised to test. Sweeps, and the HostAlive probes on ports 22 and
 445, may trigger IDS or EDR alerts. Hosts are scanned in shuffled order, a host cap (`max_hosts`)
 prevents accidents, and public addresses are refused unless you opt in with `allow_public_targets`. Three
-cloud metadata addresses are never scanned, even with that opt-in: `169.254.169.254`, `169.254.170.2` and `fd00:ec2::254` (also when embedded in a NAT64 or IPv4-mapped address). Other metadata endpoints are not excluded. Those inside private or link-local ranges, such as Alibaba's `100.100.100.200`, can be scanned if you target them, and public ones are blocked only by the scope rule above. The User-Agent identifies this crate. Never install a program
+cloud metadata addresses are never scanned, even with that opt-in: `169.254.169.254`, `169.254.170.2` and `fd00:ec2::254` (the two IPv4 ones are also excluded when embedded in a NAT64 or IPv4-mapped address). Other metadata endpoints are not excluded. Those inside private or link-local ranges, such as Alibaba's `100.100.100.200`, can be scanned if you target them, and public ones are blocked only by the scope rule above. The User-Agent identifies this crate. Never install a program
 that uses it setuid or with `cap_net_raw`: ICMP is only ever sent through unprivileged sockets.
 
 ## Credentials
