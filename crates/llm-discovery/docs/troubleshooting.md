@@ -9,7 +9,7 @@ adds two more, `usage` and `io`, at the end.
 
 Contents: [an endpoint answered but lists no models](#an-endpoint-answered-but-lists-no-models) ·
 [open ports](#open-ports) · [nothing found](#nothing-found) · [slow scans and timeouts](#slow-scans-and-timeouts) ·
-[error codes](#error-codes)
+[warnings](#warnings) · [error codes](#error-codes)
 
 ## An endpoint answered but lists no models
 
@@ -91,6 +91,19 @@ Every stage reports counters when it ends, in the `StageComplete` event's `stats
 A whole-scan limit is `scan_deadline`. When it passes, the scan ends with
 [`deadline_exceeded`](#deadline_exceeded) and keeps the models found so far.
 
+## Warnings
+
+Each warning has a `kind` (`ScanWarning::kind()`), shown as `warning[<kind>]` by the terminal UI and
+on its standard error.
+
+### memory_budget_exhausted
+
+The scan's memory budget was full while it examined an endpoint, so that endpoint was cut short and
+its result is inconclusive: it may show no models, or no provider, although the server has them. The
+warning is raised once per endpoint and stage. Raise `ScanOptions::builder().memory_budget_bytes(..)`,
+lower `identify_concurrency(..)` so fewer responses are held at once, or scan that host again on its
+own. The scan as a whole keeps going.
+
 ## Error codes
 
 Every error has a stable code: `ScanError::code()` for a scan, and the variant name in snake case
@@ -121,8 +134,8 @@ usable network interface. Pass `Target::local()` for the local networks, or a ra
 ## out_of_scope
 
 Every target is outside the private and local address ranges. Scans stay on the local network
-unless you opt in: `ScanOptions::builder().allow_public_targets(true)` (the terminal UI has
-`--allow-public`). Only scan networks you are allowed to scan. For a probe, the URL's host is the
+unless you opt in: build options with `ScanOptions::builder().allow_public_targets(true)` and pass
+them to `scan_with` (the terminal UI has `--allow-public`). Only scan networks you are allowed to scan. For a probe, the URL's host is the
 address that was outside the ranges.
 
 ## too_many_hosts
@@ -176,8 +189,9 @@ client itself cannot be set up.
 
 ## auth_required
 
-(Probe.) The server wants credentials. Pass them with `ScanOptions::credentials`, for example
-`Credentials::from_env()` with `LLM_DISCOVERY_TOKEN_<ID>` set. The message says which provider it
+(Probe.) The server wants credentials. Pass them with
+`ScanOptions::builder().credentials(Credentials::from_env())` and call `probe_with` (`scan_with`
+for a scan), with `LLM_DISCOVERY_TOKEN_<ID>` set. The message says which provider it
 looks like, when it can tell.
 
 ## credentials_rejected
