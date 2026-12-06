@@ -4,6 +4,9 @@
 
 mod advice;
 mod app;
+// The cache is wired into the app and the startup in the next slice of plan step 4.4.
+#[allow(dead_code)]
+mod cache;
 mod cli;
 mod clock;
 mod event_loop;

@@ -1308,7 +1308,10 @@ dependencies = [
  "llm-discovery",
  "portable-pty",
  "ratatui",
+ "rustix",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "vt100",
 ]

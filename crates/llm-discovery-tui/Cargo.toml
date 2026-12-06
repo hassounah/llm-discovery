@@ -22,8 +22,17 @@ clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false }
 ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+# The hint cache (plan 4.4): an atomic 0600 write. Its directory is found by hand (cache::dir_for);
+# the `directories` crate pulls in an MPL-2.0 dependency the licence policy does not allow.
+tempfile = "3"
+
+# The effective user id, through a safe wrapper (the workspace forbids `unsafe`), to check that the
+# cache directory and file belong to us.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [dev-dependencies]
 insta = "1"
