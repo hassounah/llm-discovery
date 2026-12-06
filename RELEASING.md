@@ -57,9 +57,13 @@ These are repository-owner actions. Nothing in the repository can do them.
 6. **Publish.** The job publishes `llm-discovery`, then `llm-discovery-tui`. If the first step
    succeeds and the second fails, fix the cause and publish only the TUI by hand with the same
    command. Never re-tag.
-7. **Verify.** Check both crates pages and the docs.rs build (`all-features = true`), then
+7. **Verify.** Check both crates pages and the docs.rs build (default features plus `blocking`), then
    `cargo install --locked llm-discovery-tui` in a clean directory and run it with `--version`.
 8. **Announce.** Create a GitHub release from the tag with the changelog entry.
+
+cargo-semver-checks 0.52 does not flag parameter type changes (for example `u16` to `u32`), so
+**review every public signature change by hand** (`cargo xtask api-scan` and a `git diff` of the
+public items since the previous tag) before each release, whatever semver-checks says.
 
 semver-checks compares against the `v0.1.0-beta` tag with the default features plus `blocking`. It
 never covers `unstable-provider-dsl` or the test hooks, which are outside the semver promise. After

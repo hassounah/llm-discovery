@@ -25,7 +25,9 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-all-features = true
+# Not `all-features`: that would document the `__test-support` hooks and `unstable-provider-dsl`,
+# which are outside the semver promise (a lead-approved deviation from plan 5.3).
+features = ["blocking"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
