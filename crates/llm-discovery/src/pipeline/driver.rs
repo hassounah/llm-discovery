@@ -700,7 +700,11 @@ fn failure_of(error: &ScanError) -> ScanFailure {
     }
 }
 
-fn empty_summary(scan_id: String, started: Instant, error: Option<ScanFailure>) -> ScanSummary {
+pub(crate) fn empty_summary(
+    scan_id: String,
+    started: Instant,
+    error: Option<ScanFailure>,
+) -> ScanSummary {
     ScanSummary {
         scan_id,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),

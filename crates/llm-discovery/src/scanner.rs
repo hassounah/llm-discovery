@@ -6,28 +6,35 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use futures_core::Stream;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use url::Url;
 
 use crate::cancel::CancelToken;
+use crate::capability::Capability;
+use crate::collect::Collector;
 use crate::error::{ProbeError, ScanError};
-use crate::event::ScanEvent;
+use crate::event::{ScanEvent, ScanSummary};
 use crate::http::client::{HttpTransport, TransportConfig};
 use crate::http::tls::TrustMode;
 use crate::model::DiscoveredModel;
 use crate::options::ScanOptions;
 use crate::outcome::{ProbeReport, ScanOutcome, sort_models};
 use crate::pipeline::SummaryState;
+use crate::pipeline::driver::{Backends, ScanInput, empty_summary, run_scan};
 use crate::pipeline::identify::Env;
 use crate::pipeline::limits::MemoryBudget;
 use crate::pipeline::probe;
+use crate::pipeline::stage::EVENT_CHANNEL;
 use crate::provider::Providers;
 use crate::target::Targets;
-use crate::target::resolve::SystemResolver;
+use crate::target::resolve::{Resolve, SystemResolver};
 
 /// Returns the models found.
 ///
@@ -47,8 +54,7 @@ pub async fn scan(
     providers: &Providers,
     targets: impl Into<Targets>,
 ) -> Result<Vec<DiscoveredModel>, ScanError> {
-    let _ = (providers, targets.into());
-    unimplemented!("scan lands in plan step 3.3b")
+    scan_with(providers, targets, &ScanOptions::default()).await
 }
 
 /// Like [`scan`], with explicit options.
@@ -61,21 +67,28 @@ pub async fn scan_with(
     targets: impl Into<Targets>,
     options: &ScanOptions,
 ) -> Result<Vec<DiscoveredModel>, ScanError> {
-    let _ = (providers, targets.into(), options);
-    unimplemented!("scan_with lands in plan step 3.3b")
+    require_identify(options)?;
+    Scanner::for_free_function(providers, options)?
+        .start(targets.into(), None)?
+        .collect_models()
+        .await
 }
 
 /// Starts a scan and returns its events.
 ///
+/// **Poll the stream, or the scan pauses**: events are back-pressured. Dropping the stream cancels
+/// the scan.
+///
 /// # Errors
 ///
-/// Returns a [`ScanError`] when the HTTP client cannot be built.
+/// Returns a [`ScanError`] when the HTTP client cannot be built, or `NoRuntime` when called outside
+/// a tokio runtime. Failures of the scan itself (an unresolvable target, an empty scope) arrive as
+/// a lone `Finished` event whose summary carries the `error`; `collect_*` return them typed.
 pub fn scan_stream(
     providers: &Providers,
     targets: impl Into<Targets>,
 ) -> Result<ScanStream, ScanError> {
-    let _ = (providers, targets.into());
-    unimplemented!("scan_stream lands in plan step 3.3b")
+    scan_stream_with(providers, targets, &ScanOptions::default())
 }
 
 /// Like [`scan_stream`], with explicit options.
@@ -88,8 +101,17 @@ pub fn scan_stream_with(
     targets: impl Into<Targets>,
     options: &ScanOptions,
 ) -> Result<ScanStream, ScanError> {
-    let _ = (providers, targets.into(), options);
-    unimplemented!("scan_stream_with lands in plan step 3.3b")
+    Scanner::for_free_function(providers, options)?.start(targets.into(), None)
+}
+
+/// `scan` and its relatives need the models, so they refuse a capability set without Identify
+/// before any network activity.
+fn require_identify(options: &ScanOptions) -> Result<(), ScanError> {
+    if options.capabilities.contains(Capability::Identify) {
+        Ok(())
+    } else {
+        Err(ScanError::IdentifyRequired)
+    }
 }
 
 /// Probes one endpoint with the built-in providers and default options.
@@ -114,8 +136,8 @@ pub async fn probe_with(
     options: &ScanOptions,
 ) -> Result<ProbeReport, ProbeError> {
     // A bad URL is reported before anything about the client, so the caller fixes the input first.
-    let scanner = Scanner::new(providers.clone(), options.clone())
-        .map_err(|e| probe::client_error(url, &e))?;
+    let scanner =
+        Scanner::for_free_function(providers, options).map_err(|e| probe::client_error(url, &e))?;
     scanner.probe(url).await
 }
 
@@ -140,6 +162,35 @@ fn transport_config(options: &ScanOptions) -> TransportConfig {
     }
 }
 
+fn build_transport(options: &ScanOptions) -> Result<HttpTransport, ScanError> {
+    HttpTransport::new(&trust_mode(options), transport_config(options))
+        .map_err(|e| ScanError::HttpClient(Box::new(e)))
+}
+
+/// The process-wide default client: the platform verifier and the default timeouts.
+static DEFAULT_TRANSPORT: OnceLock<Arc<HttpTransport>> = OnceLock::new();
+
+/// The transport a free function uses: the shared default when nothing TLS-relevant (trust
+/// settings, connect timeout, user agent) differs from the defaults, so `scan()` in a loop does not
+/// reload root stores; otherwise one of its own. Body caps are applied per scan, so they never
+/// force a new client.
+fn shared_transport(options: &ScanOptions) -> Result<Arc<HttpTransport>, ScanError> {
+    let defaults = transport_config(&ScanOptions::default());
+    let wanted = transport_config(options);
+    let is_default = !options.accept_invalid_certs
+        && options.ca_certs.is_empty()
+        && wanted.connect_timeout_max == defaults.connect_timeout_max
+        && wanted.user_agent == defaults.user_agent;
+    if !is_default {
+        return build_transport(options).map(Arc::new);
+    }
+    if let Some(shared) = DEFAULT_TRANSPORT.get() {
+        return Ok(Arc::clone(shared));
+    }
+    let built = Arc::new(build_transport(options)?);
+    Ok(Arc::clone(DEFAULT_TRANSPORT.get_or_init(|| built)))
+}
+
 /// Runs scans with one reusable, immutable client, registry and option set.
 #[derive(Clone)]
 pub struct Scanner {
@@ -150,7 +201,7 @@ struct ScannerInner {
     providers: Providers,
     options: ScanOptions,
     /// The TLS configuration, built once. Each probe or scan makes its own clients from it.
-    transport: HttpTransport,
+    transport: Arc<HttpTransport>,
 }
 
 impl Scanner {
@@ -161,15 +212,32 @@ impl Scanner {
     /// Fails only on environment problems: TLS configuration or root store loading
     /// (`ScanError::HttpClient`).
     pub fn new(providers: Providers, options: ScanOptions) -> Result<Self, ScanError> {
-        let transport = HttpTransport::new(&trust_mode(&options), transport_config(&options))
-            .map_err(|e| ScanError::HttpClient(Box::new(e)))?;
-        Ok(Self {
+        let transport = Arc::new(build_transport(&options)?);
+        Ok(Self::from_parts(providers, options, transport))
+    }
+
+    /// A scanner for a free function: same as [`Scanner::new`], but sharing the default client.
+    fn for_free_function(providers: &Providers, options: &ScanOptions) -> Result<Self, ScanError> {
+        let transport = shared_transport(options)?;
+        Ok(Self::from_parts(
+            providers.clone(),
+            options.clone(),
+            transport,
+        ))
+    }
+
+    fn from_parts(
+        providers: Providers,
+        options: ScanOptions,
+        transport: Arc<HttpTransport>,
+    ) -> Self {
+        Self {
             inner: Arc::new(ScannerInner {
                 providers,
                 options,
                 transport,
             }),
-        })
+        }
     }
 
     /// Runs a scan and returns the models. See [`scan`].
@@ -181,8 +249,8 @@ impl Scanner {
         &self,
         targets: impl Into<Targets>,
     ) -> Result<Vec<DiscoveredModel>, ScanError> {
-        let _ = (&self.inner.providers, &self.inner.options, targets.into());
-        unimplemented!("Scanner::scan lands in plan step 3.3b")
+        require_identify(&self.inner.options)?;
+        self.start(targets.into(), None)?.collect_models().await
     }
 
     /// Like [`scan`](Scanner::scan), cancellable through `cancel`. Cancelling one scan never
@@ -196,18 +264,48 @@ impl Scanner {
         targets: impl Into<Targets>,
         cancel: &CancelToken,
     ) -> Result<Vec<DiscoveredModel>, ScanError> {
-        let _ = (targets.into(), cancel);
-        unimplemented!("Scanner::scan_with_cancel lands in plan step 3.3b")
+        require_identify(&self.inner.options)?;
+        self.start(targets.into(), Some(cancel))?
+            .collect_models()
+            .await
     }
 
     /// Starts a scan and returns its events.
     ///
+    /// **Poll the stream, or the scan pauses**: events are back-pressured.
+    ///
     /// # Errors
     ///
-    /// Returns a [`ScanError`] when the scan cannot be started.
+    /// Returns a [`ScanError`] when the scan cannot be started (`NoRuntime` outside a tokio runtime).
     pub fn scan_stream(&self, targets: impl Into<Targets>) -> Result<ScanStream, ScanError> {
-        let _ = targets.into();
-        unimplemented!("Scanner::scan_stream lands in plan step 3.3b")
+        self.start(targets.into(), None)
+    }
+
+    /// Starts one scan: its own transport state, memory budget and cancel token (a child of
+    /// `parent`), and a driver task on the current runtime.
+    fn start(
+        &self,
+        targets: Targets,
+        parent: Option<&CancelToken>,
+    ) -> Result<ScanStream, ScanError> {
+        let inner = &self.inner;
+        let limits = &inner.options.limits;
+        let transport = inner
+            .transport
+            .begin_scan()
+            .with_caps(limits.fingerprint_response_bytes, limits.max_response_bytes)
+            .with_memory_budget(MemoryBudget::new(limits.memory_budget_bytes));
+        let input = ScanInput {
+            providers: inner.providers.clone(),
+            options: inner.options.clone(),
+            targets,
+        };
+        ScanStream::spawn(
+            input,
+            Backends::real(Arc::new(transport)),
+            SystemResolver,
+            parent,
+        )
     }
 
     /// Probes one endpoint. See [`probe`].
@@ -222,6 +320,7 @@ impl Scanner {
         let transport = inner
             .transport
             .begin_scan()
+            .with_caps(limits.fingerprint_response_bytes, limits.max_response_bytes)
             .with_memory_budget(MemoryBudget::new(limits.memory_budget_bytes));
         let cancel = CancelToken::new();
         let env = Env {
@@ -241,18 +340,53 @@ impl Scanner {
 /// The events of a running scan.
 ///
 /// **Poll this stream, or the scan pauses**: events are back-pressured. Dropping the stream cancels
-/// the scan.
+/// the scan. `Finished` is always the last event, and is yielded exactly once.
 pub struct ScanStream {
     events: mpsc::Receiver<ScanEvent>,
     cancel: CancelToken,
     summary: Arc<SummaryState>,
+    driver: AbortHandle,
+    began: Instant,
+    scan_id: String,
+    /// The typed error of a scan that failed before `Started`, taken with the summary.
+    failure: Option<ScanError>,
+    finished: bool,
 }
 
 impl ScanStream {
+    /// Spawns the driver onto the current runtime.
+    pub(crate) fn spawn<R: Resolve + 'static>(
+        input: ScanInput,
+        backends: Backends,
+        resolver: R,
+        parent: Option<&CancelToken>,
+    ) -> Result<Self, ScanError> {
+        let runtime = Handle::try_current().map_err(|_| ScanError::NoRuntime)?;
+        let cancel = parent.map_or_else(CancelToken::new, CancelToken::child);
+        let (tx, events) = mpsc::channel(EVENT_CHANNEL);
+        let summary = Arc::new(SummaryState::default());
+        let task = runtime.spawn({
+            let cancel = cancel.clone();
+            let summary = Arc::clone(&summary);
+            async move { run_scan(input, backends, &resolver, tx, cancel, summary).await }
+        });
+        Ok(Self {
+            events,
+            cancel,
+            summary,
+            driver: task.abort_handle(),
+            began: Instant::now(),
+            scan_id: String::new(),
+            failure: None,
+            finished: false,
+        })
+    }
+
     /// The next event, or `None` after `Finished`. No `StreamExt` import needed.
+    ///
+    /// **Poll the stream, or the scan pauses.** Cancel-safe: dropping the future loses no event.
     pub async fn next_event(&mut self) -> Option<ScanEvent> {
-        let _ = (&mut self.events, &self.summary);
-        unimplemented!("ScanStream::next_event lands in plan step 3.3b")
+        std::future::poll_fn(|cx| self.poll_event(cx)).await
     }
 
     /// Cancels the scan.
@@ -272,7 +406,7 @@ impl ScanStream {
     ///
     /// Returns the scan's [`ScanError`], so a failed scan never looks like an empty one.
     pub async fn collect_models(self) -> Result<Vec<DiscoveredModel>, ScanError> {
-        unimplemented!("ScanStream::collect_models lands in plan step 3.3b")
+        self.collect_all().await.map(|outcome| outcome.models)
     }
 
     /// Collects everything the scan found. Maps `ScanSummary::error` back to the typed [`ScanError`].
@@ -280,8 +414,51 @@ impl ScanStream {
     /// # Errors
     ///
     /// See [`collect_models`](ScanStream::collect_models).
-    pub async fn collect_all(self) -> Result<ScanOutcome, ScanError> {
-        unimplemented!("ScanStream::collect_all lands in plan step 3.3b")
+    pub async fn collect_all(mut self) -> Result<ScanOutcome, ScanError> {
+        let mut collector = Collector::default();
+        while let Some(event) = self.next_event().await {
+            collector.push(&event);
+        }
+        collector.finish(self.failure.take())
+    }
+
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<ScanEvent>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        match self.events.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(event)) => {
+                if let ScanEvent::Started { scan_id, .. } = &event {
+                    self.scan_id.clone_from(scan_id);
+                }
+                Poll::Ready(Some(event))
+            }
+            Poll::Ready(None) => {
+                self.finished = true;
+                Poll::Ready(Some(ScanEvent::Finished(self.final_summary())))
+            }
+        }
+    }
+
+    /// The summary the driver recorded. If the driver died without one (a panic), the scan is
+    /// reported as cancelled rather than as an empty success.
+    fn final_summary(&mut self) -> ScanSummary {
+        self.failure = self.summary.take_error();
+        self.summary.take_summary().unwrap_or_else(|| {
+            tracing::error!("the scan task ended without a summary");
+            let mut summary = empty_summary(self.scan_id.clone(), self.began, None);
+            summary.cancelled = true;
+            summary
+        })
+    }
+}
+
+impl Drop for ScanStream {
+    fn drop(&mut self) {
+        // Cooperative first, then the hard stop: dropping a task's `JoinHandle` only detaches it.
+        self.cancel.cancel();
+        self.driver.abort();
     }
 }
 
@@ -289,8 +466,7 @@ impl Stream for ScanStream {
     type Item = ScanEvent;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let _ = cx;
-        unimplemented!("ScanStream polling lands in plan step 3.3b")
+        self.get_mut().poll_event(cx)
     }
 }
 
@@ -349,6 +525,9 @@ impl ModelAccumulator {
         out
     }
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {

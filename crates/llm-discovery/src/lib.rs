@@ -9,6 +9,7 @@
 
 mod cancel;
 mod capability;
+mod collect;
 // The eligibility resolver is consumed by the credential flow (plan step 2.5).
 #[allow(dead_code)]
 mod credentials;
