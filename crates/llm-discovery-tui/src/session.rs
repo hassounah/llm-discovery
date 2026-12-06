@@ -9,16 +9,20 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use llm_discovery::{
-    Capability, Credentials, DiscoveredEndpoint, Hint, ProviderId, Providers, ScanOptions,
+    Capability, Credentials, DiscoveredEndpoint, Hint, ProviderId, Providers, ScanOptions, Target,
+    Targets,
 };
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use crate::app::{App, CachedInfo, CopyPayload, EndpointView};
 use crate::cache::{self, Cache, CacheEntry, MAX_ID_BYTES, MAX_MODEL_IDS, Notice};
 use crate::cli::Cli;
 use crate::clipboard::{self, System, Toast};
 use crate::clock::Clock;
-use crate::event_loop::Hooks;
+use crate::event_loop::{Hooks, ScanHandle};
+use crate::forwarder;
+use crate::msg::Envelope;
 use crate::view;
 
 /// The words for a cache notice. The cache is off, or part of it was ignored, and the scan goes on.
@@ -150,8 +154,6 @@ pub fn confirmed_entries(app: &App, now_unix: u64) -> Vec<CacheEntry> {
 /// # Errors
 ///
 /// The library's message when the options do not validate.
-// The scan starter calls this once the library's `scan_stream_with` exists (plan step 3.3b).
-#[allow(dead_code)]
 pub fn scan_options(app: &App, cli: &Cli) -> Result<ScanOptions, String> {
     let mut builder = ScanOptions::builder()
         .capabilities(app.capabilities)
@@ -171,11 +173,40 @@ pub fn scan_options(app: &App, cli: &Cli) -> Result<ScanOptions, String> {
 /// # Errors
 ///
 /// The library's message when none can be selected.
-// Used by the scan starter, like [`scan_options`].
-#[allow(dead_code)]
 pub fn scan_providers(app: &App) -> Result<Providers, String> {
     let ids: Vec<ProviderId> = app.enabled_providers();
     Providers::only(ids).map_err(|e| e.to_string())
+}
+
+/// Starts a scan from what is on screen: builds the options and providers, starts the library's
+/// stream, and spawns the forwarder that feeds `tx`. No targets means this machine's networks.
+///
+/// Must run inside the tokio runtime.
+///
+/// # Errors
+///
+/// The message to show as the scan's failure: bad options, targets or providers.
+pub fn start_scan(
+    app: &App,
+    cli: &Cli,
+    tx: mpsc::Sender<Envelope>,
+    generation: u64,
+) -> Result<ScanHandle, String> {
+    let options = scan_options(app, cli)?;
+    let providers = scan_providers(app)?;
+    let text = app.targets_text.trim();
+    let targets = if text.is_empty() {
+        Targets::from(Target::local())
+    } else {
+        Targets::parse(text).map_err(|e| e.to_string())?
+    };
+    let stream = llm_discovery::scan_stream_with(&providers, targets, &options)
+        .map_err(|e| e.to_string())?;
+    let token = stream.cancel_token();
+    tokio::spawn(forwarder::forward(stream, tx, forwarder::TICK, generation));
+    Ok(ScanHandle {
+        cancel: Box::new(move || token.cancel()),
+    })
 }
 
 /// The real hooks: the system clipboard, the terminal for OSC 52, and the cache.

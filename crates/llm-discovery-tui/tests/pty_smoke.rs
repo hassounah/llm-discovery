@@ -33,6 +33,10 @@ struct Session {
 
 impl Session {
     fn spawn(env: &[(&str, &str)]) -> Self {
+        Self::spawn_with_args(&[], env)
+    }
+
+    fn spawn_with_args(args: &[&str], env: &[(&str, &str)]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -42,6 +46,7 @@ impl Session {
             })
             .expect("open a pty");
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_llm-discovery-tui"));
+        cmd.args(args);
         cmd.env_clear();
         cmd.env("TERM", "xterm-256color");
         cmd.env("NO_COLOR", "1");
@@ -294,15 +299,12 @@ fn a_panic_restores_the_terminal_before_the_message_is_printed() {
     );
 }
 
-/// Starting a scan needs the library driver (plan step 3.3b, S24): until then `s` shows
-/// "starting a scan is not wired yet". Enable this when S24 wires the starter, with a loopback
-/// fake server on an explicit target.
+/// A scan of loopback (an explicit target, so it starts by itself) runs to the end and the program
+/// still quits cleanly. `--no-cache` keeps the test off the machine's cache.
 #[test]
-#[ignore = "needs the scan starter wired in S24"]
 fn a_scan_runs_to_completion_and_quits_cleanly() {
-    let mut s = Session::spawn(&[]);
+    let mut s = Session::spawn_with_args(&["127.0.0.1", "--no-cache"], &[]);
     s.expect("Providers");
-    s.send(b"s");
     s.expect("done");
     s.send(b"q");
     assert_eq!(s.wait_exit(), 0);

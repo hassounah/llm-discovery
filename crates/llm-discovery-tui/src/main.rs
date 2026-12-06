@@ -9,10 +9,8 @@ mod cli;
 mod clipboard;
 mod clock;
 mod event_loop;
-mod groups;
-// The forwarder is spawned by the scan starter, which waits for the library driver (plan step 3.3).
-#[allow(dead_code)]
 mod forwarder;
+mod groups;
 mod input;
 mod keymap;
 mod layout;
@@ -112,9 +110,8 @@ async fn main() -> anyhow::Result<()> {
     if vars.contains_key("LLM_DISCOVERY_TUI_TEST_PANIC") {
         panic!("test panic requested by LLM_DISCOVERY_TUI_TEST_PANIC");
     }
-    // Starting a scan is wired once the library driver exists (plan step 3.3).
     let mut starter: Box<Starter<'_>> =
-        Box::new(|_, _, _| Err("starting a scan is not wired yet".to_owned()));
+        Box::new(|app, tx, generation| session::start_scan(app, &cli, tx, generation));
     let mut hooks = Session::new(clock);
     let result = event_loop::run_with(
         guard.terminal(),
