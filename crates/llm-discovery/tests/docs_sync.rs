@@ -8,7 +8,7 @@ use llm_discovery::Providers;
 
 const README: &str = include_str!("../README.md");
 const PROVIDERS_MD: &str = include_str!("../docs/providers.md");
-const EXAMPLE: &str = include_str!("../examples/scan_localhost.rs");
+const EXAMPLE: &str = include_str!("../examples/scan_local_networks.rs");
 
 const BEGIN: &str = "<!-- xtask:providers:begin -->";
 const END: &str = "<!-- xtask:providers:end -->";
@@ -60,7 +60,7 @@ fn the_documented_ports_are_the_ports_the_scan_sweeps() {
 }
 
 #[test]
-fn the_readme_quick_start_is_the_scan_localhost_example() {
+fn the_readme_quick_start_is_the_scan_local_networks_example() {
     let quick_start = block(README, "```rust,no_run\n");
     let example = EXAMPLE.replace("\r\n", "\n");
     assert_eq!(quick_start.trim_end(), example.trim_end());

@@ -41,7 +41,7 @@ The first release. `llm-discovery` and `llm-discovery-tui` share this version. P
 - Safe defaults: a bounded request pool, response size, time and memory budgets, redirects not
   followed, DNS answers pinned per request, and sanitised server text.
 - `ScanStream` for event-by-event results, `ModelAccumulator` and `StageStats` for diagnostics.
-- Examples (`scan_localhost`, `scan_cidr_stream`, `probe`, `custom_provider`, `harness_openai`,
+- Examples (`scan_local_networks`, `scan_cidr_stream`, `probe`, `custom_provider`, `harness_openai`,
   `blocking`, `bench_sweep`) and a troubleshooting guide.
 
 `llm-discovery-tui` (binary, MSRV 1.88):
