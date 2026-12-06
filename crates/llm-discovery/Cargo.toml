@@ -18,7 +18,7 @@ exclude = ["tests/fixtures/"]
 default = ["ping", "local-subnets"]
 ping = ["dep:surge-ping", "dep:socket2"]
 local-subnets = ["dep:if-addrs"]
-blocking = []
+blocking = ["tokio/rt-multi-thread"]
 unstable-provider-dsl = []
 
 [dependencies]
