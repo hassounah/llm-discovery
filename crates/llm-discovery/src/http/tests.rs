@@ -931,6 +931,19 @@ async fn bodies_are_parsed_once_into_empty_text_or_json() {
         body_of(b"[1,2]", plain_scan()).await.unwrap(),
         ParsedBody::Json(serde_json::json!([1, 2]))
     );
+    // A JSON string is a document too: LiteLLM and SGLang answer with one. Bare literals stay text.
+    assert_eq!(
+        body_of(br#""I'm alive!""#, plain_scan()).await.unwrap(),
+        ParsedBody::Json(serde_json::json!("I'm alive!"))
+    );
+    assert_eq!(
+        body_of(b"\"unterminated", plain_scan()).await.unwrap(),
+        ParsedBody::Text("\"unterminated".into())
+    );
+    assert_eq!(
+        body_of(b"true", plain_scan()).await.unwrap(),
+        ParsedBody::Text("true".into())
+    );
     // Broken JSON, and JSON nested past 128 levels, stay text and never overflow the stack.
     assert_eq!(
         body_of(b"{\"a\":", plain_scan()).await.unwrap(),

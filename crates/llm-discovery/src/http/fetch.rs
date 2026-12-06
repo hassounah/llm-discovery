@@ -68,11 +68,16 @@ fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether the first non-space byte opens a JSON object or array.
+/// Whether the first non-space byte opens a JSON object, array or string.
+///
+/// Strings count because LiteLLM answers `GET /health/liveliness` with `"I'm alive!"` and SGLang
+/// answers `GET /` with `"SGLang is running"` (TRD 3.4); their rules compare the whole document.
+/// Numbers and the literals are not parsed: nothing in the registry reads them, and a plain-text
+/// body such as `true` or `123` is better left as text.
 fn looks_like_json(body: &[u8]) -> bool {
     body.iter()
         .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| matches!(b, b'{' | b'['))
+        .is_some_and(|b| matches!(b, b'{' | b'[' | b'"'))
 }
 
 impl ScanTransport {
