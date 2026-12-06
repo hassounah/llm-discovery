@@ -20,7 +20,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use tokio::sync::{Semaphore, mpsc};
@@ -73,6 +73,9 @@ pub(crate) struct Backends {
     pub(crate) alive: AliveFn,
     /// ICMP for HostAlive. `None` runs it TCP-only, with an `IcmpUnavailable` warning.
     pub(crate) ping: Option<Arc<dyn PingBackend>>,
+    /// How long the hint lane waits before it sends its first target to Identify. Zero in a real
+    /// scan; a test sets it to let the sweep get there first.
+    pub(crate) hint_lane_delay: Duration,
 }
 
 impl Backends {
@@ -84,6 +87,7 @@ impl Backends {
             hints: Arc::new(|ctx| Box::pin(run_hints(ctx))),
             alive: Arc::new(|ctx, config| Box::pin(run_alive(ctx, config))),
             ping: real_ping(),
+            hint_lane_delay: Duration::ZERO,
         }
     }
 }
@@ -608,7 +612,14 @@ fn spawn_stages(
             let (tx, rx) = mpsc::channel::<Target>(HOST_CHANNEL);
             let cancel = w.cancel.clone();
             let targets = hint_targets;
+            let delay = backends.hint_lane_delay;
             set.spawn(async move {
+                if !delay.is_zero() {
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        () = cancel.cancelled() => return,
+                    }
+                }
                 for target in targets {
                     let sent = tokio::select! {
                         sent = tx.send(target) => sent.is_ok(),

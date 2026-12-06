@@ -173,6 +173,7 @@ impl Harness {
             hints: real_hints(),
             alive: fake_alive(),
             ping: None,
+            hint_lane_delay: Duration::ZERO,
         }
     }
 
@@ -1273,11 +1274,16 @@ fn sent_authorization(server: &RawServer) -> bool {
 
 /// A scan of one hinted server that answers 401 to everything, with a global key set.
 async fn scan_gated(cached: bool) -> (RawServer, Vec<ScanEvent>) {
-    scan_gated_with(cached, false).await
+    scan_gated_with(cached, false, Duration::ZERO).await
 }
 
 /// As [`scan_gated`], and with the sweep on when `sweep` is set, so it finds the hinted server too.
-async fn scan_gated_with(cached: bool, sweep: bool) -> (RawServer, Vec<ScanEvent>) {
+/// The hint lane waits `hint_delay` before it sends, so the sweep's hit reaches Identify first.
+async fn scan_gated_with(
+    cached: bool,
+    sweep: bool,
+    hint_delay: Duration,
+) -> (RawServer, Vec<ScanEvent>) {
     let gate = http_response(
         "401 Unauthorized",
         &[("www-authenticate", "Bearer")],
@@ -1316,9 +1322,11 @@ async fn scan_gated_with(cached: bool, sweep: bool) -> (RawServer, Vec<ScanEvent
         }
         events
     };
+    let mut backends = real_backends(&budget, 1024 * 1024);
+    backends.hint_lane_delay = hint_delay;
     let scan = run_scan(
         input,
-        real_backends(&budget, 1024 * 1024),
+        backends,
         &resolver,
         tx,
         CancelToken::new(),
@@ -1360,14 +1368,16 @@ async fn a_cached_hint_inside_the_targets_never_gets_a_credential_on_the_wire() 
 
 #[tokio::test]
 async fn a_sweep_hit_cannot_take_a_cached_hints_endpoint_and_its_credential() {
-    // The sweep finds the same address and port as the cached hint. The endpoint is identified once,
-    // as the cached hint, so no credential is sent to it.
-    let (cached, events) = scan_gated_with(true, true).await;
+    // The hint lane is held back for half a second, so the sweep's hit reaches Identify long before
+    // the hint does. The endpoint is still identified once, as the cached hint, so no credential is
+    // sent to it. Without the reservation the sweep's hit is admitted first and is offered the key.
+    let late = Duration::from_millis(500);
+    let (cached, events) = scan_gated_with(true, true, late).await;
     assert!(!sent_authorization(&cached), "{:?}", cached.requests());
     assert_eq!(endpoint_auth(&events), [AuthStatus::Required]);
 
-    // Control: as an explicit hint it is still identified once, and is offered the key.
-    let (explicit, events) = scan_gated_with(false, true).await;
+    // Control: as an explicit hint it is identified once as well, and is offered the key.
+    let (explicit, events) = scan_gated_with(false, true, late).await;
     assert!(sent_authorization(&explicit));
     assert_eq!(endpoint_auth(&events).len(), 1);
 }
