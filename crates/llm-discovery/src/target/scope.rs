@@ -6,7 +6,8 @@
 //!
 //! * unspecified, multicast and broadcast addresses are always rejected;
 //! * cloud metadata addresses are always excluded, including when embedded in a NAT64
-//!   (`64:ff9b::/96`) address (OI-27). The CGNAT address `100.100.100.200` stays allowed (D6).
+//!   (`64:ff9b::/96`) address or in the local-use prefix `64:ff9b:1::/48` (OI-27). The CGNAT
+//!   address `100.100.100.200` stays allowed (D6).
 //!
 //! Every function canonicalises first (`::ffff:a.b.c.d` is `a.b.c.d`), so a mapped address cannot
 //! dodge a v4 rule.
@@ -17,6 +18,8 @@ use crate::target::expand::{AddrSet, Interval, IntervalSet};
 
 /// `64:ff9b::/96` (RFC 6052) embeds an IPv4 address in the low 32 bits.
 const NAT64_BASE: u128 = 0x0064_ff9b_0000_0000_0000_0000_0000_0000;
+/// `64:ff9b:1::/48` (RFC 8215), the local-use NAT64 prefix.
+const NAT64_LOCAL_BASE: u128 = 0x0064_ff9b_0001_0000_0000_0000_0000_0000;
 
 fn v4_block(addr: [u8; 4], prefix: u32) -> Interval {
     let lo = u128::from(u32::from(Ipv4Addr::from(addr)));
@@ -48,13 +51,27 @@ fn v6_set(blocks: &[Interval]) -> AddrSet {
     }
 }
 
-/// Metadata endpoints: `169.254.169.254`, `fd00:ec2::254` and ECS `169.254.170.2`.
-fn metadata_ips() -> [IpAddr; 3] {
+/// Metadata endpoints: `169.254.169.254` and `fd00:ec2::254` (the instance metadata services),
+/// `169.254.170.2` (ECS task metadata) and `169.254.170.23` and `fd00:ec2::23` (EKS Pod Identity).
+fn metadata_ips() -> [IpAddr; 5] {
     [
         IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
         IpAddr::V6("fd00:ec2::254".parse().unwrap_or(Ipv6Addr::UNSPECIFIED)),
         IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 170, 23)),
+        IpAddr::V6("fd00:ec2::23".parse().unwrap_or(Ipv6Addr::UNSPECIFIED)),
     ]
+}
+
+/// The addresses under `64:ff9b:1::/48` (RFC 8215, local-use NAT64) that embed `a`. RFC 6052 puts
+/// the IPv4 address around a zero octet at bits 64 to 71 for a /48 prefix, and the remaining 40
+/// bits are free, so the embeddings form a block of 2^40 addresses, not one.
+fn nat64_local_block(a: Ipv4Addr) -> Interval {
+    let [a0, a1, a2, a3] = a.octets();
+    let high = (u128::from(a0) << 8) | u128::from(a1);
+    let low = (u128::from(a2) << 8) | u128::from(a3);
+    let base = NAT64_LOCAL_BASE | (high << 64) | (low << 40);
+    Interval::new(base, base | ((1u128 << 40) - 1))
 }
 
 /// Addresses that are never scanned, whatever the options say.
@@ -62,10 +79,10 @@ pub(crate) fn always_excluded() -> AddrSet {
     let mut out = AddrSet::default();
     for ip in metadata_ips() {
         out = out.union(&AddrSet::from_ip(ip));
-        // The same IPv4 address behind the NAT64 prefix.
+        // The same IPv4 address behind the NAT64 prefixes.
         if let IpAddr::V4(a) = ip {
             let v = NAT64_BASE | u128::from(u32::from(a));
-            out = out.union(&v6_set(&[Interval::new(v, v)]));
+            out = out.union(&v6_set(&[Interval::new(v, v), nat64_local_block(a)]));
         }
     }
     out
@@ -236,6 +253,30 @@ mod tests {
         assert!(ok("64:ff9b::a9fe:a9fd", true));
     }
 
+    #[test]
+    fn eks_pod_identity_and_their_nat64_forms_are_excluded() {
+        for ip in [
+            "169.254.170.23",
+            "fd00:ec2::23",
+            "::ffff:169.254.170.23",
+            "64:ff9b::a9fe:aa17",
+            // 64:ff9b:1::/48 embeds the address around a zero octet (RFC 6052): 169.254.169.254
+            // is a9fe:a9fe, so a9fe, 00, a9fe, then any suffix.
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "64:ff9b:1:a9fe:a9:feff:ffff:ffff",
+            // 169.254.170.2 and 169.254.170.23.
+            "64:ff9b:1:a9fe:aa:0200::",
+            "64:ff9b:1:a9fe:aa:1700::1",
+        ] {
+            assert!(!ok(ip, false), "{ip}");
+            assert!(!ok(ip, true), "{ip} must stay excluded with allow_public");
+        }
+        // Neighbours in the local-use prefix are public addresses and stay allowed.
+        assert!(ok("64:ff9b:1:a9fe:a9:fd00::", true));
+        assert!(ok("64:ff9b:1:a9fe:a9:ff00::", true));
+        assert!(ok("169.254.170.22", false));
+        assert!(ok("fd00:ec2::22", false));
+    }
     #[test]
     fn nat64_is_public_unless_it_embeds_a_metadata_address() {
         assert!(!ok("64:ff9b::a00:1", false)); // embeds 10.0.0.1 but the prefix is public
