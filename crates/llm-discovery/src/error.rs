@@ -296,6 +296,25 @@ pub enum ProbeError {
     Cancelled,
 }
 
+impl ProbeError {
+    /// A stable, machine-readable code for this error, in the same style as [`ScanError::code`].
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl { .. } => "invalid_url",
+            Self::OutOfScope { .. } => "out_of_scope",
+            Self::Unreachable { .. } => "unreachable",
+            Self::Tls { .. } => "tls",
+            Self::AuthRequired { .. } => "auth_required",
+            Self::CredentialsRejected { .. } => "credentials_rejected",
+            Self::NotIdentified { .. } => "not_identified",
+            Self::DeadlineExceeded { .. } => "deadline_exceeded",
+            Self::Options(_) => "options",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 fn guess_suffix(guess: &Option<ProviderId>) -> String {
     match guess {
         Some(id) => format!(" (looks like {id})"),
@@ -590,6 +609,58 @@ mod tests {
         assert!(e.to_string().contains("***"));
     }
 
+    #[test]
+    fn probe_error_codes_are_stable() {
+        let url = Url::parse("http://10.0.0.1:8000").unwrap();
+        let cases: Vec<(ProbeError, &str)> = vec![
+            (
+                ProbeError::InvalidUrl {
+                    input: "x".into(),
+                    reason: "r",
+                },
+                "invalid_url",
+            ),
+            (ProbeError::OutOfScope { url: url.clone() }, "out_of_scope"),
+            (
+                ProbeError::Unreachable {
+                    url: url.clone(),
+                    kind: UnreachableKind::Refused,
+                    source: None,
+                },
+                "unreachable",
+            ),
+            (
+                ProbeError::Tls {
+                    url: url.clone(),
+                    reason: "r".into(),
+                },
+                "tls",
+            ),
+            (
+                ProbeError::AuthRequired {
+                    url: url.clone(),
+                    provider_guess: None,
+                },
+                "auth_required",
+            ),
+            (
+                ProbeError::CredentialsRejected { url: url.clone() },
+                "credentials_rejected",
+            ),
+            (
+                ProbeError::NotIdentified { url: url.clone() },
+                "not_identified",
+            ),
+            (
+                ProbeError::DeadlineExceeded { url: url.clone() },
+                "deadline_exceeded",
+            ),
+            (ProbeError::Cancelled, "cancelled"),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code(), code, "{error}");
+        }
+    }
     #[test]
     fn probe_error_messages() {
         let url = Url::parse("http://10.0.0.1:8000").unwrap();

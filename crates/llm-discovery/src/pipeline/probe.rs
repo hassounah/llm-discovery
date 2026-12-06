@@ -191,6 +191,12 @@ fn unreachable_kind(env: &Env<'_>, failure: &Failure) -> UnreachableKind {
 /// preference, so the caller fixes the input first. TLS setup is the only part of the client that
 /// can fail, so it is reported as a TLS error for the probed origin.
 pub(crate) fn client_error(input: &str, cause: &crate::error::ScanError) -> ProbeError {
+    // `ScanError::HttpClient` already says "failed to initialise the HTTP/TLS client"; the probe
+    // error says its own version of that, so only the underlying reason is carried over.
+    let detail = match cause {
+        crate::error::ScanError::HttpClient(inner) => inner.to_string(),
+        other => other.to_string(),
+    };
     let parsed = match parse_probe_url(input) {
         Ok(parsed) => parsed,
         Err(e) => return e,
@@ -207,8 +213,11 @@ pub(crate) fn client_error(input: &str, cause: &crate::error::ScanError) -> Prob
     match Url::parse(&format!("{scheme}://{host}:{}/", parsed.port)) {
         Ok(url) => ProbeError::Tls {
             url,
-            reason: sanitize_capped(&format!("the TLS client could not be set up: {cause}"), 200)
-                .into_owned(),
+            reason: sanitize_capped(
+                &format!("the TLS client could not be set up: {detail}"),
+                200,
+            )
+            .into_owned(),
         },
         Err(_) => invalid(input, "not a valid URL"),
     }

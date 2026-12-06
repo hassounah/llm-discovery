@@ -470,6 +470,10 @@ fn a_client_that_cannot_be_built_is_reported_after_the_url_is_checked() {
             ProbeError::Tls { url, reason } => {
                 assert_eq!(url.as_str(), origin);
                 assert!(reason.contains("root store unavailable"), "{reason}");
+                assert!(
+                    !reason.contains("failed to initialise"),
+                    "no doubled prefix: {reason}"
+                );
             }
             other => panic!("{input}: {other:?}"),
         }

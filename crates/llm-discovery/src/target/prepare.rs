@@ -497,7 +497,7 @@ mod tests {
         if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || o[0] == 0 {
             return false;
         }
-        if o == [169, 254, 169, 254] || o == [169, 254, 170, 2] {
+        if o == [169, 254, 169, 254] || o == [169, 254, 170, 2] || o == [169, 254, 170, 23] {
             return false;
         }
         public
