@@ -50,22 +50,25 @@ These are repository-owner actions. Nothing in the repository can do them.
    git tag -a v0.1.0 -m "v0.1.0" <commit>
    git push origin v0.1.0
    ```
-5. **Approve.** Two jobs run without secrets. `verify` checks the tag is on `main`, the versions,
-   advisories, `check-deps`, `check-actions`, semver-checks and packaging, and prints a content digest of
-   each package (a hash of the path and content of every file inside it, not of the tarball) in the job
-   summary. `test` runs `cargo test --workspace --all-features --locked` on the tagged commit in a job of
-   its own with no outputs, so test code and build scripts cannot touch the digests. The `publish` job
-   needs both, then waits for the reviewer of the `release` environment. Approve it only after reading
-   their output. Only one release workflow runs at a time (`concurrency: release`).
+5. **Approve.** Three jobs run without secrets. `package` only packages both crates (no compilation)
+   and prints a content digest of each (a hash of the path and content of every file inside it, not of
+   the tarball) in the job summary; it is the only job with an output. `verify` checks the tag is on
+   `main`, the versions, advisories, `check-deps`, `check-actions`, semver-checks and packaging with a
+   build. `test` runs `cargo test --workspace --all-features --locked` on the tagged commit. `verify`
+   and `test` compile and run third-party code, so they have no outputs: a build script cannot forge
+   the digests. The rule for edits to `release.yml`: no job whose outputs `publish` consumes may run
+   cargo build, test, install or xtask. The `publish` job needs all three, then waits for the reviewer
+   of the `release` environment. Approve it only after reading their output. Only one release
+   workflow runs at a time (`concurrency: release`).
 6. **Publish.** The job first re-packages both crates and compares their content digests with the
-   `verify` job's (`.github/scripts/package-digest.sh`; CI proves it does not change with file times);
+   `package` job's (`.github/scripts/package-digest.sh`; CI proves it does not change with file times);
    any difference stops the release, and the job log lists every file's hash to show which differs. It then publishes `llm-discovery`, then
    `llm-discovery-tui`. A crate that is already on crates.io counts as done (only the "already exists"
    error is accepted, nothing else), so if the first publish succeeded and the second failed, fix the
    cause and **re-run the failed jobs** of the same workflow run. Never re-tag. Both publish commands use
    `--no-verify` on purpose: the verify build would run dependency build scripts with
    `CARGO_REGISTRY_TOKEN` in the environment. The token-less `verify` job has already built both
-   tarballs from the same commit, and the digest comparison ties what is published to what was
+   packages from the same commit, and the digest comparison ties what is published to what was
    inspected. Do the same if you publish by hand: run the dry run first, then `cargo publish --no-verify`.
 7. **Verify.** Check both crates pages and the docs.rs build (default features plus `blocking`), then
    `cargo install --locked llm-discovery-tui` in a clean directory and run it with `--version`.

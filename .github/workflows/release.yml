@@ -27,14 +27,49 @@ defaults:
 
 # No cache is restored anywhere in this workflow (no rust-cache, no cache action): a poisoned cache
 # must not be able to reach the publish step.
+#
+# THE RULE: no job whose outputs `publish` consumes may run cargo build, test, install or xtask, nor
+# anything else that executes third-party code (build scripts, proc macros, test code). Such code
+# could leave a background process that rewrites the job's $GITHUB_OUTPUT file and forge the digests
+# `publish` trusts. The `package` job is the only one with an output, and it only packages (no
+# compilation) and hashes files. `verify` and `test` compile and run code, and have no outputs.
 jobs:
-  # Everything that can run without the registry token. It needs no environment and no secrets.
+  # The content digests of both packages, for `publish` to compare against. `--no-verify` means no
+  # compilation and no build scripts run here.
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      # Both packages together, because the TUI needs the library version that is not on crates.io.
+      - run: cargo package -p llm-discovery -p llm-discovery-tui --locked --no-verify
+      # A digest of every file's path and content inside each package, not of the tarball bytes.
+      - name: Record the package digests
+        id: sums
+        run: |
+          sums=$(bash .github/scripts/package-digest.sh)
+          {
+            echo "sums<<EOF"
+            echo "$sums"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Package content digests"
+            echo '```'
+            echo "$sums"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Everything else that can run without the registry token. It needs no environment and no
+  # secrets, and it has no outputs.
   verify:
     name: verify
     runs-on: ubuntu-latest
-    # The SHA-256 of each package, for the publish job to compare against.
-    outputs:
-      sums: ${{ steps.sums.outputs.sums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,22 +105,6 @@ jobs:
       # library version that is not on crates.io yet.
       - run: cargo package -p llm-discovery -p llm-discovery-tui --locked
       - run: cargo xtask check-package
-      # A digest of every file's path and content inside each package, not of the tarball bytes.
-      - name: Record the package digests
-        id: sums
-        run: |
-          sums=$(bash .github/scripts/package-digest.sh)
-          {
-            echo "sums<<EOF"
-            echo "$sums"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo "### Package content digests"
-            echo '```'
-            echo "$sums"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
   # The tagged commit must be green on its own, not only on the pull request that merged it. A
   # separate job with no outputs: test code and dependency build scripts run here, so nothing they
@@ -102,7 +121,7 @@ jobs:
 
   publish:
     name: publish
-    needs: [verify, test]
+    needs: [package, verify, test]
     runs-on: ubuntu-latest
     # Requires the reviewer configured on the environment. The registry token is scoped to it.
     environment: release
@@ -125,7 +144,7 @@ jobs:
       # so only a real difference stops the release.
       - name: The packages must match the ones verify inspected
         env:
-          EXPECTED: ${{ needs.verify.outputs.sums }}
+          EXPECTED: ${{ needs.package.outputs.sums }}
         run: |
           cargo package -p llm-discovery -p llm-discovery-tui --locked --no-verify
           actual=$(DIGEST_VERBOSE=1 bash .github/scripts/package-digest.sh)
