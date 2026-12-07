@@ -215,15 +215,19 @@ mod tests {
         assert_eq!(r.calls().len(), 50);
     }
 
-    #[tokio::test]
+    /// On paused time: the fake resolver only sleeps, so the clock advances exactly by the timeouts
+    /// and the assertion cannot flake on a loaded machine (PR #18 review M14).
+    #[tokio::test(start_paused = true)]
     async fn a_slow_lookup_times_out_and_lookups_overlap() {
         let mut r = FakeResolver::with(&[]);
         r.delay = Some(Duration::from_millis(400));
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let out =
             resolve_with_timeout(&r, &names(&["slow1", "slow2"]), Duration::from_millis(50)).await;
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
+        // Overlapping lookups end together after one timeout; one after the other would take two.
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(50),
             "lookups must overlap"
         );
         for o in out {

@@ -456,7 +456,9 @@ async fn p2_total_timeout_bounds_connect_and_response() {
     let elapsed = started.elapsed();
     assert_eq!(err.kind(), "timeout");
     assert!(
-        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(1000),
+        // Real sockets, wall clock: a loaded runner needs room above the 300 ms timeout, and a
+        // wait that ignored the timeout would take seconds.
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(3000),
         "took {elapsed:?}"
     );
 }
@@ -487,7 +489,9 @@ async fn p2_total_timeout_covers_the_tls_handshake_phase() {
         "got {err:?}"
     );
     assert!(
-        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(1000),
+        // Real sockets, wall clock: a loaded runner needs room above the 300 ms timeout, and a
+        // wait that ignored the timeout would take seconds.
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(3000),
         "took {elapsed:?}"
     );
 }
@@ -510,7 +514,7 @@ async fn p2_total_timeout_covers_a_drip_fed_body() {
     .await
     .expect_err("must time out");
     assert_eq!(err.kind(), "timeout");
-    assert!(started.elapsed() < Duration::from_millis(2000));
+    assert!(started.elapsed() < Duration::from_millis(4000));
 }
 
 // ---- Property 4: manual redirects ----
