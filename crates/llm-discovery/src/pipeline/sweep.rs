@@ -324,12 +324,7 @@ impl SweepShared {
     }
 
     /// Probes `ports` on `host`, all at once, bounded by the pool.
-    async fn run_pass(
-        self: &Arc<Self>,
-        host: &HostRef,
-        ports: &[u16],
-        pass: Pass,
-    ) -> Tally {
+    async fn run_pass(self: &Arc<Self>, host: &HostRef, ports: &[u16], pass: Pass) -> Tally {
         let mut tally = Tally::default();
         let mut set: JoinSet<(u16, Probe)> = JoinSet::new();
         for &port in ports {

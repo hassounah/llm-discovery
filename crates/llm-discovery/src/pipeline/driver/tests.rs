@@ -399,9 +399,17 @@ async fn an_endpoint_that_hits_memory_pressure_twice_warns_once_and_is_not_retri
     let h = Harness::memory_pressure_on_tags(10);
     let r = run(&h, options(Capabilities::STANDARD), HOST).await;
     assert_eq!(memory_warnings(&r), 1, "{:?}", kinds(&r));
-    assert_eq!(count_of(&r, "identified"), 1, "still reported, without models");
+    assert_eq!(
+        count_of(&r, "identified"),
+        1,
+        "still reported, without models"
+    );
     assert_eq!(count_of(&r, "found"), 0);
-    assert_eq!(tag_requests(&h), 2, "the first attempt and exactly one retry");
+    assert_eq!(
+        tag_requests(&h),
+        2,
+        "the first attempt and exactly one retry"
+    );
     assert_eq!(identify_budget_exhausted(&r), Some(1));
 }
 

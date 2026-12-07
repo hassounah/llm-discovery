@@ -484,7 +484,10 @@ impl Identify {
 
     /// The retry of a deferred endpoint, run once at the end of the stage.
     async fn retry(self, deferred: Deferred) {
-        let Deferred { target, report: first } = deferred;
+        let Deferred {
+            target,
+            report: first,
+        } = deferred;
         if self.cancel.is_cancelled() {
             let pressure = Counters {
                 budget_exhausted: first.counters.budget_exhausted,

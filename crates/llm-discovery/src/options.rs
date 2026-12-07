@@ -1331,9 +1331,7 @@ mod tests {
                 .per_host_concurrency(MAX_CONCURRENCY))
             .is_ok()
         );
-        assert!(
-            build(|b| b.limits(Limits::default().ping_concurrency(MAX_CONCURRENCY))).is_ok()
-        );
+        assert!(build(|b| b.limits(Limits::default().ping_concurrency(MAX_CONCURRENCY))).is_ok());
         assert_invalid(
             build(|b| b.connect_concurrency(MAX_CONCURRENCY + 1)),
             "connect_concurrency",
