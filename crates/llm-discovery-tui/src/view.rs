@@ -105,8 +105,9 @@ pub fn load_label(l: llm_discovery::LoadState) -> Option<&'static str> {
 }
 
 /// The label of a cached endpoint row (TRD 3.7.1). The row itself is not a request, so it says no
-/// credentials were sent for it; a hint inside the targets and the sweep plan is handled by the
-/// sweep lane, which may offer a credential (decision M8). With Hints off the scan does not re-check it, and the row says how to.
+/// credentials were sent for it. If the sweep finds the same endpoint open, the sweep's result
+/// replaces the cached row and follows the normal credential rules. With Hints off the scan does
+/// not re-check it, and the row says how to.
 #[must_use]
 pub fn cached_label(last_seen: &str, rechecked: bool) -> String {
     let base = format!("cached, unconfirmed · last seen {last_seen} · no credentials sent");

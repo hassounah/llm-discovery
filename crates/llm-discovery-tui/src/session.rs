@@ -1,8 +1,8 @@
 //! The hint cache and the clipboard as the app uses them (plan 4.4, TRD 3.7).
 //!
 //! At start the cache is opened and its entries become cached rows. When Hints is on they are also
-//! offered to the scan as `cached_hints`. Those outside the sweep's coverage never receive a
-//! credential; those inside the targets and the sweep plan are owned by the sweep lane. After a
+//! offered to the scan as `cached_hints`, which never receive a credential; if the sweep also finds
+//! the same endpoint open, the sweep's result (with the normal credential rules) is used. After a
 //! scan the endpoints it confirmed are merged into the cache and saved.
 
 use std::io::stdout;

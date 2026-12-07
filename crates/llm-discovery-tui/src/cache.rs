@@ -2,8 +2,8 @@
 //!
 //! After a scan the TUI remembers which endpoints it found, in `last-scan.json` under the user's
 //! cache directory. The next run shows them as cached rows and, when the Hints capability is on,
-//! offers them to the scan as `cached_hints`. A hint outside the sweep's coverage never receives a
-//! credential; one inside the targets and the sweep plan is owned by the sweep lane and may.
+//! offers them to the scan as `cached_hints`. A cached hint never receives a credential; if the sweep
+//! also finds the same endpoint open, the sweep's result (with the normal credential rules) is used.
 //!
 //! The file is **not trusted** when it is read back: another user, or another program, could have
 //! put anything there.
