@@ -1500,8 +1500,10 @@ async fn scan_gated_with(
     let plan_port = if in_plan {
         server.addr.port()
     } else {
-        // Another port: the sweep is on, and it does not look at the server's.
-        server.addr.port().wrapping_add(1).max(1024)
+        // A port nothing listens on: the sweep is on, and it does not look at the server's. Not the
+        // next port up, which another test's server may hold.
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        closed.local_addr().unwrap().port()
     };
     let providers = Providers::builtin()
         .set_ports(ProviderId::LITELLM, [plan_port])
