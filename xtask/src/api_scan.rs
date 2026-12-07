@@ -15,6 +15,20 @@ use serde_json::Value;
 /// The nightly used for rustdoc JSON. Pinned so the JSON format does not drift under us.
 pub const PINNED_NIGHTLY: &str = "nightly-2026-11-20";
 
+/// The rustdoc JSON `format_version` of [`PINNED_NIGHTLY`]. Bump it with the nightly, after checking
+/// that the walk below still reads the new shape.
+const EXPECTED_FORMAT_VERSION: u64 = 61;
+
+/// Public items of `llm-discovery` that must appear in the rustdoc JSON. If none of the usual ones
+/// is seen the document was not read correctly, and an empty result would mean nothing.
+const CANARIES: &[&str] = &[
+    "Scanner",
+    "ScanOptions",
+    "Targets",
+    "Credentials",
+    "ScanEvent",
+];
+
 /// Crates whose types are always allowed.
 const ALLOWED_CRATES: &[&str] = &["std", "core", "alloc"];
 
@@ -104,11 +118,75 @@ fn run_pass(workspace_root: &Path, pass: Pass) -> Result<Vec<Violation>, String>
         .map_err(|e| format!("failed to read {}: {e}", json_path.display()))?;
     let doc: Value =
         serde_json::from_str(&text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
-    Ok(scan_doc(&doc, pass))
+    check_doc(&doc, pass)
 }
 
-/// Checks a parsed rustdoc JSON document.
-pub fn scan_doc(doc: &Value, pass: Pass) -> Vec<Violation> {
+/// Checks that a parsed rustdoc JSON document looks like the one this scan understands, then scans
+/// it. Fails closed: a document that has the wrong format version, lacks `index`, `paths` or
+/// `external_crates`, shows none of the crate's well-known public types, or has no type reference
+/// that resolves is an error, never "clean". Otherwise a bumped nightly that changes the JSON
+/// shape would make every item be skipped and the scan pass while a foreign type is exposed.
+///
+/// # Errors
+///
+/// Returns a message saying what was missing.
+pub fn check_doc(doc: &Value, pass: Pass) -> Result<Vec<Violation>, String> {
+    let version = doc.get("format_version").and_then(Value::as_u64);
+    if version != Some(EXPECTED_FORMAT_VERSION) {
+        return Err(format!(
+            "rustdoc JSON format_version is {}, expected {EXPECTED_FORMAT_VERSION} (the format of \
+             {PINNED_NIGHTLY}); update the scan with the nightly",
+            version.map_or_else(|| "missing".to_owned(), |v| v.to_string())
+        ));
+    }
+    let Some(index) = doc.get("index").and_then(Value::as_object) else {
+        return Err("rustdoc JSON has no `index` object".to_owned());
+    };
+    for key in ["paths", "external_crates"] {
+        if !doc.get(key).is_some_and(Value::is_object) {
+            return Err(format!("rustdoc JSON has no `{key}` object"));
+        }
+    }
+    let public: BTreeSet<&str> = index
+        .values()
+        .filter(|item| {
+            item.get("crate_id").and_then(Value::as_u64) == Some(0)
+                && item.get("visibility").and_then(Value::as_str) == Some("public")
+        })
+        .filter_map(|item| item.get("name").and_then(Value::as_str))
+        .collect();
+    if public.is_empty() {
+        return Err("rustdoc JSON lists no public item of the crate".to_owned());
+    }
+    let missing: Vec<&str> = CANARIES
+        .iter()
+        .copied()
+        .filter(|name| !public.contains(name))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "rustdoc JSON does not list the public items {}; if they were renamed, update CANARIES, \
+             otherwise the JSON shape changed",
+            missing.join(", ")
+        ));
+    }
+    let refs = surface_refs(index);
+    let paths = doc.get("paths").and_then(Value::as_object);
+    let resolved = refs
+        .iter()
+        .filter(|(_, id)| paths.is_some_and(|p| p.contains_key(id)))
+        .count();
+    if resolved == 0 {
+        return Err(format!(
+            "none of the {} type references on the public surface resolves in `paths`",
+            refs.len()
+        ));
+    }
+    Ok(scan_doc(doc, pass))
+}
+
+/// Scans a document that `check_doc` accepted.
+fn scan_doc(doc: &Value, pass: Pass) -> Vec<Violation> {
     let Some(index) = doc.get("index").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -570,8 +648,81 @@ mod tests {
         assert_eq!(found[0].item, "0");
     }
 
+    /// A document `check_doc` accepts: the format version, every canary as a public item, and one
+    /// public function whose parameter resolves to `reqwest::Client` (so it has one violation).
+    fn checkable_doc() -> Value {
+        let mut index = serde_json::Map::new();
+        for (i, name) in CANARIES.iter().enumerate() {
+            index.insert((i + 1).to_string(), public_struct(name));
+        }
+        index.insert("10".into(), public_fn("get", 100));
+        let mut d = doc(
+            Value::Object(index),
+            json!({"100": {"crate_id": 3, "path": ["reqwest", "Client"]}}),
+        );
+        d["format_version"] = json!(EXPECTED_FORMAT_VERSION);
+        d
+    }
+
     #[test]
-    fn document_without_an_index_is_clean() {
-        assert_eq!(scan_doc(&json!({})), vec![]);
+    fn a_complete_document_is_checked_and_scanned() {
+        let found = check_doc(&checkable_doc(), Pass::Default).expect("accepted");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].foreign, "reqwest::Client");
+    }
+
+    /// PR #18 review M12: a document the scan cannot read is an error, never "clean".
+    #[test]
+    fn a_document_without_an_index_is_an_error() {
+        let mut d = checkable_doc();
+        d.as_object_mut().expect("object").remove("index");
+        let err = check_doc(&d, Pass::Default).expect_err("no index");
+        assert!(err.contains("index"), "{err}");
+        let err = check_doc(&json!({}), Pass::Default).expect_err("empty document");
+        assert!(err.contains("format_version"), "{err}");
+    }
+
+    #[test]
+    fn a_document_without_paths_or_external_crates_is_an_error() {
+        for key in ["paths", "external_crates"] {
+            let mut d = checkable_doc();
+            d.as_object_mut().expect("object").remove(key);
+            let err = check_doc(&d, Pass::Default).expect_err(key);
+            assert!(err.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn another_format_version_is_an_error() {
+        for version in [json!(EXPECTED_FORMAT_VERSION + 1), json!("61"), Value::Null] {
+            let mut d = checkable_doc();
+            d["format_version"] = version;
+            let err = check_doc(&d, Pass::Default).expect_err("version");
+            assert!(err.contains("format_version"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_document_with_no_public_items_is_an_error() {
+        let mut d = checkable_doc();
+        d["index"] = json!({});
+        let err = check_doc(&d, Pass::Default).expect_err("nothing public");
+        assert!(err.contains("no public item"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_canary_is_an_error() {
+        let mut d = checkable_doc();
+        d["index"].as_object_mut().expect("index").remove("1");
+        let err = check_doc(&d, Pass::Default).expect_err("canary");
+        assert!(err.contains("Scanner"), "{err}");
+    }
+
+    #[test]
+    fn references_that_do_not_resolve_are_an_error() {
+        let mut d = checkable_doc();
+        d["paths"] = json!({});
+        let err = check_doc(&d, Pass::Default).expect_err("unresolved");
+        assert!(err.contains("resolves"), "{err}");
     }
 }
