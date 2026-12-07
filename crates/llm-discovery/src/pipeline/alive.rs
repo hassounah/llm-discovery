@@ -28,9 +28,12 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::rtt::RttTable;
-use super::stage::{EventSink, StageCtx, StageStatsHandle};
+use super::stage::{
+    EventSink, StageCtx, StageStatsHandle, internal_error_warning, report_join_error,
+};
 use super::sweep::{ConnectResult, Connector};
 use crate::cancel::CancelToken;
+use crate::capability::Capability;
 use crate::event::{AliveMethod, ScanEvent, ScanWarning};
 use crate::target::HostRef;
 
@@ -275,8 +278,21 @@ impl AliveShared {
                 });
                 None
             }
-            Ok((_, ConnectResult::Unreachable | ConnectResult::Failed)) | Err(_) => {
+            Ok((_, ConnectResult::Unreachable | ConnectResult::Failed)) => {
                 self.stats.update(|s| s.errors += 1);
+                None
+            }
+            Err(error) => {
+                self.stats.update(|s| s.errors += 1);
+                if error.is_panic() {
+                    tracing::error!(%ip, "a HostAlive probe panicked");
+                    if let Some(warning) = internal_error_warning(Capability::HostAlive, Some(ip)) {
+                        self.pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(warning);
+                    }
+                }
                 None
             }
         }
@@ -373,9 +389,10 @@ pub(crate) async fn run_alive(mut ctx: StageCtx<IpAddr, HostRef>, config: AliveC
             },
             () = ctx.cancel.cancelled() => break,
         };
-        let shared = Arc::clone(&shared);
+        let task_shared = Arc::clone(&shared);
         let output = ctx.output.clone();
         tasks.spawn(async move {
+            let shared = task_shared;
             let method = tokio::select! {
                 method = shared.check(ip) => method,
                 () = shared.cancel.cancelled() => None,
@@ -398,7 +415,19 @@ pub(crate) async fn run_alive(mut ctx: StageCtx<IpAddr, HostRef>, config: AliveC
                 () = shared.cancel.cancelled() => {}
             }
         });
-        while tasks.try_join_next().is_some() {}
+        while let Some(done) = tasks.try_join_next() {
+            settle_host_task(&shared, done).await;
+        }
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(done) = tasks.join_next().await {
+        settle_host_task(&shared, done).await;
+    }
+}
+
+/// Counts a host task that panicked as an internal error.
+async fn settle_host_task(shared: &AliveShared, done: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = done {
+        shared.stats.update(|s| s.errors += 1);
+        report_join_error(&shared.events, Capability::HostAlive, None, &error).await;
+    }
 }

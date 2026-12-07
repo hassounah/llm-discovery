@@ -240,8 +240,10 @@ pub struct ScanSummary {
     pub models: u64,
     /// Warnings raised.
     pub warnings: u64,
-    /// Endpoint tasks that panicked. Each also raised an `EndpointError` warning whose message is
-    /// "internal error". Non-zero means a bug in this library: the results may be missing endpoints.
+    /// Tasks that panicked: endpoint tasks and the tasks of the sweep, liveness and pipeline
+    /// stages. Each also raised an `EndpointError` warning whose message is "internal error". Non-zero
+    /// means a bug in this library, or a tokio runtime built without the I/O and time drivers (see
+    /// [`scan_stream`](crate::scan_stream)): the results may be missing endpoints.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub internal_errors: u64,
     /// Whether the scan was cancelled.

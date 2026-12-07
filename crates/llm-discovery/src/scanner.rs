@@ -77,6 +77,13 @@ pub async fn scan_with(
 /// **Poll the stream, or the scan pauses**: events are back-pressured. Dropping the stream cancels
 /// the scan.
 ///
+/// # Runtime
+///
+/// The scan runs on the current tokio runtime, which must have its I/O and time drivers enabled
+/// (`Builder::enable_all`, or `#[tokio::main]`). On a runtime without them every connect panics;
+/// that is reported as `ScanSummary::internal_errors` and `EndpointError` warnings, and the scan
+/// finds nothing.
+///
 /// # Errors
 ///
 /// Returns a [`ScanError`] when the HTTP client cannot be built, or `NoRuntime` when called outside

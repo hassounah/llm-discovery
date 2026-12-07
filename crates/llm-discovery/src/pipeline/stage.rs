@@ -16,11 +16,14 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinError;
+use url::Url;
 
 use super::ledger::EventTap;
 use crate::cancel::CancelToken;
+use crate::capability::Capability;
 use crate::credentials::Credential;
-use crate::event::{ScanEvent, StageStats};
+use crate::event::{INTERNAL_ERROR, ScanEvent, ScanWarning, StageStats};
 use crate::http::transport::Origin;
 use crate::model::{DiscoveredEndpoint, ModelCard};
 
@@ -149,6 +152,49 @@ impl EventSink {
         }
         true
     }
+}
+
+/// The warning for a task that panicked, which the ledger counts in `ScanSummary::internal_errors`.
+///
+/// The warning needs a URL. With `ip` it is `http://<ip>/`; without one it is
+/// `llm-discovery-internal://<stage>/`, which names the stage and no endpoint. `None` only if the
+/// URL cannot be built, which does not happen for these inputs.
+pub(crate) fn internal_error_warning(stage: Capability, ip: Option<IpAddr>) -> Option<ScanWarning> {
+    let mut url = match ip {
+        Some(_) => Url::parse("http://localhost/").ok()?,
+        None => {
+            let name = format!("{stage:?}").to_lowercase();
+            Url::parse(&format!("llm-discovery-internal://{name}/")).ok()?
+        }
+    };
+    if let Some(ip) = ip {
+        url.set_ip_host(ip).ok()?;
+    }
+    Some(ScanWarning::EndpointError {
+        url,
+        stage,
+        message: INTERNAL_ERROR.to_owned(),
+    })
+}
+
+/// Handles the outcome of joining a stage-internal task: a panic is logged and reported as an
+/// internal error (rule M5). Cancellation is the normal way tasks are stopped and is ignored.
+///
+/// Returns whether the task panicked.
+pub(crate) async fn report_join_error(
+    events: &EventSink,
+    stage: Capability,
+    ip: Option<IpAddr>,
+    error: &JoinError,
+) -> bool {
+    if !error.is_panic() {
+        return false;
+    }
+    tracing::error!(?stage, ?ip, "a stage task panicked");
+    if let Some(warning) = internal_error_warning(stage, ip) {
+        let _ = events.send(ScanEvent::Warning(warning)).await;
+    }
+    true
 }
 
 /// Everything a stage needs.

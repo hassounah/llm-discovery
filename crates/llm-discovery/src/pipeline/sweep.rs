@@ -12,7 +12,14 @@
 //! - timeout: `timed_out += 1`;
 //! - `EMFILE` / `ENFILE`: the probe pauses 50 to 200 ms and tries again, the pool shrinks by 10%
 //!   (floor 16), `emfile` is counted and one `FdLimitClamped` warning is emitted;
-//! - host or network unreachable: the host's remaining ports are cancelled.
+//! - host or network unreachable (`EHOSTUNREACH`, `ENETUNREACH`): that port only is counted as
+//!   filtered (in `errors`) and is not re-tested. The host's other ports are still probed, because a
+//!   reject-style firewall (firewalld's default) answers one closed port with this error while
+//!   another port of the same host is open (PR #18 review H1).
+//!
+//! A probe or host-driver task that panics is reported as an internal error (PR #18 review M5); the
+//! sweep needs a runtime with the I/O and time drivers enabled (`enable_all`), or every connect
+//! panics.
 //!
 //! Once a host is known to be alive (another port answered, or HostAlive confirmed it) each port
 //! that timed out is re-tested once with the `max` timeout (`retested`, `recovered`). Sweeps never
@@ -34,8 +41,9 @@ use tokio::task::JoinSet;
 
 use super::limits::shrink_pool;
 use super::rtt::RttTable;
-use super::stage::{EventSink, StageCtx, StageStatsHandle};
+use super::stage::{EventSink, StageCtx, StageStatsHandle, report_join_error};
 use crate::cancel::CancelToken;
+use crate::capability::Capability;
 use crate::event::{ScanEvent, ScanWarning};
 use crate::http::fetch::emfile_backoff;
 use crate::outcome::OpenPort;
@@ -164,9 +172,10 @@ enum Probe {
     /// Refused: the host answered.
     Closed,
     TimedOut,
-    Unreachable,
+    /// Host or network unreachable: this port is filtered.
+    Filtered,
     Failed,
-    /// Cancelled, or skipped because the host was cancelled.
+    /// Cancelled.
     Stopped,
 }
 
@@ -249,16 +258,10 @@ impl SweepShared {
     }
 
     /// Probes one port while holding `permit`. The permit is released when this returns.
-    async fn probe(
-        &self,
-        _permit: OwnedSemaphorePermit,
-        addr: SocketAddr,
-        dead: &AtomicBool,
-        pass: Pass,
-    ) -> Probe {
+    async fn probe(&self, _permit: OwnedSemaphorePermit, addr: SocketAddr, pass: Pass) -> Probe {
         let mut pauses = 0u32;
         loop {
-            if dead.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() {
                 return Probe::Stopped;
             }
             let timeout = match pass {
@@ -279,15 +282,7 @@ impl SweepShared {
                     return Probe::Closed;
                 }
                 ConnectResult::TimedOut => return Probe::TimedOut,
-                ConnectResult::Unreachable => {
-                    // The flag is set here, not when the result is settled, so that no probe that
-                    // starts after this one connects. Only the first report counts.
-                    return if dead.swap(true, Ordering::AcqRel) {
-                        Probe::Stopped
-                    } else {
-                        Probe::Unreachable
-                    };
-                }
+                ConnectResult::Unreachable => return Probe::Filtered,
                 ConnectResult::Failed => return Probe::Failed,
                 ConnectResult::Emfile => {
                     self.on_emfile();
@@ -334,12 +329,11 @@ impl SweepShared {
         host: &HostRef,
         ports: &[u16],
         pass: Pass,
-        dead: &Arc<AtomicBool>,
     ) -> Tally {
         let mut tally = Tally::default();
         let mut set: JoinSet<(u16, Probe)> = JoinSet::new();
         for &port in ports {
-            if tally.stop || dead.load(Ordering::Acquire) {
+            if tally.stop {
                 break;
             }
             // P4: the permit is held before the task exists.
@@ -352,9 +346,8 @@ impl SweepShared {
                 Pass::Retest => self.stats.update(|s| s.retested += 1),
             }
             let shared = Arc::clone(self);
-            let flag = Arc::clone(dead);
             let addr = SocketAddr::new(host.ip, port);
-            set.spawn(async move { (port, shared.probe(permit, addr, &flag, pass).await) });
+            set.spawn(async move { (port, shared.probe(permit, addr, pass).await) });
             while let Some(done) = set.try_join_next() {
                 self.settle(host, pass, done, &mut tally).await;
             }
@@ -374,9 +367,13 @@ impl SweepShared {
         tally: &mut Tally,
     ) {
         self.flush_warning().await;
-        let Ok((port, probe)) = done else {
-            self.stats.update(|s| s.errors += 1);
-            return;
+        let (port, probe) = match done {
+            Ok(finished) => finished,
+            Err(error) => {
+                self.stats.update(|s| s.errors += 1);
+                report_join_error(&self.events, Capability::PortSweep, Some(host.ip), &error).await;
+                return;
+            }
         };
         match probe {
             Probe::Open(rtt) => {
@@ -395,8 +392,8 @@ impl SweepShared {
                     tally.timed_out.push(port);
                 }
             }
-            // The host's remaining ports were cancelled when the probe saw the error.
-            Probe::Unreachable | Probe::Failed => self.stats.update(|s| s.errors += 1),
+            // A filtered port says nothing about the host's other ports, so it is only counted.
+            Probe::Filtered | Probe::Failed => self.stats.update(|s| s.errors += 1),
             Probe::Stopped => {}
         }
     }
@@ -404,32 +401,21 @@ impl SweepShared {
     /// Sweeps one host: all ports concurrently, then one re-test of the ports that timed out when
     /// the host is known to be alive.
     pub(crate) async fn sweep_host(self: &Arc<Self>, host: &HostRef) {
-        let dead = Arc::new(AtomicBool::new(false));
-        let first = self.run_pass(host, &self.ports, Pass::First, &dead).await;
+        let first = self.run_pass(host, &self.ports, Pass::First).await;
         let alive = first.alive || self.hosts_known_alive;
-        if first.stop
-            || !alive
-            || first.timed_out.is_empty()
-            || dead.load(Ordering::Acquire)
-            || self.cancel.is_cancelled()
-        {
+        if first.stop || !alive || first.timed_out.is_empty() || self.cancel.is_cancelled() {
             return;
         }
-        let _ = self
-            .run_pass(host, &first.timed_out, Pass::Retest, &dead)
-            .await;
+        let _ = self.run_pass(host, &first.timed_out, Pass::Retest).await;
     }
 
     /// Sweeps a single port of `host` (a hint endpoint when Identify is off).
     pub(crate) async fn sweep_port(self: &Arc<Self>, host: &HostRef, port: u16) {
-        let dead = Arc::new(AtomicBool::new(false));
-        let first = self.run_pass(host, &[port], Pass::First, &dead).await;
+        let first = self.run_pass(host, &[port], Pass::First).await;
         if first.stop || first.timed_out.is_empty() || !self.hosts_known_alive {
             return;
         }
-        let _ = self
-            .run_pass(host, &first.timed_out, Pass::Retest, &dead)
-            .await;
+        let _ = self.run_pass(host, &first.timed_out, Pass::Retest).await;
     }
 }
 
@@ -454,12 +440,24 @@ pub(crate) async fn run_sweep(mut ctx: StageCtx<HostRef, OpenPort>, config: Swee
             },
             () = ctx.cancel.cancelled() => break,
         };
-        let shared = Arc::clone(&shared);
+        let task_shared = Arc::clone(&shared);
         drivers.spawn(async move {
             let _slot = slot;
-            shared.sweep_host(&host).await;
+            task_shared.sweep_host(&host).await;
         });
-        while drivers.try_join_next().is_some() {}
+        while let Some(done) = drivers.try_join_next() {
+            settle_driver(&shared, done).await;
+        }
     }
-    while drivers.join_next().await.is_some() {}
+    while let Some(done) = drivers.join_next().await {
+        settle_driver(&shared, done).await;
+    }
+}
+
+/// Counts a host driver that panicked as an internal error.
+async fn settle_driver(shared: &SweepShared, done: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = done {
+        shared.stats.update(|s| s.errors += 1);
+        report_join_error(&shared.events, Capability::PortSweep, None, &error).await;
+    }
 }

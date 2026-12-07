@@ -36,7 +36,7 @@ use super::limits::{open_fd_count, plan as plan_pools, raise_fd_limit, soft_fd_l
 use super::rtt::RttTable;
 use super::stage::{
     ENDPOINT_CHANNEL, EndpointCtx, EventSink, HOST_CHANNEL, HostMap, PORT_CHANNEL, StageCtx,
-    StageStatsHandle,
+    StageStatsHandle, report_join_error,
 };
 use super::stages::{
     AliasTable, IdentifyParts, Seen, Shared, drain, run_enrich, run_expander, run_identify,
@@ -961,7 +961,22 @@ async fn run<R: Resolve>(
     if ok && !cancel.is_cancelled() {
         spawn_stages(&wired, &mut set, &backends, hint_targets);
     }
-    while set.join_next().await.is_some() {}
+    // A stage or plumbing task that panicked is an internal error, not a quiet end (M5). The task
+    // is not mapped back to its stage, so it is attributed to the last stage that is switched on.
+    let last_stage = [
+        (wire.enrich, Capability::Enrich),
+        (wire.identify, Capability::Identify),
+        (wire.sweep, Capability::PortSweep),
+        (wire.alive, Capability::HostAlive),
+    ]
+    .into_iter()
+    .find_map(|(on, stage)| on.then_some(stage))
+    .unwrap_or(Capability::Hints);
+    while let Some(done) = set.join_next().await {
+        if let Err(error) = done {
+            report_join_error(&sink, last_stage, None, &error).await;
+        }
+    }
     if let Some((stop, handle)) = ticker {
         stop.cancel();
         let _ = handle.await;

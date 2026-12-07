@@ -345,8 +345,10 @@ async fn other_connect_errors_are_counted_and_not_retried() {
 }
 
 #[tokio::test]
-async fn unreachable_cancels_the_hosts_remaining_ports() {
-    // One permit makes the order deterministic: port 1 fails, so ports 2 to 5 never connect.
+async fn an_unreachable_port_does_not_stop_an_open_port_on_the_same_host() {
+    // PR #18 review H1. One permit makes the order deterministic: port 1 is reported unreachable
+    // (a reject-style firewall) before ports 2 to 5 are launched. They must still be probed, and
+    // the open ones found.
     let connector = Scripted::new(|addr, _, _| {
         if addr.port() == 1 {
             ConnectResult::Unreachable
@@ -356,9 +358,53 @@ async fn unreachable_cancels_the_hosts_remaining_ports() {
     });
     let mut rig = rig(&[1, 2, 3, 4, 5], Arc::clone(&connector) as _, 1, false);
     rig.shared.sweep_host(&host(1)).await;
-    assert_eq!(connector.calls().len(), 1);
-    assert_eq!(rig.stats().errors, 1);
+    assert_eq!(connector.calls().len(), 5, "every port is probed");
+    assert_eq!(rig.stats().errors, 1, "only the filtered port is counted");
+    let ports: Vec<u16> = rig.opens().into_iter().map(|(_, p)| p).collect();
+    assert_eq!(ports, vec![2, 3, 4, 5]);
+}
+
+#[tokio::test]
+async fn an_unreachable_port_is_not_retested() {
+    let connector = Scripted::new(|_, _, _| ConnectResult::Unreachable);
+    let mut rig = rig(&[1, 2], Arc::clone(&connector) as _, 4, true);
+    rig.shared.sweep_host(&host(1)).await;
+    let stats = rig.stats();
+    assert_eq!((stats.errors, stats.retested, stats.timed_out), (2, 0, 0));
+    assert_eq!(connector.calls().len(), 2);
     assert!(rig.opens().is_empty());
+}
+
+fn is_internal_error(event: &ScanEvent) -> bool {
+    matches!(
+        event,
+        ScanEvent::Warning(ScanWarning::EndpointError { message, .. })
+            if message == crate::event::INTERNAL_ERROR
+    )
+}
+
+#[tokio::test]
+async fn a_panicking_probe_is_an_internal_error() {
+    // PR #18 review M5: a panic in a probe task is reported, not counted as an ordinary error.
+    let connector = Scripted::new(|_, _, _| panic!("connector bug"));
+    let mut rig = rig(&[1], Arc::clone(&connector) as _, 1, false);
+    rig.shared.sweep_host(&host(1)).await;
+    let events = rig.events();
+    assert!(events.iter().any(is_internal_error), "{events:?}");
+}
+
+#[tokio::test]
+async fn a_panicking_host_driver_is_an_internal_error() {
+    let connector = Scripted::new(|_, _, _| open_ok());
+    let mut rig = rig(&[1], Arc::clone(&connector) as _, 1, false);
+    let mut drivers: JoinSet<()> = JoinSet::new();
+    drivers.spawn(async { panic!("driver bug") });
+    while let Some(done) = drivers.join_next().await {
+        settle_driver(&rig.shared, done).await;
+    }
+    assert_eq!(rig.stats().errors, 1);
+    let events = rig.events();
+    assert!(events.iter().any(is_internal_error), "{events:?}");
 }
 
 #[tokio::test]

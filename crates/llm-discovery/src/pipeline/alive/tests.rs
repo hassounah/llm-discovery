@@ -486,6 +486,43 @@ async fn unreachable_failed_and_emfile_probes_are_errors_not_answers() {
 }
 
 #[tokio::test]
+async fn a_panicking_probe_is_an_internal_error() {
+    // PR #18 review M5: the join error of a probe task is not just an ordinary error.
+    let ping: Arc<dyn PingBackend> = FakePing::new(|_, _| (ms(2), EchoOutcome::Silent));
+    let tcp = Scripted::new(|_, _| panic!("connector bug"));
+    let o = run(&[ip(1)], config(Some(ping), tcp, &[22])).await;
+    assert!(o.alive.is_empty());
+    assert_eq!(o.stats.errors, 1);
+    let internal = o.warnings.iter().filter(|w| {
+        matches!(w, ScanWarning::EndpointError { stage: Capability::HostAlive, message, .. }
+            if message == crate::event::INTERNAL_ERROR)
+    });
+    assert_eq!(internal.count(), 1, "{:?}", o.warnings);
+}
+
+#[tokio::test]
+async fn a_panicking_host_task_is_an_internal_error() {
+    struct PanicPing;
+    impl PingBackend for PanicPing {
+        fn echo(&self, _target: IpAddr, _seq: u16, _timeout: Duration) -> EchoFuture<'_> {
+            panic!("ping backend bug")
+        }
+    }
+    let ping: Arc<dyn PingBackend> = Arc::new(PanicPing);
+    let tcp = Scripted::new(|_, _| open());
+    let o = run(&[ip(1)], config(Some(ping), tcp, &[22])).await;
+    assert!(o.alive.is_empty());
+    assert!(
+        o.warnings.iter().any(|w| matches!(
+            w,
+            ScanWarning::EndpointError { message, .. } if message == crate::event::INTERNAL_ERROR
+        )),
+        "{:?}",
+        o.warnings
+    );
+}
+
+#[tokio::test]
 async fn an_unavailable_backend_warns_once_and_the_scan_goes_on_over_tcp() {
     let ping: Arc<dyn PingBackend> = FakePing::new(|_, _| {
         (
