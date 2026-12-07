@@ -55,6 +55,7 @@ impl IntervalSet {
         Self::from_vec(vec![Interval::new(lo, hi)])
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -177,6 +178,7 @@ impl AddrSet {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }

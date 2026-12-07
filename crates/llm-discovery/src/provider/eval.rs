@@ -78,15 +78,6 @@ impl Outcome {
             Outcome::Miss
         }
     }
-
-    /// Negation: `Match` and `Miss` swap; `Blocked` and `Unknown` stay.
-    pub(crate) fn not(self) -> Outcome {
-        match self {
-            Outcome::Match => Outcome::Miss,
-            Outcome::Miss => Outcome::Match,
-            other => other,
-        }
-    }
 }
 
 /// Evaluates a check against its response. 401 and 403 are `Blocked` before the expectation runs.
@@ -312,11 +303,6 @@ impl FieldMap {
         self.extract(doc).as_ref().and_then(coerce_string)
     }
 
-    /// The field as an unsigned integer.
-    pub(crate) fn extract_u64(&self, doc: &Value) -> Option<u64> {
-        self.extract(doc).as_ref().and_then(coerce_u64)
-    }
-
     /// The field as a context length.
     pub(crate) fn extract_context_length(&self, doc: &Value) -> Option<u64> {
         self.extract(doc).as_ref().and_then(coerce_context_length)
@@ -399,14 +385,6 @@ mod tests {
             }
         }
         assert_eq!(Outcome::any_of([]), Miss);
-    }
-
-    #[test]
-    fn not_table_never_turns_an_error_into_a_miss() {
-        assert_eq!(Outcome::Match.not(), Outcome::Miss);
-        assert_eq!(Outcome::Miss.not(), Outcome::Match);
-        assert_eq!(Outcome::Blocked.not(), Outcome::Blocked);
-        assert_eq!(Outcome::Unknown.not(), Outcome::Unknown);
     }
 
     #[test]
@@ -678,7 +656,6 @@ mod tests {
         );
         assert_eq!(FieldMap::ptr("/huge").extract_context_length(&doc), None);
         assert_eq!(FieldMap::ptr("/size").extract_size_bytes(&doc), Some(5));
-        assert_eq!(FieldMap::ptr("/size").extract_u64(&doc), Some(5));
         assert_eq!(
             FieldMap::ptr("/name").extract_string(&doc).as_deref(),
             Some("m")

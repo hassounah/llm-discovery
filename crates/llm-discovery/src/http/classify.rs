@@ -22,7 +22,8 @@ impl fmt::Display for UnpinnedHost {
 impl Error for UnpinnedHost {}
 
 impl FetchError {
-    /// A stable short name, used by the classification table and in tests.
+    /// A stable short name, used by the classification table in tests.
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Connect(ConnectKind::Refused) => "connect-refused",

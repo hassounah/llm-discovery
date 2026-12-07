@@ -9,31 +9,19 @@ pub mod blocking;
 mod cancel;
 mod capability;
 mod collect;
-// The eligibility resolver is consumed by the credential flow (plan step 2.5).
-#[allow(dead_code)]
 mod credentials;
 mod error;
 mod event;
-// The transport contract and stage interfaces are declared ahead of their users. Each allow is
-// removed once the pipeline (plan steps 2.1 to 3.4) consumes the module.
-#[allow(dead_code)]
 mod http;
 mod model;
 mod options;
 mod outcome;
-#[allow(dead_code)]
 mod pipeline;
-// The evaluator, DSL accessors and registry internals are consumed by identification (plan steps
-// 2.2 and 2.3); the allow is removed then.
-#[allow(dead_code)]
 mod provider;
-// The id and warning sanitizers are consumed by the identify and enrich stages (plan step 2.3).
-#[allow(dead_code)]
 mod sanitize;
 mod scanner;
-// Expansion, scope, resolution and preparation are consumed by the driver (plan step 3.3a).
-#[allow(dead_code)]
 mod target;
+// The helpers are shared with the integration tests, so a unit-test build does not use every one.
 #[cfg(test)]
 #[allow(dead_code)]
 mod test_support;

@@ -179,11 +179,13 @@ impl MemoryBudget {
     }
 
     /// The budget in bytes (rounded up to units).
+    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.total_units.saturating_mul(BYTES_PER_UNIT)
     }
 
     /// The bytes not currently charged.
+    #[cfg(test)]
     pub(crate) fn available_bytes(&self) -> usize {
         self.sem.available_permits().saturating_mul(BYTES_PER_UNIT)
     }

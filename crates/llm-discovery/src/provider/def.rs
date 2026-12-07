@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 #[cfg(feature = "unstable-provider-dsl")]
 use serde::de::Error as _;
+#[cfg(feature = "unstable-provider-dsl")]
 use serde::{Deserialize, Serialize};
 
 use super::ProviderId;
@@ -271,7 +272,9 @@ impl ProviderDefBuilder {
         self
     }
 
-    /// Sets the OpenAI base path.
+    /// Sets the OpenAI base path. The built-ins all use the default, so only the serialized form
+    /// (feature `unstable-provider-dsl`) and the tests set it.
+    #[cfg(any(feature = "unstable-provider-dsl", test))]
     pub fn openai_base_path(mut self, path: impl Into<String>) -> Self {
         self.openai_base_path = path.into();
         self
@@ -610,6 +613,7 @@ fn validate_path(path: &str, field: &str) -> Result<(), ProviderDefError> {
 }
 
 /// The serialized form of a [`ProviderDef`]; deserializing it runs the builder.
+#[cfg(feature = "unstable-provider-dsl")]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {

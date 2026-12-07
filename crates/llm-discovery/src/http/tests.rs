@@ -3,7 +3,6 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
@@ -11,11 +10,10 @@ use tokio::sync::Barrier;
 
 use super::classify::UnpinnedHost;
 use super::client::{HttpTransport, ScanTransport, TransportConfig};
-use super::fetch::{emfile_backoff, fetch_retrying_emfile};
+use super::fetch::emfile_backoff;
 use super::tls::{TrustMode, parse_pem};
 use super::transport::{
-    BodyClass, FetchError, FetchFuture, Fetched, Method, Origin, ParsedBody, RequestSpec, Scheme,
-    Transport,
+    BodyClass, FetchError, Fetched, Method, Origin, ParsedBody, RequestSpec, Scheme, Transport,
 };
 use crate::credentials::Credential;
 use crate::model::TlsStatus;
@@ -1416,92 +1414,6 @@ fn emfile_backoff_is_jittered_between_50_and_200_ms() {
     );
     let first = samples.first().copied();
     assert!(samples.iter().any(|d| Some(*d) != first), "no jitter");
-}
-
-/// Fails with `Emfile` a fixed number of times, then answers.
-struct FlakyFds {
-    left: Mutex<u32>,
-}
-
-impl Transport for FlakyFds {
-    fn fetch<'a>(
-        &'a self,
-        _origin: &'a Origin,
-        _req: &'a RequestSpec,
-        _class: BodyClass,
-        _auth: Option<&'a Credential>,
-        _timeout: Duration,
-    ) -> FetchFuture<'a> {
-        Box::pin(async move {
-            {
-                let mut left = self.left.lock().expect("lock");
-                if *left > 0 {
-                    *left -= 1;
-                    return Err(FetchError::Emfile);
-                }
-            }
-            Ok(Fetched {
-                status: 200,
-                headers: Vec::new(),
-                body: Arc::new(ParsedBody::Empty),
-                charge: None,
-                tls: TlsStatus::None,
-            })
-        })
-    }
-}
-
-#[tokio::test]
-async fn emfile_is_retried_after_a_backoff_and_counted() {
-    let t = FlakyFds {
-        left: Mutex::new(2),
-    };
-    let (got, emfiles) = fetch_retrying_emfile(
-        &t,
-        &ip_origin(false, 1),
-        &get("/"),
-        BodyClass::Fingerprint,
-        None,
-        SECOND,
-        Instant::now() + 5 * SECOND,
-    )
-    .await;
-    assert_eq!(got.expect("third try succeeds").status, 200);
-    assert_eq!(emfiles, 2);
-}
-
-#[tokio::test]
-async fn emfile_retries_never_outlive_the_deadline() {
-    let t = FlakyFds {
-        left: Mutex::new(u32::MAX),
-    };
-    let started = Instant::now();
-    let (got, emfiles) = fetch_retrying_emfile(
-        &t,
-        &ip_origin(false, 1),
-        &get("/"),
-        BodyClass::Fingerprint,
-        None,
-        SECOND,
-        Instant::now() + Duration::from_millis(400),
-    )
-    .await;
-    assert_eq!(got.expect_err("still out of fds").kind(), "emfile");
-    assert!(emfiles >= 1);
-    assert!(started.elapsed() < Duration::from_millis(1000));
-    // A deadline that has already passed is a timeout, with no request made.
-    let (got, emfiles) = fetch_retrying_emfile(
-        &t,
-        &ip_origin(false, 1),
-        &get("/"),
-        BodyClass::Fingerprint,
-        None,
-        SECOND,
-        Instant::now(),
-    )
-    .await;
-    assert_eq!(got.expect_err("expired").kind(), "timeout");
-    assert_eq!(emfiles, 0);
 }
 
 #[cfg(unix)]

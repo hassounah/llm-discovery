@@ -3,7 +3,7 @@
 //! [`literal_plan`] is the DNS-free part. [`Targets::preview`](super::Targets::preview) and
 //! [`prepare`] both use it, so a preview cannot disagree with the scan about literal addresses.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use ipnet::IpNet;
@@ -265,11 +265,6 @@ fn empty_error(
     }
 }
 
-/// The names that need resolving, for callers that build their own resolver map.
-pub(crate) fn pin_map_of(plan: &HostPlan) -> HashMap<String, Vec<IpAddr>> {
-    plan.pins.clone()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -440,6 +435,27 @@ mod tests {
             ),
             "{e}"
         );
+    }
+
+    #[tokio::test]
+    async fn two_names_for_one_address_keep_the_first_name_only() {
+        // PR #18 review M6: this is the documented "first name wins" rule on `HostMatcher::Host`.
+        // Both names are pinned, but the endpoint at the shared address carries the first one.
+        let r = FakeResolver::with(&[
+            ("a.lan", Ok(vec!["10.0.0.5"])),
+            ("b.lan", Ok(vec!["10.0.0.5"])),
+        ]);
+        let plan = run("a.lan, b.lan", &opts(false, 4096), &r, &no_ifaces())
+            .await
+            .unwrap();
+        let ip = "10.0.0.5".parse::<IpAddr>().unwrap();
+        assert_eq!(plan.hostnames[&ip], "a.lan");
+        assert_eq!(
+            plan.pins["b.lan"],
+            vec![ip],
+            "the second name is still pinned"
+        );
+        assert_eq!(plan.unique(), 1);
     }
 
     #[tokio::test]
@@ -834,13 +850,5 @@ mod tests {
         let p = preview(&targets("10.0.0.0/30"), &opts(false, 10));
         assert_eq!(p.literal_hosts, 2);
         assert!(p.local_ranges.is_empty());
-    }
-
-    #[test]
-    fn pin_map_is_a_copy_of_the_plan_pins() {
-        let mut plan = HostPlan::default();
-        plan.pins
-            .insert("gpu1".into(), vec!["10.0.0.1".parse().unwrap()]);
-        assert_eq!(pin_map_of(&plan), plan.pins);
     }
 }

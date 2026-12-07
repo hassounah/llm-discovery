@@ -189,6 +189,7 @@ impl HttpTransport {
     }
 
     /// The number of live pin-map entries across all scans. Zero once every scan has ended.
+    #[cfg(test)]
     pub(crate) fn pin_entries(&self) -> usize {
         self.gauge.load(Ordering::SeqCst)
     }
@@ -249,11 +250,13 @@ impl ScanTransport {
     }
 
     /// Lookups of names that were not pinned (each one failed closed).
+    #[cfg(test)]
     pub(crate) fn unpinned_lookups(&self) -> usize {
         self.unpinned.load(Ordering::SeqCst)
     }
 
     /// The number of clients (and so pools) this scan has created.
+    #[cfg(test)]
     pub(crate) fn client_count(&self) -> usize {
         self.lock_clients().len()
     }

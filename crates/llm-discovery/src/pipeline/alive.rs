@@ -48,6 +48,15 @@ pub(crate) const ECHO_SPACING: Duration = Duration::from_millis(250);
 pub(crate) const MIN_PING_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// How one echo ended.
+// Only the ICMP backend (feature `ping`) and the tests construct these; the stage matches on them
+// in every build.
+#[cfg_attr(
+    not(any(feature = "ping", test)),
+    allow(
+        dead_code,
+        reason = "constructed by the ICMP backend, which needs the `ping` feature"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EchoOutcome {
     /// A reply that matched the request (identifier, sequence and source).
@@ -69,7 +78,8 @@ pub(crate) trait PingBackend: Send + Sync {
     fn echo(&self, target: IpAddr, seq: u16, timeout: Duration) -> EchoFuture<'_>;
 }
 
-/// An echo reply as the wire gave it, for [`is_reply_to`].
+/// An echo reply as the wire gave it, for [`is_reply_to`]. Only the ICMP backend uses it.
+#[cfg(any(feature = "ping", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EchoReply {
     /// The address the packet came from.
@@ -87,6 +97,7 @@ pub(crate) struct EchoReply {
 /// `ident` is `None` where the kernel owns the identifier (Linux DGRAM ICMP sockets rewrite it), and
 /// then it is not compared. A reply from any other address, with another sequence number, or that is
 /// not an echo reply, is a stray and does not count.
+#[cfg(any(feature = "ping", test))]
 pub(crate) fn is_reply_to(target: IpAddr, ident: Option<u16>, seq: u16, reply: &EchoReply) -> bool {
     reply.is_echo_reply
         && reply.source.to_canonical() == target.to_canonical()

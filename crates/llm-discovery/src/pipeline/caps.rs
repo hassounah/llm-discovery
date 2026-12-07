@@ -52,6 +52,7 @@ impl Wiring {
     }
 
     /// The enabled stages in pipeline order, for `StageComplete`.
+    #[cfg(test)]
     pub(crate) fn stages(&self) -> Vec<Capability> {
         [
             (self.hints, Capability::Hints),

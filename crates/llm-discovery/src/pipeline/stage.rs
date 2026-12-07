@@ -103,6 +103,7 @@ pub(crate) struct EventSink {
 }
 
 impl EventSink {
+    #[cfg(test)]
     pub(crate) fn new(tx: mpsc::Sender<ScanEvent>, cancel: CancelToken) -> Self {
         Self {
             tx,

@@ -11,7 +11,7 @@ use url::Url;
 use super::classify::classify;
 use super::client::ScanTransport;
 use super::transport::{
-    BodyClass, FetchError, Fetched, Method, Origin, ParsedBody, RequestSpec, Scheme, Transport,
+    BodyClass, FetchError, Fetched, Method, Origin, ParsedBody, RequestSpec, Scheme,
 };
 use crate::credentials::Credential;
 use crate::model::TlsStatus;
@@ -349,47 +349,4 @@ pub(crate) fn emfile_backoff() -> Duration {
     let (lo, hi) = EMFILE_BACKOFF_MS;
     let r = RandomState::new().hash_one(Instant::now());
     Duration::from_millis(lo + r % (hi - lo + 1))
-}
-
-/// Fetches, and on `EMFILE` backs off and tries again until `deadline`. Those retries are not charged
-/// to any request budget, but they never outlive the endpoint deadline (Sec L6). Returns the result
-/// and how many `EMFILE` errors were seen, so the caller can shrink the pool and emit
-/// `FdLimitClamped`.
-pub(crate) async fn fetch_retrying_emfile(
-    transport: &dyn Transport,
-    origin: &Origin,
-    req: &RequestSpec,
-    class: BodyClass,
-    auth: Option<&Credential>,
-    timeout: Duration,
-    deadline: Instant,
-) -> (Result<Fetched, FetchError>, u32) {
-    let mut emfiles = 0u32;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            // A sleep can overshoot the deadline (Windows timers tick every 15 ms). When the last
-            // thing that happened was an EMFILE, that is the reason to report, not a timeout.
-            let error = if emfiles > 0 {
-                FetchError::Emfile
-            } else {
-                FetchError::Timeout
-            };
-            return (Err(error), emfiles);
-        }
-        match transport
-            .fetch(origin, req, class, auth, timeout.min(left))
-            .await
-        {
-            Err(FetchError::Emfile) => {
-                emfiles = emfiles.saturating_add(1);
-                let pause = emfile_backoff();
-                if Instant::now() + pause >= deadline {
-                    return (Err(FetchError::Emfile), emfiles);
-                }
-                tokio::time::sleep(pause).await;
-            }
-            other => return (other, emfiles),
-        }
-    }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, ring};
+#[cfg(test)]
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
@@ -47,6 +48,7 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
 /// # Errors
 ///
 /// A PEM syntax error, or a blob with no certificates in it.
+#[cfg(test)]
 pub(crate) fn parse_pem(blob: &[u8]) -> Result<Vec<CertificateDer<'static>>, pem::Error> {
     let certs = CertificateDer::pem_slice_iter(blob).collect::<Result<Vec<_>, _>>()?;
     if certs.is_empty() {

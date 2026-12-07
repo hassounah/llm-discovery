@@ -288,11 +288,6 @@ impl<'a> Fetcher<'a> {
         self.cancel.is_cancelled() || self.lock().counters.deadline_hit
     }
 
-    /// The per-request timeout.
-    pub(crate) fn timeout(&self) -> Duration {
-        self.bounds.timeout
-    }
-
     /// The counters so far.
     pub(crate) fn counters(&self) -> Counters {
         self.lock().counters
