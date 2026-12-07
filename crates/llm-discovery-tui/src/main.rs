@@ -15,7 +15,6 @@ mod headless;
 mod input;
 mod keymap;
 mod layout;
-#[allow(dead_code)]
 mod msg;
 mod session;
 mod startup;
@@ -29,6 +28,7 @@ mod ui;
 mod view;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write, stdout};
 use std::process::ExitCode;
 
@@ -83,6 +83,18 @@ fn clear_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The environment as text. `std::env::vars` panics on a name or value that is not Unicode, and an
+/// unrelated variable must not take the program down, so such pairs are skipped.
+fn utf8_vars<I>(pairs: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    pairs
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
@@ -93,7 +105,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         clear_cache()?;
         return Ok(ExitCode::SUCCESS);
     }
-    let vars: BTreeMap<String, String> = std::env::vars().collect();
+    let vars = utf8_vars(std::env::vars_os());
     if !stdout().is_terminal() || cli.json.is_some() {
         let code = headless::run(&cli, &vars).await;
         return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
@@ -141,4 +153,30 @@ async fn main() -> anyhow::Result<ExitCode> {
     drop(guard);
     result.context("running the interface")?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_vars_keeps_text_pairs() {
+        let vars = utf8_vars([(OsString::from("A"), OsString::from("1"))]);
+        assert_eq!(vars.get("A").map(String::as_str), Some("1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn utf8_vars_skips_pairs_that_are_not_unicode() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad = OsString::from_vec(vec![0x66, 0xff, 0x6f]);
+        let vars = utf8_vars([
+            (bad.clone(), OsString::from("v")),
+            (OsString::from("BAD_VALUE"), bad),
+            (OsString::from("GOOD"), OsString::from("ok")),
+        ]);
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars.get("GOOD").map(String::as_str), Some("ok"));
+    }
 }

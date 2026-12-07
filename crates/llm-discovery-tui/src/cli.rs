@@ -135,8 +135,6 @@ pub struct Cli {
 impl Cli {
     /// The targets as one string for `Targets::parse`, or `None` when none were given.
     #[must_use]
-    // Used by auto-start in plan step 4.2.
-    #[allow(dead_code)]
     pub fn targets_text(&self) -> Option<String> {
         let joined = self.targets.join(" ");
         (!joined.trim().is_empty()).then_some(joined)

@@ -346,7 +346,6 @@ impl App {
 
     /// The enabled providers. The scan starter reads this once scans are wired (plan step 3.3).
     #[must_use]
-    #[allow(dead_code)]
     pub fn enabled_providers(&self) -> Vec<ProviderId> {
         self.providers
             .iter()
