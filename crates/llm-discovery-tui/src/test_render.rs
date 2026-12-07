@@ -202,6 +202,26 @@ mod tests {
         app
     }
 
+    /// PR #18 review M5 follow-up: the library reports a panicked stage task as an `endpoint_error`
+    /// warning whose URL is `llm-discovery-internal://<stage>/` when no host is known. It is shown
+    /// as plain text, next to ordinary warnings, and survives the JSON round trip that headless
+    /// mode uses.
+    #[test]
+    fn an_internal_error_warning_with_a_non_http_url_renders_and_serializes() {
+        let json = r#"{"kind":"endpoint_error","url":"llm-discovery-internal://portsweep","stage":"port_sweep","message":"internal error"}"#;
+        let mut app = app_with_many_warnings(1, 0);
+        app.warnings
+            .push(serde_json::from_str(json).expect("internal warning"));
+        app.on_key(&key('w'));
+        let text = render(&app, &plain(), 100, 30);
+        assert!(text.contains("warning[endpoint_error]"), "{text}");
+        assert!(text.contains("internal error"), "{text}");
+        assert!(text.contains("host-000.example"), "{text}");
+        let back = serde_json::to_value(app.warnings.last().expect("warning")).expect("json");
+        assert_eq!(back["url"], "llm-discovery-internal://portsweep");
+        assert_eq!(back["kind"], "endpoint_error");
+    }
+
     /// PR #18 review M9: the warnings past the first screenful, and the "not kept" line, can be
     /// reached.
     #[test]
