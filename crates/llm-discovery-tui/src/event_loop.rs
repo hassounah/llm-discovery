@@ -354,7 +354,7 @@ mod tests {
         let flag = Arc::clone(&cancelled);
         let mut starter = move |_: &App, msgs: mpsc::Sender<Envelope>, generation: u64| {
             let (src_tx, src_rx) = mpsc::channel::<ScanEvent>(16);
-            let lines: Vec<ScanEvent> = include_str!("../tests/data/minimal.ndjson")
+            let lines: Vec<ScanEvent> = include_str!("test_data/minimal.ndjson")
                 .lines()
                 .map(|l| serde_json::from_str(l).expect(l))
                 .collect();

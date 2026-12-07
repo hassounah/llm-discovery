@@ -194,7 +194,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_ndjson_fixture_deserializes_and_flows_through() {
-        let text = include_str!("../tests/data/minimal.ndjson");
+        let text = include_str!("test_data/minimal.ndjson");
         let (src_tx, src_rx) = mpsc::channel(16);
         let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
         let mut count = 0;

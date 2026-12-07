@@ -60,6 +60,13 @@ The first release. `llm-discovery` and `llm-discovery-tui` share this version. P
 - A token-safety rule: when `LLM_DISCOVERY_TOKEN*` variables are set, the TUI does not auto-start
   and headless mode needs `--yes`.
 
+### Packaging
+
+- The published tarballs of both crates exclude `tests/` and the test fixtures and snapshots, so the
+  full test suite cannot run from an unpacked `.crate`. Packagers should build from the git tag.
+  `cargo build` and `cargo test --no-run` still work from the tarball: the TUI's test data lives in
+  `src/test_data/`.
+
 ### Behaviour that is part of the 0.1 contract
 
 - The shape of the JSON output (the model card and the event types) and the built-in provider

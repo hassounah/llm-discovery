@@ -121,3 +121,10 @@ suppressed, Enter commits, and Esc cancels. Ctrl-C quits in every mode.
 
 In the warnings and help windows, Up/Down (or k/j), PgUp/PgDn and Home/End scroll, and Esc, q or
 Enter closes. End shows the last line, including how many warnings were not kept.
+
+## Packaging
+
+The published `.crate` holds the sources and licences only. It leaves out `tests/` (the pty smoke
+tests and the headless tests) and the render snapshots, so `cargo test` cannot run the full test
+suite from the unpacked tarball. `cargo build` and `cargo test --no-run` work. Distro packagers
+should build from the git tag (`v0.1.0`) when they want to run the tests.

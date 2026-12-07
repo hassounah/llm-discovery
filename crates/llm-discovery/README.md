@@ -273,6 +273,13 @@ Nothing found? The `troubleshooting` module of the API documentation (the same t
 `docs/troubleshooting.md`) has one section per error code and covers servers bound to `127.0.0.1`,
 firewalls, authentication, ports, TLS, scope and timeouts.
 
+## Packaging
+
+The published `.crate` holds the sources, examples, docs and licences only. It leaves out `tests/`
+and the test fixtures and snapshots, so `cargo test` cannot run the full test suite from the
+unpacked tarball. Distro packagers and anyone who wants to run the tests should build from the git
+tag (`v0.1.0`), which has everything.
+
 ## License
 
 Licensed under either of Apache License, Version 2.0 or MIT license at your option.

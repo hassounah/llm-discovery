@@ -890,7 +890,7 @@ mod tests {
     }
 
     fn ndjson() -> Vec<ScanEvent> {
-        include_str!("../tests/data/minimal.ndjson")
+        include_str!("test_data/minimal.ndjson")
             .lines()
             .map(|l| serde_json::from_str(l).expect(l))
             .collect()
