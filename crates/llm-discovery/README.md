@@ -172,7 +172,7 @@ retained results (`max_retained_bytes`).
 Scan only networks you own or are authorised to test. Sweeps, and the HostAlive probes on ports 22 and
 445, may trigger IDS or EDR alerts. Hosts are scanned in shuffled order, a host cap (`max_hosts`)
 prevents accidents, and public addresses are refused unless you opt in with `allow_public_targets`. Five
-cloud metadata addresses are never scanned, even with that opt-in: `169.254.169.254`, `169.254.170.2`, `169.254.170.23`, `fd00:ec2::254` and `fd00:ec2::23` (the IPv4 ones are also excluded when embedded in an IPv4-mapped address or in a NAT64 prefix, `64:ff9b::/96` or `64:ff9b:1::/48`). Other metadata endpoints are not excluded. Those inside private or link-local ranges, such as Alibaba's `100.100.100.200`, can be scanned if you target them, and public ones are blocked only by the scope rule above. The User-Agent identifies this crate. Never install a program
+cloud metadata addresses are never scanned, even with that opt-in: `169.254.169.254`, `169.254.170.2`, `169.254.170.23`, `fd00:ec2::254`, `fd00:ec2::23`, `fd20:ce::254` (Google Compute Engine) and `fd00:c1::a9fe:a9fe` (Oracle Cloud) (the IPv4 ones are also excluded when embedded in an IPv4-mapped address or in a NAT64 prefix, `64:ff9b::/96` or `64:ff9b:1::/48`). Other metadata endpoints are not excluded. Those inside private or link-local ranges, such as Alibaba's `100.100.100.200`, can be scanned if you target them, and public ones are blocked only by the scope rule above. The User-Agent identifies this crate. Never install a program
 that uses it setuid or with `cap_net_raw`: ICMP is only ever sent through unprivileged sockets.
 
 ## Credentials

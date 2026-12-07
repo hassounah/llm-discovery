@@ -51,15 +51,29 @@ fn v6_set(blocks: &[Interval]) -> AddrSet {
     }
 }
 
-/// Metadata endpoints: `169.254.169.254` and `fd00:ec2::254` (the instance metadata services),
-/// `169.254.170.2` (ECS task metadata) and `169.254.170.23` and `fd00:ec2::23` (EKS Pod Identity).
-fn metadata_ips() -> [IpAddr; 5] {
+/// Metadata endpoints: `169.254.169.254` and `fd00:ec2::254` (the AWS instance metadata services),
+/// `169.254.170.2` (ECS task metadata), `169.254.170.23` and `fd00:ec2::23` (EKS Pod Identity), and
+/// the IPv6 forms of two other clouds' metadata servers, both ULAs and so in scope by default:
+///
+/// * `fd20:ce::254`, Google Compute Engine ("IPv6 address (only for IPv6-only VMs):
+///   `http://[fd20:ce::254]/computeMetadata/v1`", <https://cloud.google.com/compute/docs/metadata/overview>);
+/// * `fd00:c1::a9fe:a9fe`, Oracle Cloud Infrastructure ("listening on `fd00:c1::a9fe:a9fe` on
+///   IPv6-only VNICs", <https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm>).
+///
+/// Both pages were read on 2026-12-07. Other clouds' IPv6 forms were not checked.
+fn metadata_ips() -> [IpAddr; 7] {
     [
         IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
         IpAddr::V6("fd00:ec2::254".parse().unwrap_or(Ipv6Addr::UNSPECIFIED)),
         IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
         IpAddr::V4(Ipv4Addr::new(169, 254, 170, 23)),
         IpAddr::V6("fd00:ec2::23".parse().unwrap_or(Ipv6Addr::UNSPECIFIED)),
+        IpAddr::V6("fd20:ce::254".parse().unwrap_or(Ipv6Addr::UNSPECIFIED)),
+        IpAddr::V6(
+            "fd00:c1::a9fe:a9fe"
+                .parse()
+                .unwrap_or(Ipv6Addr::UNSPECIFIED),
+        ),
     ]
 }
 
@@ -231,6 +245,20 @@ mod tests {
                 "{ip} must be rejected even with allow_public"
             );
         }
+    }
+
+    #[test]
+    fn gcp_and_oci_ipv6_metadata_addresses_are_excluded() {
+        // PR #18 review M7. Both are ULAs, so they were in scope by default before.
+        for ip in ["fd20:ce::254", "fd00:c1::a9fe:a9fe"] {
+            assert!(!ok(ip, false), "{ip}");
+            assert!(!ok(ip, true), "{ip} must stay excluded with allow_public");
+        }
+        // Neighbours are fine.
+        assert!(ok("fd20:ce::253", false));
+        assert!(ok("fd20:ce::255", false));
+        assert!(ok("fd00:c1::a9fe:a9fd", false));
+        assert!(ok("fd00:c1::a9fe:a9ff", false));
     }
 
     #[test]
