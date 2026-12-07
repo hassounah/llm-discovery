@@ -331,11 +331,29 @@ fn halt_reason(view: &Fetcher<'_>) -> Ended {
 
 // ---- rule evaluation -------------------------------------------------------------------------
 
-async fn check_outcome(view: &Fetcher<'_>, check: &Check) -> Outcome {
-    match view
-        .fetch(&request_spec(&check.request), BodyClass::Fingerprint, true)
-        .await
-    {
+/// The body cap class of a check's request. A check that reads one of the provider's model-list
+/// paths, or the OpenAI `/models` path, gets the model-list cap: a long list would otherwise be
+/// refused at the fingerprint cap and the server not identified (PR #18 review M2). It is also the
+/// class of the later list fetch of the same request, so the fetcher's cache answers that one and the
+/// path is requested once.
+fn check_class(def: &ProviderDef, request: &Request) -> BodyClass {
+    let openai_models = format!("{}/models", def.openai_base_path());
+    let is_list = request.method == DslMethod::Get
+        && (request.path == openai_models
+            || def
+                .model_lists()
+                .iter()
+                .any(|l| l.request.method == DslMethod::Get && l.request.path == request.path));
+    if is_list {
+        BodyClass::List
+    } else {
+        BodyClass::Fingerprint
+    }
+}
+
+async fn check_outcome(view: &Fetcher<'_>, def: &ProviderDef, check: &Check) -> Outcome {
+    let class = check_class(def, &check.request);
+    match view.fetch(&request_spec(&check.request), class, true).await {
         Resp::Ok(response) => evaluate_check(check, &response),
         _ => Outcome::Unknown,
     }
@@ -343,10 +361,10 @@ async fn check_outcome(view: &Fetcher<'_>, check: &Check) -> Outcome {
 
 /// A rule's checks, ANDed. A `Miss` stops the evaluation, so a non-matching server is not asked
 /// more than it has to be.
-async fn rule_outcome(view: &Fetcher<'_>, rule: &Rule) -> Outcome {
+async fn rule_outcome(view: &Fetcher<'_>, def: &ProviderDef, rule: &Rule) -> Outcome {
     let mut seen = Vec::with_capacity(rule.checks.len());
     for check in &rule.checks {
-        let outcome = check_outcome(view, check).await;
+        let outcome = check_outcome(view, def, check).await;
         if outcome == Outcome::Miss {
             return Outcome::Miss;
         }
@@ -358,11 +376,12 @@ async fn rule_outcome(view: &Fetcher<'_>, rule: &Rule) -> Outcome {
 /// A provider's rules, ORed, stopping at the first match.
 async fn rules_outcome<'d>(
     view: &Fetcher<'_>,
+    def: &ProviderDef,
     rules: impl Iterator<Item = &'d Rule>,
 ) -> (Outcome, Option<&'d Rule>) {
     let mut seen = Vec::new();
     for rule in rules {
-        let outcome = rule_outcome(view, rule).await;
+        let outcome = rule_outcome(view, def, rule).await;
         if outcome == Outcome::Match {
             return (outcome, Some(rule));
         }
@@ -411,7 +430,7 @@ async fn search<'d>(view: &Fetcher<'_>, defs: &[&'d ProviderDef], two_pass: bool
                     break 'passes;
                 }
                 let rules = def.rules().iter().filter(|r| r.strength == strength);
-                let (outcome, rule) = rules_outcome(view, rules).await;
+                let (outcome, rule) = rules_outcome(view, def, rules).await;
                 if found.absorb(def, outcome, rule) {
                     break 'passes;
                 }
@@ -422,11 +441,11 @@ async fn search<'d>(view: &Fetcher<'_>, defs: &[&'d ProviderDef], two_pass: bool
             if view.halted() {
                 break;
             }
-            let (strong, rule) = rules_outcome(view, def.strong_rules()).await;
+            let (strong, rule) = rules_outcome(view, def, def.strong_rules()).await;
             if found.absorb(def, strong, rule) {
                 break;
             }
-            let (weak, rule) = rules_outcome(view, def.weak_rules()).await;
+            let (weak, rule) = rules_outcome(view, def, def.weak_rules()).await;
             if found.absorb(def, weak, rule) {
                 break;
             }
@@ -443,7 +462,7 @@ async fn guard_evals(
 ) -> Vec<GuardEval> {
     let guards = providers.guards_of(provider.id());
     join_all(guards.iter().map(|(def, enabled)| async move {
-        let (outcome, rule) = rules_outcome(view, def.strong_rules()).await;
+        let (outcome, rule) = rules_outcome(view, def, def.strong_rules()).await;
         GuardEval {
             id: def.id().clone(),
             enabled: *enabled,

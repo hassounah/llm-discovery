@@ -108,6 +108,50 @@ async fn an_affine_port_tries_its_own_provider_before_the_others() {
     );
 }
 
+/// An LM Studio `/api/v1/models` body of at least `min_bytes`.
+fn big_lm_studio_list(min_bytes: usize) -> serde_json::Value {
+    let padding = "x".repeat(900);
+    let mut models = Vec::new();
+    let mut size = 0;
+    let mut n = 0;
+    while size < min_bytes {
+        let model = json!({
+            "key": format!("publisher/model-{n}"),
+            "type": "llm",
+            "display_name": format!("Model {n}"),
+            "description": padding,
+            "loaded_instances": [],
+        });
+        size += model.to_string().len();
+        models.push(model);
+        n += 1;
+    }
+    json!({ "models": models })
+}
+
+#[tokio::test]
+async fn lm_studio_with_a_list_over_the_fingerprint_cap_is_still_identified() {
+    // PR #18 review M2: both LM Studio rules read a model list. Fetched at the 64 KiB fingerprint
+    // cap, a long list was `BodyTooLarge`, so the server was reported as generic OpenAI-compatible.
+    let rig = Rig::new();
+    let body = big_lm_studio_list(100 * 1024);
+    assert!(body.to_string().len() >= 100 * 1024);
+    rig.json(1234, "/api/v1/models", body);
+    let report = identify(&rig, &target(1234)).await;
+    let got = found(&report);
+    assert_eq!(got.endpoint.provider, Some(ProviderId::LM_STUDIO));
+    assert!(!got.models.is_empty());
+    // The rule and the model-list fetch are one request, answered from the cache the second time.
+    assert_eq!(count(&rig, "/api/v1/models"), 1);
+    assert!(
+        rig.ft
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/api/v1/models")
+            .all(|r| r.class == BodyClass::List)
+    );
+}
+
 #[tokio::test]
 async fn an_unclaimed_port_runs_every_strong_rule_before_any_weak_rule() {
     let rig = Rig::new();
