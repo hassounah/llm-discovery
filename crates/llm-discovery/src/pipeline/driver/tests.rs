@@ -154,6 +154,24 @@ impl Harness {
         })
     }
 
+    /// Like [`Harness::new`], with the first `times` GETs of `/api/tags` given up on for want of
+    /// memory budget, as a full budget does.
+    fn memory_pressure_on_tags(times: u32) -> Self {
+        Self::build(|rig| {
+            rig.ft.route(
+                RouteBuilder::get(HOST, OLLAMA, "/api/tags")
+                    .fail_first(
+                        times,
+                        crate::test_support::fake_transport::Failure::BudgetExhausted,
+                    )
+                    .respond(Canned::json(
+                        200,
+                        json!({"models": [{"name": "llama3.2:latest"}]}),
+                    )),
+            );
+        })
+    }
+
     fn build(overrides: impl FnOnce(&Rig)) -> Self {
         let rig = Rig::new();
         // Earlier routes win, so the overrides go in first.
@@ -331,6 +349,60 @@ async fn a_panicking_endpoint_task_is_reported_not_swallowed() {
     ));
     assert_eq!(r.summary.internal_errors, 1);
     assert!(r.summary.warnings >= 1);
+}
+
+fn memory_warnings(r: &Run) -> usize {
+    r.events
+        .iter()
+        .filter(|e| matches!(e, ScanEvent::Warning(w) if w.kind() == "memory_budget_exhausted"))
+        .count()
+}
+
+fn tag_requests(h: &Harness) -> usize {
+    h.ft.requests()
+        .iter()
+        .filter(|r| r.path == "/api/tags")
+        .count()
+}
+
+fn identify_budget_exhausted(r: &Run) -> Option<u64> {
+    r.events.iter().find_map(|e| match e {
+        ScanEvent::StageComplete {
+            stage: Capability::Identify,
+            stats,
+            ..
+        } => Some(stats.budget_exhausted),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn an_endpoint_that_hit_memory_pressure_is_retried_once_and_found() {
+    // PR #18 review M4: the model list was given up on for want of memory budget. The endpoint is
+    // tried once more when the stage has drained, and then it has its model and no warning.
+    let h = Harness::memory_pressure_on_tags(1);
+    let r = run(&h, options(Capabilities::STANDARD), HOST).await;
+    assert_eq!(memory_warnings(&r), 0, "{:?}", kinds(&r));
+    assert_eq!(count_of(&r, "identified"), 1, "{:?}", kinds(&r));
+    assert_eq!(count_of(&r, "found"), 1, "the model arrived with the retry");
+    assert_eq!(r.summary.models, 1);
+    assert_eq!(tag_requests(&h), 2, "one failed ask and one retry");
+    assert_eq!(
+        identify_budget_exhausted(&r),
+        Some(0),
+        "an endpoint the retry rescued is not counted as exhausted"
+    );
+}
+
+#[tokio::test]
+async fn an_endpoint_that_hits_memory_pressure_twice_warns_once_and_is_not_retried_again() {
+    let h = Harness::memory_pressure_on_tags(10);
+    let r = run(&h, options(Capabilities::STANDARD), HOST).await;
+    assert_eq!(memory_warnings(&r), 1, "{:?}", kinds(&r));
+    assert_eq!(count_of(&r, "identified"), 1, "still reported, without models");
+    assert_eq!(count_of(&r, "found"), 0);
+    assert_eq!(tag_requests(&h), 2, "the first attempt and exactly one retry");
+    assert_eq!(identify_budget_exhausted(&r), Some(1));
 }
 
 #[tokio::test]

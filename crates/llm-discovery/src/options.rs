@@ -976,8 +976,9 @@ impl Limits {
     /// A body with a declared length is charged for it when its headers arrive. A body without one is
     /// charged as its chunks arrive, never past `max_response_bytes`. While a body is parsed it is charged a second time for
     /// the parsed form (about three times its length for text that is not UTF-8). Charges never
-    /// wait. When the budget has no room, that request ends as inconclusive, the endpoint is not
-    /// reported as absent, and one `MemoryBudgetExhausted` warning names it. A scan of many large
+    /// wait. When the budget has no room, that request ends as inconclusive and the endpoint is not
+    /// reported as absent. Identify tries such an endpoint once more after the other endpoints are
+    /// done, and when that also finds no room one `MemoryBudgetExhausted` warning names it. A scan of many large
     /// endpoints therefore reads fewer of them at once rather than using more memory. Peak memory
     /// is about this budget plus connection buffers and the retained results
     /// (`max_retained_bytes`).

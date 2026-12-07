@@ -140,6 +140,8 @@ struct Route {
     requires: Option<HeaderValue>,
     unauthorized: Canned,
     latency: Duration,
+    /// Requests left to fail, and how, before the route answers normally.
+    transient: Option<(u32, Failure)>,
 }
 
 /// Builds a route. Finish with [`FakeTransport::route`].
@@ -170,6 +172,7 @@ impl RouteBuilder {
                 requires: None,
                 unauthorized: Canned::status(401),
                 latency: Duration::ZERO,
+                transient: None,
             },
         }
     }
@@ -181,6 +184,12 @@ impl RouteBuilder {
 
     pub(crate) fn fail(mut self, failure: Failure) -> Self {
         self.route.outcome = Outcome::Fail(failure);
+        self
+    }
+
+    /// Fails the first `times` requests with `failure`, then answers as the route says.
+    pub(crate) fn fail_first(mut self, times: u32, failure: Failure) -> Self {
+        self.route.transient = Some((times, failure));
         self
     }
 
@@ -314,16 +323,31 @@ impl FakeTransport {
             r.port == origin.port
                 && (r.host == origin.host || origin.pin.iter().any(|ip| ip.to_string() == r.host))
         };
-        let (route, host_has_routes) = {
-            let routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
-            (
-                routes
-                    .iter()
-                    .find(|r| on_host(r) && r.method == req.method && r.path == req.path)
-                    .cloned(),
-                routes.iter().any(on_host),
-            )
+        let (route, host_has_routes, transient) = {
+            let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+            let host_has_routes = routes.iter().any(on_host);
+            let found = routes
+                .iter_mut()
+                .find(|r| on_host(r) && r.method == req.method && r.path == req.path);
+            // A route scripted to fail its first few requests spends one of them here.
+            let (route, transient) = match found {
+                Some(r) => {
+                    let transient = match &mut r.transient {
+                        Some((left, failure)) if *left > 0 => {
+                            *left -= 1;
+                            Some(failure.clone())
+                        }
+                        _ => None,
+                    };
+                    (Some(r.clone()), transient)
+                }
+                None => (None, None),
+            };
+            (route, host_has_routes, transient)
         };
+        if let (Some(failure), Some(_)) = (&transient, &route) {
+            return Err(failure.to_error());
+        }
         let Some(route) = route else {
             if self.unrouted_404 && host_has_routes {
                 return Ok(Canned::status(404).into_fetched());

@@ -111,6 +111,9 @@ pub(crate) struct IdentifyReport {
     pub(crate) events: Vec<ScanEvent>,
     /// The request counters.
     pub(crate) counters: Counters,
+    /// A request was given up because the scan's memory budget was full, so the result may be
+    /// missing what a quieter moment would have found.
+    pub(crate) memory_exhausted: bool,
 }
 
 /// Converts a DSL request into a transport request.
@@ -237,6 +240,7 @@ pub(crate) async fn identify_endpoint(
         result,
         events,
         counters,
+        memory_exhausted: base.memory_exhausted(),
     }
 }
 

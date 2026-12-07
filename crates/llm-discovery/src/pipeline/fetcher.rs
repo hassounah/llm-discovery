@@ -350,6 +350,11 @@ impl<'a> Fetcher<'a> {
         resp
     }
 
+    /// Whether a request was given up because the scan's memory budget was full (PR #18 review M4).
+    pub(crate) fn memory_exhausted(&self) -> bool {
+        self.lock().exhausted_by_memory
+    }
+
     /// The warnings for resource limits this endpoint hit: one for a response over its cap and
     /// one for the scan's memory budget running out. Each is raised at most once per endpoint.
     pub(crate) fn pressure_warnings(&self, url: &Url, stage: Capability) -> Vec<ScanWarning> {

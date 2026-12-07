@@ -160,8 +160,10 @@ against `memory_budget_bytes` (default 64 MiB): a body with a declared length wh
 one without as its chunks arrive (never past `max_response_bytes`), and again while it is
 parsed. No single endpoint keeps more than `endpoint_cache_bytes` (default 8 MiB) of cached
 responses. Charges never wait: when the budget is full, that request ends as inconclusive instead
-of queuing, the endpoint is not reported as absent, and the scan raises one `memory_budget_exhausted`
-warning for it. A scan of many large endpoints therefore reads fewer of them at once, and says so,
+of queuing, and the endpoint is not reported as absent. Identify tries such an endpoint once more
+after the other endpoints are done, and if that finds no room the scan raises one
+`memory_budget_exhausted` warning for it. A scan of many large endpoints therefore reads fewer of them
+at once, and says so,
 rather than using more memory. Peak memory is about the budget plus connection buffers and the
 retained results (`max_retained_bytes`).
 

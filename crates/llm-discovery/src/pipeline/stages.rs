@@ -16,7 +16,7 @@ use url::Url;
 
 use super::enrich::enrich_endpoint;
 use super::fetcher::Counters;
-use super::identify::{Ended, Env, Target, identify_endpoint, target_url};
+use super::identify::{Ended, Env, IdentifyReport, Target, identify_endpoint, target_url};
 use super::stage::{EndpointCtx, EventSink, HostMap, StageCtx, StageStatsHandle};
 use crate::cancel::CancelToken;
 use crate::capability::Capability;
@@ -236,6 +236,17 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
     let mut hints_open = hints.is_some();
     let mut sweep_open = true;
     let mut tasks = Supervised::new(Capability::Identify, ctx.events.clone());
+    let deferrals = Arc::new(Deferrals::default());
+    let make_job = || Identify {
+        shared: Arc::clone(&shared),
+        hosts: Arc::clone(&ctx.hosts),
+        stats: ctx.stats.clone(),
+        events: ctx.events.clone(),
+        cancel: ctx.cancel.clone(),
+        aliases: Arc::clone(&aliases),
+        output: forward.then(|| ctx.output.clone()),
+        deferrals: Arc::clone(&deferrals),
+    };
     loop {
         // The cancel branch below is always enabled, so `else` could never fire: end here.
         if !hints_open && !sweep_open {
@@ -271,18 +282,29 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
         let Some(permit) = slot(&slots, &ctx.cancel).await else {
             break;
         };
-        let job = Identify {
-            shared: Arc::clone(&shared),
-            hosts: Arc::clone(&ctx.hosts),
-            stats: ctx.stats.clone(),
-            events: ctx.events.clone(),
-            cancel: ctx.cancel.clone(),
-            aliases: Arc::clone(&aliases),
-            output: forward.then(|| ctx.output.clone()),
-        };
+        let job = make_job();
         let url = target_url(&target);
         tasks.spawn(url, async move {
             job.run(target).await;
+            drop(permit);
+        });
+        tasks.reap().await;
+    }
+    tasks.finish().await;
+
+    // The one retry of the endpoints that gave up on the memory budget. Nothing waits for memory:
+    // the first pass is over, so the budget is as free as it will get, and each endpoint is tried
+    // once more at the pace of the slots.
+    for deferred in deferrals.take() {
+        let Some(permit) = slot(&slots, &ctx.cancel).await else {
+            // Cancelled: report what the first attempt found.
+            make_job().retry(deferred).await;
+            continue;
+        };
+        let job = make_job();
+        let url = target_url(&deferred.target);
+        tasks.spawn(url, async move {
+            job.retry(deferred).await;
             drop(permit);
         });
         tasks.reap().await;
@@ -357,6 +379,65 @@ impl Supervised {
     }
 }
 
+/// The most endpoints that wait for the end-of-stage retry (PR #18 review M4). Past it a
+/// memory-exhausted endpoint is reported as it is, so the wait set stays bounded.
+const MAX_DEFERRED: usize = 1024;
+
+/// An endpoint whose first attempt gave up on the memory budget, waiting for the retry.
+struct Deferred {
+    target: Target,
+    /// The first attempt's report, used as it is when the retry cannot run.
+    report: IdentifyReport,
+}
+
+/// The endpoints that wait for the end-of-stage retry.
+#[derive(Default)]
+struct Deferrals(Mutex<Vec<Deferred>>);
+
+impl Deferrals {
+    /// Queues `deferred`, or gives it back when the queue is full.
+    fn push(&self, deferred: Deferred) -> Result<(), Box<Deferred>> {
+        let mut queue = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= MAX_DEFERRED {
+            return Err(Box::new(deferred));
+        }
+        queue.push(deferred);
+        Ok(())
+    }
+
+    fn take(&self) -> Vec<Deferred> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+fn credential_url(event: &ScanEvent) -> Option<&Url> {
+    match event {
+        ScanEvent::Warning(ScanWarning::CredentialPresented { url, .. }) => Some(url),
+        _ => None,
+    }
+}
+
+/// Keeps the audit line of every credential the first attempt put on the wire: a line the retry
+/// did not repeat is added to the retry's events.
+fn keep_audit(first: &[ScanEvent], second: &mut Vec<ScanEvent>) {
+    let have: HashSet<Url> = second.iter().filter_map(credential_url).cloned().collect();
+    let missing = first
+        .iter()
+        .filter(|e| credential_url(e).is_some_and(|u| !have.contains(u)))
+        .cloned();
+    second.extend(missing);
+}
+
+/// The counters of a report that is replaced by a retry: everything but the memory-pressure flag,
+/// so the requests it made still count and the endpoint is not counted as exhausted when the retry
+/// got through.
+fn without_pressure(c: &Counters) -> Counters {
+    Counters {
+        budget_exhausted: false,
+        ..*c
+    }
+}
+
 /// One endpoint's Identify task.
 struct Identify {
     shared: Arc<Shared>,
@@ -366,18 +447,67 @@ struct Identify {
     cancel: CancelToken,
     aliases: Arc<AliasTable>,
     output: Option<mpsc::Sender<EndpointCtx>>,
+    deferrals: Arc<Deferrals>,
 }
 
 impl Identify {
-    async fn run(self, target: Target) {
+    /// One attempt at `target`.
+    async fn attempt(&self, target: &Target) -> IdentifyReport {
         let host = self
             .hosts
             .get_or_create(target.host.ip, self.shared.options.per_host_concurrency);
-        let report = {
-            let env = self.shared.env(&self.cancel);
-            identify_endpoint(&env, &target, Arc::clone(&host)).await
-        };
-        add_counters(&self.stats, &report.counters);
+        let env = self.shared.env(&self.cancel);
+        identify_endpoint(&env, target, host).await
+    }
+
+    /// The first attempt. An endpoint that gave up on the memory budget is not reported yet: it
+    /// is retried once, without waiting, after the stage has drained and the budget is free.
+    async fn run(self, target: Target) {
+        let report = self.attempt(&target).await;
+        if !report.memory_exhausted || self.cancel.is_cancelled() {
+            self.finish(&target, report).await;
+            return;
+        }
+        add_counters(&self.stats, &without_pressure(&report.counters));
+        let deferred = Deferred { target, report };
+        if let Err(full) = self.deferrals.push(deferred) {
+            let Deferred { target, report } = *full;
+            // The requests are already counted; only the pressure flag is left.
+            let pressure = Counters {
+                budget_exhausted: report.counters.budget_exhausted,
+                ..Counters::default()
+            };
+            self.finish_with(&target, report, &pressure).await;
+        }
+    }
+
+    /// The retry of a deferred endpoint, run once at the end of the stage.
+    async fn retry(self, deferred: Deferred) {
+        let Deferred { target, report: first } = deferred;
+        if self.cancel.is_cancelled() {
+            let pressure = Counters {
+                budget_exhausted: first.counters.budget_exhausted,
+                ..Counters::default()
+            };
+            self.finish_with(&target, first, &pressure).await;
+            return;
+        }
+        let mut second = self.attempt(&target).await;
+        keep_audit(&first.events, &mut second.events);
+        self.finish(&target, second).await;
+    }
+
+    async fn finish(&self, target: &Target, report: IdentifyReport) {
+        let counters = report.counters;
+        self.finish_with(target, report, &counters).await;
+    }
+
+    /// Reports `report`, adding `counters` to the stage statistics.
+    async fn finish_with(&self, target: &Target, report: IdentifyReport, counters: &Counters) {
+        let host = self
+            .hosts
+            .get_or_create(target.host.ip, self.shared.options.per_host_concurrency);
+        add_counters(&self.stats, counters);
         for event in report.events {
             if !self.events.send(event).await {
                 return;
