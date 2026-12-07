@@ -242,6 +242,7 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
     let mut deferred = Some(deferred);
     // Deferred hints released by the end of the sweep lane, run ahead of anything else.
     let mut released: VecDeque<Target> = VecDeque::new();
+    let retry_slots = Arc::new(Semaphore::new(slots.clamp(1, RETRY_WAVE)));
     let slots = Arc::new(Semaphore::new(slots.max(1)));
     let mut hints_open = hints.is_some();
     let mut sweep_open = true;
@@ -312,9 +313,9 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
 
     // The one retry of the endpoints that gave up on the memory budget. Nothing waits for memory:
     // the first pass is over, so the budget is as free as it will get, and each endpoint is tried
-    // once more at the pace of the slots.
+    // once more, at most `RETRY_WAVE` at a time.
     for deferred in deferrals.take() {
-        let Some(permit) = slot(&slots, &ctx.cancel).await else {
+        let Some(permit) = slot(&retry_slots, &ctx.cancel).await else {
             // Cancelled: report what the first attempt found.
             make_job().retry(deferred).await;
             continue;
@@ -400,6 +401,13 @@ impl Supervised {
 /// The most endpoints that wait for the end-of-stage retry (PR #18 review M4). Past it a
 /// memory-exhausted endpoint is reported as it is, so the wait set stays bounded.
 const MAX_DEFERRED: usize = 1024;
+
+/// The most deferred endpoints retried at once. The first pass has already filled and freed the
+/// memory budget, and glibc leaves that memory in the per-thread arenas that freed it. A retry wave
+/// as wide as the first pass then allocates a second full budget of bodies elsewhere, and the peak
+/// resident size stacks (PR #18 review M4: about +25 MiB in the 64-endpoint RSS test). A narrow
+/// wave keeps its live set small and reuses the freed chunks.
+const RETRY_WAVE: usize = 4;
 
 /// An endpoint whose first attempt gave up on the memory budget, waiting for the retry.
 struct Deferred {
