@@ -351,6 +351,56 @@ async fn a_panicking_endpoint_task_is_reported_not_swallowed() {
     assert!(r.summary.warnings >= 1);
 }
 
+#[tokio::test]
+async fn a_panicking_stage_task_is_reported_by_the_driver_not_swallowed() {
+    // A whole stage task panics, not an endpoint task inside one. The driver's join loop reports it
+    // against the last stage that is on, with the internal URL, and the summary counts it.
+    let h = Harness::new();
+    let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL);
+    let state = Arc::new(SummaryState::default());
+    let input = ScanInput {
+        providers: Providers::builtin(),
+        options: options(Capabilities::NONE.with(Capability::HostAlive)),
+        targets: Targets::parse(HOST).unwrap(),
+    };
+    let mut backends = h.backends();
+    backends.alive = Arc::new(|_ctx, _config| Box::pin(async { panic!("a stage bug") }));
+    let resolver = FakeResolver::with(&[]);
+    let collect = async {
+        let mut events = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        events
+    };
+    let scan = run_scan(
+        input,
+        backends,
+        &resolver,
+        tx,
+        CancelToken::new(),
+        Arc::clone(&state),
+    );
+    let (_, events) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(scan, collect)
+    })
+    .await
+    .expect("the scan finishes");
+    let reported = events.iter().any(|e| {
+        matches!(
+            e,
+            ScanEvent::Warning(ScanWarning::EndpointError { url, stage: Capability::HostAlive, message })
+                if url.scheme() == "llm-discovery-internal" && message == "internal error"
+        )
+    });
+    assert!(
+        reported,
+        "{:?}",
+        events.iter().map(kind).collect::<Vec<_>>()
+    );
+    assert_eq!(state.take_summary().unwrap().internal_errors, 1);
+}
+
 fn memory_warnings(r: &Run) -> usize {
     r.events
         .iter()
@@ -1465,17 +1515,31 @@ fn sent_authorization(server: &RawServer) -> bool {
 
 /// A scan of one hinted server that answers 401 to everything, with a global key set.
 async fn scan_gated(cached: bool) -> (RawServer, Vec<ScanEvent>) {
-    scan_gated_with(cached, false, true, Duration::ZERO).await
+    scan_gated_with(cached, false, true, Duration::ZERO, false).await
+}
+
+/// T1 stand-in for a host that drops ICMP and has none of the alive ports open: every address is
+/// read and none goes on, so the sweep never sees the host.
+fn silent_alive() -> AliveFn {
+    Arc::new(|mut ctx, _config| {
+        Box::pin(async move {
+            while let Some(_addr) = ctx.input.recv().await {
+                ctx.stats.update(|s| s.items_in += 1);
+            }
+        })
+    })
 }
 
 /// As [`scan_gated`], and with the sweep on when `sweep` is set, so it finds the hinted server too.
 /// When `in_plan` is false the server's port is not in the sweep's port plan, so the sweep does not
-/// cover it. The hint lane waits `hint_delay` before it sends.
+/// cover it. The hint lane waits `hint_delay` before it sends. With `host_drops_alive` HostAlive is
+/// on and drops the host ([`silent_alive`]), so the sweep never probes it.
 async fn scan_gated_with(
     cached: bool,
     sweep: bool,
     in_plan: bool,
     hint_delay: Duration,
+    host_drops_alive: bool,
 ) -> (RawServer, Vec<ScanEvent>) {
     let gate = http_response(
         "401 Unauthorized",
@@ -1489,6 +1553,9 @@ async fn scan_gated_with(
         .with(Capability::Identify);
     if sweep {
         caps = caps.with(Capability::PortSweep);
+    }
+    if host_drops_alive {
+        caps = caps.with(Capability::HostAlive);
     }
     let mut o = options(caps);
     o.credentials = Credentials::bearer("tok-cached-hint");
@@ -1525,6 +1592,9 @@ async fn scan_gated_with(
     };
     let mut backends = real_backends(&budget, 1024 * 1024);
     backends.hint_lane_delay = hint_delay;
+    if host_drops_alive {
+        backends.alive = silent_alive();
+    }
     let scan = run_scan(
         input,
         backends,
@@ -1574,10 +1644,77 @@ async fn a_cached_hint_the_sweep_also_covers_is_owned_by_the_sweep_and_gets_cred
     // with no cache. It is offered the key once the server answers 401, and it is identified once,
     // whichever lane is faster.
     for late in [Duration::ZERO, Duration::from_millis(500)] {
-        let (cached, events) = scan_gated_with(true, true, true, late).await;
+        let (cached, events) = scan_gated_with(true, true, true, late, false).await;
         assert!(sent_authorization(&cached), "{:?}", cached.requests());
         assert_eq!(endpoint_auth(&events).len(), 1, "identified once");
     }
+}
+
+#[tokio::test]
+async fn a_cached_hint_the_sweep_never_reaches_is_still_identified_without_a_credential() {
+    // The regression of the first M8 fix: HostAlive is on and drops the host (no ICMP, none of the
+    // alive ports open), so the sweep never probes it. The covered cached hint must still find the
+    // endpoint, as before M8, and with the hint lane's no-credentials rule.
+    for late in [Duration::ZERO, Duration::from_millis(300)] {
+        let (cached, events) = scan_gated_with(true, true, true, late, true).await;
+        assert!(!sent_authorization(&cached), "{:?}", cached.requests());
+        assert_eq!(endpoint_auth(&events), [AuthStatus::Required]);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_ends_a_deferred_cached_hint_cleanly() {
+    // The hint waits for a sweep that never finishes (the host feed is held open): cancelling must
+    // end the scan, with the hint never run.
+    let gate = http_response("401 Unauthorized", &[], b"{}");
+    let server = RawServer::start(Behaviour::Static(gate)).await;
+    let mut o = options(
+        Capabilities::NONE
+            .with(Capability::Hints)
+            .with(Capability::HostAlive)
+            .with(Capability::PortSweep)
+            .with(Capability::Identify),
+    );
+    o.cached_hints = vec![hint(&format!("http://127.0.0.1:{}", server.addr.port()))];
+    let providers = Providers::builtin()
+        .set_ports(ProviderId::LITELLM, [server.addr.port()])
+        .unwrap();
+    let budget = MemoryBudget::new(8 * 1024 * 1024);
+    let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL);
+    let input = ScanInput {
+        providers,
+        options: o,
+        targets: Targets::parse("127.0.0.1").unwrap(),
+    };
+    let resolver = FakeResolver::with(&[]);
+    let cancel = CancelToken::new();
+    let mut backends = real_backends(&budget, 1024 * 1024);
+    // A sweep that does not end until the scan is cancelled.
+    backends.alive = Arc::new(|ctx, _config| {
+        Box::pin(async move {
+            ctx.cancel.cancelled().await;
+            drop(ctx);
+        })
+    });
+    let scan = run_scan(
+        input,
+        backends,
+        &resolver,
+        tx,
+        cancel.clone(),
+        Arc::new(SummaryState::default()),
+    );
+    let stop = async {
+        tokio::time::sleep(ms(200)).await;
+        cancel.cancel();
+    };
+    let drain = async { while rx.recv().await.is_some() {} };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(scan, stop, drain)
+    })
+    .await
+    .expect("cancelling ends the scan");
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
 }
 
 #[tokio::test]
@@ -1585,12 +1722,12 @@ async fn a_cached_hint_outside_the_sweeps_coverage_still_gets_no_credential() {
     // The sweep is on, but the server's port is not in its plan, so the cached hint is the only
     // way the endpoint is found. D3 holds: no request carries an Authorization header.
     let late = Duration::from_millis(500);
-    let (cached, events) = scan_gated_with(true, true, false, late).await;
+    let (cached, events) = scan_gated_with(true, true, false, late, false).await;
     assert!(!sent_authorization(&cached), "{:?}", cached.requests());
     assert_eq!(endpoint_auth(&events), [AuthStatus::Required]);
 
     // Control: as an explicit hint the same server is offered the key.
-    let (explicit, events) = scan_gated_with(false, true, false, late).await;
+    let (explicit, events) = scan_gated_with(false, true, false, late, false).await;
     assert!(sent_authorization(&explicit));
     assert_eq!(endpoint_auth(&events).len(), 1);
 }

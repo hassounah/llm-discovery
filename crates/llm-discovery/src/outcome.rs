@@ -1,10 +1,12 @@
 //! Scan outcomes and probe reports, with result ordering, same-machine collapse and the
 //! retained-bytes estimate.
 
+#[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use url::Url;
 
 use crate::event::{ScanSummary, ScanWarning};
@@ -66,7 +68,6 @@ pub struct ProbeReport {
 // the collectors (plan steps 3.3a and 3.3b); each allow goes when its user lands.
 
 /// Fixed overhead charged per retained model on top of its string lengths.
-#[allow(dead_code)]
 const RETAINED_OVERHEAD: usize = 256;
 
 /// Sorts models by (host IP, port, model id). IPv4 sorts before IPv6.
@@ -86,14 +87,13 @@ pub(crate) fn sort_models(models: &mut [DiscoveredModel]) {
 }
 
 /// Sorts endpoints by (host IP, port). IPv4 sorts before IPv6.
-#[allow(dead_code)]
 pub(crate) fn sort_endpoints(endpoints: &mut [DiscoveredEndpoint]) {
     endpoints.sort_by_key(|e| (e.host.ip.to_canonical(), e.port));
 }
 
 /// The result of collapsing same-machine endpoints.
-#[allow(dead_code)]
 #[derive(Debug, Default)]
+#[cfg(test)]
 pub(crate) struct Collapsed {
     /// The endpoints that remain, canonical ones carrying `also_reachable_at`.
     pub(crate) endpoints: Vec<DiscoveredEndpoint>,
@@ -118,7 +118,7 @@ pub(crate) fn canonical_rank(ip: IpAddr) -> (u8, IpAddr) {
 /// Only endpoints whose IP is loopback or in `own` take part. A group shares port, provider,
 /// version and the sorted set of model ids. Endpoints on other hosts are never collapsed, even when
 /// their models are identical.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn collapse_local(
     endpoints: Vec<DiscoveredEndpoint>,
     models: &[DiscoveredModel],
@@ -199,7 +199,6 @@ pub(crate) fn collapse_local(
     }
 }
 
-#[allow(dead_code)]
 fn opt_len(s: &Option<String>) -> usize {
     s.as_ref().map_or(0, String::len)
 }
@@ -208,7 +207,6 @@ fn opt_len(s: &Option<String>) -> usize {
 ///
 /// The sum of every string length in the card and its embedded endpoint, plus a fixed 256 bytes
 /// for the structs themselves.
-#[allow(dead_code)]
 pub(crate) fn retained_bytes(model: &DiscoveredModel) -> usize {
     let e = &model.endpoint;
     let c = &model.card;

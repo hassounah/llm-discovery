@@ -39,8 +39,8 @@ The first release. `llm-discovery` and `llm-discovery-tui` share this version. P
   cross the network in cleartext, to whichever device answered. Global and provider keys go only to
   hosts inside your targets, and not over unverified TLS unless you opt in. Keys you attach to an
   endpoint, host or network go wherever that matcher matches, including hints outside your targets.
-  No key is ever sent to a cached hint the port sweep does not also cover (one it does cover is found
-  by the sweep and treated as in a scan with no cache), a cloud-metadata address, or a public address
+  No key is ever sent to a cached hint the port sweep did not find itself (one it finds is treated
+  as in a scan with no cache), a cloud-metadata address, or a public address
   you did not allow.
 - TLS through rustls with the `ring` provider: HTTP first with an HTTPS fallback, verification on by
   default, `ca_pem` for private CAs and an explicit opt-in to accept invalid certificates.

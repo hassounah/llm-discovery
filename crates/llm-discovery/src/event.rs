@@ -414,7 +414,6 @@ impl ScanWarning {
     /// Applied to every warning built from server-supplied or resolver text before it is emitted.
     #[must_use]
     // Called by the identify and enrich stages (plan step 2.3).
-    #[allow(dead_code)]
     pub(crate) fn sanitized(mut self) -> Self {
         fn clean(s: &mut String) {
             if let Cow::Owned(cleaned) = sanitize_warning(s) {

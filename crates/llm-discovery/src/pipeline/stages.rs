@@ -5,7 +5,7 @@
 //! it sends on a channel (rule P1): the endpoint is fully identified, the fetcher and its cache
 //! are gone, and only then is the context handed on.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::{Future, pending};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -81,7 +81,8 @@ enum SeenKey {
 /// sweep hit is refused at a reserved endpoint, so the hint, and the trust tag it carries (a cached
 /// hint never gets credentials), always wins the race against the sweep finding the same address
 /// and port. Only the hint lane may admit a reserved endpoint. A cached hint the sweep also covers
-/// never reaches the lane (the driver drops it, PR #18 review M8), so the sweep owns that endpoint.
+/// is not reserved: it waits until the sweep lane has ended and is then admitted only if the sweep
+/// did not find the endpoint (PR #18 review M8).
 #[derive(Debug, Default)]
 pub(crate) struct Seen(Mutex<SeenState>);
 
@@ -186,6 +187,10 @@ pub(crate) struct IdentifyParts {
     pub(crate) shared: Arc<Shared>,
     /// The hint lane, read before the sweep lane.
     pub(crate) hints: Option<mpsc::Receiver<Target>>,
+    /// Cached hints the sweep covers (M8). They wait until the sweep lane has ended, so every
+    /// endpoint the sweep found is already in `seen`; a hint whose endpoint is there was found by
+    /// the sweep and is dropped, and the rest run as hints.
+    pub(crate) deferred: Vec<Target>,
     pub(crate) seen: Arc<Seen>,
     pub(crate) aliases: Arc<AliasTable>,
     /// Endpoints go on to Enrich (it is enabled).
@@ -228,11 +233,15 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
     let IdentifyParts {
         shared,
         mut hints,
+        deferred,
         seen,
         aliases,
         forward,
         slots,
     } = parts;
+    let mut deferred = Some(deferred);
+    // Deferred hints released by the end of the sweep lane, run ahead of anything else.
+    let mut released: VecDeque<Target> = VecDeque::new();
     let slots = Arc::new(Semaphore::new(slots.max(1)));
     let mut hints_open = hints.is_some();
     let mut sweep_open = true;
@@ -250,10 +259,16 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
     };
     loop {
         // The cancel branch below is always enabled, so `else` could never fire: end here.
-        if !hints_open && !sweep_open {
+        if !hints_open && !sweep_open && released.is_empty() {
             break;
         }
-        let (target, from_hint) = tokio::select! {
+        let (target, from_hint) = if let Some(target) = released.pop_front() {
+            if ctx.cancel.is_cancelled() {
+                break;
+            }
+            (target, true)
+        } else {
+            tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => break,
             hint = recv_hint(&mut hints), if hints_open => match hint {
@@ -267,9 +282,11 @@ pub(crate) async fn run_identify(mut ctx: StageCtx<OpenPort, EndpointCtx>, parts
                 Some(open) => (target_of(&open), false),
                 None => {
                     sweep_open = false;
+                    released.extend(deferred.take().unwrap_or_default());
                     continue;
                 }
             },
+            }
         };
         let admitted = if from_hint {
             seen.admit_hint(&target.host, target.port)

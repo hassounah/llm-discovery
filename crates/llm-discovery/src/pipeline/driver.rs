@@ -330,14 +330,15 @@ pub(crate) async fn prepare_hints<R: Resolve>(
     Ok(out)
 }
 
-/// Whether the sweep lane owns `target`, so that its hint entry is dropped (PR #18 review M8).
+/// Whether the sweep covers `target` (PR #18 review M8).
 ///
 /// That is a cached hint whose address is inside the targets and whose port is in the sweep's port
-/// plan, when PortSweep is on: the sweep finds the endpoint anyway. It is then treated exactly as in
-/// a scan with no cache, with the sweep lane's credential tiers and https fallback, instead of the
-/// no-credentials rule and the fixed scheme that a cached hint carries. A cached hint outside that
-/// coverage stays in the hint lane and keeps the rule (D3).
-fn sweep_owns(sweep: bool, plan_ports: &[u16], target: &Target) -> bool {
+/// plan, when PortSweep is on. Such a hint waits in Identify until the sweep has finished. If the
+/// sweep found the endpoint, the sweep lane owns it, with its credential tiers and https fallback,
+/// exactly as in a scan with no cache, and the hint is discarded. If it did not (HostAlive dropped
+/// the host, ICMP-silent hosts, timeouts), the hint runs as it always did: no credentials, its own
+/// scheme, no fallback. A cached hint outside the coverage is not held back and keeps the rule (D3).
+fn sweep_covers(sweep: bool, plan_ports: &[u16], target: &Target) -> bool {
     sweep
         && target.hint_kind == HintKind::Cached
         && !target.out_of_target
@@ -621,10 +622,16 @@ fn spawn_stages(
         let input = ports_rx.take().unwrap_or_else(|| mpsc::channel(1).1);
         let (ep_tx, ep_rx) = mpsc::channel::<EndpointCtx>(ENDPOINT_CHANNEL);
         let seen = Arc::new(Seen::default());
+        let mut deferred = Vec::new();
         let hints = (wire.hint_lane == Some(HintLane::Identify)).then(|| {
-            // Every hint endpoint in the lane is held for it before the sweep can find it, so a
-            // cached hint keeps its tag (and so its no-credentials rule) whoever is faster. A
-            // cached hint the sweep covers is not in the lane (see `sweep_owns`).
+            // A cached hint the sweep covers waits in Identify for the sweep to finish (see
+            // `sweep_covers`); it is not held in `seen`, so the sweep can claim it.
+            let (covered, hint_targets): (Vec<Target>, Vec<Target>) = hint_targets
+                .into_iter()
+                .partition(|t| sweep_covers(wire.sweep, &w.ports, t));
+            deferred = covered;
+            // Every other hint endpoint is held for the lane before the sweep can find it, so a
+            // cached hint keeps its tag (and so its no-credentials rule) whoever is faster.
             for target in &hint_targets {
                 seen.reserve(&target.host, target.port);
             }
@@ -654,6 +661,7 @@ fn spawn_stages(
         let parts = IdentifyParts {
             shared: Arc::clone(&w.shared),
             hints,
+            deferred,
             seen,
             aliases: Arc::new(AliasTable::new(w.plan.own_addrs.clone())),
             forward: wire.enrich,
@@ -935,7 +943,6 @@ async fn run<R: Resolve>(
         hint_targets = forwarded
             .iter()
             .filter_map(|h| hints.targets.get(h.origin()).cloned())
-            .filter(|t| !sweep_owns(wire.sweep, &wired.ports, t))
             .collect();
     }
 
