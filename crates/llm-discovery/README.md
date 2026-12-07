@@ -156,7 +156,8 @@ metadata into a prompt as instructions. `sanitize_display` is the same sanitizer
 ## Memory limits
 
 Response bodies are the large thing a scan holds, and `Limits` bounds them. Each body is charged
-against `memory_budget_bytes` (default 64 MiB) when its headers arrive, and again while it is
+against `memory_budget_bytes` (default 64 MiB): a body with a declared length when its headers arrive,
+one without as its chunks arrive (never past `max_response_bytes`), and again while it is
 parsed. No single endpoint keeps more than `endpoint_cache_bytes` (default 8 MiB) of cached
 responses. Charges never wait: when the budget is full, that request ends as inconclusive instead
 of queuing, the endpoint is not reported as absent, and the scan raises one `memory_budget_exhausted`

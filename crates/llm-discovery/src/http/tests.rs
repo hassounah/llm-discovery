@@ -1182,6 +1182,33 @@ async fn a_body_of_unknown_length_is_charged_as_it_grows_not_at_the_cap() {
 }
 
 #[tokio::test]
+async fn a_chunked_body_is_charged_while_it_is_still_in_flight() {
+    // The server sends 1 KiB a millisecond and never ends. Part way through, the budget must
+    // already be short by about what has arrived: the charge follows the bytes, not the end.
+    let budget = MemoryBudget::new(64 * 1024 * 1024);
+    let scan = plain_scan()
+        .with_caps(4 * 1024 * 1024, 4 * 1024 * 1024)
+        .with_memory_budget(budget.clone());
+    let server = RawServer::start(Behaviour::EndlessChunked).await;
+    let origin = ip_origin(false, server.addr.port());
+    let call = fetch(&scan, &origin, "/", None, 30 * SECOND);
+    tokio::pin!(call);
+    tokio::select! {
+        _ = &mut call => panic!("an endless body cannot finish this soon"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    let held = budget.total_bytes() - budget.available_bytes();
+    assert!(
+        held >= 64 * 1024,
+        "only {held} bytes charged while in flight"
+    );
+    assert!(
+        held <= 1024 * 1024,
+        "{held} bytes charged: more than has arrived could explain"
+    );
+}
+
+#[tokio::test]
 async fn an_endless_body_of_unknown_length_stops_when_the_budget_cannot_grow() {
     // The server never stops. The charge doubles with the body and is refused at the budget.
     let budget = MemoryBudget::new(512 * 1024);
