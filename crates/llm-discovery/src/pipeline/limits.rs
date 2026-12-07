@@ -13,7 +13,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(crate) const FD_RESERVE: u64 = 64;
 /// The smallest a pool is allowed to be, whatever the budget says.
 pub(crate) const POOL_FLOOR: usize = 16;
-/// The soft limit asked for with `raise_fd_limit(true)` (clamped to the hard limit).
+/// The soft limit asked for with `raise_fd_limit(true)` (clamped to the hard limit). Windows has
+/// no such limit.
+#[cfg(unix)]
 pub(crate) const RAISED_NOFILE_CAP: u64 = 8192;
 /// Bytes per memory-semaphore permit.
 pub(crate) const BYTES_PER_UNIT: usize = 1024;

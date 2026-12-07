@@ -59,6 +59,11 @@ pub(crate) const HOST_DRIVERS: usize = 64;
 const MAX_EMFILE_PAUSES: u32 = 40;
 
 /// The result of one connect attempt.
+// `Emfile` is made from an errno value, which only unix has.
+#[cfg_attr(
+    not(any(unix, test)),
+    allow(dead_code, reason = "Windows has no EMFILE to classify")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectResult {
     /// The port accepted the connection.
