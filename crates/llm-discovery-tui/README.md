@@ -27,7 +27,9 @@ when nothing shows up.
 Servers that want a key are listed with no models until you offer one. Export
 `LLM_DISCOVERY_TOKEN_<ID>` (for example `LLM_DISCOVERY_TOKEN_SGLANG`) for one provider, or
 `LLM_DISCOVERY_TOKEN` for every provider, before starting. A key is never shown, copied or saved,
-and a cached hint never receives one. Servers whose certificate does not verify need
+and a cached hint receives one only when its address is inside the targets and its port is in
+the sweep plan, because the sweep then owns the endpoint and offers the key only to a server that
+asks for it. A cached hint outside that coverage never receives one. Servers whose certificate does not verify need
 `--ca-file PATH` (or `--insecure` on a network you trust).
 
 ## Privacy
