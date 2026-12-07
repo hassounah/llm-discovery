@@ -33,8 +33,10 @@ defaults:
 # could leave a background process that rewrites the job's $GITHUB_OUTPUT file and forge the digests
 # `publish` trusts. The `digest` job is the only one with an output, and it only packages (no
 # compilation) and hashes files. `verify` and `test` compile and run code, and have no outputs.
+# `verify` therefore cannot hand a digest to `publish`; it compares its own tarballs against the
+# `digest` job's output instead, and fails if they differ.
 jobs:
-  # The content digests of both packages, for `publish` to compare against. `--no-verify` means no
+  # The content digests of both packages, for `verify` and `publish` to compare against. `--no-verify` means no
   # compilation and no build scripts run here.
   digest:
     name: digest
@@ -69,6 +71,7 @@ jobs:
   # secrets, and it has no outputs.
   verify:
     name: verify
+    needs: [digest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,6 +107,23 @@ jobs:
       # Both packages are built from their own tarballs, together, because the TUI needs the
       # library version that is not on crates.io yet.
       - run: cargo package -p llm-discovery -p llm-discovery-tui --locked
+      # The tarballs just built (and compiled) here must hold the same files as the ones the
+      # `digest` job packaged. `verify` has no outputs and `digest` runs no compiled code, so the
+      # rule above still holds. This job runs dependency build scripts, so this comparison is
+      # evidence for the approver, not a security boundary: the comparison `publish` makes against
+      # the `digest` job's output is the enforced one.
+      - name: The tarballs built here must match the digest job's
+        env:
+          EXPECTED: ${{ needs.digest.outputs.sums }}
+        run: |
+          actual=$(DIGEST_VERBOSE=1 bash .github/scripts/package-digest.sh)
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "::error::the tarballs built in verify differ from the ones the digest job packaged"
+            echo "expected:"; echo "$EXPECTED"
+            echo "actual:"; echo "$actual"
+            exit 1
+          fi
+          echo "$actual"
       - run: cargo xtask check-package
 
   # The tagged commit must be green on its own, not only on the pull request that merged it. A
@@ -139,17 +159,19 @@ jobs:
             exit 1
           fi
       - run: rustup toolchain install --profile minimal
-      # The packages built here must hold exactly the files `verify` inspected: the same paths with
-      # the same content. The digest ignores tarball timestamps and gzip details (CI proves that),
-      # so only a real difference stops the release.
-      - name: The packages must match the ones verify inspected
+      # The packages built here must hold exactly the files the `digest` job packaged (and that
+      # `verify` compared its own tarballs to): the same paths with the same content. The digest
+      # ignores tarball timestamps and gzip details (CI proves that), so only a real difference
+      # stops the release. This does not cover the third `cargo package` that `cargo publish` runs
+      # below, which is deterministic for the same commit but is not compared.
+      - name: The packages must match the ones the digest job packaged
         env:
           EXPECTED: ${{ needs.digest.outputs.sums }}
         run: |
           cargo package -p llm-discovery -p llm-discovery-tui --locked --no-verify
           actual=$(DIGEST_VERBOSE=1 bash .github/scripts/package-digest.sh)
           if [ "$actual" != "$EXPECTED" ]; then
-            echo "::error::the packages differ from the ones the verify job inspected"
+            echo "::error::the packages differ from the ones the digest job packaged"
             echo "expected:"; echo "$EXPECTED"
             echo "actual:"; echo "$actual"
             exit 1
@@ -157,7 +179,8 @@ jobs:
       # The token is set on the publish step only. v0.1.0 uses the environment-scoped token; later
       # releases switch to trusted publishing (see RELEASING.md).
       # `--no-verify`: the verify build would run dependency build scripts with the token in the
-      # environment. The token-less `verify` job already built both tarballs from this commit.
+      # environment. The token-less `verify` job already built both tarballs from this commit and
+      # compared them with the `digest` job's.
       # A crate that is already published counts as done, so a failed run can be re-run after the
       # first crate went out. Only that one error is accepted; anything else fails the step.
       - name: Publish llm-discovery, then llm-discovery-tui

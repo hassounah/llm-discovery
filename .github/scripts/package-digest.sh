@@ -3,7 +3,7 @@
 #
 # The digest covers the path and the content of every file inside the .crate, not the bytes of the
 # tarball, so it does not change with tar timestamps, ownership or gzip details. The release workflow
-# compares it between the `verify` and `publish` jobs, and CI proves it is stable (see the `package`
+# compares it between the `digest` job and the `verify` and `publish` jobs, and CI proves it is stable (see the `package`
 # job). Set DIGEST_VERBOSE=1 to print every file's hash to stderr when a digest needs explaining.
 set -euo pipefail
 
