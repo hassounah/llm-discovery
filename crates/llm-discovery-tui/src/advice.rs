@@ -15,7 +15,8 @@ pub const TLS_REJECTED: &str = "TLS certificate rejected · use --ca-file PATH (
 /// An endpoint that rejected the key it was offered.
 pub const CREDENTIALS_REJECTED: &str = "credentials rejected";
 /// A port that only looks like a provider and wants a key.
-pub const PORT_GUESS: &str = "probably <NAME> (auth required)";
+pub const PORT_GUESS: &str =
+    "probably <NAME> (auth required) · set LLM_DISCOVERY_TOKEN_<ID> and press s";
 /// An endpoint that answered but listed no models.
 pub const NO_MODELS: &str = "no models reported";
 /// An open port that was not identified because Identify did not run.
@@ -123,13 +124,13 @@ pub fn zero_model_hint(endpoint: &DiscoveredEndpoint) -> String {
         return CREDENTIALS_REJECTED.to_owned();
     }
     if endpoint.auth == AuthStatus::Required {
-        if endpoint.identification.confidence == Confidence::PortGuess {
-            return PORT_GUESS.replace("<NAME>", &name);
-        }
         let suffix = endpoint
             .provider
             .as_ref()
             .map_or_else(|| "<ID>".to_owned(), llm_discovery::ProviderId::env_suffix);
+        if endpoint.identification.confidence == Confidence::PortGuess {
+            return PORT_GUESS.replace("<NAME>", &name).replace("<ID>", &suffix);
+        }
         return format!(
             "{name} at {} · {}",
             endpoint.base_url.as_str().trim_end_matches('/'),
@@ -179,7 +180,7 @@ mod tests {
         }));
         assert_eq!(
             zero_model_hint(&guess),
-            "probably LM Studio (auth required)"
+            "probably LM Studio (auth required) · set LLM_DISCOVERY_TOKEN_LM_STUDIO and press s"
         );
     }
 

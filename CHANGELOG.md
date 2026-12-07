@@ -60,6 +60,10 @@ The first release. `llm-discovery` and `llm-discovery-tui` share this version. P
 - A hint cache, `--clear-cache`, `--no-cache`, `--list-providers` and `--add-port`.
 - A token-safety rule: when `LLM_DISCOVERY_TOKEN*` variables are set, the TUI does not auto-start
   and headless mode needs `--yes`.
+- In the TUI, setting `LLM_DISCOVERY_TOKEN_<ID>` also offers that key to a server on that provider's
+  ports that answers 401 on every path and so is only a port guess (SGLang with `--api-key`). It is
+  sent only to in-scope servers that ask for authentication. The library's default is unchanged:
+  `Credentials::allow_provider_key_on_port_guess` is still opt-in.
 
 ### Packaging
 

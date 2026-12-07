@@ -76,7 +76,9 @@ Options:
 
 ENVIRONMENT:
   LLM_DISCOVERY_TOKEN           Credential offered to servers in scope that ask for one
-  LLM_DISCOVERY_TOKEN_<ID>      Credential for one provider (for example LLM_DISCOVERY_TOKEN_SGLANG)
+  LLM_DISCOVERY_TOKEN_<ID>      Credential for one provider (for example LLM_DISCOVERY_TOKEN_SGLANG).
+                                Also offered to an in-scope server on that provider's ports that
+                                asks for a key but cannot be identified (it is only a port guess)
   NO_COLOR                      Disable colours when set and non-empty
 
 TOKEN RULE:

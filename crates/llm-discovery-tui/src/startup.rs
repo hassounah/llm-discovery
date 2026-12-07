@@ -63,6 +63,29 @@ impl TokenInfo {
     }
 }
 
+/// The providers of `ids` whose own `LLM_DISCOVERY_TOKEN_<ID>` is set to a non-empty value in
+/// `vars`. Setting a provider's key is also the request to try it on a server that is only a port
+/// guess for that provider (one that answers 401 on every path, so it cannot be identified), so the
+/// scan calls `allow_provider_key_on_port_guess` for these. Names match case-insensitively, like
+/// [`TokenInfo`]. The key is only ever sent to an in-scope server that asks for authentication.
+#[must_use]
+pub fn token_providers(
+    vars: &BTreeMap<String, String>,
+    ids: impl IntoIterator<Item = ProviderId>,
+) -> Vec<ProviderId> {
+    let suffixes: Vec<String> = vars
+        .iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .filter_map(|(name, _)| {
+            let upper = name.to_ascii_uppercase();
+            upper.strip_prefix(PROVIDER_PREFIX).map(str::to_owned)
+        })
+        .collect();
+    ids.into_iter()
+        .filter(|id| suffixes.contains(&id.env_suffix()))
+        .collect()
+}
+
 /// What starts the scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -213,6 +236,33 @@ mod tests {
             yes: false,
             tokens,
         }
+    }
+
+    #[test]
+    fn a_provider_token_opts_that_provider_in_to_port_guesses() {
+        let ids = || {
+            [
+                ProviderId::SGLANG,
+                ProviderId::VLLM,
+                ProviderId::LLAMA_CPP,
+                ProviderId::OLLAMA,
+            ]
+        };
+        let got = token_providers(
+            &vars(&[
+                ("LLM_DISCOVERY_TOKEN_SGLANG", "k"),
+                ("llm_discovery_token_llama_cpp", "k"),
+                // Empty, a global token, and an unknown provider opt nobody in.
+                ("LLM_DISCOVERY_TOKEN_VLLM", "  "),
+                ("LLM_DISCOVERY_TOKEN", "g"),
+                ("LLM_DISCOVERY_TOKEN_NOPE", "k"),
+                ("UNRELATED", "k"),
+            ]),
+            ids(),
+        );
+        assert_eq!(got, vec![ProviderId::SGLANG, ProviderId::LLAMA_CPP]);
+        assert!(token_providers(&vars(&[("LLM_DISCOVERY_TOKEN", "g")]), ids()).is_empty());
+        assert!(token_providers(&vars(&[]), ids()).is_empty());
     }
 
     #[test]

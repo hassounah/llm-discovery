@@ -24,6 +24,7 @@ use crate::clock::Clock;
 use crate::event_loop::{Hooks, ScanHandle};
 use crate::forwarder;
 use crate::msg::Envelope;
+use crate::startup;
 use crate::view;
 
 /// The words for a cache notice. The cache is off, or part of it was ignored, and the scan goes on.
@@ -149,6 +150,23 @@ pub fn confirmed_entries(app: &App, now_unix: u64) -> Vec<CacheEntry> {
         .collect()
 }
 
+/// The credentials from the environment. A provider's own `LLM_DISCOVERY_TOKEN_<ID>` also opts that
+/// provider in to receiving its key on a port-guessed endpoint (a server that answers 401 on every
+/// path, so only its port suggests what it is). The library's default stays strict; this is the
+/// TUI's decision. The key still goes only to in-scope servers that ask for authentication.
+fn env_credentials() -> Credentials {
+    let vars = crate::utf8_vars(std::env::vars_os());
+    let ids = Providers::builtin()
+        .enabled()
+        .map(|def| def.id().clone())
+        .collect::<Vec<_>>();
+    startup::token_providers(&vars, ids)
+        .into_iter()
+        .fold(Credentials::from_env(), |creds, id| {
+            creds.allow_provider_key_on_port_guess(id)
+        })
+}
+
 /// The scan options the starter uses: the capabilities and providers on screen, the cached hints,
 /// and the credentials from the environment.
 ///
@@ -159,7 +177,7 @@ pub fn scan_options(app: &App, cli: &Cli) -> Result<ScanOptions, String> {
     let mut builder = ScanOptions::builder()
         .capabilities(app.capabilities)
         .cached_hints(cached_hints(app))
-        .credentials(Credentials::from_env())
+        .credentials(env_credentials())
         .allow_public_targets(app.allow_public)
         .accept_invalid_certs(cli.insecure)
         .raise_fd_limit(!cli.no_raise_fd_limit);

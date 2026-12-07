@@ -27,10 +27,16 @@ The server's certificate did not verify. Pass the CA that signed it with `--ca-f
 
 The server refused the key it was offered. Check the key and which provider it was meant for.
 
-### probably <NAME> (auth required)
+### probably <NAME> (auth required) · set LLM_DISCOVERY_TOKEN_<ID> and press s
 
-Only the port number suggested this provider, and the server wants a key, so it could not be
-identified. Set the key for that provider and scan again.
+Only the port number suggested this provider, and the server wants a key on every path, so it could
+not be identified. Export `LLM_DISCOVERY_TOKEN_<ID>` for that provider (for example
+`LLM_DISCOVERY_TOKEN_SGLANG`) and scan again. The terminal interface treats that variable as a
+request to try the key on this guess: it is offered only to servers in the scan's scope that
+listen on that provider's ports and ask for authentication, and never to a guess for another
+provider. (`LLM_DISCOVERY_TOKEN` is offered to any in-scope server that asks, guess or not.) A
+program using the library calls
+`Credentials::allow_provider_key_on_port_guess` to opt in; by default it does not.
 
 ### no models reported
 

@@ -26,7 +26,11 @@ when nothing shows up.
 
 Servers that want a key are listed with no models until you offer one. Export
 `LLM_DISCOVERY_TOKEN_<ID>` (for example `LLM_DISCOVERY_TOKEN_SGLANG`) for one provider, or
-`LLM_DISCOVERY_TOKEN` for every provider, before starting. A key is never shown, copied or saved,
+`LLM_DISCOVERY_TOKEN` for every provider, before starting. Some servers (SGLang started with
+`--api-key`, for example) answer 401 on every path, so only their port suggests what they are and
+the screen says "probably SGLang (auth required)". Setting `LLM_DISCOVERY_TOKEN_<ID>` also offers
+that key to such a server: one in the scan's scope, on that provider's ports, that asks for
+authentication. A key for another provider is never offered to it. A key is never shown, copied or saved,
 and a cached hint never receives one. If the port sweep also finds the same endpoint open, the
 sweep's result is used instead, and it follows the normal credential rules (a key goes only to a
 server that asks for it). Servers whose certificate does not verify need

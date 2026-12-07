@@ -13,7 +13,7 @@ llm-discovery  done
 │  [x] Text Generation Infere││  [-] Ollama 0.13.1 · http://10.0.0.3:1234 · 0 models · auth rejected, plain http       │
 │  [x] llama.cpp             ││    credentials rejected                                                                │
 │  [x] vLLM                  ││  [-] LM Studio 0.13.1 · http://10.0.0.4:1234 · 0 models · auth required, plain http    │
-│  [x] LM Studio             ││    probably LM Studio (auth required)                                                  │
+│  [x] LM Studio             ││    probably LM Studio (auth required) · set LLM_DISCOVERY_TOKEN_LM_STUDIO and press s  │
 │  [x] Ollama                ││                                                                                        │
 │  [x] OpenAI-compatible     ││                                                                                        │
 │                            ││                                                                                        │

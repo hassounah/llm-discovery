@@ -240,6 +240,53 @@ fn the_headless_canary_is_absent_from_stdout_and_stderr() {
     }
 }
 
+/// Scans a server that challenges every path (so SGLang on its port is only a port guess) with the
+/// given environment, and says whether the server saw a credential and whether the events carry a
+/// `credential_presented` warning.
+fn scan_port_guess(env: &[(&str, &str)]) -> (bool, bool) {
+    let (port, seen) = challenging_server();
+    let spec = format!("sglang={port}");
+    let o = run(
+        &[
+            "127.0.0.1",
+            "--no-cache",
+            "--provider",
+            "sglang",
+            "--add-port",
+            &spec,
+            "--json",
+        ],
+        env,
+    );
+    let out = text(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let presented = out.contains("\"credential_presented\"");
+    (seen.load(std::sync::atomic::Ordering::SeqCst), presented)
+}
+
+/// A provider's own token is also the request to try it on a port guess: a server that 401s every
+/// path, so only its port suggests SGLang, gets `LLM_DISCOVERY_TOKEN_SGLANG`.
+#[test]
+fn a_provider_token_is_offered_to_a_port_guessed_server_that_asks() {
+    let (seen, presented) = scan_port_guess(&[("LLM_DISCOVERY_TOKEN_SGLANG", "k")]);
+    assert!(seen, "the server never saw the SGLang key");
+    assert!(presented, "no credential_presented warning");
+}
+
+#[test]
+fn another_providers_token_is_not_offered_to_a_port_guess() {
+    let (seen, presented) = scan_port_guess(&[("LLM_DISCOVERY_TOKEN_VLLM", "k")]);
+    assert!(!seen, "the vLLM key reached an SGLang guess");
+    assert!(!presented);
+}
+
+#[test]
+fn without_a_token_a_port_guess_gets_nothing() {
+    let (seen, presented) = scan_port_guess(&[]);
+    assert!(!seen);
+    assert!(!presented);
+}
+
 #[test]
 fn list_providers_with_a_closed_stdout_ends_quietly() {
     let mut child = command(&["--list-providers"], &[])
