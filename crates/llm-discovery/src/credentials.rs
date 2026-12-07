@@ -221,6 +221,8 @@ pub enum CredentialError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HostMatcher {
     /// One host and port.
+    ///
+    /// A hostname matches the name the endpoint was reached by: see [`Host`](Self::Host).
     Endpoint {
         /// IP literal or hostname.
         host: String,
@@ -228,6 +230,12 @@ pub enum HostMatcher {
         port: u16,
     },
     /// Every port on one host (IP literal or name).
+    ///
+    /// **First name wins.** When two target names resolve to the same address (`a.lan` and `b.lan`
+    /// both at `10.0.0.5`), the endpoint is reached, and requested with `Host` and SNI, as the first
+    /// name in your target list only. A matcher for the second name does not match it, so the key
+    /// is not sent for that matcher and a more general tier applies instead. Match by the IP
+    /// address, or list the name you want to match first.
     Host(String),
     /// Every address in a network.
     Net(IpNet),
@@ -756,7 +764,10 @@ mod tests {
             (OsString::from("JUNK"), bad_value.clone()),
             (bad_name, OsString::from("v")),
             (OsString::from("LLM_DISCOVERY_TOKEN_OLLAMA"), bad_value),
-            (OsString::from("LLM_DISCOVERY_TOKEN"), OsString::from("good")),
+            (
+                OsString::from("LLM_DISCOVERY_TOKEN"),
+                OsString::from("good"),
+            ),
         ];
         let c = Credentials::from_vars(utf8_pairs(pairs));
         assert_eq!(bearer_value(c.global.as_ref().unwrap()), "Bearer good");
