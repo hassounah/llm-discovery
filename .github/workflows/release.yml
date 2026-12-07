@@ -103,7 +103,7 @@ jobs:
       - run: cargo xtask check-deps
       - run: cargo xtask check-actions
       # Default features plus `blocking`; never `unstable-provider-dsl` or the test hooks.
-      - run: cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta.2 --default-features --features blocking
+      - run: cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta.3 --default-features --features blocking
       # Both packages are built from their own tarballs, together, because the TUI needs the
       # library version that is not on crates.io yet.
       - run: cargo package -p llm-discovery -p llm-discovery-tui --locked

@@ -4,7 +4,7 @@ This is the procedure for publishing `llm-discovery` (the library) and `llm-disc
 demo binary) to crates.io. Both crates share one version and are released together. The workflow
 is `.github/workflows/release.yml`.
 
-Pre-release tags (`v0.1.0-alpha.1`, `v0.1.0-beta`, `-rc.N`) are git tags only. They do not match the
+Pre-release tags (`v0.1.0-alpha.1`, `v0.1.0-beta`, `v0.1.0-beta.2`, `v0.1.0-beta.3`, `-rc.N`) are git tags only. They do not match the
 workflow's tag pattern, so they never publish. Only a tag of the form `vX.Y.Z` does.
 
 ## One-time setup (the first release, `v0.1.0`)
@@ -39,7 +39,7 @@ These are repository-owner actions. Nothing in the repository can do them.
    cargo package -p llm-discovery -p llm-discovery-tui --locked
    cargo xtask check-package
    cargo deny --locked check advisories bans sources licenses
-   cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta.2 --default-features --features blocking
+   cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta.3 --default-features --features blocking
    ```
    The TUI cannot be dry-run on its own before the library is on crates.io: its dependency does not
    resolve yet. Packaging both crates in one command (workspace packaging, available on the pinned
@@ -83,7 +83,7 @@ cargo-semver-checks 0.52 does not flag parameter type changes (for example `u16`
 **review every public signature change by hand** (`cargo xtask api-scan` and a `git diff` of the
 public items since the previous tag) before each release, whatever semver-checks says.
 
-semver-checks compares against the `v0.1.0-beta.2` tag with the default features plus `blocking`. It
+semver-checks compares against the `v0.1.0-beta.3` tag with the default features plus `blocking`. It
 never covers `unstable-provider-dsl` or the test hooks, which are outside the semver promise. After
 `v0.1.0` is out, change the baseline to the previous release tag in both `ci.yml` and `release.yml`.
 

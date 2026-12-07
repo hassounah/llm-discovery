@@ -13,7 +13,7 @@ listed here.
 ## [0.1.0] - unreleased
 
 The first release. `llm-discovery` and `llm-discovery-tui` share this version. Pre-releases
-(`v0.1.0-alpha.1`, `v0.1.0-beta`) were git tags only and were never published.
+(`v0.1.0-alpha.1`, `v0.1.0-beta`, `v0.1.0-beta.2`, `v0.1.0-beta.3`) were git tags only and were never published.
 
 ### Added
 
