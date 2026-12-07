@@ -58,6 +58,17 @@ jobs:
       - name: Synthetic fixture count
         run: cargo test -p llm-discovery --test fixtures_schema --locked -- --nocapture counts_synthetic_fixtures
 
+  # The configuration most users build: the default features, with no `blocking` and no test hooks.
+  test-default-features:
+    name: test (default features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo test --workspace --locked
+
   test-no-default-features:
     name: test (no-default-features)
     runs-on: ubuntu-latest

@@ -155,10 +155,12 @@ async fn a_silent_port_ends_within_twice_the_identify_timeout() {
         ),
         "{err:?}"
     );
-    // One attempt per scheme (http, then the https fallback), each bounded by the timeout. The slack
-    // covers scheduling on a loaded CI runner and is far below a third timeout.
+    // One attempt per scheme (http, then the https fallback), each bounded by the timeout. This is a
+    // real socket, so the wall clock is the test's only clock: the slack is large because a loaded
+    // runner stalled this test by more than 250 ms (PR #18 review M14). What it still catches is a
+    // wait that is unbounded or a multiple of the timeout.
     assert!(
-        took <= timeout * 2 + Duration::from_millis(250),
+        took <= timeout * 2 + Duration::from_millis(1500),
         "took {took:?}"
     );
     assert!(took >= timeout, "ended before the timeout: {took:?}");

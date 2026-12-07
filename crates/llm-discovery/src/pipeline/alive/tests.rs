@@ -651,6 +651,10 @@ mod real {
 
     /// Loopback answers an echo when ICMP datagram sockets are allowed, and the backend says so
     /// when they are not. Either is a pass; what must never happen is a hang or a raw socket.
+    ///
+    /// With `LLM_DISCOVERY_REQUIRE_ICMP=1` (the nightly workflow, after it enabled
+    /// `ping_group_range`) only `Reply` passes, so a wrong identifier or sequence match in the
+    /// reply path, which would show up as `Silent`, or a socket that cannot be opened, fails it.
     #[tokio::test]
     #[ignore = "needs ICMP datagram sockets (net.ipv4.ping_group_range)"]
     async fn loopback_answers_or_the_backend_is_unavailable() {
@@ -658,10 +662,14 @@ mod real {
         let outcome = backend
             .echo(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, Duration::from_secs(2))
             .await;
-        assert!(
-            matches!(outcome, EchoOutcome::Reply | EchoOutcome::Unavailable(_)),
-            "{outcome:?}"
-        );
+        if std::env::var_os("LLM_DISCOVERY_REQUIRE_ICMP").is_some_and(|v| v == "1") {
+            assert!(matches!(outcome, EchoOutcome::Reply), "{outcome:?}");
+        } else {
+            assert!(
+                matches!(outcome, EchoOutcome::Reply | EchoOutcome::Unavailable(_)),
+                "{outcome:?}"
+            );
+        }
         println!("real ICMP loopback: {outcome:?}");
     }
 

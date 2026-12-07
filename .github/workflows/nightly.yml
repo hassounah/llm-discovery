@@ -28,6 +28,24 @@ jobs:
       - run: cargo install --locked --version 0.22.3 cargo-deny
       - run: cargo deny check advisories
 
+  # The real ICMP backend, which no other job runs: the unit tests use a fake one. The sysctl lets
+  # unprivileged processes open ICMP datagram sockets, as on a desktop distro, and the test must
+  # then see a Reply from 127.0.0.1 (LLM_DISCOVERY_REQUIRE_ICMP=1 turns "Unavailable" into a failure).
+  icmp:
+    name: icmp (real echo from loopback)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - name: Allow unprivileged ICMP echo sockets
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      - name: The real backend gets a reply from 127.0.0.1
+        env:
+          LLM_DISCOVERY_REQUIRE_ICMP: "1"
+        run: cargo test -p llm-discovery --lib --locked -- --ignored --nocapture pipeline::alive::tests::real::loopback_answers_or_the_backend_is_unavailable
+
   # Peak RSS of a 64-endpoint scan with near-cap bodies (plan step 3.6). It reads the process
   # high-water mark, so the test is `#[ignore]` and runs alone.
   rss:

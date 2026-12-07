@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use llm_discovery::blocking;
 use llm_discovery::{ProviderId, Providers, ScanError, ScanEvent, ScanOptions, Targets};
-use support::{Behaviour, RawServer, ollama};
+use support::{Behaviour, RawServer, ollama, ollama_on};
 use tokio::runtime::Runtime;
 
 /// The tests share the private runtime, so the task-count test must not overlap the others.
@@ -26,10 +26,10 @@ fn serve(rt: &Runtime, behaviour: Behaviour) -> RawServer {
     rt.block_on(RawServer::start(behaviour))
 }
 
+/// Only Ollama, on the test server's port: a loopback scan must not probe the other built-in ports,
+/// where a real service on the developer's machine would answer.
 fn providers_on(server: &RawServer) -> Providers {
-    Providers::builtin()
-        .set_ports(ProviderId::OLLAMA, [server.addr.port()])
-        .unwrap()
+    ollama_on([server.addr.port()])
 }
 
 fn url(server: &RawServer) -> String {

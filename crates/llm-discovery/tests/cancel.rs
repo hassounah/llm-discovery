@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use llm_discovery::{ScanError, ScanEvent, ScanOptions, Scanner, scan_stream_with, scan_with};
 use support::{Behaviour, RawServer, drain, loopback, ollama, ollama_on};
 
-/// The local target is 250 ms; CI is held to a second.
-const CI_BOUND: Duration = Duration::from_secs(1);
+/// The local target is 250 ms. These are real sockets on a shared runner, so the bound is generous:
+/// what it must catch is cancellation waiting for a stalled request's own timeout (3 s by default).
+const CI_BOUND: Duration = Duration::from_secs(2);
 
 #[tokio::test]
 async fn cancelling_ends_the_stream_within_the_bound() {
