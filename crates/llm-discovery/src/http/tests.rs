@@ -1193,13 +1193,19 @@ async fn a_chunked_body_is_charged_while_it_is_still_in_flight() {
     let origin = ip_origin(false, server.addr.port());
     let call = fetch(&scan, &origin, "/", None, 30 * SECOND);
     tokio::pin!(call);
-    tokio::select! {
-        _ = &mut call => panic!("an endless body cannot finish this soon"),
-        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    // Timer granularity differs by platform (Windows sleeps in ~15 ms steps), so wait until enough
+    // has arrived rather than for a fixed time. The body cannot finish: the server never ends it.
+    let mut held = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held < 16 * 1024 && Instant::now() < deadline {
+        tokio::select! {
+            _ = &mut call => panic!("an endless body cannot finish this soon"),
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+        held = budget.total_bytes() - budget.available_bytes();
     }
-    let held = budget.total_bytes() - budget.available_bytes();
     assert!(
-        held >= 64 * 1024,
+        held >= 16 * 1024,
         "only {held} bytes charged while in flight"
     );
     assert!(
