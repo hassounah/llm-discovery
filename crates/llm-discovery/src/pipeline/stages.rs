@@ -77,10 +77,11 @@ enum SeenKey {
 /// admission. A hint by name plus a sweep of the same address is therefore one endpoint, and so are
 /// `localhost` at `127.0.0.1` and at `::1`. One mutex covers both keys.
 ///
-/// Every hint endpoint is **reserved** before the network stages start. A sweep hit is refused at a
-/// reserved endpoint, so the hint, and the trust tag it carries (a cached hint never gets
-/// credentials), always wins the race against the sweep finding the same address and port. Only the
-/// hint lane may admit a reserved endpoint.
+/// Every hint endpoint that reaches the hint lane is **reserved** before the network stages start. A
+/// sweep hit is refused at a reserved endpoint, so the hint, and the trust tag it carries (a cached
+/// hint never gets credentials), always wins the race against the sweep finding the same address
+/// and port. Only the hint lane may admit a reserved endpoint. A cached hint the sweep also covers
+/// never reaches the lane (the driver drops it, PR #18 review M8), so the sweep owns that endpoint.
 #[derive(Debug, Default)]
 pub(crate) struct Seen(Mutex<SeenState>);
 

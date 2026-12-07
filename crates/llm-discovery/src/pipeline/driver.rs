@@ -330,6 +330,20 @@ pub(crate) async fn prepare_hints<R: Resolve>(
     Ok(out)
 }
 
+/// Whether the sweep lane owns `target`, so that its hint entry is dropped (PR #18 review M8).
+///
+/// That is a cached hint whose address is inside the targets and whose port is in the sweep's port
+/// plan, when PortSweep is on: the sweep finds the endpoint anyway. It is then treated exactly as in
+/// a scan with no cache, with the sweep lane's credential tiers and https fallback, instead of the
+/// no-credentials rule and the fixed scheme that a cached hint carries. A cached hint outside that
+/// coverage stays in the hint lane and keeps the rule (D3).
+fn sweep_owns(sweep: bool, plan_ports: &[u16], target: &Target) -> bool {
+    sweep
+        && target.hint_kind == HintKind::Cached
+        && !target.out_of_target
+        && plan_ports.contains(&target.port)
+}
+
 /// The `RttTable` for a connect-timeout policy.
 fn rtt_table(policy: ConnectTimeout) -> RttTable {
     match policy {
@@ -608,8 +622,9 @@ fn spawn_stages(
         let (ep_tx, ep_rx) = mpsc::channel::<EndpointCtx>(ENDPOINT_CHANNEL);
         let seen = Arc::new(Seen::default());
         let hints = (wire.hint_lane == Some(HintLane::Identify)).then(|| {
-            // Every hint endpoint is held for the hint lane before the sweep can find it, so a
-            // cached hint keeps its tag (and so its no-credentials rule) whoever is faster.
+            // Every hint endpoint in the lane is held for it before the sweep can find it, so a
+            // cached hint keeps its tag (and so its no-credentials rule) whoever is faster. A
+            // cached hint the sweep covers is not in the lane (see `sweep_owns`).
             for target in &hint_targets {
                 seen.reserve(&target.host, target.port);
             }
@@ -920,6 +935,7 @@ async fn run<R: Resolve>(
         hint_targets = forwarded
             .iter()
             .filter_map(|h| hints.targets.get(h.origin()).cloned())
+            .filter(|t| !sweep_owns(wire.sweep, &wired.ports, t))
             .collect();
     }
 

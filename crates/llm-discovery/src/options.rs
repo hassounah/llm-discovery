@@ -375,6 +375,11 @@ impl ScanOptionsBuilder {
     ///
     /// They are probed like hints, but they receive **no** credentials from any tier. If an origin is
     /// in both `hints` and `cached_hints`, it is treated as cached.
+    ///
+    /// There is one exception. When `PortSweep` is on and the hint's address is inside your targets
+    /// and its port is in the sweep's port plan, the sweep finds the endpoint anyway, so the cached
+    /// entry is dropped and the endpoint is treated as in a scan with no cache: it gets the sweep's
+    /// credential tiers and the https fallback.
     #[must_use]
     pub fn cached_hints(mut self, hints: impl IntoIterator<Item = Hint>) -> Self {
         self.cached_hints.extend(hints);

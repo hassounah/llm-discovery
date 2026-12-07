@@ -200,8 +200,9 @@ Keys are sent only after a server answers `401` or `403`, only to that origin, a
 redirect. Over `http://` they cross the network **in cleartext**, to whichever device answered. Global and
 provider keys go only to hosts inside your targets, and not over unverified TLS unless you opt in. Keys you
 attach to an endpoint, host or network go wherever that matcher matches, including hints outside your
-targets. No key is ever sent to a cached hint (`cached_hints`), a cloud-metadata address, or a public
-address you did not allow. A provider key is also withheld when the identification is ambiguous, and when
+targets. No key is ever sent to a cached hint (`cached_hints`) that the port sweep does not also cover
+(one it does cover is found by the sweep and treated as in a scan with no cache), a cloud-metadata
+address, or a public address you did not allow. A provider key is also withheld when the identification is ambiguous, and when
 the provider was only a port guess.
 
 On networks you don't fully trust, scope keys with `HostMatcher::Endpoint` on an IP address, or use https

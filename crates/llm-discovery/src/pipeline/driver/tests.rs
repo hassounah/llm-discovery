@@ -1457,14 +1457,16 @@ fn sent_authorization(server: &RawServer) -> bool {
 
 /// A scan of one hinted server that answers 401 to everything, with a global key set.
 async fn scan_gated(cached: bool) -> (RawServer, Vec<ScanEvent>) {
-    scan_gated_with(cached, false, Duration::ZERO).await
+    scan_gated_with(cached, false, true, Duration::ZERO).await
 }
 
 /// As [`scan_gated`], and with the sweep on when `sweep` is set, so it finds the hinted server too.
-/// The hint lane waits `hint_delay` before it sends, so the sweep's hit reaches Identify first.
+/// When `in_plan` is false the server's port is not in the sweep's port plan, so the sweep does not
+/// cover it. The hint lane waits `hint_delay` before it sends.
 async fn scan_gated_with(
     cached: bool,
     sweep: bool,
+    in_plan: bool,
     hint_delay: Duration,
 ) -> (RawServer, Vec<ScanEvent>) {
     let gate = http_response(
@@ -1487,8 +1489,14 @@ async fn scan_gated_with(
     } else {
         o.hints = vec![origin];
     }
+    let plan_port = if in_plan {
+        server.addr.port()
+    } else {
+        // Another port: the sweep is on, and it does not look at the server's.
+        server.addr.port().wrapping_add(1).max(1024)
+    };
     let providers = Providers::builtin()
-        .set_ports(ProviderId::LITELLM, [server.addr.port()])
+        .set_ports(ProviderId::LITELLM, [plan_port])
         .unwrap();
     let budget = MemoryBudget::new(8 * 1024 * 1024);
     let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL);
@@ -1550,17 +1558,29 @@ async fn a_cached_hint_inside_the_targets_never_gets_a_credential_on_the_wire() 
 }
 
 #[tokio::test]
-async fn a_sweep_hit_cannot_take_a_cached_hints_endpoint_and_its_credential() {
-    // The hint lane is held back for half a second, so the sweep's hit reaches Identify long before
-    // the hint does. The endpoint is still identified once, as the cached hint, so no credential is
-    // sent to it. Without the reservation the sweep's hit is admitted first and is offered the key.
+async fn a_cached_hint_the_sweep_also_covers_is_owned_by_the_sweep_and_gets_credentials() {
+    // PR #18 review M8 (TRD 3.6.4, amended): the sweep covers 127.0.0.1 and the server's port, so
+    // the cached entry is dropped and the sweep lane identifies the endpoint, exactly as in a scan
+    // with no cache. It is offered the key once the server answers 401, and it is identified once,
+    // whichever lane is faster.
+    for late in [Duration::ZERO, Duration::from_millis(500)] {
+        let (cached, events) = scan_gated_with(true, true, true, late).await;
+        assert!(sent_authorization(&cached), "{:?}", cached.requests());
+        assert_eq!(endpoint_auth(&events).len(), 1, "identified once");
+    }
+}
+
+#[tokio::test]
+async fn a_cached_hint_outside_the_sweeps_coverage_still_gets_no_credential() {
+    // The sweep is on, but the server's port is not in its plan, so the cached hint is the only
+    // way the endpoint is found. D3 holds: no request carries an Authorization header.
     let late = Duration::from_millis(500);
-    let (cached, events) = scan_gated_with(true, true, late).await;
+    let (cached, events) = scan_gated_with(true, true, false, late).await;
     assert!(!sent_authorization(&cached), "{:?}", cached.requests());
     assert_eq!(endpoint_auth(&events), [AuthStatus::Required]);
 
-    // Control: as an explicit hint it is identified once as well, and is offered the key.
-    let (explicit, events) = scan_gated_with(false, true, late).await;
+    // Control: as an explicit hint the same server is offered the key.
+    let (explicit, events) = scan_gated_with(false, true, false, late).await;
     assert!(sent_authorization(&explicit));
     assert_eq!(endpoint_auth(&events).len(), 1);
 }
