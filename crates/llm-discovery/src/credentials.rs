@@ -8,6 +8,7 @@
 //! Which credential an endpoint may receive is decided by [`resolve`], a pure function over an
 //! [`EligibilityCtx`]. The rules are TRD 3.3.7 and are exercised row by row in the tests below.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -272,6 +273,16 @@ fn env_name_matches(var: &str, wanted: &str) -> bool {
     }
 }
 
+/// Keeps the environment pairs whose name and value are both valid Unicode. `std::env::vars`
+/// panics on any other pair, including ones that have nothing to do with this crate (PR #18
+/// review M3), and no credential variable can be one of them.
+fn utf8_pairs(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> impl Iterator<Item = (String, String)> {
+    vars.into_iter()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+}
+
 impl Credentials {
     /// Empty credentials.
     #[must_use]
@@ -292,7 +303,7 @@ impl Credentials {
     /// share `LLM_DISCOVERY_TOKEN_A_B`, so both receive that key.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_vars(std::env::vars())
+        Self::from_vars(utf8_pairs(std::env::vars_os()))
     }
 
     /// [`from_env`](Self::from_env) over an explicit set of variables.
@@ -731,6 +742,60 @@ mod tests {
 
     fn bearer_value(c: &Credential) -> String {
         c.to_header().unwrap().1.to_str().unwrap().to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_unicode_variable_is_skipped_and_the_others_are_read() {
+        use std::os::unix::ffi::OsStringExt;
+        // PR #18 review M3: `std::env::vars` panics on these; the real `from_env` goes through
+        // `vars_os` and this filter.
+        let bad_value = OsString::from_vec(vec![b'k', 0xff, 0xfe]);
+        let bad_name = OsString::from_vec(vec![b'B', 0xff]);
+        let pairs = vec![
+            (OsString::from("JUNK"), bad_value.clone()),
+            (bad_name, OsString::from("v")),
+            (OsString::from("LLM_DISCOVERY_TOKEN_OLLAMA"), bad_value),
+            (OsString::from("LLM_DISCOVERY_TOKEN"), OsString::from("good")),
+        ];
+        let c = Credentials::from_vars(utf8_pairs(pairs));
+        assert_eq!(bearer_value(c.global.as_ref().unwrap()), "Bearer good");
+        assert!(c.env_providers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_env_survives_a_non_unicode_variable_in_a_child_process() {
+        use std::os::unix::ffi::OsStringExt;
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "credentials::tests::from_env_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LLMD_CHILD_CASE", "env_non_unicode")
+            .env("LLM_DISCOVERY_TOKEN", "good")
+            .env("UNRELATED", OsString::from_vec(vec![0xff, 0xfe]))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("CHILD_OK env_non_unicode"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn from_env_child() {
+        if !crate::test_support::child::in_child("env_non_unicode") {
+            return;
+        }
+        let c = Credentials::from_env();
+        assert_eq!(bearer_value(c.global.as_ref().unwrap()), "Bearer good");
+        println!("CHILD_OK env_non_unicode");
     }
 
     #[test]
