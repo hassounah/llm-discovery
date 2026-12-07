@@ -18,11 +18,11 @@ expression: text
 │c                              Copy the selection as pretty JSON (the only    │
 │copy key; cached rows are refused)                                            │
 │/                              Edit the filter                                │
-│w / ?                          Warnings modal / help modal                    │
+│w / ?                          Warnings / help window (↑/↓ PgUp/PgDn scroll)  │
 │q                              Quit (cancels the scan and restores the        │
 │terminal)                                                                     │
 │                                                                              │
 │Scope: private, loopback and link-local addresses only unless --allow-public; │
 │keys go only to servers that ask; global/provider keys only within this scope │
 │Hint cache: /home/u/.cache/llm-discovery/hints.json                           │
-└Esc to close──────────────────────────────────────────────────────────────────┘
+└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘

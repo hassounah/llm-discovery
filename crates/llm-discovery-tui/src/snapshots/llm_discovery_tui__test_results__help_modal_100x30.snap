@@ -21,14 +21,14 @@ llm-discovery  done
 └─────────│c                              Copy the selection as pretty JSON (the only    │         │
 ┌Targets──│copy key; cached rows are refused)                                            │         │
 │(local)  │/                              Edit the filter                                │         │
-│         │w / ?                          Warnings modal / help modal                    │         │
+│         │w / ?                          Warnings / help window (↑/↓ PgUp/PgDn scroll)  │         │
 └─────────│q                              Quit (cancels the scan and restores the        │         │
 ┌Mode─────│terminal)                                                                     │         │
 │Preset: S│                                                                              │         │
 │  [ ] Hin│Scope: private, loopback and link-local addresses only unless --allow-public; │         │
 │  [ ] Hos│keys go only to servers that ask; global/provider keys only within this scope │         │
 │  [x] Por│Hint cache: /home/u/.cache/llm-discovery/hints.json                           │         │
-│  [x] Ide└Esc to close──────────────────────────────────────────────────────────────────┘         │
+│  [x] Ide└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘         │
 │  [x] Enrich                ││                                                                    │
 └────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
 s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

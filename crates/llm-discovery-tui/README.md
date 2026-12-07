@@ -116,5 +116,8 @@ suppressed, Enter commits, and Esc cancels. Ctrl-C quits in every mode.
 | x | Cancel the scan |
 | c | Copy the selection as pretty JSON (the only copy key; cached rows are refused) |
 | / | Edit the filter |
-| w / ? | Warnings modal / help modal |
+| w / ? | Warnings / help window (↑/↓ PgUp/PgDn scroll) |
 | q | Quit (cancels the scan and restores the terminal) |
+
+In the warnings and help windows, Up/Down (or k/j), PgUp/PgDn and Home/End scroll, and Esc, q or
+Enter closes. End shows the last line, including how many warnings were not kept.

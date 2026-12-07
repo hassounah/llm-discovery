@@ -186,8 +186,8 @@ pub fn configure(
         insecure: cli.insecure,
         token: tokens.banner(),
     };
-    app.scope_warning = inputs.scope_warning();
     app.allow_public = cli.allow_public;
+    // Also sets `scope_warning`, from the banner and the targets set above.
     app.refresh_scope();
     Ok(decide(&inputs))
 }

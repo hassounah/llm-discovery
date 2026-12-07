@@ -254,7 +254,7 @@ pub static BINDINGS: &[Binding] = &[
     Binding {
         mode: Mode::Normal,
         keys: "w / ?",
-        help: "Warnings modal / help modal",
+        help: "Warnings / help window (↑/↓ PgUp/PgDn scroll)",
         entries: &[(ch('w'), A::ShowWarnings), (ch('?'), A::ShowHelp)],
     },
     Binding {
@@ -312,6 +312,21 @@ pub static BINDINGS: &[Binding] = &[
             (key(KeyCode::Right), A::CursorRight),
             (key(KeyCode::Home), A::CursorHome),
             (key(KeyCode::End), A::CursorEnd),
+        ],
+    },
+    Binding {
+        mode: Mode::Modal,
+        keys: "↑/↓ k/j, PgUp/PgDn, Home/End",
+        help: "Scroll the modal",
+        entries: &[
+            (key(KeyCode::Up), A::Up),
+            (key(KeyCode::Down), A::Down),
+            (ch('k'), A::Up),
+            (ch('j'), A::Down),
+            (key(KeyCode::PageUp), A::PageUp),
+            (key(KeyCode::PageDown), A::PageDown),
+            (key(KeyCode::Home), A::Home),
+            (key(KeyCode::End), A::End),
         ],
     },
     Binding {
@@ -615,6 +630,28 @@ mod tests {
                 Mode::Normal,
             ),
             (Mode::Modal, press(KeyCode::Char('s')), None, Mode::Modal),
+            // A modal scrolls and stays open.
+            (Mode::Modal, press(KeyCode::Down), Some(Down), Mode::Modal),
+            (
+                Mode::Modal,
+                press(KeyCode::Char('k')),
+                Some(Up),
+                Mode::Modal,
+            ),
+            (
+                Mode::Modal,
+                press(KeyCode::PageUp),
+                Some(PageUp),
+                Mode::Modal,
+            ),
+            (
+                Mode::Modal,
+                press(KeyCode::PageDown),
+                Some(PageDown),
+                Mode::Modal,
+            ),
+            (Mode::Modal, press(KeyCode::Home), Some(Home), Mode::Modal),
+            (Mode::Modal, press(KeyCode::End), Some(End), Mode::Modal),
         ];
         for (mode, event, want_action, want_mode) in cases {
             let got = dispatch(mode, &event);

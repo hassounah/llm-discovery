@@ -205,6 +205,11 @@ pub struct App {
     /// The first visible line of the results pane. Kept here so scrolling is stable between
     /// frames; drawing only reads the app, hence the cell.
     pub results_scroll: Cell<usize>,
+    /// The first visible row of the open modal (help or warnings).
+    pub modal_scroll: usize,
+    /// The largest valid `modal_scroll` for the modal as last drawn; drawing knows the wrapped
+    /// size, so it writes it here for the scroll keys to clamp against.
+    pub modal_limit: Cell<usize>,
     /// The current time, in seconds since the Unix epoch, for "last seen N days ago".
     pub now_unix: u64,
     /// Where the hint cache lives, for the help modal. `None` when no cache is in use.
@@ -304,6 +309,8 @@ impl App {
             stage_stats: BTreeMap::new(),
             selection: None,
             results_scroll: Cell::new(0),
+            modal_scroll: 0,
+            modal_limit: Cell::new(0),
             now_unix: 0,
             cache_path: None,
             cache: None,
@@ -377,6 +384,9 @@ impl App {
     /// no targets the scope is this machine's networks and loopback.
     pub fn refresh_scope(&mut self) {
         let local = self.targets_text.trim().is_empty();
+        // Credentials will be offered to whatever the scan finds when the user chose no targets.
+        // Derived here so that editing the targets moves the warning in both directions.
+        self.scope_warning = self.banners.token.is_some() && local;
         let targets = if local {
             Some(Targets::from(Target::local()))
         } else {
@@ -622,8 +632,15 @@ impl App {
                 Effect::None
             }
             InputMode::Modal(_) => {
-                if action == Action::CloseModal {
-                    self.mode = InputMode::Normal;
+                match action {
+                    Action::CloseModal => self.mode = InputMode::Normal,
+                    Action::Up
+                    | Action::Down
+                    | Action::PageUp
+                    | Action::PageDown
+                    | Action::Home
+                    | Action::End => self.scroll_modal(action),
+                    _ => {}
                 }
                 Effect::None
             }
@@ -634,6 +651,29 @@ impl App {
                 || keymap::next_mode(before, action) == self.mode.keymap_mode()
         );
         effect
+    }
+
+    /// Moves the open modal's first visible row, staying within what the last draw reported.
+    fn scroll_modal(&mut self, action: Action) {
+        let limit = self.modal_limit.get();
+        let at = self.modal_scroll.min(limit);
+        self.modal_scroll = match action {
+            Action::Up => at.saturating_sub(1),
+            Action::Down => (at + 1).min(limit),
+            Action::PageUp => at.saturating_sub(PAGE),
+            Action::PageDown => (at + PAGE).min(limit),
+            Action::Home => 0,
+            Action::End => limit,
+            _ => at,
+        };
+        self.dirty = true;
+    }
+
+    /// Opens `modal` at its top.
+    fn open_modal(&mut self, modal: Modal) {
+        self.modal_scroll = 0;
+        self.modal_limit.set(0);
+        self.mode = InputMode::Modal(modal);
     }
 
     fn finish_edit(&mut self, commit: bool) {
@@ -810,8 +850,8 @@ impl App {
             Action::EnterFilter => {
                 self.mode = InputMode::Filter(TextInput::new(self.filter.as_deref().unwrap_or("")));
             }
-            Action::ShowHelp => self.mode = InputMode::Modal(Modal::Help),
-            Action::ShowWarnings => self.mode = InputMode::Modal(Modal::Warnings),
+            Action::ShowHelp => self.open_modal(Modal::Help),
+            Action::ShowWarnings => self.open_modal(Modal::Warnings),
             Action::SetPreset(preset) => self.set_preset(preset),
             Action::StartScan if !self.scanning() => return self.request_start(),
             Action::CancelScan if self.scanning() => {
@@ -1189,6 +1229,81 @@ mod tests {
             msg: AppMsg::Closed,
         });
         assert!(matches!(app.scan, ScanState::Failed(_)));
+    }
+
+    /// PR #18 review M9: the modal keys move a clamped scroll offset and reset on open.
+    #[test]
+    fn modal_scroll_keys_move_within_the_drawn_limit() {
+        let mut app = App::new(120, 40);
+        app.on_key(&key('w'));
+        app.modal_limit.set(12);
+        app.on_key(&code(KeyCode::Down));
+        assert_eq!(app.modal_scroll, 1);
+        app.on_key(&code(KeyCode::PageDown));
+        assert_eq!(app.modal_scroll, 1 + PAGE);
+        app.on_key(&code(KeyCode::End));
+        assert_eq!(app.modal_scroll, 12);
+        app.on_key(&code(KeyCode::Down));
+        assert_eq!(app.modal_scroll, 12, "no scrolling past the end");
+        app.on_key(&code(KeyCode::PageUp));
+        assert_eq!(app.modal_scroll, 12 - PAGE);
+        app.on_key(&code(KeyCode::Up));
+        assert_eq!(app.modal_scroll, 12 - PAGE - 1);
+        app.on_key(&code(KeyCode::Home));
+        assert_eq!(app.modal_scroll, 0);
+        app.on_key(&code(KeyCode::Up));
+        assert_eq!(app.modal_scroll, 0, "no scrolling before the start");
+        assert_eq!(app.mode, InputMode::Modal(Modal::Warnings), "still open");
+    }
+
+    #[test]
+    fn a_shrunken_limit_pulls_the_scroll_back() {
+        let mut app = App::new(120, 40);
+        app.on_key(&key('w'));
+        app.modal_limit.set(30);
+        app.on_key(&code(KeyCode::End));
+        // The window grew, so there is less to scroll.
+        app.modal_limit.set(4);
+        app.on_key(&code(KeyCode::Up));
+        assert_eq!(app.modal_scroll, 3);
+    }
+
+    #[test]
+    fn opening_a_modal_starts_at_the_top() {
+        let mut app = App::new(120, 40);
+        app.on_key(&key('w'));
+        app.modal_limit.set(9);
+        app.on_key(&code(KeyCode::End));
+        app.on_key(&code(KeyCode::Esc));
+        app.on_key(&key('?'));
+        assert_eq!(app.modal_scroll, 0);
+        assert_eq!(app.modal_limit.get(), 0);
+    }
+
+    /// PR #18 review M10: the credentials-scope warning follows the targets in both directions.
+    #[test]
+    fn the_scope_warning_follows_target_edits() {
+        let mut app = App::new(120, 40);
+        app.banners.token = Some("[TOKEN: global]".to_owned());
+        app.refresh_scope();
+        assert!(app.scope_warning, "a token and no targets");
+
+        app.on_key(&key('e'));
+        type_text(&mut app, "10.0.0.5");
+        app.on_key(&code(KeyCode::Enter));
+        assert!(!app.scope_warning, "targets were chosen");
+
+        app.on_key(&key('e'));
+        for _ in 0.."10.0.0.5".len() {
+            app.on_key(&code(KeyCode::Backspace));
+        }
+        app.on_key(&code(KeyCode::Enter));
+        assert_eq!(app.targets_text, "");
+        assert!(app.scope_warning, "the targets were cleared again");
+
+        app.banners.token = None;
+        app.refresh_scope();
+        assert!(!app.scope_warning, "no token, nothing to warn about");
     }
 
     #[test]

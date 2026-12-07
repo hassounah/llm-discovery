@@ -28,7 +28,7 @@ llm-discovery  done
 │  [ ] Hin│                                                                              │         │
 │  [ ] Hos│                                                                              │         │
 │  [x] Por│                                                                              │         │
-│  [x] Ide└Esc to close──────────────────────────────────────────────────────────────────┘         │
+│  [x] Ide└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘         │
 │  [x] Enrich                ││                                                                    │
 └────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
 s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

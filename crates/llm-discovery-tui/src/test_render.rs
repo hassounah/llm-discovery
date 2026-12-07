@@ -185,6 +185,81 @@ mod tests {
         assert!(render(&app, &plain(), 100, 30).contains("No warnings."));
     }
 
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn app_with_many_warnings(count: usize, dropped: u64) -> App {
+        let mut app = App::new(100, 30);
+        for i in 0..count {
+            let json = format!(
+                r#"{{"kind":"dns_failed","name":"host-{i:03}.example","reason":"no such host"}}"#
+            );
+            app.warnings
+                .push(serde_json::from_str(&json).expect("warning"));
+        }
+        app.warnings_dropped = dropped;
+        app
+    }
+
+    /// PR #18 review M9: the warnings past the first screenful, and the "not kept" line, can be
+    /// reached.
+    #[test]
+    fn the_warnings_modal_scrolls_to_the_dropped_line() {
+        let mut app = app_with_many_warnings(60, 7);
+        app.on_key(&key('w'));
+        let top = render(&app, &plain(), 100, 30);
+        assert!(top.contains("host-000.example"), "{top}");
+        assert!(!top.contains("host-059.example"), "{top}");
+        assert!(!top.contains("7 more warnings were not kept"), "{top}");
+
+        app.on_key(&press(KeyCode::End));
+        let bottom = render(&app, &plain(), 100, 30);
+        assert!(bottom.contains("host-059.example"), "{bottom}");
+        assert!(bottom.contains("7 more warnings were not kept"), "{bottom}");
+        assert!(!bottom.contains("host-000.example"), "{bottom}");
+
+        app.on_key(&press(KeyCode::Home));
+        assert!(render(&app, &plain(), 100, 30).contains("host-000.example"));
+    }
+
+    #[test]
+    fn page_and_line_keys_move_the_warnings_window() {
+        let mut app = app_with_many_warnings(60, 0);
+        app.on_key(&key('w'));
+        render(&app, &plain(), 100, 30);
+        app.on_key(&press(KeyCode::Down));
+        let one = render(&app, &plain(), 100, 30);
+        assert!(!one.contains("host-000.example"), "{one}");
+        assert!(one.contains("host-001.example"), "{one}");
+        app.on_key(&press(KeyCode::PageDown));
+        let page = render(&app, &plain(), 100, 30);
+        assert!(!page.contains("host-005.example"), "{page}");
+        assert!(page.contains("host-006.example"), "{page}");
+        app.on_key(&press(KeyCode::PageUp));
+        app.on_key(&press(KeyCode::Up));
+        assert!(render(&app, &plain(), 100, 30).contains("host-000.example"));
+    }
+
+    #[test]
+    fn the_modal_footer_and_help_mention_scrolling() {
+        let mut app = App::new(100, 30);
+        app.on_key(&key('?'));
+        let text = render(&app, &plain(), 100, 30);
+        assert!(text.contains("PgUp/PgDn Home/End scroll"), "{text}");
+        assert!(text.contains("Warnings / help window"), "{text}");
+    }
+
+    #[test]
+    fn a_short_warnings_list_does_not_scroll() {
+        let mut app = app_with_many_warnings(3, 0);
+        app.on_key(&key('w'));
+        render(&app, &plain(), 100, 30);
+        assert_eq!(app.modal_limit.get(), 0);
+        app.on_key(&press(KeyCode::End));
+        assert!(render(&app, &plain(), 100, 30).contains("host-000.example"));
+    }
+
     #[test]
     fn style_annotations_show_emphasis_even_with_colours_off() {
         let app = App::new(100, 30);

@@ -2,8 +2,9 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::{App, Modal};
 use crate::keymap::{self, Mode};
@@ -31,54 +32,120 @@ pub fn help_lines() -> Vec<String> {
         .collect()
 }
 
-/// Draws `modal` over the screen.
-pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Styles) {
-    let rect = modal_area(area);
-    let (name, lines): (&str, Vec<Line>) = match modal {
+/// `text` wrapped at spaces into rows of at most `width` characters (a word longer than a row is
+/// cut), each with `style`. Wrapping happens here, not in the widget, so the number of rows is
+/// known and the scroll range can be exact.
+fn wrap_rows(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = String::new();
+    let mut row_len = 0;
+    for (i, word) in text.split(' ').enumerate() {
+        let word_len = word.chars().count();
+        if i > 0 && row_len + 1 + word_len <= width {
+            row.push(' ');
+            row.push_str(word);
+            row_len += 1 + word_len;
+            continue;
+        }
+        if i > 0 {
+            rows.push(std::mem::take(&mut row));
+        }
+        // A word of its own row, cut when it is longer than the row.
+        let chars: Vec<char> = word.chars().collect();
+        let mut pieces = chars.chunks(width);
+        let last = pieces.next_back().unwrap_or(&[]);
+        rows.extend(pieces.map(|p| p.iter().collect::<String>()));
+        row = last.iter().collect();
+        row_len = last.len();
+    }
+    rows.push(row);
+    rows.into_iter().map(|r| Line::styled(r, style)).collect()
+}
+
+/// The title and every row of `modal`, wrapped to `width`.
+fn modal_rows(
+    modal: Modal,
+    app: &App,
+    styles: &Styles,
+    width: usize,
+) -> (&'static str, Vec<Line<'static>>) {
+    let plain = Style::default();
+    match modal {
         Modal::Help => {
             let cache = app.cache_path.as_deref().unwrap_or(view::HELP_NO_CACHE);
-            let mut lines: Vec<Line> = help_lines().into_iter().map(Line::from).collect();
+            let mut lines: Vec<Line> = help_lines()
+                .iter()
+                .flat_map(|l| wrap_rows(l, width, plain))
+                .collect();
             lines.push(Line::raw(""));
-            lines.push(Line::styled(view::HELP_SCOPE, styles.dim()));
-            lines.push(Line::styled(
-                format!("{}{}", view::HELP_CACHE, view::render_safe(cache)),
+            lines.extend(wrap_rows(view::HELP_SCOPE, width, styles.dim()));
+            lines.extend(wrap_rows(
+                &format!("{}{}", view::HELP_CACHE, view::render_safe(cache)),
+                width,
                 styles.dim(),
             ));
             (view::HELP_TITLE, lines)
         }
-        Modal::Warnings if app.warnings.is_empty() => (
+        Modal::Warnings if app.warnings.is_empty() && app.warnings_dropped == 0 => (
             view::WARNINGS_TITLE,
-            vec![Line::styled(view::NO_WARNINGS, styles.dim())],
+            wrap_rows(view::NO_WARNINGS, width, styles.dim()),
         ),
-        Modal::Warnings => (
-            view::WARNINGS_TITLE,
-            app.warnings
+        Modal::Warnings => {
+            let mut lines: Vec<Line> = app
+                .warnings
                 .iter()
-                .map(|w| Line::raw(view::warning_text(w)))
-                .chain((app.warnings_dropped > 0).then(|| {
-                    Line::styled(
-                        format!("{} {}", app.warnings_dropped, view::WARNINGS_DROPPED),
-                        styles.warn(),
-                    )
-                }))
-                .collect(),
-        ),
-    };
+                .flat_map(|w| wrap_rows(&view::warning_text(w), width, plain))
+                .collect();
+            if app.warnings_dropped > 0 {
+                let dropped = format!("{} {}", app.warnings_dropped, view::WARNINGS_DROPPED);
+                lines.extend(wrap_rows(&dropped, width, styles.warn()));
+            }
+            (view::WARNINGS_TITLE, lines)
+        }
+    }
+}
+
+/// Draws `modal` over the screen, from the row the app has scrolled to. The largest scroll that
+/// still fills the window is stored in `app.modal_limit` for the scroll keys.
+pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Styles) {
+    let rect = modal_area(area);
+    let inner_width = usize::from(rect.width.saturating_sub(2));
+    let inner_height = usize::from(rect.height.saturating_sub(2));
+    let (name, lines) = modal_rows(modal, app, styles, inner_width);
+    let limit = lines.len().saturating_sub(inner_height);
+    app.modal_limit.set(limit);
+    let first = app.modal_scroll.min(limit);
+    let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
     let block = Block::bordered()
         .title(Line::styled(name, styles.title(true)))
         .title_bottom(view::MODAL_FOOTER);
     frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        rect,
-    );
+    frame.render_widget(Paragraph::new(visible).block(block), rect);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows(text: &str, width: usize) -> Vec<String> {
+        wrap_rows(text, width, Style::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn wrapping_breaks_at_spaces_and_cuts_only_long_words() {
+        assert_eq!(rows("", 10), [""]);
+        assert_eq!(rows("short", 10), ["short"]);
+        assert_eq!(rows("aaa bbb ccc", 7), ["aaa bbb", "ccc"]);
+        assert_eq!(rows("ab  cd", 10), ["ab  cd"], "inner spacing is kept");
+        assert_eq!(rows("abcdefghij kl", 4), ["abcd", "efgh", "ij", "kl"]);
+        assert_eq!(rows("abcd efgh", 4), ["abcd", "efgh"]);
+        assert_eq!(rows("x", 0), ["x"], "a zero width still makes progress");
+        assert!(rows("a b c d e f g h", 5).iter().all(|r| r.len() <= 5));
+    }
 
     #[test]
     fn the_modal_fits_inside_any_area() {

@@ -30,7 +30,7 @@ pub const WARNINGS_TITLE: &str = "Warnings";
 /// Shown in the warnings modal when there are none.
 pub const NO_WARNINGS: &str = "No warnings.";
 /// The footer of a modal.
-pub const MODAL_FOOTER: &str = "Esc to close";
+pub const MODAL_FOOTER: &str = "↑/↓ PgUp/PgDn Home/End scroll, Esc to close";
 /// The prompt of the targets edit mode.
 pub const EDIT_TARGETS_PROMPT: &str = "Targets (Enter to commit, Esc to cancel): ";
 /// The prompt of the filter edit mode.
