@@ -756,7 +756,7 @@ mod tests {
             OptionsError::EnrichRequiresIdentify,
             OptionsError::NoCapabilities,
             OptionsError::ZeroLimit { name: "max_hosts" },
-            OptionsError::InvalidTimeout {
+            OptionsError::InvalidValue {
                 name: "ping_timeout",
                 reason: "too short",
                 valid: "200ms..=10s",
@@ -768,10 +768,6 @@ mod tests {
             OptionsError::CaInvalid {
                 path: "ca.pem".into(),
             },
-            OptionsError::Hint(TargetParseError::InvalidHint {
-                input: "http://***@10.0.0.1:8000".into(),
-                reason: "put credentials in Credentials, not the URL".into(),
-            }),
         ];
         // Exhaustiveness guard: a new variant must get a row above.
         for e in &errors {
@@ -779,10 +775,9 @@ mod tests {
                 OptionsError::EnrichRequiresIdentify
                 | OptionsError::NoCapabilities
                 | OptionsError::ZeroLimit { .. }
-                | OptionsError::InvalidTimeout { .. }
+                | OptionsError::InvalidValue { .. }
                 | OptionsError::CaFile { .. }
-                | OptionsError::CaInvalid { .. }
-                | OptionsError::Hint(_) => {}
+                | OptionsError::CaInvalid { .. } => {}
             }
         }
         let table: Vec<String> = errors.iter().map(ToString::to_string).collect();

@@ -15,7 +15,6 @@ use rustls_pki_types::pem::PemObject;
 
 use crate::capability::Capabilities;
 use crate::credentials::Credentials;
-use crate::error::TargetParseError;
 use crate::target::Hint;
 
 const KIB: usize = 1024;
@@ -403,7 +402,8 @@ impl ScanOptionsBuilder {
         self
     }
 
-    /// Sets the number of concurrent TCP connects (HostAlive fallback and PortSweep).
+    /// Sets the number of concurrent TCP connects (HostAlive fallback and PortSweep). Valid range
+    /// `1..=65536`, like every concurrency setting.
     ///
     /// Scans that run at the same time do not share this number. Each sizes its pools from the
     /// whole file-descriptor budget of the process, so two scans together can open about twice as
@@ -614,11 +614,24 @@ impl ScanOptionsBuilder {
 }
 
 const fn range_err(name: &'static str, reason: &'static str, valid: &'static str) -> OptionsError {
-    OptionsError::InvalidTimeout {
+    OptionsError::InvalidValue {
         name,
         reason,
         valid,
     }
+}
+
+/// The largest value of any concurrency setting. tokio's `Semaphore::new` panics above
+/// `usize::MAX >> 3`, so every concurrency that becomes a permit count needs a bound far below it.
+const MAX_CONCURRENCY: usize = 65_536;
+
+/// Checks a concurrency is within `1..=MAX_CONCURRENCY`.
+fn check_concurrency(name: &'static str, n: usize) -> Result<(), OptionsError> {
+    require_nonzero(name, n)?;
+    if n > MAX_CONCURRENCY {
+        return Err(range_err(name, "too large", "1..=65536"));
+    }
+    Ok(())
 }
 
 fn require_nonzero(name: &'static str, n: usize) -> Result<(), OptionsError> {
@@ -650,10 +663,10 @@ fn validate(o: &ScanOptions) -> Result<(), OptionsError> {
     let s = Duration::from_secs;
 
     require_nonzero("max_hosts", o.max_hosts as usize)?;
-    require_nonzero("connect_concurrency", o.connect_concurrency)?;
-    require_nonzero("identify_concurrency", o.identify_concurrency)?;
-    require_nonzero("enrich_concurrency", o.enrich_concurrency)?;
-    require_nonzero("per_host_concurrency", o.per_host_concurrency)?;
+    check_concurrency("connect_concurrency", o.connect_concurrency)?;
+    check_concurrency("identify_concurrency", o.identify_concurrency)?;
+    check_concurrency("enrich_concurrency", o.enrich_concurrency)?;
+    check_concurrency("per_host_concurrency", o.per_host_concurrency)?;
     if o.per_host_concurrency > o.identify_concurrency {
         return Err(range_err(
             "per_host_concurrency",
@@ -751,7 +764,7 @@ impl Limits {
             "enrich_request_budget",
             usize::from(self.enrich_request_budget),
         )?;
-        require_nonzero("ping_concurrency", self.ping_concurrency)?;
+        check_concurrency("ping_concurrency", self.ping_concurrency)?;
         require_nonzero("ping_rate_per_sec", self.ping_rate_per_sec as usize)?;
         require_nonzero("alive_ports", self.alive_ports.len())?;
         if self.alive_ports.contains(&0) {
@@ -1007,7 +1020,8 @@ impl Limits {
         self
     }
 
-    /// Sets the number of concurrent ICMP pings.
+    /// Sets the number of concurrent ICMP pings. Valid range `1..=65536`, like every concurrency
+    /// setting.
     #[must_use]
     pub fn ping_concurrency(mut self, n: usize) -> Self {
         self.ping_concurrency = n;
@@ -1060,9 +1074,10 @@ pub enum OptionsError {
         /// The setting's name.
         name: &'static str,
     },
-    /// A timeout, deadline, byte limit or other setting was outside its valid range.
+    /// A timeout, deadline, concurrency, byte limit or other setting was outside its valid range,
+    /// or two settings contradict each other.
     #[error("invalid {name}: {reason} (valid range: {valid})")]
-    InvalidTimeout {
+    InvalidValue {
         /// The setting's name.
         name: &'static str,
         /// What is wrong with the value.
@@ -1085,9 +1100,6 @@ pub enum OptionsError {
         /// The path that was parsed.
         path: PathBuf,
     },
-    /// A hint was invalid.
-    #[error("invalid hint: {0}")]
-    Hint(#[from] TargetParseError),
 }
 
 #[cfg(test)]
@@ -1104,8 +1116,8 @@ mod tests {
 
     fn assert_invalid(r: Result<ScanOptions, OptionsError>, name: &str) {
         match r {
-            Err(OptionsError::InvalidTimeout { name: n, .. }) => assert_eq!(n, name),
-            other => panic!("expected InvalidTimeout for {name}, got {other:?}"),
+            Err(OptionsError::InvalidValue { name: n, .. }) => assert_eq!(n, name),
+            other => panic!("expected InvalidValue for {name}, got {other:?}"),
         }
     }
 
@@ -1133,7 +1145,7 @@ mod tests {
             "max_hosts must be at least 1 (use 1 for serial execution)"
         );
         assert_eq!(
-            OptionsError::InvalidTimeout {
+            OptionsError::InvalidValue {
                 name: "ping_timeout",
                 reason: "too short",
                 valid: "200ms..=10s"
@@ -1270,6 +1282,56 @@ mod tests {
                 "user_agent",
             );
         }
+    }
+
+    #[test]
+    fn every_concurrency_has_an_upper_bound_so_nothing_reaches_a_semaphore_panic() {
+        // PR #18 review M1: `usize::MAX` used to pass build() and panic in `Semaphore::new`.
+        let limits = |f: fn(Limits) -> Limits| build(|b| b.limits(f(Limits::default())));
+        assert_invalid(
+            build(|b| b.connect_concurrency(usize::MAX)),
+            "connect_concurrency",
+        );
+        assert_invalid(
+            build(|b| b.identify_concurrency(usize::MAX)),
+            "identify_concurrency",
+        );
+        assert_invalid(
+            build(|b| b.enrich_concurrency(usize::MAX)),
+            "enrich_concurrency",
+        );
+        assert_invalid(
+            build(|b| b.per_host_concurrency(usize::MAX)),
+            "per_host_concurrency",
+        );
+        assert_invalid(
+            limits(|l| l.ping_concurrency(usize::MAX)),
+            "ping_concurrency",
+        );
+        // Both of the pair named in the review at once, which used to reach the semaphore.
+        assert_invalid(
+            build(|b| {
+                b.identify_concurrency(usize::MAX)
+                    .per_host_concurrency(usize::MAX)
+            }),
+            "identify_concurrency",
+        );
+        // The bound itself is accepted, one above it is not.
+        assert!(
+            build(|b| b
+                .connect_concurrency(MAX_CONCURRENCY)
+                .identify_concurrency(MAX_CONCURRENCY)
+                .enrich_concurrency(MAX_CONCURRENCY)
+                .per_host_concurrency(MAX_CONCURRENCY))
+            .is_ok()
+        );
+        assert!(
+            build(|b| b.limits(Limits::default().ping_concurrency(MAX_CONCURRENCY))).is_ok()
+        );
+        assert_invalid(
+            build(|b| b.connect_concurrency(MAX_CONCURRENCY + 1)),
+            "connect_concurrency",
+        );
     }
 
     #[test]
