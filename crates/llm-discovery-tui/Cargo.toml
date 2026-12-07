@@ -31,7 +31,7 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false }
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 # The system clipboard for the copy key (plan 4.4). Text only: no image support is wanted.
 arboard = { version = "3.7", default-features = false }

@@ -963,6 +963,37 @@ async fn bodies_are_parsed_once_into_empty_text_or_json() {
 }
 
 #[tokio::test]
+async fn deeply_nested_json_of_every_shape_stays_text_and_never_crashes() {
+    // RUSTSEC-2026-0650: nesting past the depth limit could overflow the stack when parsed into a
+    // Value. Objects, arrays and mixes of the two, at and far past the limit, must all come back as
+    // text through the real parse path.
+    let nest =
+        |open: &str, close: &str, n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+    let shapes = [
+        ("[", "]"),
+        ("{\"a\":", "}"),
+        ("[{\"a\":", "}]"),
+        ("{\"a\":[", "]}"),
+    ];
+    for (open, close) in shapes {
+        for n in [200, 5000, 100_000] {
+            let body = nest(open, close, n);
+            let parsed = body_of(body.as_bytes(), plain_scan()).await;
+            assert!(
+                matches!(parsed, Ok(ParsedBody::Text(_)) | Err(_)),
+                "{open} x {n}: parsed as JSON"
+            );
+        }
+    }
+    // Within the limit it is still JSON.
+    let shallow = nest("[", "]", 100);
+    assert!(matches!(
+        body_of(shallow.as_bytes(), plain_scan()).await.unwrap(),
+        ParsedBody::Json(_)
+    ));
+}
+
+#[tokio::test]
 async fn a_four_mib_array_of_zeros_cannot_fit_the_memory_budget() {
     let mut body = vec![b'['];
     while body.len() < 4 * 1024 * 1024 - 1 {
