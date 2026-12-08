@@ -5,8 +5,6 @@ self-hosted LLM providers and browse the models they serve.
 
 - MSRV: Rust 1.88 (`cargo install --locked llm-discovery-tui`). The library itself needs 1.85.
 
-> Status: early development.
-
 ## Install and run
 
 ```text
@@ -133,4 +131,5 @@ Enter closes. End shows the last line, including how many warnings were not kept
 The published `.crate` holds the sources and licences only. It leaves out `tests/` (the pty smoke
 tests and the headless tests) and the render snapshots, so `cargo test` cannot run the full test
 suite from the unpacked tarball. `cargo build` and `cargo test --no-run` work. Distro packagers
-should build from the git tag (`v0.1.0`) when they want to run the tests.
+should build from the git tag for the release they are packaging (`v<version>`) when they want to
+run the tests.
