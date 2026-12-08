@@ -1,6 +1,6 @@
 [package]
 name = "llm-discovery-tui"
-version = "0.1.0"
+version.workspace = true
 description = "Terminal UI demo for the llm-discovery crate: scan for self-hosted LLM providers and browse their models."
 edition.workspace = true
 rust-version = "1.88"
