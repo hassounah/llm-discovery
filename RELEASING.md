@@ -32,28 +32,56 @@ stays empty on `main`; release-plz writes the new entry from the commit history)
 
 ## One-time setup
 
-These are repository-owner actions. Nothing in the repository can do them. Check each one off
-before relying on the automation.
+These are repository-owner actions. Nothing in the repository can do them. Do steps 1 to 6
+**before** merging the pull request that introduces the automation, and check each one off before
+relying on it. Never commit the App's `.pem` private key or paste it anywhere except the secret
+in step 2.
 
-- [ ] **GitHub App** (for example `llm-discovery-release-plz`), installed on this repository only,
-      with Contents (read and write) and Pull requests (read and write). Webhook off. No
-      Administration, Workflows or Issues permission.
-- [ ] **Repository variable** `RELEASE_PLZ_CLIENT_ID` (the App's Client ID) and **repository
-      secret** `RELEASE_PLZ_PRIVATE_KEY` (the App's private key), both at repository level and not on
-      the `release` environment.
-- [ ] **Tag ruleset** for `v*`: no deletion, no force-push or move. The App is on the bypass list
-      ("Always allow") so it can create tags, and admins keep their bypass. The `main` ruleset
-      needs no App bypass: the App only pushes `release-plz-*` branches and opens pull requests.
-- [ ] **Environment `release`**: it requires a reviewer and restricts deployments to tags matching
-      `v[0-9]*.[0-9]*.[0-9]*`.
-- [ ] **Pull requests**: squash merging is allowed, and the default squash commit message is the
-      pull request title, so the title the `pr-title` check validates is the commit subject.
-- [ ] **Private vulnerability reporting** is on (`SECURITY.md` points reporters to it).
-- [ ] **crates.io trusted publishers**, on each crate (`llm-discovery`, `llm-discovery-tui`):
-      repository owner `hassounah`, repository `llm-discovery`, workflow `release.yml`,
-      environment `release`.
-- [ ] **Required check**: after the `pr-title` check has run once, add `pr-title` to the required
-      status checks of the `main` ruleset.
+1. - [ ] **Create the GitHub App.** GitHub, your avatar, Settings, Developer settings, GitHub Apps,
+      **New GitHub App**.
+      - GitHub App name: for example `llm-discovery-release-plz`. Homepage URL:
+        `https://github.com/hassounah/llm-discovery`.
+      - Webhook: untick **Active**.
+      - Repository permissions: **Contents** = Read and write, **Pull requests** = Read and
+        write. Metadata (read) is added automatically. Grant nothing else: no Administration, no
+        Workflows, no Issues.
+      - Where can this GitHub App be installed: **Only on this account**. Click **Create GitHub
+        App**.
+      - On the App's settings page, under **Private keys**, click **Generate a private key**. A
+        `.pem` file downloads.
+      - In the left menu click **Install App**, then **Install** next to your account, choose
+        **Only select repositories**, pick `hassounah/llm-discovery`, and click **Install**.
+      - Copy the **Client ID** from the App's settings page (About section).
+2. - [ ] **Add the variable and the secret** at repository level, not on the `release`
+      environment. Repository, Settings, Secrets and variables, Actions.
+      - Tab **Variables**, **New repository variable**: name `RELEASE_PLZ_CLIENT_ID`, value the
+        Client ID. It is not secret.
+      - Tab **Secrets**, **New repository secret**: name `RELEASE_PLZ_PRIVATE_KEY`, value the full
+        contents of the `.pem` file, including the `-----BEGIN` and `-----END` lines.
+3. - [ ] **Let the App create tags.** Repository, Settings, Rules, Rulesets, the ruleset that
+      protects `v*` tags (no deletion, no force-push or move), Bypass list, **Add bypass**, pick the
+      App, set the mode to **Always allow**, and **Save changes**. Keep the admin bypass. The `main`
+      ruleset needs no App bypass: the App only pushes `release-plz-*` branches and opens pull
+      requests.
+4. - [ ] **Squash merging with the PR title.** Repository, Settings, General, Pull Requests: tick
+      **Allow squash merging** and set **Default commit message** to **Pull request title**, so the
+      title the `pr-title` check validates is the commit subject on `main`.
+5. - [ ] **Private vulnerability reporting.** Repository, Settings, Advanced Security (or
+      Security), **Private vulnerability reporting**, **Enable**. `SECURITY.md` points reporters
+      to it.
+6. - [ ] **crates.io trusted publishers**, on each crate (`llm-discovery`, then
+      `llm-discovery-tui`). crates.io, the crate's page, **Settings**, **Trusted Publishing**,
+      add a GitHub publisher: owner `hassounah`, repository `llm-discovery`, workflow filename
+      `release.yml`, environment `release`. Save.
+7. - [ ] **Environment `release`** exists (Repository, Settings, Environments, `release`): it has
+      a required reviewer and restricts deployments to tags matching `v[0-9]*.[0-9]*.[0-9]*`.
+      **Keep the `CARGO_REGISTRY_TOKEN` environment secret** on it until 0.1.1 has published through
+      trusted publishing. Nothing references it any more, and it is the quick fallback if the first
+      OIDC publish fails.
+8. - [ ] **Required check**, after the pull request has merged and the `pr-title` check has run at
+      least once (it is not offered before that): Repository, Settings, Rules, Rulesets, the
+      `main` ruleset, **Require status checks to pass**, **Add checks**, choose `pr-title`,
+      **Save changes**.
 
 ## Procedure
 
@@ -86,9 +114,12 @@ before relying on the automation.
      the library tarball. If a future toolchain cannot do this, use
      `cargo package -p llm-discovery-tui --no-verify --list` and inspect the file list instead.
 3. **Make any edits just before merging.** Edit the release PR branch (the changelog wording, or the
-   version with `release-plz set-version`). release-plz replaces or closes the PR when `main`
+   version, which needs the manual edits listed under "Breaking changes"). release-plz replaces or closes the PR when `main`
    moves, so edit last.
-4. **Merge the release PR. This is the approval of the release.** (UI step.)
+4. **Merge the release PR. This is the approval of the release.** (UI step.) Repository, Pull
+   requests, open `chore: release vX.Y.Z`, confirm the title is unchanged, and click **Squash and
+   merge**. Merge nothing else to `main` between your last edit and this click, or release-plz
+   regenerates the PR.
 5. **release-plz tags.** The `release` job of `release-plz.yml` creates the tag `vX.Y.Z` and the
    GitHub release, and the tag push starts `release.yml`. It does not publish.
 6. **Approve.** Three jobs run without secrets. `digest` only packages both crates (no compilation)
@@ -102,8 +133,10 @@ before relying on the automation.
    third-party code, the comparison is evidence for you, not a security boundary. The rule for edits
    to `release.yml`: no job whose outputs `publish` consumes may run cargo build, test, install or
    xtask. The `publish` job needs all three, then waits for the reviewer of the `release`
-   environment. Approve it only after reading their output. (UI step.) Only one release workflow
-   runs at a time (`concurrency: release`).
+   environment. Approve it only after reading their output. (UI step.) Repository, Actions, the
+   **Release** run started by the tag; read the `digest`, `verify` and `test` output first, then
+   click **Review deployments**, tick `release`, and click **Approve and deploy**. Only one
+   release workflow runs at a time (`concurrency: release`).
 7. **Publish.** The `publish` job first re-packages both crates and compares their content digests
    with the `digest` job's (`.github/scripts/package-digest.sh`; CI proves it does not change with
    file times); any difference stops the release, and the job log lists every file's hash to show
@@ -120,8 +153,9 @@ before relying on the automation.
    `cargo package` that `cargo publish` runs, nor the compiled result, and it is not a signature.
 8. **Open the next release PR.** While a tagged version is not yet on crates.io, `release-pr` skips
    so it cannot rewrite the tagged version's changelog entry. After the publish succeeds, run the
-   Release-plz workflow by hand (Actions → Release-plz → Run workflow, which is `workflow_dispatch`),
-   or wait for the next push to `main`. (UI step.)
+   Release-plz workflow by hand (UI step): Repository, Actions, **Release-plz**, **Run workflow**,
+   branch `main`, **Run workflow**. This is the `workflow_dispatch` trigger. Or wait for the next
+   push to `main`.
 9. **Verify.** Check both crates pages and the docs.rs build (default features plus `blocking`),
    then run this in a clean directory and run the binary with `--version`:
    ```sh
@@ -131,10 +165,22 @@ before relying on the automation.
 ## Breaking changes
 
 A change that breaks the public API of `llm-discovery` fails the `semver` job in CI, because on a
-pull request the manifest still has the released version. Bump `[workspace.package] version` in
-`Cargo.toml` to the next minor (while 0.x) in that same pull request, and use a `feat!:` or
-`fix!:` title. release-plz keeps a version that is already bumped and unpublished. You can also
-choose the version in the release PR with `release-plz set-version`.
+pull request the manifest still has the released version. In that same pull request, bump the
+version to the next minor (while 0.x) and use a `feat!:` or `fix!:` title. release-plz keeps a
+version that is already bumped and unpublished. Change all of these together, because Cargo
+rejects a path dependency whose version requirement no longer matches (`cargo metadata` fails with
+"failed to select a version for the requirement"):
+
+1. `[workspace.package] version` in the root `Cargo.toml`.
+2. The `version = "..."` requirement on the `llm-discovery` dependency in
+   `crates/llm-discovery-tui/Cargo.toml` and in `xtask/Cargo.toml`.
+3. `Cargo.lock`, refreshed with `cargo update --workspace`.
+
+Do not use `release-plz set-version` for this or to change a release PR's version: with the
+inherited version it rewrites `version.workspace = true` in `crates/llm-discovery/Cargo.toml` to a
+literal, leaves the workspace version and the TUI at the old number, and can rewrite the released
+changelog heading. To change the version in a release PR, edit the same three places on the PR
+branch by hand and fix the `## [X.Y.Z]` heading of the new `CHANGELOG.md` entry.
 
 ## The semver baseline
 
@@ -156,10 +202,17 @@ promise.
 
 ### Post-migration checklist (after 0.1.1 is published through OIDC)
 
-- [ ] On crates.io, enable "require trusted publishing" on **both** crates.
-- [ ] Revoke the publish-new API token on crates.io.
-- [ ] Delete the `CARGO_REGISTRY_TOKEN` secret from the `release` environment.
-- [ ] Add `pr-title` to the required status checks of the `main` ruleset, if you have not yet.
+First confirm that it worked: the `publish` job log of that run shows the "Get a crates.io token"
+step succeeding, and the workflow has no `secrets.` reference to a registry token. Only then:
+
+- [ ] **Require trusted publishing** on **both** crates: crates.io, the crate's page, Settings,
+      Trusted Publishing, tick **Require trusted publishing for all new versions**. Do this for
+      `llm-discovery` and for `llm-discovery-tui`.
+- [ ] **Revoke the publish-new API token**: crates.io, Account Settings, API Tokens, **Revoke** on
+      that token.
+- [ ] **Delete the environment secret**: repository, Settings, Environments, `release`,
+      Environment secrets, delete `CARGO_REGISTRY_TOKEN`.
+- [ ] **Add `pr-title` as a required check** if you have not yet (One-time setup, step 8).
 
 ## Re-runs and failures
 
