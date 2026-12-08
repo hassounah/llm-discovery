@@ -1,0 +1,12 @@
+{
+  "expected_provider": "koboldcpp",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/.well-known/serviceinfo", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"version\":\"0.0.1\",\"software\":{\"name\":\"KoboldCpp\",\"version\":\"1.79.1\"}}"},
+    {"method": "GET", "path": "/api/extra/version", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"result\":\"KoboldCpp\",\"version\":\"1.79.1\",\"protected\":true,\"txt2img\":false,\"vision\":false,\"transcribe\":false,\"multiplayer\":false,\"websearch\":false,\"tts\":false,\"embeddings\":true}"},
+    {"method": "GET", "path": "/api/extra/true_max_context_length", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"value\":16384}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"koboldcpp/llama-3.1-8b\",\"object\":\"model\",\"created\":1731000000,\"owned_by\":\"koboldcpp\"}]}"}
+  ]
+}

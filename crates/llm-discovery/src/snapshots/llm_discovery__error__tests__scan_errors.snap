@@ -1,0 +1,17 @@
+---
+source: crates/llm-discovery/src/error.rs
+expression: "table.join(\"\\n\")"
+---
+options            no capabilities selected; use Capabilities::STANDARD or another preset
+target             `a,b` is a list; use Targets::parse for comma or space separated targets
+no_hosts           no targets given; pass Target::local() to scan this machine's networks, or a CIDR/host such as 192.168.1.0/24
+no_hosts           none of the hostnames resolved: gpu1, gpu2
+no_hosts           Target::local() found no usable interfaces (only loopback was scanned)
+out_of_scope       all targets are outside private/local address ranges (e.g. 8.8.8.8); to scan public addresses, build options with ScanOptions::builder().allow_public_targets(true) and pass them to scan_with or scan_stream_with
+too_many_hosts     5000 hosts exceed max_hosts=4096; list specific addresses, use a longer prefix, or raise max_hosts
+too_many_hosts     2^64 hosts exceed max_hosts=4096; list specific addresses or use an IPv6 prefix of /116 or longer
+identify_required  scan() returns models and requires the Identify capability; use scan_stream() for capability sets without Identify
+http_client        failed to initialise the HTTP/TLS client: root store unavailable
+cancelled          scan cancelled (0 models found before cancellation; see the error's fields)
+deadline_exceeded  scan deadline exceeded (0 models found; see the error's fields)
+no_runtime         no tokio runtime; call from within a tokio runtime or enable the `blocking` feature

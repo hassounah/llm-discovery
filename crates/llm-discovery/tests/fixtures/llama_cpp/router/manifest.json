@@ -1,0 +1,12 @@
+{
+  "expected_provider": "llama_cpp",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/health", "status": 200, "headers": {"server": "llama.cpp", "content-type": "application/json; charset=utf-8"}, "body": "{\"status\":\"ok\"}"},
+    {"method": "GET", "path": "/props", "status": 200, "headers": {"server": "llama.cpp", "content-type": "application/json; charset=utf-8"}, "body": "{\"build_info\":\"b6900-9f8e7d6\",\"default_generation_settings\":{\"n_ctx\":8192},\"modalities\":{\"vision\":true},\"is_sleeping\":true}"},
+    {"method": "GET", "path": "/models", "status": 200, "headers": {"server": "llama.cpp", "content-type": "application/json; charset=utf-8"}, "body": "{\"data\":[{\"id\":\"gemma-3-4b-it\",\"object\":\"model\",\"status\":{\"value\":\"loaded\"}},{\"id\":\"qwen2.5-7b-instruct\",\"object\":\"model\",\"status\":{\"value\":\"unloaded\"}}]}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "llama.cpp", "content-type": "application/json; charset=utf-8"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"gemma-3-4b-it\",\"object\":\"model\",\"owned_by\":\"llamacpp\",\"meta\":{\"n_ctx_train\":131072},\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},{\"id\":\"qwen2.5-7b-instruct\",\"object\":\"model\",\"owned_by\":\"llamacpp\",\"meta\":{\"n_ctx_train\":32768}}]}"}
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "expected_provider": "sglang",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/", "status": 200, "headers": {"server": "uvicorn", "content-type": "text/plain"}, "body": "Ollama is running"},
+    {"method": "GET", "path": "/api/version", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"version\":\"0.6.0\"}"},
+    {"method": "GET", "path": "/api/tags", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"models\":[{\"name\":\"Qwen/Qwen2.5-7B-Instruct\",\"model\":\"Qwen/Qwen2.5-7B-Instruct\",\"size\":0,\"details\":{}}]}"},
+    {"method": "GET", "path": "/model_info", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"model_path\":\"Qwen/Qwen2.5-7B-Instruct\",\"is_generation\":true}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen/Qwen2.5-7B-Instruct\",\"object\":\"model\",\"owned_by\":\"sglang\",\"max_model_len\":32768}]}"}
+  ]
+}

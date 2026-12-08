@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  done
+┌[*] Results───────────────────────────────────────────────────────────────────┐
+│No LLM servers found. 254 hosts, 3 reachable, 11 ports checked, 4 ports timed │
+│out. Stages off: Hints, HostAlive, Enrich. Try: add a target, press 3 for All,│
+│check the server binds 0.0.0.0 (LM Studio binds 127.0.0.1 unless 'Serve on    │
+│Local Network' is on; Ollama needs OLLAMA_HOST=0.0.0.0)                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

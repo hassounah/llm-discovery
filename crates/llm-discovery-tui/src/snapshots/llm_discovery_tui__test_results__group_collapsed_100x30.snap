@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  done
+┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────┐
+│  [x] TabbyAPI              ││done: 2 endpoints, 2 models                                         │
+│  [x] KoboldCpp             ││> [+] Ollama 0.13.1 · http://192.168.1.20:11434 · 2 models · auth   │
+│  [x] LocalAI               ││  not required, plain http                                          │
+│  [x] LiteLLM               ││  [-] SGLang · http://192.168.1.21:30000 · 0 models · auth required,│
+│  [x] Xinference            ││  plain http                                                        │
+│  [x] SGLang                ││    SGLang at http://192.168.1.21:30000 · requires API key · set    │
+│  [x] Text Generation Infere││    LLM_DISCOVERY_TOKEN_SGLANG and press s                          │
+│  [x] llama.cpp             ││                                                                    │
+│  [x] vLLM                  ││                                                                    │
+│  [x] LM Studio             ││                                                                    │
+│  [x] Ollama                ││                                                                    │
+│  [x] OpenAI-compatible     ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+└────────────────────────────┘│                                                                    │
+┌Targets─────────────────────┐│                                                                    │
+│(local)                     ││                                                                    │
+│                            ││                                                                    │
+└────────────────────────────┘│                                                                    │
+┌Mode────────────────────────┐│                                                                    │
+│Preset: Standard            ││                                                                    │
+│  [ ] Hints                 ││                                                                    │
+│  [ ] HostAlive             ││                                                                    │
+│  [x] PortSweep             ││                                                                    │
+│  [x] Identify              ││                                                                    │
+│  [x] Enrich                ││                                                                    │
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+localai/trap-version-and-health-look-like-vllm @ affine:localai
+localai/Confirmed/NotRequired/well_known_localai
+base_url: http://10.0.0.5:7777/
+version: Some("v2.25.0")
+model: gpt-4 [Unknown]

@@ -1,0 +1,11 @@
+{
+  "expected_provider": "lm_studio",
+  "expected_confidence": "PortGuess",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/api/v1/models", "status": 401, "headers": {"content-type": "application/json; charset=utf-8", "www-authenticate": "Bearer"}, "body": "{\"error\":{\"message\":\"Missing or invalid API token\",\"type\":\"invalid_request_error\"}}"},
+    {"method": "GET", "path": "/api/v0/models", "status": 401, "headers": {"content-type": "application/json; charset=utf-8", "www-authenticate": "Bearer"}, "body": "{\"error\":{\"message\":\"Missing or invalid API token\",\"type\":\"invalid_request_error\"}}"},
+    {"method": "GET", "path": "/v1/models", "status": 401, "headers": {"content-type": "application/json; charset=utf-8", "www-authenticate": "Bearer"}, "body": "{\"error\":{\"message\":\"Missing or invalid API token\",\"type\":\"invalid_request_error\"}}"}
+  ]
+}

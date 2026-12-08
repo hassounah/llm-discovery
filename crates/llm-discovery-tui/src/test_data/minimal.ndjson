@@ -1,0 +1,6 @@
+{"event":"started","scan_id":"s1","targets":["127.0.0.1"],"hosts":1,"ports":[11434],"capabilities":["port_sweep","identify"],"permits":{"connect":4,"http":2}}
+{"event":"port_open","open":{"host":{"ip":"127.0.0.1"},"port":11434,"rtt_ms":1}}
+{"event":"progress","stage":"port_sweep","done":1,"total":1}
+{"event":"stage_complete","stage":"port_sweep","stats":{"items_in":1,"items_out":1,"timed_out":0,"retested":0,"recovered":0,"requests":0,"retries":0,"errors":0,"emfile":0,"deadline_hits":0,"budget_exhausted":0,"suppressed":0}}
+{"event":"warning","kind":"icmp_unavailable","reason":"no raw socket"}
+{"event":"finished","scan_id":"s1","duration_ms":5,"hosts":1,"ports_probed":1,"ports_open":1,"endpoints":0,"endpoints_auth_required":0,"endpoints_tls_failed":0,"models":0,"warnings":1,"cancelled":false,"deadline_exceeded":false,"permits":{"connect":4,"http":2}}

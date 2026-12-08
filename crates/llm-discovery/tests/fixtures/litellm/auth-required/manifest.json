@@ -1,0 +1,12 @@
+{
+  "expected_provider": "litellm",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/health/liveliness", "status": 200, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "\"I'm alive!\""},
+    {"method": "GET", "path": "/health/readiness", "status": 401, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"error\":{\"message\":\"Authentication Error, No api key passed in.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}"},
+    {"method": "GET", "path": "/v1/models", "status": 401, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"error\":{\"message\":\"Authentication Error, No api key passed in.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}"},
+    {"method": "GET", "path": "/model/info", "status": 401, "headers": {"server": "uvicorn", "content-type": "application/json"}, "body": "{\"error\":{\"message\":\"Authentication Error, No api key passed in.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}"}
+  ]
+}

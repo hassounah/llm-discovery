@@ -1,0 +1,43 @@
+---
+source: crates/llm-discovery/src/model.rs
+expression: json
+---
+{
+  "schema_version": 1,
+  "endpoint": {
+    "base_url": "http://192.168.1.20:11434",
+    "openai_base_url": "http://192.168.1.20:11434/v1",
+    "host": {
+      "ip": "192.168.1.20"
+    },
+    "port": 11434,
+    "provider": "ollama",
+    "provider_name": "Ollama",
+    "version": "0.13.1",
+    "identification": {
+      "confidence": "probable",
+      "rule": "root_text+api_version"
+    },
+    "auth": "not_required",
+    "tls": {
+      "kind": "none"
+    },
+    "source": "target"
+  },
+  "card": {
+    "id": "llama3.2:latest",
+    "served_context_length": 4096,
+    "trained_context_length": 131072,
+    "features": [
+      "completion",
+      "tools"
+    ],
+    "quantization": "Q4_K_M",
+    "parameter_size": "3.2B",
+    "family": "llama",
+    "format": "gguf",
+    "size_bytes": 2019393189,
+    "load_state": "loaded",
+    "enriched": true
+  }
+}

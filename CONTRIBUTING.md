@@ -1,0 +1,112 @@
+# Contributing
+
+## Getting started
+
+Clone the repository and run `cargo test --workspace --all-features --locked`. Tests use loopback
+listeners only; never point a test at a real network.
+
+### Toolchains
+
+- **Stable** (pinned in `rust-toolchain.toml`) for everyday work.
+- **1.85**, the minimum Rust version of the library: `rustup toolchain install 1.85`.
+- **1.88**, the minimum Rust version of the terminal UI: `rustup toolchain install 1.88`.
+- **The pinned nightly** named in `.github/workflows/ci.yml` (search for `nightly-`), used only by
+  the docs.rs build check and the public API scan.
+
+### Tools
+
+| Tool | Install | Used for |
+|---|---|---|
+| cargo-insta | `cargo install --locked cargo-insta` | reviewing snapshot changes |
+| cargo-hack | `cargo install --locked --version 0.6.47 cargo-hack` | the feature powerset check |
+| cargo-deny | `cargo install --locked --version 0.22.3 cargo-deny` | licences, bans, sources, advisories |
+| cargo-semver-checks | `cargo install --locked cargo-semver-checks` | API compatibility, once a baseline tag exists |
+| gitleaks | see its releases page | the secret scan CI runs over the full history |
+
+### Running each CI job locally
+
+| Job | Command |
+|---|---|
+| fmt | `cargo fmt --check` |
+| clippy | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
+| test | `cargo test --workspace --all-features --locked` |
+| test (no default features) | `cargo test -p llm-discovery --no-default-features --locked` |
+| doctest | `cargo test --doc --workspace --all-features --locked` |
+| msrv-lib | `cargo +1.85 check -p llm-discovery --all-features --locked` |
+| msrv-tui | `cargo +1.88 check -p llm-discovery-tui --all-features --locked` |
+| deny | `cargo deny check bans sources licenses` (and `cargo deny check advisories`) |
+| check-deps, check-actions | `cargo xtask check-deps`, `cargo xtask check-actions` |
+| gitleaks | `gitleaks git --config .gitleaks.toml --redact .` |
+| hack | `cargo hack --feature-powerset --no-dev-deps -p llm-discovery check` |
+| docs-stable | `cargo doc --no-deps --workspace --locked` |
+| docs-nightly | `cargo +<pinned nightly> doc --no-deps -p llm-discovery --all-features --locked` |
+| package | `cargo package -p llm-discovery -p llm-discovery-tui --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
+| api-scan | `cargo xtask api-scan` |
+| docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
+
+Set `CARGO_INCREMENTAL=0` if disk space is tight: incremental caches grow to many gigabytes.
+
+### Snapshots
+
+Snapshot tests use [insta](https://insta.rs). When one fails because the output changed on
+purpose, run `cargo insta review`, read each diff, and accept only the ones you meant. Commit the
+`.snap` files with the change that caused them.
+
+### The `docs/` directory
+
+`docs/` at the repository root is gitignored: it holds planning notes that are not part of the
+project. The documentation that ships is under `crates/llm-discovery/docs/` (the troubleshooting
+guide and the generated provider table) and in the READMEs.
+
+### Pull requests
+
+Keep a change focused, add tests, and make sure every CI job above is green. A new public item needs
+a doc comment. Library code does not use `unwrap`, `expect` or `unsafe`.
+
+## Terminal smoke tests
+
+`cargo test -p llm-discovery-tui --test pty_smoke` runs the real binary in a pseudo-terminal on
+Linux and macOS (CI runs it on both). The forced-panic case uses `LLM_DISCOVERY_TUI_TEST_PANIC=1`,
+which exists only in debug builds, so run these tests without `--release`.
+
+### Windows smoke checklist (run by hand before a release)
+
+The pty test does not run on Windows. In Windows Terminal, and once more in the legacy console host
+(`conhost`), with a debug build of `llm-discovery-tui`:
+
+- [ ] It starts, draws the three left panels and the results pane, and shows no stray characters.
+- [ ] `?` opens the help modal, `Esc` closes it, and `q` quits with the prompt back and the cursor
+      visible.
+- [ ] `e` then typing `q` types a letter and does not quit; `Ctrl-C` then quits and restores the
+      terminal.
+- [ ] Resizing the window below 80x24 shows "terminal too small", and enlarging it redraws.
+- [ ] `set LLM_DISCOVERY_TUI_TEST_PANIC=1` then running it prints the panic message on the normal
+      screen, with the prompt usable afterwards (type a command to check that input is not hidden).
+- [ ] `NO_COLOR=1` draws no colour, and the selected row is still marked with `>` and reverse video.
+
+## Recording fixtures
+
+Fixtures under `crates/llm-discovery/tests/fixtures/<provider>/<label>/manifest.json` are either
+synthetic or recorded from a server you run yourself, never from one you do not control.
+
+```text
+cargo xtask record --url http://HOST:PORT --provider <id> --label <tag> [--token-env VAR]
+```
+
+The recorder is plain http only, follows no redirects, ignores proxy settings, sends the token (if
+any) only to that origin, and refuses to overwrite an existing label. It scrubs every body and
+header, runs a self-check, and writes nothing if the self-check fails. The scrubber cannot know a
+secret that has no recognisable shape (a bare word in a `Server` header, a free-text note), so the
+review below is the backstop.
+
+Checklist before you commit a recorded fixture:
+
+- [ ] Read the whole `manifest.json`, not only the redaction summary. Search it for your host name,
+      user name, project names, internal URLs, model paths and anything you would not post publicly.
+- [ ] Confirm `expected_provider` and `expected_confidence` (the recorder writes `Confirmed`).
+- [ ] The server was started by you, with no real credentials in its configuration. Rotate the
+      token you used for the recording if it protected anything real.
+- [ ] `gitleaks git --config .gitleaks.toml --redact .` is clean on your branch (CI runs it over the
+      full history on every pull request).
+- [ ] No request headers are stored, and the body of each entry is at most 64 KiB.
+- [ ] If the server was not an official release, say so in the pull request.

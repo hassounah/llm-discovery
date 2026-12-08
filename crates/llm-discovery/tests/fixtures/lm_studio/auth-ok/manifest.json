@@ -1,0 +1,10 @@
+{
+  "expected_provider": "lm_studio",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/api/v1/models", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"models\":[{\"type\":\"llm\",\"publisher\":\"lmstudio-community\",\"key\":\"gemma-3-4b-it\",\"display_name\":\"Gemma 3 4B It\",\"architecture\":\"gemma3\",\"quantization\":{\"name\":\"Q4_K_M\",\"bits_per_weight\":4},\"size_bytes\":3341079552,\"params_string\":\"4B\",\"loaded_instances\":[],\"max_context_length\":131072,\"format\":\"gguf\",\"capabilities\":{\"vision\":true,\"trained_for_tool_use\":false,\"reasoning\":[]}}]}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json; charset=utf-8"}, "body": "{\"data\":[{\"id\":\"gemma-3-4b-it\",\"object\":\"model\",\"owned_by\":\"organization_owner\"}],\"object\":\"list\"}"}
+  ]
+}

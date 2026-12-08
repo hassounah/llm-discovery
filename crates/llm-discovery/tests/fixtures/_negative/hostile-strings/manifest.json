@@ -1,0 +1,14 @@
+{
+  "expected_provider": "ollama",
+  "expected_confidence": "Probable",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/", "status": 200, "headers": {"content-type": "text/plain"}, "body": "Ollama is running"},
+    {"method": "GET", "path": "/api/version", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"version\":\"0.1.\\u001b[31m2\\u001b]0;pwned\\u0007\\u202e9\\u200b\\u0085\"}"},
+    {"method": "GET", "path": "/api/tags", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"models\":[{\"name\":\"good:latest\",\"model\":\"good:latest\",\"size\":1,\"details\":{\"format\":\"gg\\u001buf\\u200b\",\"family\":\"lla\\u202ema\\u009b31m\",\"parameter_size\":\"7\\u001b[0mB\",\"quantization_level\":\"Q4\\u200b_K\\u0085M\"}},{\"name\":\"evil\\u001b[2Jmodel\",\"model\":\"x\",\"size\":1,\"details\":{}},{\"name\":\"\",\"model\":\"\",\"size\":1,\"details\":{}},{\"name\":\"zero\\u200bwidth\",\"model\":\"x\",\"size\":1,\"details\":{}}]}"},
+    {"method": "GET", "path": "/api/ps", "status": 500, "headers": {"content-type": "text/plain"}, "body": "boom \u001b[31mred\u001b[0m \u001b]8;;http://evil.example/\u0007link\u001b]8;;\u0007 ‮evil​ \u0085 \u009b"},
+    {"method": "POST", "path": "/api/show", "req_body": "{\"model\":\"good:latest\"}", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"model_info\":{\"llama.context_length\":4096},\"capabilities\":[\"completion\",\"to\\u001bols\",\"think\\u200bing\\u202e\"]}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"good:latest\",\"object\":\"model\",\"owned_by\":\"li\\u001bbrary\"}]}"}
+  ]
+}

@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  failed
+┌Providers───────────────────┐┌[*] Results─────────────────────────────────────────────────────────┐
+│  [x] TabbyAPI              ││error[no_hosts]: the targets resolved to no hosts · pass targets,   │
+│  [x] KoboldCpp             ││for example 192.168.1.0/24 · see                                    │
+│  [x] LocalAI               ││https://github.com/hassounah/llm-discovery/blob/main/crates/llm-disc│
+│  [x] LiteLLM               ││overy/docs/troubleshooting.md#no_hosts                              │
+│  [x] Xinference            ││                                                                    │
+│  [x] SGLang                ││                                                                    │
+│  [x] Text Generation Infere││                                                                    │
+│  [x] llama.cpp             ││                                                                    │
+│  [x] vLLM                  ││                                                                    │
+│  [x] LM Studio             ││                                                                    │
+│  [x] Ollama                ││                                                                    │
+│  [x] OpenAI-compatible     ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+└────────────────────────────┘│                                                                    │
+┌Targets─────────────────────┐│                                                                    │
+│(local)                     ││                                                                    │
+│                            ││                                                                    │
+└────────────────────────────┘│                                                                    │
+┌Mode────────────────────────┐│                                                                    │
+│Preset: Standard            ││                                                                    │
+│  [ ] Hints                 ││                                                                    │
+│  [ ] HostAlive             ││                                                                    │
+│  [x] PortSweep             ││                                                                    │
+│  [x] Identify              ││                                                                    │
+│  [x] Enrich                ││                                                                    │
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

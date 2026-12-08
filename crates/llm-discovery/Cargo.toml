@@ -1,0 +1,83 @@
+[package]
+name = "llm-discovery"
+version = "0.1.0"
+description = "Discover self-hosted LLM servers (Ollama, vLLM, SGLang, llama.cpp, LM Studio and more) on localhost or a private network and list their models"
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/llm-discovery"
+readme = "README.md"
+keywords = ["llm", "ollama", "vllm", "discovery", "scanner"]
+categories = ["network-programming", "development-tools"]
+# An allow-list: sources, examples, the README (the crate-root rustdoc), the shipped docs and the
+# licences. Tests and their fixtures are not published (several need the recorded or synthetic
+# fixtures, which must never ship); `cargo xtask check-package` enforces the resulting file list.
+include = [
+    "src/**",
+    "!src/**/snapshots/**",
+    "examples/**",
+    "docs/**",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[package.metadata.docs.rs]
+# Not `all-features`: that would document the `__test-support` hooks and `unstable-provider-dsl`,
+# which are outside the semver promise (a lead-approved deviation from plan 5.3).
+features = ["blocking"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["ping", "local-subnets"]
+ping = ["dep:surge-ping", "dep:socket2"]
+local-subnets = ["dep:if-addrs"]
+blocking = ["tokio/rt-multi-thread"]
+unstable-provider-dsl = []
+# Test hooks for the integration suite. Not part of the public API and not covered by semver.
+__test-support = ["blocking"]
+
+[dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+tokio-util = { version = "0.7", default-features = false }
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { workspace = true }
+rustls-pki-types = "1"
+rustls-platform-verifier = "0.7"
+webpki-roots = "1.0"
+hyper = "1"
+url = { version = "2.5", features = ["serde"] }
+ipnet = { version = "2.12", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0"
+secrecy = "0.10"
+tracing = "0.1"
+strsim = "0.11"
+surge-ping = { version = "0.9.1", optional = true }
+# Only to open (and drop) a DGRAM ICMP socket first: surge-ping falls back to RAW on its own.
+socket2 = { version = "0.6", optional = true }
+if-addrs = { version = "0.15", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rlimit = "0.12"
+
+[dev-dependencies]
+static_assertions = "1.1"
+unicode-general-category = "1"
+insta = "1"
+tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[[example]]
+name = "blocking"
+required-features = ["blocking"]
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+koboldcpp/auth-ok @ affine:koboldcpp
+koboldcpp/Confirmed/Required/serviceinfo_name
+base_url: http://10.0.0.5:7777/
+version: Some("1.79.1")
+model: koboldcpp/llama-3.1-8b [Unknown]

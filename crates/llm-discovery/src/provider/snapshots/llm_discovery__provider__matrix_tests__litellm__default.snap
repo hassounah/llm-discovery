@@ -1,0 +1,10 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+litellm/default @ affine:litellm
+litellm/Confirmed/NotRequired/health_liveliness
+base_url: http://10.0.0.5:7777/
+version: Some("1.55.8")
+model: gpt-4o [Unknown]
+model: local-llama [Unknown]

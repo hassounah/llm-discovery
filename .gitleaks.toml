@@ -1,0 +1,72 @@
+# gitleaks policy (plan step 0.2b).
+#
+# The default rules are always on. The 0.3a value patterns (internal hostnames, private tokens
+# produced by the recorder) are added by step 0.3a. Only the literal scrubber placeholder is
+# allow-listed; nothing else, and in particular no AWS "EXAMPLE" key.
+
+title = "llm-discovery gitleaks policy"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The scrubber's literal placeholder"
+regexes = ['''^<redacted>$''']
+
+# The scrubber tests plant canary secrets on purpose. Only these exact literals, only in the xtask
+# tests; nothing else under that path is exempt.
+[[allowlists]]
+description = "Scrubber test canaries"
+condition = "AND"
+paths = ['''^xtask/tests/''']
+regexes = ['''^(?:sk-ABCDEFGH12345678|tok-Zq81xYvPq7TnK2|rec-token-Q7xP2mVd91)$''']
+
+# Step 0.3a value patterns: things the recorder's scrubber replaces, searched for again in committed
+# fixtures. The one allowed address is the synthetic LiteLLM `api_base` placeholder.
+
+[[rules]]
+id = "fixture-private-ipv4"
+description = "A private IPv4 address in a fixture"
+path = '''tests/fixtures/'''
+regex = '''\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b'''
+keywords = ["10.", "192.168.", "172."]
+
+[[rules.allowlists]]
+regexes = ['''^10\.0\.0\.1$''']
+
+[[rules]]
+id = "fixture-internal-hostname"
+description = "An internal host name in a fixture"
+path = '''tests/fixtures/'''
+regex = '''(?i)\b[a-z0-9-]+\.(?:lan|local|internal|corp|home\.arpa)\b'''
+keywords = [".lan", ".local", ".internal", ".corp", ".home.arpa"]
+
+[[rules]]
+id = "fixture-home-path"
+description = "A user home directory path in a fixture"
+path = '''tests/fixtures/'''
+# Only the user name is the secret. With the default rules extended, gitleaks' default stopwords
+# drop a match whose secret contains "home", so the whole `/home/<user>/` text never fired.
+regex = '''(?:/home|/Users)/([A-Za-z0-9._-]+)/'''
+secretGroup = 1
+keywords = ["/home/", "/users/"]
+
+[[rules]]
+id = "fixture-userinfo-url"
+description = "A URL with userinfo in a fixture"
+path = '''tests/fixtures/'''
+regex = '''(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@"'<>]+(?::[^/\s@"'<>]*)?@'''
+keywords = ["://"]
+
+[[rules.allowlists]]
+regexes = ['''://<redacted>@''']
+
+[[rules]]
+id = "fixture-key-query"
+description = "A key, token or api_key query parameter with a value in a fixture"
+path = '''tests/fixtures/'''
+regex = '''(?i)[?&](?:key|token|api_key|apikey|access_token)=[^&\s"'#<>]+'''
+keywords = ["key=", "token="]
+
+[[rules.allowlists]]
+regexes = ['''=<redacted>$''']

@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_results.rs
+expression: text
+---
+llm-discovery  failed
+┌[*] Results──────────────────────────────────────────────────────────────────────────────────────┐
+│error[no_hosts]: the targets resolved to no hosts · pass targets, for example 192.168.1.0/24 ·   │
+│see                                                                                              │
+│https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md│
+│#no_hosts                                                                                        │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+s scan  x cancel  e targets  / filter  w warnings  ? help  q quit

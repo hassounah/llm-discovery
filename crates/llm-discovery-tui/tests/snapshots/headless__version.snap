@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-tui/tests/headless.rs
+expression: without_version(&text(&version.stdout))
+---
+llm-discovery-tui <version>

@@ -1,0 +1,136 @@
+# llm-discovery-tui
+
+A terminal UI demo for [`llm-discovery`](https://crates.io/crates/llm-discovery): scan localhost or a network range for
+self-hosted LLM providers and browse the models they serve.
+
+- MSRV: Rust 1.88 (`cargo install --locked llm-discovery-tui`). The library itself needs 1.85.
+
+> Status: early development.
+
+## Install and run
+
+```text
+cargo install --locked llm-discovery-tui
+llm-discovery-tui                       # loopback plus every network this machine is attached to
+llm-discovery-tui 192.168.1.0/24,gpu1   # scan a range and a host name
+llm-discovery-tui --list-providers      # ids, names and default ports
+```
+
+Targets are hosts, ranges or names, never URLs or `host:port`. Public addresses are refused unless
+you pass `--allow-public`; only scan networks you are allowed to scan. Run `llm-discovery-tui
+--help` for every option, and see the
+[troubleshooting guide](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md)
+when nothing shows up.
+
+## Credentials
+
+Servers that want a key are listed with no models until you offer one. Export
+`LLM_DISCOVERY_TOKEN_<ID>` (for example `LLM_DISCOVERY_TOKEN_SGLANG`) for one provider, or
+`LLM_DISCOVERY_TOKEN` for every provider, before starting. Some servers (SGLang started with
+`--api-key`, for example) answer 401 on every path, so only their port suggests what they are and
+the screen says "probably SGLang (auth required)". Setting `LLM_DISCOVERY_TOKEN_<ID>` also offers
+that key to such a server: one in the scan's scope, on that provider's ports, that asks for
+authentication. A key for another provider is never offered to it. A key is never shown, copied or saved,
+and a cached hint never receives one. If the port sweep also finds the same endpoint open, the
+sweep's result is used instead, and it follows the normal credential rules (a key goes only to a
+server that asks for it). Servers whose certificate does not verify need
+`--ca-file PATH` (or `--insecure` on a network you trust).
+
+## Privacy
+
+The terminal UI keeps a hint cache so a later scan can look at the servers it found before. It is a
+map of your network: the address and port of each server found, the provider, the model ids it
+served, and when it was last seen. Entries older than 30 days are dropped. It holds no keys.
+
+- The cache lives in your user cache directory (`$XDG_CACHE_HOME` or `~/.cache` on Linux,
+  `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows), in a directory only you can read. The
+  help modal (`?`) shows the exact path.
+- `--no-cache` neither reads nor writes it for that run.
+- `--clear-cache` deletes it, and the last copied JSON, and exits.
+- If the clipboard is unavailable, the `c` key writes the JSON to `last-copied.json` next to the
+  cache (also private to you), and the footer says where.
+
+## Headless mode
+
+`--json` (or standard output not being a terminal) runs the scan without the interface. It reads no
+cache and writes none.
+
+| Option | Standard output |
+|---|---|
+| `--json` or `--json=events` | One JSON event per line (NDJSON), the library's `ScanEvent` shapes. `Progress` events are left out unless you pass `--progress`. |
+| `--json=models` | One JSON array of models, written when the scan ends. |
+
+The format needs the `=`, so that `--json 192.168.1.0/24` is the flag followed by a target.
+
+When you did not pass `--json` and output is piped, a one-line `note: stdout is not a terminal ...`
+goes to standard error so the format is not a surprise. When you gave no targets, a line
+`note: no targets given; scanning loopback and every network this host is attached to` says what the
+scan covers.
+
+Standard error carries one sanitized line per diagnostic, as `error[<code>]: <message>` or
+`warning[<kind>]: <message>`. The `<code>` is the library's stable error code, each explained in the
+[troubleshooting guide](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The scan completed, including with zero models. |
+| 1 | A runtime error (`http_client`, `no_runtime`), a scan deadline that passed, a cancelled scan, SIGINT, or output that could not be written. |
+| 2 | A usage error: bad arguments, the token rule below, or `options`, `target`, `no_hosts`, `out_of_scope`, `too_many_hosts`, `identify_required`. |
+
+A scan the library rejects before it starts (for example `out_of_scope` or `no_hosts`) still ends
+with a final `finished` event whose `error` field has the `code` and `message`, so a script reading
+only standard output sees why. Argument errors (`usage`) and output that cannot be written (`io`)
+are reported on standard error only.
+
+On SIGINT (Ctrl-C) the scan is cancelled and what was found is still written: the remaining events
+and a final `finished` event with `"cancelled": true`, or the partial array. Standard error says
+`scan cancelled` and the exit code is 1.
+
+**Schema.** Every model object has a `schema_version` field (currently `1`). Fields are only added
+within a version, so ignore ones you do not know.
+
+**The `--yes` rule.** If any `LLM_DISCOVERY_TOKEN*` variable is set and you give no targets, the scan
+would offer the key to servers on every local network, so headless mode refuses with exit code 2.
+Name the targets, or pass `--yes` if you mean it.
+
+```text
+# The ids of every model found on a range
+llm-discovery-tui 192.168.1.0/24 --json=models | jq -r '.[].card.id'
+
+# The address of each server as it is identified, while the scan runs
+llm-discovery-tui 192.168.1.0/24 --json | jq -r 'select(.event == "provider_identified") | .endpoint.base_url'
+```
+
+## Keys
+
+In the text modes (editing targets, editing the filter) every key is literal text, global keys are
+suppressed, Enter commits, and Esc cancels. Ctrl-C quits in every mode.
+
+### Normal mode
+
+| Key | Action |
+|---|---|
+| Tab / Shift-Tab | Cycle focus |
+| p | Toggle the left overlay (narrow layout) |
+| ↑/↓ k/j, PgUp/PgDn, Home/End | Move |
+| Enter / → / ← | Expand or collapse the endpoint group |
+| Space | Toggle a provider or capability checkbox |
+| a / n (Providers) | All / none |
+| e (Targets) | Edit the targets |
+| 1 / 2 / 3 / 4 | Preset Quick / Standard / All / Custom |
+| s | Start scan (Enrich without Identify shows the error inline) |
+| x | Cancel the scan |
+| c | Copy the selection as pretty JSON (the only copy key; cached rows are refused) |
+| / | Edit the filter |
+| w / ? | Warnings / help window (↑/↓ PgUp/PgDn scroll) |
+| q | Quit (cancels the scan and restores the terminal) |
+
+In the warnings and help windows, Up/Down (or k/j), PgUp/PgDn and Home/End scroll, and Esc, q or
+Enter closes. End shows the last line, including how many warnings were not kept.
+
+## Packaging
+
+The published `.crate` holds the sources and licences only. It leaves out `tests/` (the pty smoke
+tests and the headless tests) and the render snapshots, so `cargo test` cannot run the full test
+suite from the unpacked tarball. `cargo build` and `cargo test --no-run` work. Distro packagers
+should build from the git tag (`v0.1.0`) when they want to run the tests.

@@ -1,0 +1,292 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-D warnings"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal --component rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal --component clippy
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo test --workspace --all-features --locked
+      - name: Synthetic fixture count
+        run: cargo test -p llm-discovery --test fixtures_schema --locked -- --nocapture counts_synthetic_fixtures
+
+  # The configuration most users build: the default features, with no `blocking` and no test hooks.
+  test-default-features:
+    name: test (default features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo test --workspace --locked
+
+  test-no-default-features:
+    name: test (no-default-features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo test -p llm-discovery --no-default-features --locked
+
+  doctest:
+    name: doctest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo test --doc --workspace --all-features --locked
+
+  msrv-lib:
+    name: msrv-lib
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85 --profile minimal
+      - run: cargo +1.85 check -p llm-discovery --all-features --locked
+      - run: cargo +1.85 check -p llm-discovery --no-default-features --locked
+
+  msrv-tui:
+    name: msrv-tui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 check -p llm-discovery-tui --all-features --locked
+
+  # ---- Supply-chain gates (plan step 0.2b) ----
+
+  # bans, sources and licenses block every PR. Advisories run separately and do not block PRs.
+  deny:
+    name: deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo install --locked --version 0.22.3 cargo-deny
+      - run: cargo deny check bans sources licenses
+      # A yanked crate blocks; other advisories do not (they would break unrelated PRs). cargo-deny
+      # cannot split the two, so the JSON diagnostics are filtered. Missing output fails closed.
+      - name: Yanked crates
+        run: |
+          cargo deny --format json check advisories 2> advisories.json || true
+          jq -e 'select(.type == "summary")' advisories.json > /dev/null \
+            || { echo "cargo deny produced no summary; failing closed" >&2; exit 1; }
+          if jq -e 'select(.type == "diagnostic" and .fields.code == "yanked")' advisories.json; then
+            echo "a yanked crate is in the dependency graph" >&2
+            exit 1
+          fi
+
+  advisories:
+    name: advisories (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo install --locked --version 0.22.3 cargo-deny
+      - run: cargo deny check advisories
+
+  check-deps:
+    name: check-deps
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo xtask check-deps
+
+  check-actions:
+    name: check-actions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo xtask check-actions
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz, from the release's checksums file.
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (checksum-verified binary)
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+      # `fetch-depth: 0` fetches every ref. The scan is limited to the history reachable from the
+      # checked-out commit, so other branches cannot fail it.
+      - name: Scan the checked-out history
+        run: '"$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --verbose --log-opts="HEAD" .'
+
+  hack:
+    name: hack (feature powerset)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo install --locked --version 0.6.47 cargo-hack
+      # No --locked: --no-dev-deps rewrites the manifest, which prunes dev-only entries from the lockfile.
+      - run: cargo hack --feature-powerset --no-dev-deps -p llm-discovery check
+      # hack may rewrite Cargo.lock; the committed lockfile must already be what it produces.
+      - run: git diff --exit-code Cargo.lock
+
+  docs-stable:
+    name: docs-stable
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo doc --no-deps --workspace --locked
+
+  docs-nightly:
+    name: docs-nightly
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: "-D warnings --cfg docsrs"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-11-20 --profile minimal
+      - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery --all-features --locked
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo package -p llm-discovery -p llm-discovery-tui --locked
+      # The release workflow compares package digests between two jobs. Prove the digest does not
+      # depend on file times: package again after touching sources, and the digests must match.
+      - name: Package digests are stable
+        run: |
+          first=$(bash .github/scripts/package-digest.sh)
+          echo "$first"
+          sleep 2
+          touch crates/llm-discovery/src/lib.rs crates/llm-discovery-tui/src/main.rs
+          rm -f target/package/*.crate
+          cargo package -p llm-discovery -p llm-discovery-tui --locked --no-verify
+          second=$(bash .github/scripts/package-digest.sh)
+          if [ "$first" != "$second" ]; then
+            echo "::error::the package digests changed after touching the sources"
+            echo "$second"
+            exit 1
+          fi
+      - run: cargo xtask check-package
+
+  api-scan:
+    name: api-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: rustup toolchain install nightly-2026-11-20 --profile minimal
+      - run: cargo xtask api-scan
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo xtask docs --check
+
+  # The baseline is the v0.1.0-beta.3 tag. Features: default plus blocking, never unstable-provider-dsl
+  # (outside the semver promise) and never the __test-support hooks.
+  semver:
+    name: semver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - run: rustup toolchain install --profile minimal
+      - run: cargo install --locked --version 0.52.0 cargo-semver-checks
+      - run: cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta.3 --default-features --features blocking

@@ -1,0 +1,11 @@
+{
+  "expected_provider": "localai",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/.well-known/localai.json", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"version\":\"v2.25.0\",\"endpoints\":{\"chat\":\"/v1/chat/completions\",\"models\":\"/v1/models\"}}"},
+    {"method": "GET", "path": "/version", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"version\":\"v2.25.0\"}"},
+    {"method": "GET", "path": "/v1/models", "status": 401, "headers": {"content-type": "application/json", "www-authenticate": "Bearer"}, "body": "{\"error\":{\"code\":401,\"message\":\"An authentication key is required\",\"type\":\"invalid_request_error\"}}"}
+  ]
+}

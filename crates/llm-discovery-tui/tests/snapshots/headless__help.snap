@@ -1,0 +1,109 @@
+---
+source: crates/llm-discovery-tui/tests/headless.rs
+expression: without_version(&help)
+---
+Terminal UI demo for the llm-discovery crate: scan for self-hosted LLM providers and browse their models.
+
+Usage: llm-discovery-tui [OPTIONS] [TARGETS]...
+
+Arguments:
+  [TARGETS]...
+          Addresses, ranges, CIDRs or hostnames, comma- or whitespace-separated. Default: loopback plus every network this host is attached to
+
+Options:
+      --preset <PRESET>
+          The capability preset
+
+          Possible values:
+          - quick:    Port sweep and identify
+          - standard: Quick plus enrich
+          - all:      Every capability
+
+      --provider <ID>
+          Only look for this provider (repeatable)
+
+      --add-port <ID=PORT>
+          Also sweep PORT for provider ID (repeatable)
+
+      --scan
+          Start scanning immediately
+
+      --json[=<FORMAT>]
+          Headless mode: write NDJSON events (default) or, with --json=models, one array of models
+
+          Possible values:
+          - events: One NDJSON `ScanEvent` per line
+          - models: One JSON array of models when the scan finishes
+
+      --progress
+          Include Progress events in headless NDJSON
+
+      --yes
+          Allow credentials to be offered without explicit targets in headless mode
+
+      --insecure
+          Accept invalid TLS certificates
+
+      --ca-file <PATH>
+          Trust this PEM CA file in addition to the built-in roots
+
+      --allow-public
+          Allow public addresses
+
+      --no-cache
+          Do not read or write the hint cache
+
+      --clear-cache
+          Delete the hint cache and the last copied JSON, then exit
+
+      --raise-fd-limit
+          Raise the file-descriptor soft limit
+
+      --no-raise-fd-limit
+          Do not raise the file-descriptor soft limit
+
+      --no-color
+          Disable colours
+
+      --list-providers
+          Print the provider ids, names and ports, then exit
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+ENVIRONMENT:
+  LLM_DISCOVERY_TOKEN           Credential offered to servers in scope that ask for one
+  LLM_DISCOVERY_TOKEN_<ID>      Credential for one provider (for example LLM_DISCOVERY_TOKEN_SGLANG).
+                                Also offered to an in-scope server on that provider's ports that
+                                asks for a key but cannot be identified (it is only a port guess)
+  NO_COLOR                      Disable colours when set and non-empty
+
+TOKEN RULE:
+  With any LLM_DISCOVERY_TOKEN* set and no targets given, the scope would be every local network,
+  so a scan never starts by itself: press s in the interface, or pass --yes in headless mode.
+
+HINT CACHE:
+  Servers found are remembered for 30 days (addresses, ports, providers and model ids; never keys)
+  in $XDG_CACHE_HOME/llm-discovery or ~/.cache/llm-discovery (~/Library/Caches/llm-discovery on
+  macOS, %LOCALAPPDATA%\llm-discovery on Windows). --no-cache skips it, --clear-cache deletes it.
+
+HEADLESS:
+  --json (or stdout not being a terminal) writes NDJSON events, or one array with --json=models.
+  Diagnostics go to stderr as error[<code>]: <message> and warning[<kind>]: <message>.
+
+EXIT CODES:
+  0  the scan completed (including with zero models)
+  1  runtime error, a scan deadline that passed, cancellation or SIGINT, or output that could
+     not be written
+  2  usage error (bad arguments, the token rule without --yes, bad targets or options,
+     nothing in scope)
+
+EXAMPLES:
+  llm-discovery-tui 192.168.1.0/24,gpu1
+  llm-discovery-tui --json=models | jq '.[].card.id'
+
+TROUBLESHOOTING:
+  https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md

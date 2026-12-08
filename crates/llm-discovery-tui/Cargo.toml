@@ -1,0 +1,57 @@
+[package]
+name = "llm-discovery-tui"
+version = "0.1.0"
+description = "Terminal UI demo for the llm-discovery crate: scan for self-hosted LLM providers and browse their models."
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["llm", "ollama", "vllm", "discovery", "tui"]
+categories = ["command-line-utilities", "network-programming"]
+# Tests and snapshots are not published.
+include = [
+    "src/**",
+    "!src/**/snapshots/**",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[[bin]]
+name = "llm-discovery-tui"
+path = "src/main.rs"
+
+[dependencies]
+llm-discovery = { path = "../llm-discovery", version = "0.1.0" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = { version = "0.3", default-features = false }
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+# The system clipboard for the copy key (plan 4.4). Text only: no image support is wanted.
+arboard = { version = "3.7", default-features = false }
+# The hint cache (plan 4.4): an atomic 0600 write. Its directory is found by hand (cache::dir_for);
+# the `directories` crate pulls in an MPL-2.0 dependency the licence policy does not allow.
+tempfile = "3"
+
+# The effective user id, through a safe wrapper (the workspace forbids `unsafe`), to check that the
+# cache directory and file belong to us.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
+
+[dev-dependencies]
+insta = "1"
+# The pty smoke test (plan 4.6). expectrl was not tried: portable-pty gives the raw bytes, which the
+# escape-sequence assertions need, and it supports resizing the pty.
+portable-pty = "0.9"
+# Parses the bytes written to the pty into a screen, because ratatui draws by cursor movement and
+# a word on screen is not a contiguous byte string.
+vt100 = "0.16"
+
+[lints]
+workspace = true

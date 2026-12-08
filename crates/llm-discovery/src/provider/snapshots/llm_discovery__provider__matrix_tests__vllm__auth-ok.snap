@@ -1,0 +1,10 @@
+---
+source: crates/llm-discovery/src/provider/matrix_tests.rs
+expression: text
+---
+vllm/auth-ok @ affine:vllm
+vllm/Confirmed/NotRequired/models_owned_by
+base_url: http://10.0.0.5:7777/
+version: Some("0.7.1")
+model: meta-llama/Llama-3.1-8B-Instruct [Loaded]
+model: my-lora [Loaded]

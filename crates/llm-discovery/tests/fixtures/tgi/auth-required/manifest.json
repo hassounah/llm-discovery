@@ -1,0 +1,10 @@
+{
+  "expected_provider": "tgi",
+  "expected_confidence": "PortGuess",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/info", "status": 401, "headers": {"server": "envoy", "content-type": "text/plain", "www-authenticate": "Bearer"}, "body": "Jwt is missing"},
+    {"method": "GET", "path": "/v1/models", "status": 401, "headers": {"server": "envoy", "content-type": "text/plain", "www-authenticate": "Bearer"}, "body": "Jwt is missing"}
+  ]
+}

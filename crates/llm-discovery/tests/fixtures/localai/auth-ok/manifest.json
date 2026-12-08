@@ -1,0 +1,11 @@
+{
+  "expected_provider": "localai",
+  "expected_confidence": "Confirmed",
+  "synthetic": true,
+  "recorded_at": "2026-12-05T00:00:00Z",
+  "entries": [
+    {"method": "GET", "path": "/.well-known/localai.json", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"version\":\"v2.24.2\",\"endpoints\":{\"chat\":\"/v1/chat/completions\"}}"},
+    {"method": "GET", "path": "/version", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"version\":\"v2.24.2\"}"},
+    {"method": "GET", "path": "/v1/models", "status": 200, "headers": {"content-type": "application/json"}, "body": "{\"object\":\"list\",\"data\":[{\"id\":\"llama-3.2-1b-instruct:q4_k_m\",\"object\":\"model\"}]}"}
+  ]
+}
