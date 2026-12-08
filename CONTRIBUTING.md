@@ -20,7 +20,7 @@ listeners only; never point a test at a real network.
 | cargo-insta | `cargo install --locked cargo-insta` | reviewing snapshot changes |
 | cargo-hack | `cargo install --locked --version 0.6.47 cargo-hack` | the feature powerset check |
 | cargo-deny | `cargo install --locked --version 0.22.3 cargo-deny` | licences, bans, sources, advisories |
-| cargo-semver-checks | `cargo install --locked cargo-semver-checks` | API compatibility, once a baseline tag exists |
+| cargo-semver-checks | `cargo install --locked --version 0.52.0 cargo-semver-checks` | API compatibility against the latest `llm-discovery` on crates.io |
 | gitleaks | see its releases page | the secret scan CI runs over the full history |
 
 ### Running each CI job locally
@@ -43,6 +43,8 @@ listeners only; never point a test at a real network.
 | package | `cargo package -p llm-discovery -p llm-discovery-tui --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
 | api-scan | `cargo xtask api-scan` |
 | docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
+| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking` |
+| pr-title | `bash .github/scripts/check-pr-title.sh "<title>"` (and `--self-test` for the script's own table) |
 
 Set `CARGO_INCREMENTAL=0` if disk space is tight: incremental caches grow to many gigabytes.
 
@@ -62,6 +64,21 @@ guide and the generated provider table) and in the READMEs.
 
 Keep a change focused, add tests, and make sure every CI job above is green. A new public item needs
 a doc comment. Library code does not use `unwrap`, `expect` or `unsafe`.
+
+### PR titles
+
+Pull requests are squash-merged, and the PR title becomes the commit message on `main`. release-plz
+reads those messages to choose the next version and to write the changelog, so the title must be a
+[Conventional Commit](https://www.conventionalcommits.org/): `<type>[(scope)][!]: <description>`,
+for example `fix(tui): keep the cursor in view` or `feat!: remove the old API`. The types are
+`feat`, `fix`, `perf`, `refactor`, `revert`, `docs`, `test`, `build`, `ci`, `chore`, `style` and
+`security`. The `pr-title` check enforces this (`.github/scripts/check-pr-title.sh`), and re-runs
+when you edit the title.
+
+If your change breaks the public API of `llm-discovery`, the `semver` job fails. Bump
+`[workspace.package] version` in the root `Cargo.toml` to the next minor in the same pull request
+and use a `!` title. Do not edit `CHANGELOG.md` for a release: the release PR does that (see
+[RELEASING.md](RELEASING.md)).
 
 ## Terminal smoke tests
 
