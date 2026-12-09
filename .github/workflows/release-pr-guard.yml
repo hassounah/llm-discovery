@@ -61,6 +61,30 @@ jobs:
             exit 1
           fi
 
+      # Anyone with write access can push more commits to the App's branch after it opened the PR.
+      # release-plz makes its commits with the App token (the GitHub createCommitOnBranch API), so
+      # GitHub attributes them to the App's bot account, the same login as the PR author.
+      - name: Every commit on the branch is by the PR author (the App)
+        if: ${{ startsWith(github.head_ref, 'release-plz-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          pr_user=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.user.login')
+          commits=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" \
+            --jq '.[] | [.sha, (.author.login // .committer.login // "none")] | @tsv')
+          if [ -z "$commits" ]; then
+            echo "::error::the release PR has no commits"
+            exit 1
+          fi
+          bad=$(awk -F'\t' -v user="$pr_user" '$2 != user { print $1 "  " $2 }' <<<"$commits")
+          if [ -n "$bad" ]; then
+            echo "::error::commits not made by $pr_user (SHA and login):"
+            echo "$bad"
+            exit 1
+          fi
+
       - name: A release changes only version, lock and changelog files
         if: ${{ startsWith(github.head_ref, 'release-plz-') }}
         env:
@@ -78,6 +102,46 @@ jobs:
             echo "$bad"
             exit 1
           fi
+
+      # A manifest can run code (`build = "..."`, `[patch]`, features, profiles), so a changed
+      # manifest may differ from main only in a version string: the root `[workspace.package]`
+      # version, and the version requirement on the `llm-discovery` dependency line in the TUI and
+      # xtask manifests. Both sides are normalized (those version strings replaced by `X`) and must
+      # then be identical. Any other manifest must not change at all. CHANGELOG.md is not checked
+      # here: the owner reads it before merging.
+      - name: Cargo.toml files change only version strings
+        if: ${{ startsWith(github.head_ref, 'release-plz-') }}
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          normalize() {
+            case "$1" in
+              Cargo.toml)
+                awk '/^\[/ { section = $0 }
+                     section == "[workspace.package]" && /^version = "[0-9A-Za-z.+-]+"$/ { print "version = \"X\""; next }
+                     { print }' ;;
+              crates/llm-discovery-tui/Cargo.toml | xtask/Cargo.toml)
+                awk '/^llm-discovery = [{]/ { sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"") }
+                     { print }' ;;
+              *) cat ;;
+            esac
+          }
+          failed=0
+          while read -r manifest; do
+            if ! old=$(git show "origin/main:$manifest" 2>/dev/null); then
+              echo "::error::$manifest is new in the release PR"
+              failed=1
+              continue
+            fi
+            new=$(git show "$HEAD_SHA:$manifest")
+            diff=$(diff <(normalize "$manifest" <<<"$old") <(normalize "$manifest" <<<"$new") || true)
+            if [ -n "$diff" ]; then
+              echo "::error::$manifest changes more than version strings:"
+              echo "$diff"
+              failed=1
+            fi
+          done < <(git diff --name-only "origin/main...$HEAD_SHA" | grep -E '(^|/)Cargo\.toml$' || true)
+          exit "$failed"
 
       - name: Cargo.lock changes only the workspace package versions
         if: ${{ startsWith(github.head_ref, 'release-plz-') }}
