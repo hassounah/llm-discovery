@@ -6,8 +6,9 @@ Security fixes go into the latest 0.x minor release. Older minors do not get bac
 
 ## Reporting a vulnerability
 
-Report privately through GitHub Security Advisories: open the repository's Security tab and choose
-"Report a vulnerability". Do not open a public issue for a vulnerability.
+Report privately through GitHub Security Advisories: open
+<https://github.com/hassounah/llm-discovery/security/advisories/new> (or the repository's Security
+tab, then "Report a vulnerability"). Do not open a public issue for a vulnerability.
 
 Please include:
 
@@ -20,8 +21,11 @@ Never include real API keys. Use made-up values.
 
 ## How reports are handled
 
-Handling is best effort. Disclosure is coordinated through a GitHub security advisory. Fixes ship
-as patch releases (see "Problems after a release" in [RELEASING.md](RELEASING.md)).
+Handling is best effort, by a single maintainer, with no response-time commitment (no SLA).
+Disclosure is coordinated through a GitHub security advisory, and you are asked to keep the
+report private until a fix is released. Fixes ship as patch releases (see "Problems after a
+release" in [RELEASING.md](RELEASING.md)). Reporters are credited in the advisory and the
+changelog unless they ask not to be.
 
 ## In scope
 
