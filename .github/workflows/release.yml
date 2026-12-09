@@ -2,6 +2,9 @@ name: Release
 
 # Publishes `llm-discovery` and then `llm-discovery-tui` to crates.io. See RELEASING.md.
 #
+# Started by the `vX.Y.Z` tag that release-plz creates when a release PR is merged (an admin can
+# still tag by hand).
+#
 # Only a final version tag runs this: alpha, beta and rc tags (v0.1.0-beta, ...) do not match the
 # pattern, so they never publish. The `v*` tags are protected by a ruleset.
 on:
@@ -60,7 +63,14 @@ jobs:
             echo "$sums"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+          # What the approver is approving: the exact commit and its subject line. The subject is
+          # untrusted text, so it goes in a code block.
           {
+            echo "### Release $GITHUB_REF_NAME"
+            echo '```'
+            echo "commit  $GITHUB_SHA"
+            echo "subject $(git log -1 --format=%s "$GITHUB_SHA")"
+            echo '```'
             echo "### Package content digests"
             echo '```'
             echo "$sums"
@@ -79,6 +89,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
+      # First, because `cargo metadata` below needs the toolchain pinned by rust-toolchain.toml.
+      - run: rustup toolchain install --profile minimal
       - name: The tag commit must be on main
         run: |
           git fetch --no-tags origin main
@@ -89,21 +101,29 @@ jobs:
       - name: The tag must match both crate versions
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for manifest in crates/llm-discovery/Cargo.toml crates/llm-discovery-tui/Cargo.toml; do
-            if ! grep -q "^version = \"$version\"$" "$manifest"; then
-              echo "::error::$manifest does not have version $version"
+          # The versions are inherited from the workspace, so read them from cargo metadata.
+          # Captured first, so a failing cargo or jq fails the step instead of passing an empty list.
+          versions=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name=="llm-discovery" or .name=="llm-discovery-tui") | "\(.name) \(.version)"')
+          if [ "$(wc -l <<<"$versions")" -ne 2 ]; then
+            echo "::error::expected two packages, got: $versions"
+            exit 1
+          fi
+          while read -r name found; do
+            if [ "$found" != "$version" ]; then
+              echo "::error::$name has version $found, not $version"
               exit 1
             fi
-          done
-      - run: rustup toolchain install --profile minimal
+          done <<<"$versions"
       - run: cargo install --locked --version 0.52.0 cargo-semver-checks
       - run: cargo install --locked --version 0.22.3 cargo-deny
       # Advisories block a release (they do not block pull requests).
       - run: cargo deny --locked check advisories bans sources licenses
       - run: cargo xtask check-deps
       - run: cargo xtask check-actions
-      # Default features plus `blocking`; never `unstable-provider-dsl` or the test hooks.
-      - run: cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta.3 --default-features --features blocking
+      # Default features plus `blocking`; never `unstable-provider-dsl` or the test hooks. The
+      # baseline is the previous version on crates.io.
+      - run: cargo semver-checks --package llm-discovery --default-features --features blocking
       # Both packages are built from their own tarballs, together, because the TUI needs the
       # library version that is not on crates.io yet.
       - run: cargo package -p llm-discovery -p llm-discovery-tui --locked
@@ -143,8 +163,12 @@ jobs:
     name: publish
     needs: [digest, verify, test]
     runs-on: ubuntu-latest
-    # Requires the reviewer configured on the environment. The registry token is scoped to it.
+    # Requires the reviewer configured on the environment. The registry token is minted by OIDC
+    # for this environment. Only this job may request an OIDC token.
     environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,8 +200,13 @@ jobs:
             echo "actual:"; echo "$actual"
             exit 1
           fi
-      # The token is set on the publish step only. v0.1.0 uses the environment-scoped token; later
-      # releases switch to trusted publishing (see RELEASING.md).
+      # Trusted publishing: exchange this job's OIDC token for a short-lived crates.io token. It
+      # sits immediately before the publish step, and the action revokes the token in its post step.
+      - name: Get a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      # The token is set on the publish step only, and was minted by OIDC for the `release`
+      # environment (see RELEASING.md).
       # `--no-verify`: the verify build would run dependency build scripts with the token in the
       # environment. The token-less `verify` job already built both tarballs from this commit and
       # compared them with the `digest` job's.
@@ -185,7 +214,7 @@ jobs:
       # first crate went out. Only that one error is accepted; anything else fails the step.
       - name: Publish llm-discovery, then llm-discovery-tui
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           publish() {
             local out

@@ -124,9 +124,13 @@ async fn manifest_contains_no_canary_and_no_token() {
         .unwrap();
     let (text, manifest) = read_manifest(&outcome.manifest_path);
 
-    for secret in CANARIES.iter().chain(&[TOKEN]) {
-        assert!(!text.contains(secret), "{secret} leaked into the manifest");
+    for (i, secret) in CANARIES.iter().enumerate() {
+        assert!(
+            !text.contains(secret),
+            "canary #{i} leaked into the manifest"
+        );
     }
+    assert!(!text.contains(TOKEN), "the token leaked into the manifest");
     assert!(!text.contains("127.0.0.1"), "origin host leaked");
     assert!(!outcome.preview.contains(TOKEN));
     assert!(!outcome.report.render().contains(TOKEN));
@@ -137,9 +141,10 @@ async fn manifest_contains_no_canary_and_no_token() {
     // The diff names the changed fields and never carries a canary or the token.
     let diff = outcome.diff.join("\n");
     assert!(diff.contains("GET / [body]"), "{diff}");
-    for secret in CANARIES.iter().chain(&[TOKEN]) {
-        assert!(!diff.contains(secret), "{secret} leaked into the diff");
+    for (i, secret) in CANARIES.iter().enumerate() {
+        assert!(!diff.contains(secret), "canary #{i} leaked into the diff");
     }
+    assert!(!diff.contains(TOKEN), "the token leaked into the diff");
     assert_eq!(manifest.expected_provider, "ollama");
     assert!(!manifest.synthetic);
     let post = manifest

@@ -6,8 +6,6 @@ or across a network range, and list the models they serve.
 - **Library**: the `llm-discovery` crate, for use in agent harnesses and other tools
 - **Demo**: a terminal UI (`llm-discovery-tui`) that scans and shows the discovered models as cards you can copy
 
-> Status: early development.
-
 ## Supported providers
 
 The table is generated from the built-in provider definitions by `cargo xtask docs`; see
@@ -39,6 +37,15 @@ are treated as behavioural changes and recorded in [CHANGELOG.md](CHANGELOG.md).
 
 - The library (`llm-discovery`) needs Rust 1.85.
 - The demo (`cargo install --locked llm-discovery-tui`) needs Rust 1.88.
+
+## Contributing and releasing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and title a pull request, and
+[RELEASING.md](RELEASING.md) for how releases are made.
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 

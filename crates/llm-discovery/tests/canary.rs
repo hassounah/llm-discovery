@@ -201,17 +201,23 @@ async fn no_credential_reaches_a_log_a_result_an_error_or_a_debug_print() {
         "the audit line was captured: {log}"
     );
     let needles = [
-        global.clone(),
-        provider.clone(),
-        password.clone(),
-        basic.clone(),
-        base64(global.as_bytes()),
-        base64(provider.as_bytes()),
-        base64(password.as_bytes()),
+        ("global key", global.clone()),
+        ("provider key", provider.clone()),
+        ("basic password", password.clone()),
+        ("basic credential", basic.clone()),
+        ("base64(global)", base64(global.as_bytes())),
+        ("base64(provider)", base64(provider.as_bytes())),
+        ("base64(password)", base64(password.as_bytes())),
     ];
-    for needle in &needles {
-        assert!(!log.contains(needle), "{needle} found in the captured log");
-        assert!(!out.0.contains(needle), "{needle} found in a result");
+    for (label, needle) in &needles {
+        assert!(
+            !log.contains(needle.as_str()),
+            "needle `{label}` found in the captured log"
+        );
+        assert!(
+            !out.0.contains(needle.as_str()),
+            "needle `{label}` found in a result"
+        );
     }
 
     // The audit line says the tier and the outcome, once per endpoint, in the fixed format.

@@ -20,7 +20,7 @@ listeners only; never point a test at a real network.
 | cargo-insta | `cargo install --locked cargo-insta` | reviewing snapshot changes |
 | cargo-hack | `cargo install --locked --version 0.6.47 cargo-hack` | the feature powerset check |
 | cargo-deny | `cargo install --locked --version 0.22.3 cargo-deny` | licences, bans, sources, advisories |
-| cargo-semver-checks | `cargo install --locked cargo-semver-checks` | API compatibility, once a baseline tag exists |
+| cargo-semver-checks | `cargo install --locked --version 0.52.0 cargo-semver-checks` | API compatibility against the latest `llm-discovery` on crates.io |
 | gitleaks | see its releases page | the secret scan CI runs over the full history |
 
 ### Running each CI job locally
@@ -43,6 +43,8 @@ listeners only; never point a test at a real network.
 | package | `cargo package -p llm-discovery -p llm-discovery-tui --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
 | api-scan | `cargo xtask api-scan` |
 | docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
+| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking` |
+| pr-title | `bash .github/scripts/check-pr-title.sh "<title>"` (and `--self-test` for the script's own table) |
 
 Set `CARGO_INCREMENTAL=0` if disk space is tight: incremental caches grow to many gigabytes.
 
@@ -62,6 +64,64 @@ guide and the generated provider table) and in the READMEs.
 
 Keep a change focused, add tests, and make sure every CI job above is green. A new public item needs
 a doc comment. Library code does not use `unwrap`, `expect` or `unsafe`.
+
+### PR titles
+
+Pull requests are squash-merged, and **only the PR title counts**: it becomes the commit message on
+`main`, and the commit messages inside your branch and the PR description are dropped. release-plz
+reads the title to choose the next version and to write the changelog, so the title must be a
+[Conventional Commit](https://www.conventionalcommits.org/): `<type>[(scope)][!]: <description>`,
+for example `fix(tui): keep the cursor in view` or `feat!: remove the old API`.
+
+| Type | Changelog section | Version bump while the crates are 0.x |
+|---|---|---|
+| `feat` | Added | patch |
+| `fix` | Fixed | patch |
+| `security` | Security | patch |
+| `perf`, `refactor`, `revert` | Changed | patch |
+| `docs` | Documentation | patch |
+| `test`, `ci`, `build`, `style`, `chore` | not listed | none on their own |
+| any type with `!` (for example `feat!:`) | the type's section, marked **breaking** | minor |
+
+A release happens only when a change touches a packaged file. While the crates are 0.x, a `!` bumps
+the minor version and everything else bumps the patch version. A `BREAKING CHANGE` footer does not
+work, because only the title reaches `main`: use the `!`.
+
+Rules the `pr-title` check enforces (`.github/scripts/check-pr-title.sh`, run it locally with
+`bash .github/scripts/check-pr-title.sh "<title>"`):
+
+- the type is one of the lowercase types above;
+- an optional scope in parentheses is lowercase letters, digits, `.`, `_`, `/` or `-`, and starts
+  with a letter or digit, for example `fix(tui)`;
+- an optional `!`, then a colon and **one** space, then a description that starts with a non-space
+  character.
+
+To fix a failing title, open the PR, click **Edit** next to the title, change it and save. The
+check re-runs by itself; you do not need to push.
+
+Write the title as text for users: it is copied into `CHANGELOG.md` and the GitHub release notes
+unchanged, so say what changed for a user (`fix(tui): keep the cursor in view when the list
+scrolls`), not what you did (`fix stuff`), and do not put links or `@` mentions in it.
+
+### Breaking changes
+
+If your change breaks the public API of `llm-discovery`, the `semver` job fails, and the bump is
+yours: release-plz's own semver check is off. In the same pull request, use a `!` title and bump the
+version to the next minor, with all three edits together, because Cargo rejects a path dependency
+whose requirement no longer matches:
+
+1. `[workspace.package] version` in the root `Cargo.toml`;
+2. the `version = "..."` requirement on `llm-discovery` in `crates/llm-discovery-tui/Cargo.toml` and
+   in `xtask/Cargo.toml`;
+3. `Cargo.lock`, with `cargo update --workspace`.
+
+Or change only item 1 and run `release-plz update`, which rewrites items 2 and 3. If two pull
+requests that break the API are open at the same time, the second to merge must rebase onto `main`
+and drop its own version bump (the first one already moved the version); otherwise the edits
+conflict or skip a minor.
+
+Do not edit `CHANGELOG.md` outside the release PR: release-plz writes it there (see
+[RELEASING.md](RELEASING.md)).
 
 ## Terminal smoke tests
 

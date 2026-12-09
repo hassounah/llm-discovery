@@ -1,6 +1,6 @@
 [package]
 name = "llm-discovery"
-version = "0.1.0"
+version.workspace = true
 description = "Discover self-hosted LLM servers (Ollama, vLLM, SGLang, llama.cpp, LM Studio and more) on localhost or a private network and list their models"
 edition.workspace = true
 rust-version = "1.85"

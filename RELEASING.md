@@ -1,124 +1,149 @@
 # Releasing
 
-This is the procedure for publishing `llm-discovery` (the library) and `llm-discovery-tui` (the
-demo binary) to crates.io. Both crates share one version and are released together. The workflow
-is `.github/workflows/release.yml`.
+How `llm-discovery` (the library) and `llm-discovery-tui` (the demo binary) are published to
+crates.io. Both crates share one version and are released together.
 
-Pre-release tags (`v0.1.0-alpha.1`, `v0.1.0-beta`, `v0.1.0-beta.2`, `v0.1.0-beta.3`, `-rc.N`) are git tags only. They do not match the
+Pre-release tags (`v0.1.0-beta`, `-rc.N` and so on) are git tags only. They do not match the publish
 workflow's tag pattern, so they never publish. Only a tag of the form `vX.Y.Z` does.
 
-## One-time setup (the first release, `v0.1.0`)
+## How releases work
 
-These are repository-owner actions. Nothing in the repository can do them.
+Pull requests are squash-merged with a Conventional Commit title. release-plz reads those commits
+and keeps one release PR (`chore: release vX.Y.Z`) up to date. Merging that PR is the approval of
+the release.
 
-1. **crates.io token.** Create a token on crates.io with the **publish-new** scope only, limited to
-   the crate names `llm-discovery` and `llm-discovery-tui`. Add it as the secret
-   `CARGO_REGISTRY_TOKEN` on the GitHub **environment `release`**, not as a repository secret.
-2. **Environment `release`.** It requires a reviewer and restricts deployments to tags matching
-   `v[0-9]*.[0-9]*.[0-9]*`.
-3. **Tag ruleset.** `v*` tags are protected: no deletion, no force-push or move, and only an admin
-   can create them.
-4. After `v0.1.0` is published, set up trusted publishing and revoke the token (below).
+```
+PR (conventional title) --squash--> main --> release-plz opens or updates the release PR
+release PR merged --> release-plz creates the tag vX.Y.Z and the GitHub release (it never publishes)
+tag push --> release.yml: digest -> verify + test -> publish [environment `release`, reviewer approval]
+```
 
-## Procedure
+Both crates take their version from `[workspace.package]` in the root `Cargo.toml`, and release-plz
+bumps them together. The version and `CHANGELOG.md` change only in the release PR (or in a pull
+request that makes a breaking change). `[Unreleased]` stays empty on `main`.
 
-1. **Start from a green `main`.** The feature branch has been merged by PR, and CI is green on the
-   merge commit. The tag commit must be an ancestor of `origin/main`; the workflow checks this
-   twice and fails otherwise.
-2. **Prepare the release commit.**
-   - Check that `version` is the same in `crates/llm-discovery/Cargo.toml` and
-     `crates/llm-discovery-tui/Cargo.toml`, and that the TUI's dependency on `llm-discovery` names
-     the same version. The workflow fails when the tag does not match both.
-   - In `CHANGELOG.md`, replace `unreleased` in the version heading with the release date, add a
-     fresh empty `## [Unreleased]` section above it, and read the entry against `git log` since the
-     previous tag. Changes to the JSON output shape and to the provider table must be listed.
-   - `cargo xtask docs` and commit any change to the generated provider table.
-3. **Dry run locally**, from a clean tree, on the toolchain pinned in `rust-toolchain.toml`:
-   ```sh
-   cargo publish --dry-run -p llm-discovery --locked
-   cargo package -p llm-discovery -p llm-discovery-tui --locked
-   cargo xtask check-package
-   cargo deny --locked check advisories bans sources licenses
-   cargo semver-checks --package llm-discovery --baseline-rev v0.1.0-beta.3 --default-features --features blocking
-   ```
-   The TUI cannot be dry-run on its own before the library is on crates.io: its dependency does not
-   resolve yet. Packaging both crates in one command (workspace packaging, available on the pinned
-   toolchain) builds the TUI against the library tarball. If a future toolchain cannot do this, use
-   `cargo package -p llm-discovery-tui --no-verify --list` and inspect the file list instead.
-4. **Tag.** Create a signed or annotated tag on the merge commit on `main` and push it:
-   ```sh
-   git tag -a v0.1.0 -m "v0.1.0" <commit>
-   git push origin v0.1.0
-   ```
-5. **Approve.** Three jobs run without secrets. `digest` only packages both crates (no compilation)
-   and prints a content digest of each (a hash of the path and content of every file inside it, not of
-   the tarball) in the job summary; it is the only job with an output. `verify` checks the tag is on
-   `main`, the versions, advisories, `check-deps`, `check-actions`, semver-checks and packaging with a
-   build. `test` runs `cargo test --workspace --all-features --locked` on the tagged commit. `verify`
-   and `test` compile and run third-party code, so they have no outputs: a build script cannot forge
-   the digests. `verify` also compares the tarballs it built with the `digest` job's digests and fails
-   on a difference; because that job runs third-party code, the comparison is evidence for you, not a
-   security boundary. The rule for edits to `release.yml`: no job whose outputs `publish` consumes may run
-   cargo build, test, install or xtask. The `publish` job needs all three, then waits for the reviewer
-   of the `release` environment. Approve it only after reading their output. Only one release
-   workflow runs at a time (`concurrency: release`).
-6. **Publish.** The job first re-packages both crates and compares their content digests with the
-   `digest` job's (`.github/scripts/package-digest.sh`; CI proves it does not change with file times);
-   any difference stops the release, and the job log lists every file's hash to show which differs.
-   It then publishes `llm-discovery`, then
-   `llm-discovery-tui`. A crate that is already on crates.io counts as done (only the "already exists"
-   error is accepted, nothing else), so if the first publish succeeded and the second failed, fix the
-   cause and **re-run the failed jobs** of the same workflow run. Never re-tag. Both publish commands use
-   `--no-verify` on purpose: the verify build would run dependency build scripts with
-   `CARGO_REGISTRY_TOKEN` in the environment. The token-less `verify` job has already built both
-   packages from the same commit and found their contents equal to the `digest` job's, and `publish`
-   found its own equal too. That shows the file contents are the same across three packagings of one
-   commit. It does not cover the last `cargo package` that `cargo publish` runs, nor the compiled
-   result, and it is not a signature. Do the same if you publish by hand: run the dry run first, then `cargo publish --no-verify`.
-7. **Verify.** Check both crates pages and the docs.rs build (default features plus `blocking`), then
-   `cargo install --locked llm-discovery-tui` in a clean directory and run it with `--version`.
-8. **Announce.** Create a GitHub release from the tag with the changelog entry.
+## Cutting a release
 
-cargo-semver-checks 0.52 does not flag parameter type changes (for example `u16` to `u32`), so
-**review every public signature change by hand** (`cargo xtask api-scan` and a `git diff` of the
-public items since the previous tag) before each release, whatever semver-checks says.
+1. Open the release PR after the last change has merged. CI, `pr-title` and `release-pr-guard` run
+   on it. The guard checks that the branch is in this repository, that the PR was opened by the
+   release-plz App, that every commit on it is the App's or the repository owner's, that only
+   `Cargo.toml`, `crates/*/Cargo.toml`, `xtask/Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` changed,
+   that the manifests changed only in version strings, and that `Cargo.lock` changed only in the
+   two crates' versions.
+2. Read it anyway: each `Cargo.toml` diff must be version numbers only, and the version and the
+   changelog entry must match `git log` since the previous tag. JSON-shape and provider-table
+   changes must be listed. The changelog lines are copied from PR titles, so remove links and `@`
+   mentions. cargo-semver-checks does not flag parameter type changes (for example `u16` to `u32`),
+   so review every public signature change by hand: run `cargo xtask api-scan` and read a `git diff`
+   of the public items since the previous tag.
+3. To fix changelog wording or the version, push a commit to the release PR branch before merging;
+   the guard accepts commits from the repository owner, and the manifest and lock checks still
+   apply. Then squash-merge, with nothing else merged to `main` in between: release-plz regenerates
+   the PR whenever `main` moves, so edit last.
+4. release-plz tags `vX.Y.Z` and creates the GitHub release; the tag starts `release.yml`.
+5. Open the **Release** run for that tag and check that its commit is the squash-merge commit of the
+   release PR (the `digest` summary shows the commit and subject), that `digest`, `verify` and
+   `test` are green, and that both crates are at `X.Y.Z`. Then approve the `release` deployment
+   (**Review deployments**). To refuse, reject it.
+6. Verify: https://crates.io/crates/llm-discovery/X.Y.Z, https://crates.io/crates/llm-discovery-tui/X.Y.Z
+   and the docs.rs build (default features plus `blocking`), then in a clean directory run
+   `cargo install --locked llm-discovery-tui --version X.Y.Z` and `llm-discovery-tui --version`.
+7. If something was merged to `main` while the publish was pending, the release-plz run for it
+   skipped (it will not rewrite a tagged version's entry). Run **Release-plz** by hand
+   (Actions, Run workflow, branch `main`) to open the next release PR. Otherwise the next push does.
 
-semver-checks compares against the `v0.1.0-beta.3` tag with the default features plus `blocking`. It
-never covers `unstable-provider-dsl` or the test hooks, which are outside the semver promise. After
-`v0.1.0` is out, change the baseline to the previous release tag in both `ci.yml` and `release.yml`.
+### What release.yml does
 
-## Trusted publishing (after `v0.1.0`)
+`digest` packages both crates (no compilation) and prints a content digest of each in the job
+summary. `verify` checks that the tag is on `main`, that both crate versions equal the tag,
+advisories, `check-deps`, `check-actions`, semver-checks and a packaging build. `test` runs the
+workspace tests on the tagged commit. `verify` and `test` run third-party code, so they have no
+outputs: a build script cannot forge the digests. `publish` needs all three, then waits for the
+`release` reviewer. It re-packages both crates, compares digests with `digest`, exchanges the job's
+OIDC token for a short-lived crates.io token (trusted publishing), and publishes `llm-discovery`
+then `llm-discovery-tui` with `--no-verify`, because a verify build would run dependency build
+scripts with the token in the environment. A crate already on crates.io counts as done. The rule for
+editing `release.yml`: no job whose outputs `publish` consumes may run cargo build, test, install
+or xtask. Only `publish` may request an OIDC token.
 
-1. On crates.io, for each crate, add a trusted publisher: repository `hassounah/llm-discovery`,
-   workflow `release.yml`, environment `release`.
-2. In `release.yml`, give **only the `publish` job** `permissions: id-token: write` (keep
-   `contents: read`), and add this step before the publish steps, pinned by commit SHA:
-   ```yaml
-   - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-     id: auth
-   ```
-   Then set `CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}` on the two publish steps.
-   `cargo xtask check-actions` checks the pin against the tag. Re-check the tag and SHA with
-   `git ls-remote https://github.com/rust-lang/crates-io-auth-action` when you make this change.
-3. Release once with it, then **revoke the publish-new token** on crates.io and delete the
-   `CARGO_REGISTRY_TOKEN` secret from the `release` environment.
+## Breaking changes
+
+A change that breaks the public API of `llm-discovery` fails the `semver` job in CI. release-plz's
+own semver check is off, so the bump is yours. In the same pull request, use a `feat!:` or `fix!:`
+title and bump to the next minor (while 0.x). Change all three together, because Cargo rejects a
+path dependency whose version requirement no longer matches:
+
+1. `[workspace.package] version` in the root `Cargo.toml`.
+2. The `version = "..."` requirement on `llm-discovery` in `crates/llm-discovery-tui/Cargo.toml` and
+   `xtask/Cargo.toml`.
+3. `Cargo.lock`, with `cargo update --workspace`.
+
+Or change only item 1 and run `release-plz update`, which rewrites items 2 and 3 and adds the
+changelog entry. Do not use `release-plz set-version`: with the inherited version it writes a
+literal version into one crate's manifest and leaves the workspace version and the other crate
+behind.
+
+## Semver checks
+
+cargo-semver-checks compares `llm-discovery` against the previous version on crates.io, with the
+default features plus `blocking`, in the CI `semver` job (a required check) and in `release.yml`.
+It never covers `unstable-provider-dsl` or the test hooks.
+
+## Repository setup (reference)
+
+These live in GitHub and crates.io settings, not in the repository.
+
+- GitHub App for release-plz: installed on this repository only, Contents and Pull requests write,
+  no webhook. Its Client ID is the variable `RELEASE_PLZ_CLIENT_ID`. Its numeric id is hard-coded in
+  `release-pr-guard.yml`, so update it there if the App is ever recreated.
+- Environment `release-plz`: deployments limited to `main`, no reviewers, holds the secret
+  `RELEASE_PLZ_PRIVATE_KEY`. Both release-plz jobs run in it.
+- Environment `release`: required reviewer, deployments limited to tags `v[0-9]*.[0-9]*.[0-9]*`.
+- crates.io trusted publisher on both crates: owner `hassounah`, repository `llm-discovery`,
+  workflow `release.yml`, environment `release`, with "require trusted publishing" on.
+- `main` ruleset: pull request required, squash merge only, required checks including `semver`,
+  `pr-title` and `release-pr-guard`. The repository's default squash message is the PR title.
+- Tag rulesets on `v*`: one lets the App and admins create tags; a second lets only admins update,
+  delete or force-push them.
+- Private vulnerability reporting is on (`SECURITY.md` points to it).
+
+To rotate the App key: generate a new key in the App settings, update the `RELEASE_PLZ_PRIVATE_KEY`
+environment secret, run Release-plz by hand to confirm it works, then delete the old key.
+
+## When something fails
+
+Re-run **failed jobs** in the same `release.yml` run, never **Re-run all jobs** after a partial
+publish, and never re-tag a published version.
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| Publish rejected, or `verify` or `digest` fails after the tag exists (for example a new advisory). | The tag and GitHub release are created before any `release.yml` gate, so a late failure leaves a tag for an unpublished version, and `release-pr` skips for good. | Keep the tag. Fix the cause on `main`. Hand-bump to the next patch in a normal `fix:` pull request, with the three edits under "Breaking changes". Then `gh release delete vX.Y.Z` (without `--cleanup-tag`) or mark the release as a pre-release. |
+| `verify` or `digest` fails and the publish waits for approval. | A real problem in the tagged commit or a dependency. | Do not approve. Reject the deployment, read the log, then follow the row above. |
+| The release PR was merged but there is no tag or GitHub release. | The Release-plz run for the merge commit was cancelled by a later push (the workflow keeps one pending run). | Re-run the cancelled run (Actions, Release-plz). Otherwise an admin tags the merge commit: `git tag -a vX.Y.Z -m vX.Y.Z <commit>`, `git push origin vX.Y.Z`, then `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <entry>`. |
+| The `release` job is red. | Usually the App token: the `RELEASE_PLZ_CLIENT_ID` variable, the `RELEASE_PLZ_PRIVATE_KEY` secret, the App installation, or the environment not allowing `main`. | Fix the setting and re-run failed jobs. Then check that the tag exists. |
+| The tag exists but there is no GitHub release. | The release API call failed after the tag was created. A re-run will not create it. | `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <entry>`. |
+| The tag exists but `release.yml` did not start. | The tag was not pushed with the App token, or the workflow is disabled. | Check that neither crate shows `X.Y.Z` on crates.io. Only then an admin removes and pushes the same tag at the same commit: `git push origin :refs/tags/vX.Y.Z`, then `git push origin vX.Y.Z`. |
+| `release-pr` skipped with a notice, or its pending check is red. | The notice means a tagged version is not yet on crates.io (pending, rejected, or only one crate out). Any other answer from crates.io fails the step rather than skip. | Pending: approve or wait. Rejected: first row. One crate missing: re-run failed jobs of the `release.yml` run. HTTP error: re-run failed jobs. |
+| `llm-discovery` is on crates.io and `llm-discovery-tui` is not. | The second publish failed after the first succeeded. | Fix the cause, re-run failed jobs of the same run. |
+| `release-pr-guard` is red on the release PR. | The log says which check failed: a file outside the allowed list; `Cargo.lock` changes more than the two versions; `<manifest> changes more than version strings:` (with a diff) or `<manifest> is new in the release PR`; the author is not the App (the log shows the author type and app id); `commits not made by ...` (SHA and login of each commit by anyone but the App or the owner) or `the release PR has no commits`; or the branch is from a fork. | Do not merge. Read the log. Close the PR and delete its `release-plz-...` branch (the next push to `main` creates a fresh one). If the log shows commits or changes you did not make, treat the App key as possibly exposed and rotate it. |
+| The commit-author step fails on a genuine release PR (the App's commits come back with no login, or a login that differs from the PR author). | The guard's assumption about how GitHub attributes the App's commits is wrong. This could not be tested before the first real release PR. | Do not bypass the guard. Tell the maintainer, who adjusts the guard in a `fix(ci)` pull request. |
 
 ## Problems after a release
 
 Triggers for acting: a misidentification regression, a security issue (a credential leak, a
 terminal or prompt-injection vector, unbounded memory or time), or a build break on a tier-1 OS.
 
-- **Prefer a revert in a patch release.** Revert the change on `main`, bump both versions to the
-  next patch, and release as above. Built-in provider table fixes ship as patch releases.
-- **`cargo yank` is reserved for security issues and build breaks.** A yanked version stays
-  resolvable for existing lockfiles. Yank `llm-discovery-tui` as well when the library is yanked,
-  and say why in the changelog and in a GitHub release note.
-- **Workaround to give users at once for a bad built-in provider definition:** remove it and add
-  a replacement, for example `Providers::builtin().without(ProviderId::OLLAMA)?` and then `.with(...)`
+- Prefer a revert in a patch release. Revert the change on `main` and let release-plz propose the
+  next patch in the release PR. Built-in provider table fixes ship as patch releases.
+- `cargo yank` is reserved for security issues and build breaks. A yanked version stays resolvable
+  for existing lockfiles. Yank `llm-discovery-tui` as well when the library is yanked, and say why
+  in the changelog and in a GitHub release note.
+- Workaround to give users at once for a bad built-in provider definition: remove it and add a
+  replacement, for example `Providers::builtin().without(ProviderId::OLLAMA)?` and then `.with(...)`
   a definition from `ProviderDef::openai_compatible(...)`, or a custom definition through the
   provider DSL (feature `unstable-provider-dsl`).
-- **Data:** the library stores nothing. The TUI cache can be deleted at any time
-  (`--clear-cache`), and a corrupt cache file is ignored.
+- Data: the library stores nothing. The TUI cache can be deleted at any time (`--clear-cache`), and a
+  corrupt cache file is ignored.
 
 ## Fuzzing
 

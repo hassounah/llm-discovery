@@ -7,8 +7,6 @@ or across a network range, and list the models they serve.
   changes count as behavioural changes (see the changelog).
 - MSRV: Rust 1.85.
 
-> Status: early development.
-
 ## Quick start
 
 ```sh
@@ -281,7 +279,7 @@ firewalls, authentication, ports, TLS, scope and timeouts.
 The published `.crate` holds the sources, examples, docs and licences only. It leaves out `tests/`
 and the test fixtures and snapshots, so `cargo test` cannot run the full test suite from the
 unpacked tarball. Distro packagers and anyone who wants to run the tests should build from the git
-tag (`v0.1.0`), which has everything.
+tag for the release (`v<version>`), which has everything.
 
 ## License
 
