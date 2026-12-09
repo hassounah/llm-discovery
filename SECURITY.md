@@ -23,9 +23,9 @@ Never include real API keys. Use made-up values.
 
 Handling is best effort, by a single maintainer, with no response-time commitment (no SLA).
 Disclosure is coordinated through a GitHub security advisory, and you are asked to keep the
-report private until a fix is released. Fixes ship as patch releases (see "Problems after a
-release" in [RELEASING.md](RELEASING.md)). Reporters are credited in the advisory and the
-changelog unless they ask not to be.
+report private until a fix is released. Fixes ship as patch releases (see
+[Problems after a release](RELEASING.md#problems-after-a-release)). Reporters are credited in the
+advisory and the changelog unless they ask not to be.
 
 ## In scope
 
