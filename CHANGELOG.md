@@ -10,6 +10,18 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-09
+
+### Fixed
+
+- Moved off the yanked serde 1.0.229, so `cargo install --locked llm-discovery-tui` no longer warns.
+
+### Documentation
+
+- Removed the "early development" status line from the READMEs.
+- Added `SECURITY.md` with private vulnerability reporting.
+- Releases are now prepared by release-plz and published to crates.io through trusted publishing.
+
 ## [0.1.0] - 2026-12-08
 
 The first release. `llm-discovery` and `llm-discovery-tui` share this version. Pre-releases
