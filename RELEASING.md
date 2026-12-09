@@ -27,7 +27,7 @@ only in the release PR (or in a pull request that makes a breaking change): neve
 
 1. Open the release PR after the last change has merged. CI, `pr-title` and `release-pr-guard` run
    on it. The guard checks that the branch is in this repository, that the PR was opened by the
-   release-plz App, that every commit on it is the App's, that only `Cargo.toml`,
+   release-plz App, that every commit on it is the App's or the repository owner's, that only `Cargo.toml`,
    `crates/*/Cargo.toml`, `xtask/Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` changed, that the
    manifests changed only in version strings, and that `Cargo.lock` changed only in the two crates'
    versions.
@@ -37,10 +37,10 @@ only in the release PR (or in a pull request that makes a breaking change): neve
    links and `@` mentions. cargo-semver-checks does not flag parameter type changes (for example
    `u16` to `u32`), so review every public signature change by hand: run `cargo xtask api-scan` and
    read a `git diff` of the public items since the previous tag.
-3. Squash-merge the release PR, with nothing else merged to `main` in between: release-plz
-   regenerates the PR whenever `main` moves. Changelog wording can be fixed only before the merge,
-   and the guard rejects commits that are not the App's, so a wording change needs the guard
-   adjusted first (see the guard row below).
+3. Edit the changelog entry or the version on the release PR branch if needed, as the repository
+   owner (web editor or `gh pr checkout`). The guard allows only the App's commits and the owner's.
+   Then squash-merge, with nothing else merged to `main` in between: release-plz regenerates the PR
+   whenever `main` moves, so edit last.
 4. release-plz tags `vX.Y.Z` and creates the GitHub release. The tag starts `release.yml`.
 5. Open the **Release** run for that tag and check that its commit is the squash-merge commit of the
    release PR (the `digest` summary shows the commit and subject), that `digest`, `verify` and
@@ -127,7 +127,7 @@ publish, and never re-tag a published version.
 | The tag exists but `release.yml` did not start. | The tag was not pushed with the App token, or the workflow is disabled. | Check that neither crate shows `X.Y.Z` on crates.io. Only then an admin removes and pushes the same tag at the same commit: `git push origin :refs/tags/vX.Y.Z`, then `git push origin vX.Y.Z`. |
 | `release-pr` skipped with a notice, or its pending check is red. | The notice means a tagged version is not yet on crates.io (pending, rejected, or only one crate out). Any other answer from crates.io fails the step rather than skip. | Pending: approve or wait. Rejected: first row. One crate missing: re-run failed jobs of the `release.yml` run. HTTP error: re-run failed jobs. |
 | `llm-discovery` is on crates.io and `llm-discovery-tui` is not. | The second publish failed after the first succeeded. | Fix the cause, re-run failed jobs of the same run. |
-| `release-pr-guard` is red on the release PR. | The log says which check failed: a file outside the allowed list; `Cargo.lock` changes more than the two versions; `<manifest> changes more than version strings:` (with a diff) or `<manifest> is new in the release PR`; the author is not the App (the log shows the author type and app id); `commits not made by <login> (SHA and login):` or `the release PR has no commits`; or the branch is from a fork. | Do not merge. Read the log. Close the PR and delete its `release-plz-...` branch (the next push to `main` creates a fresh one). If the log shows commits or changes you did not make, treat the App key as possibly exposed and rotate it. |
+| `release-pr-guard` is red on the release PR. | The log says which check failed: a file outside the allowed list; `Cargo.lock` changes more than the two versions; `<manifest> changes more than version strings:` (with a diff) or `<manifest> is new in the release PR`; the author is not the App (the log shows the author type and app id); `commits not made by ...` (SHA and login of each commit by anyone but the App or the owner) or `the release PR has no commits`; or the branch is from a fork. | Do not merge. Read the log. Close the PR and delete its `release-plz-...` branch (the next push to `main` creates a fresh one). If the log shows commits or changes you did not make, treat the App key as possibly exposed and rotate it. |
 | The commit-author step fails on a genuine release PR (the App's commits come back with no login, or a login that differs from the PR author). | The guard's assumption about how GitHub attributes the App's commits is wrong. This could not be tested before the first real release PR. | Do not bypass the guard. Tell the maintainer, who adjusts the guard in a `fix(ci)` pull request. |
 
 ## Problems after a release
