@@ -10,7 +10,7 @@ workflow's tag pattern, so they never publish. Only a tag of the form `vX.Y.Z` d
 
 Pull requests are squash-merged with a Conventional Commit title. release-plz reads those commits
 and keeps one release PR (`chore: release vX.Y.Z`) up to date. Merging that PR is the approval of
-the release. Nothing publishes until a reviewer approves the `release` environment.
+the release.
 
 ```
 PR (conventional title) --squash--> main --> release-plz opens or updates the release PR
@@ -19,29 +19,28 @@ tag push --> release.yml: digest -> verify + test -> publish [environment `relea
 ```
 
 Both crates take their version from `[workspace.package]` in the root `Cargo.toml`, and release-plz
-bumps them together. There is one tag per release, `vX.Y.Z`. The version and `CHANGELOG.md` change
-only in the release PR (or in a pull request that makes a breaking change): never edit
-`CHANGELOG.md` outside the release PR. `[Unreleased]` stays empty on `main`.
+bumps them together. The version and `CHANGELOG.md` change only in the release PR (or in a pull
+request that makes a breaking change). `[Unreleased]` stays empty on `main`.
 
 ## Cutting a release
 
 1. Open the release PR after the last change has merged. CI, `pr-title` and `release-pr-guard` run
    on it. The guard checks that the branch is in this repository, that the PR was opened by the
-   release-plz App, that every commit on it is the App's or the repository owner's, that only `Cargo.toml`,
-   `crates/*/Cargo.toml`, `xtask/Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` changed, that the
-   manifests changed only in version strings, and that `Cargo.lock` changed only in the two crates'
-   versions.
-2. Read it anyway. In **Files changed**, each `Cargo.toml` diff must be version numbers only. Check
-   the version and the changelog entry against `git log` since the previous tag. JSON-shape and
-   provider-table changes must be listed. The changelog lines are copied from PR titles, so remove
-   links and `@` mentions. cargo-semver-checks does not flag parameter type changes (for example
-   `u16` to `u32`), so review every public signature change by hand: run `cargo xtask api-scan` and
-   read a `git diff` of the public items since the previous tag.
-3. Edit the changelog entry or the version on the release PR branch if needed, as the repository
-   owner (web editor or `gh pr checkout`). The guard allows only the App's commits and the owner's.
-   Then squash-merge, with nothing else merged to `main` in between: release-plz regenerates the PR
-   whenever `main` moves, so edit last.
-4. release-plz tags `vX.Y.Z` and creates the GitHub release. The tag starts `release.yml`.
+   release-plz App, that every commit on it is the App's or the repository owner's, that only
+   `Cargo.toml`, `crates/*/Cargo.toml`, `xtask/Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` changed,
+   that the manifests changed only in version strings, and that `Cargo.lock` changed only in the
+   two crates' versions.
+2. Read it anyway: each `Cargo.toml` diff must be version numbers only, and the version and the
+   changelog entry must match `git log` since the previous tag. JSON-shape and provider-table
+   changes must be listed. The changelog lines are copied from PR titles, so remove links and `@`
+   mentions. cargo-semver-checks does not flag parameter type changes (for example `u16` to `u32`),
+   so review every public signature change by hand: run `cargo xtask api-scan` and read a `git diff`
+   of the public items since the previous tag.
+3. To fix changelog wording or the version, push a commit to the release PR branch before merging;
+   the guard accepts commits from the repository owner, and the manifest and lock checks still
+   apply. Then squash-merge, with nothing else merged to `main` in between: release-plz regenerates
+   the PR whenever `main` moves, so edit last.
+4. release-plz tags `vX.Y.Z` and creates the GitHub release; the tag starts `release.yml`.
 5. Open the **Release** run for that tag and check that its commit is the squash-merge commit of the
    release PR (the `digest` summary shows the commit and subject), that `digest`, `verify` and
    `test` are green, and that both crates are at `X.Y.Z`. Then approve the `release` deployment
@@ -87,13 +86,12 @@ behind.
 ## Semver checks
 
 cargo-semver-checks compares `llm-discovery` against the previous version on crates.io, with the
-default features plus `blocking`, in the CI `semver` job (a required check) and in `release.yml`. No
-per-release edit is needed. It never covers `unstable-provider-dsl` or the test hooks.
+default features plus `blocking`, in the CI `semver` job (a required check) and in `release.yml`.
+It never covers `unstable-provider-dsl` or the test hooks.
 
 ## Repository setup (reference)
 
-These live in GitHub and crates.io settings, not in the repository. The one-time steps are in the
-owner notes for the PR that introduced them.
+These live in GitHub and crates.io settings, not in the repository.
 
 - GitHub App for release-plz: installed on this repository only, Contents and Pull requests write,
   no webhook. Its Client ID is the variable `RELEASE_PLZ_CLIENT_ID`. Its numeric id is hard-coded in
