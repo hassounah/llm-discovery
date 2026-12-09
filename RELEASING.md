@@ -81,8 +81,9 @@ Each step points to the section that has the details. Tick them off as you go.
       must succeed. The `release` job does nothing (no release PR was merged), and `release-pr`
       opens a pull request titled `chore: release v0.1.1`. If it is red, see "Re-runs and
       failures".
-- [ ] **Add the required checks.** One-time setup step 8: `pr-title` now, and `release-pr-guard`
-      once it has run on the release PR.
+- [ ] **Add the required checks.** One-time setup step 8: `pr-title` and `release-pr-guard`, right
+      after the merge. Both run on every pull request (the guard passes at once for a branch that is
+      not `release-plz-*`), so both are already listed.
 
 ### D. The release PR
 
@@ -167,7 +168,10 @@ anywhere except the environment secret in step 2.
         downloaded file.
       - In the left menu click **Install App**, then **Install** next to your account, choose
         **Only select repositories**, pick `hassounah/llm-discovery`, and click **Install**.
-      - Copy the **Client ID** from the App's settings page (About section).
+      - Copy the **Client ID** from the App's settings page (About section). Also note the numeric
+        **App ID** shown there: `.github/workflows/release-pr-guard.yml` hard-codes it as `APP_ID`
+        and rejects a release PR opened by any other App. If you ever recreate the App, update
+        that value in a normal pull request, or the guard fails every release PR.
 2. - [ ] **Add the variable and the key.**
       - The variable, at repository level: open
         https://github.com/hassounah/llm-discovery/settings/secrets/actions, tab **Variables**,
@@ -223,11 +227,12 @@ anywhere except the environment secret in step 2.
       - Under **Environment secrets**, `CARGO_REGISTRY_TOKEN` is still there. Nothing references
         it any more. It only stays until the post-migration checklist deletes it, so do that
         checklist right after 0.1.1 has published.
-8. - [ ] **Required checks**, after PR #19 has merged. The checks are listed only after they have
-      run at least once. Open https://github.com/hassounah/llm-discovery/settings/rules, click the
+8. - [ ] **Required checks**, after PR #19 has merged. A check is listed only after it has run at
+      least once; `pr-title` and `release-pr-guard` both ran on PR #19, and both report on every
+      pull request. Open https://github.com/hassounah/llm-discovery/settings/rules, click the
       `main` ruleset, under **Rules** tick **Require status checks to pass**, click **Add
-      checks**, choose `pr-title` and, once it has run on the release PR, `release-pr-guard`
-      (the "Release PR guard"). `semver` is already required. Click **Save changes**.
+      checks**, and choose `pr-title` and `release-pr-guard` (the "Release PR guard").
+      `semver` is already required. Click **Save changes**.
 
 ## Procedure
 
@@ -241,6 +246,10 @@ anywhere except the environment secret in step 2.
      `crates/llm-discovery-tui/Cargo.toml`, `xtask/Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`.
      Any other file (source, `build.rs`, `.cargo/`, `.github/`) means do not merge: close the PR
      and see "Re-runs and failures". The PR author must be the App's `[bot]` account.
+     `release-pr-guard` enforces the file list, the App as author, a branch in this repository, and
+     that `Cargo.lock` changes only the two crates' versions. It does **not** read the manifests'
+     content, so also open each `Cargo.toml` diff: it must contain nothing but version numbers (the
+     crate version and the `version = "..."` requirement on `llm-discovery`).
    - Check the version and the `CHANGELOG.md` entry against `git log` since the previous tag.
      Changes to the JSON output shape and to the provider table must be listed, even if their
      commits were not titled so that release-plz lists them.
@@ -295,7 +304,7 @@ anywhere except the environment secret in step 2.
      tag. Tick each before approving:
      - [ ] The run is for the tag `vX.Y.Z` you expect, and its commit (shown under the run title,
            and in the `digest` job summary) is the squash-merge commit of the release PR, with the
-           subject `chore: release vX.Y.Z`. If it is any other commit, **reject** and see
+           subject `chore: release vX.Y.Z (#<PR number>)`. If it is any other commit, **reject** and see
            "Re-runs and failures".
      - [ ] `digest`, `verify` and `test` are all green, and you have read their logs for anything
            unexpected.
@@ -413,7 +422,7 @@ a partial publish, and never re-tag a version that has been published. Find your
 | The tag exists, but there is no GitHub release. | The tag was created, then the release API call failed. A re-run does not create the release, because the tag exists. | Create it by hand: `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <file with the changelog entry>`. |
 | The tag exists, but `release.yml` did not start. | The tag was not pushed with the App token, or the workflow was disabled. | First check that nothing was published: neither `llm-discovery` nor `llm-discovery-tui` shows `X.Y.Z` on crates.io. Check that Actions, **Release**, is enabled. Only if nothing was published, an admin removes and pushes the same tag at the same commit (the immutable-tags ruleset lets admins): `git push origin :refs/tags/vX.Y.Z`, then `git push origin vX.Y.Z`. |
 | `release-pr` skipped with a notice, or the guard step is red. | The notice means a tagged version is not yet on crates.io: the publish is pending, was rejected, or only one crate went out. Anything else (an HTTP error from crates.io) fails the job so that it does not skip silently. | If the publish is pending, approve or wait. If it was rejected, follow the first row. If a crate is missing (see the last row), re-run the failed jobs of the `release.yml` run. For an HTTP error, **Re-run failed jobs**. |
-| The `release-pr-guard` check is red on the release PR. | The PR changes a file outside the allowed list, or the author is not the App's `[bot]`, or the branch comes from a fork. | **Do not merge.** Read the check's log for the file or author. Close the PR and delete its `release-plz-...` branch (the next push to `main` creates a fresh one). If the branch was changed by anyone but the App, treat the App key as possibly exposed and rotate it (One-time setup, step 2). |
+| The `release-pr-guard` check is red on the release PR. | The PR changes a file outside the allowed list, `Cargo.lock` changes more than the two crates' versions, the author is not the App's `[bot]`, or the branch comes from a fork. | **Do not merge.** Read the check's log: it lists the offending files or the author type and app id. Close the PR and delete its `release-plz-...` branch (the next push to `main` creates a fresh one). If the branch was changed by anyone but the App, treat the App key as possibly exposed and rotate it (One-time setup, step 2). |
 | A partial publish: `llm-discovery` is on crates.io, `llm-discovery-tui` is not. | The second `cargo publish` failed after the first succeeded. | Fix the cause (often a crates.io outage or the index not yet showing the library). **Re-run failed jobs** of the same `release.yml` run, not re-run all. The already-published crate counts as done. Never re-tag. |
 
 Other notes:
