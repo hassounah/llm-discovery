@@ -7,7 +7,8 @@ release_always = false          # tag only when a release-plz-* PR is merged
 git_tag_enable = false          # one tag for the workspace: enabled on llm-discovery only
 git_release_enable = false
 changelog_update = false        # one changelog: written by llm-discovery only
-semver_check = false            # enabled on the library only
+semver_check = false            # off everywhere: it compiles the repository's code (build scripts, proc macros) in a job that
+                                # holds the App token. The blocking gates are the CI `semver` job and `release.yml` verify.
 dependencies_update = false     # only bump workspace packages in Cargo.lock (`cargo update --workspace`)
 pr_name = "chore: release{% if version %} v{{ version }}{% endif %}"
 pr_draft = false
@@ -22,9 +23,6 @@ git_release_name = "v{{ version }}"
 changelog_update = true
 changelog_path = "./CHANGELOG.md"
 changelog_include = ["llm-discovery-tui"]
-semver_check = true
-# The semver promise: default features plus `blocking`; never `unstable-provider-dsl` or `__test-support`.
-semver_check_features = [["default", "blocking"]]
 
 [[package]]
 name = "llm-discovery-tui"

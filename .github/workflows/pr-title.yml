@@ -1,8 +1,10 @@
 name: PR title
 
 # A separate workflow so that editing the title re-runs only this check, not all of CI.
-# No third-party action and no checkout of PR code: the sparse checkout reads the base
-# repository's script, and the title arrives through env, never interpolated into the script.
+# This is a convention check, not a security control. On a `pull_request` run the sparse checkout
+# is the PR's own merge commit, so it runs the PR's copy of the script, and a PR can change that
+# copy. It exists to give contributors quick feedback on the title. There is no third-party action,
+# and the title arrives through env, never interpolated into the script.
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]

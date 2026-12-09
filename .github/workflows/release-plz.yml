@@ -5,7 +5,7 @@ name: Release-plz
 on:
   push:
     branches: [main]
-  workflow_dispatch: # re-run after a publish, to open the next release PR without waiting for a push
+  workflow_dispatch: # only needed if something was merged while a publish was pending
 
 permissions:
   contents: read
@@ -20,14 +20,25 @@ defaults:
 
 # The App token (not GITHUB_TOKEN) is used so that the release PR runs CI and the tag push starts
 # release.yml. There is no fallback to GITHUB_TOKEN: a missing App fails the job loudly.
+#
+# Both jobs run in the environment `release-plz`, which only `main` may deploy to. The App's private
+# key is a secret of that environment (same name, RELEASE_PLZ_PRIVATE_KEY), so a workflow run from
+# any other branch cannot read it. Each job mints its token as late as possible, right before the
+# release-plz step, so the steps before it never hold the token.
 jobs:
   release:
     name: release-plz release
     if: github.repository == 'hassounah/llm-discovery'
     runs-on: ubuntu-latest
+    environment: release-plz
     outputs:
       releases_created: ${{ steps.release-plz.outputs.releases_created }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
@@ -35,11 +46,6 @@ jobs:
           private-key: ${{ secrets.RELEASE_PLZ_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: read
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - run: rustup toolchain install --profile minimal
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         id: release-plz
         with:
@@ -53,21 +59,17 @@ jobs:
     needs: [release]
     if: github.repository == 'hassounah/llm-discovery' && needs.release.outputs.releases_created != 'true'
     runs-on: ubuntu-latest
+    environment: release-plz
     steps:
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: app-token
-        with:
-          client-id: ${{ vars.RELEASE_PLZ_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_PLZ_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
       # release-plz treats "on crates.io" as released. Between the tag and the approved publish, a
-      # release PR would rewrite the already-tagged version's changelog entry, so skip until it is out.
+      # release PR would rewrite the already-tagged version's changelog entry, so skip until both
+      # crates are out. Only a 404 counts as "not published yet". Any other answer, or a failed
+      # request, fails the step: a lookup that cannot tell must not look like "published" or "pending".
       - name: Skip while a tagged version awaits publication
         id: pending
         run: |
@@ -75,15 +77,35 @@ jobs:
             | jq -r '.packages[] | select(.name == "llm-discovery") | .version')
           skip=false
           if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
-            status=$(curl -sS -o /dev/null -w '%{http_code}' \
-              -H 'User-Agent: llm-discovery-ci (+https://github.com/hassounah/llm-discovery)' \
-              "https://crates.io/api/v1/crates/llm-discovery/$version")
-            if [ "$status" != 200 ]; then
-              echo "::notice::v$version is tagged but not on crates.io (HTTP $status); approve release.yml, then re-run this workflow"
-              skip=true
+            for crate in llm-discovery llm-discovery-tui; do
+              status=$(curl -sS --retry 3 --retry-all-errors -o /dev/null -w '%{http_code}' \
+                -H 'User-Agent: llm-discovery-ci (+https://github.com/hassounah/llm-discovery)' \
+                "https://crates.io/api/v1/crates/$crate/$version") || {
+                echo "::error::could not ask crates.io about $crate $version"
+                exit 1
+              }
+              case "$status" in
+                200) ;;
+                404) skip=true ;;
+                *)
+                  echo "::error::crates.io answered HTTP $status for $crate $version"
+                  exit 1
+                  ;;
+              esac
+            done
+            if [ "$skip" = true ]; then
+              echo "::notice::v$version is tagged but not on crates.io; approve release.yml. If the publish was rejected, see RELEASING.md 'Re-runs and failures'."
             fi
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.pending.outputs.skip != 'true'
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         if: steps.pending.outputs.skip != 'true'
         with:

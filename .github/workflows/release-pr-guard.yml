@@ -1,0 +1,102 @@
+name: Release PR guard
+
+# The release PR is opened by the release-plz GitHub App, whose token can edit files in the repository
+# but not workflows. Merging it is the owner's approval of a release, so this check makes sure a
+# branch named `release-plz-*` really is the App's PR and changes only what a release changes. The
+# logic lives inline in this workflow, not in .github/scripts/, because the App can edit scripts but
+# cannot edit workflows: the App cannot weaken its own guard.
+#
+# `pull_request` (not `pull_request_target`): nothing here needs a write token or a secret. The job
+# always runs and always reports, so it can be a required status check; for any other branch it
+# passes at once.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  release-pr-guard:
+    name: release-pr-guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Not a release PR
+        if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+        run: echo "Not a release-plz branch; nothing to check."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ startsWith(github.head_ref, 'release-plz-') }}
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The branch is in this repository
+        if: ${{ startsWith(github.head_ref, 'release-plz-') }}
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "::error::a release-plz-* branch must live in $BASE_REPO, not in $HEAD_REPO"
+            exit 1
+          fi
+
+      - name: The PR was opened by the release-plz App
+        if: ${{ startsWith(github.head_ref, 'release-plz-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # The numeric id of the release-plz GitHub App (Settings > Developer settings > GitHub Apps).
+          APP_ID: "6119144"
+        run: |
+          info=$(gh api "repos/$REPO/issues/$PR_NUMBER" \
+            --jq '[.user.type, (.performed_via_github_app.id // "none" | tostring)] | @tsv')
+          author_type=$(cut -f1 <<<"$info")
+          via_app=$(cut -f2 <<<"$info")
+          if [ "$author_type" != "Bot" ] || [ "$via_app" != "$APP_ID" ]; then
+            echo "::error::a release-plz-* PR must be opened by the release-plz App (author type '$author_type', app id '$via_app', expected Bot and $APP_ID)"
+            exit 1
+          fi
+
+      - name: A release changes only version, lock and changelog files
+        if: ${{ startsWith(github.head_ref, 'release-plz-') }}
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin main
+          changed=$(git diff --name-only "origin/main...$HEAD_SHA")
+          if [ -z "$changed" ]; then
+            echo "::error::the release PR changes no files"
+            exit 1
+          fi
+          bad=$(grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml|xtask/Cargo\.toml)$' <<<"$changed" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::the release PR changes files a release must not touch:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Cargo.lock changes only the workspace package versions
+        if: ${{ startsWith(github.head_ref, 'release-plz-') }}
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # With one line of context, the line above a changed `version` line is its `name` line.
+          bad=$(git diff -U1 "origin/main...$HEAD_SHA" -- Cargo.lock | awk '
+            /^(\+\+\+|---) / { next }
+            /^(diff|index) /  { next }
+            /^@@/             { name = ""; next }
+            /^ name = /       { name = $0; next }
+            /^[+-]/ {
+              ok = ($0 ~ /^[+-]version = "[0-9A-Za-z.+-]+"$/) &&
+                   (name == " name = \"llm-discovery\"" || name == " name = \"llm-discovery-tui\"")
+              if (!ok) print
+            }')
+          if [ -n "$bad" ]; then
+            echo "::error::Cargo.lock changes more than the llm-discovery and llm-discovery-tui versions:"
+            echo "$bad"
+            exit 1
+          fi

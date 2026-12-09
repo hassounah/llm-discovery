@@ -63,7 +63,14 @@ jobs:
             echo "$sums"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+          # What the approver is approving: the exact commit and its subject line. The subject is
+          # untrusted text, so it goes in a code block.
           {
+            echo "### Release $GITHUB_REF_NAME"
+            echo '```'
+            echo "commit  $GITHUB_SHA"
+            echo "subject $(git log -1 --format=%s "$GITHUB_SHA")"
+            echo '```'
             echo "### Package content digests"
             echo '```'
             echo "$sums"
