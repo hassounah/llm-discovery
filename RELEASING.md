@@ -94,8 +94,8 @@ It never covers `unstable-provider-dsl` or the test hooks.
 These live in GitHub and crates.io settings, not in the repository.
 
 - GitHub App for release-plz: installed on this repository only, Contents and Pull requests write,
-  no webhook. Its Client ID is the variable `RELEASE_PLZ_CLIENT_ID`. Its numeric id is hard-coded in
-  `release-pr-guard.yml`, so update it there if the App is ever recreated.
+  no webhook. Its Client ID is the variable `RELEASE_PLZ_CLIENT_ID`. Its bot account's login and user id are
+  hard-coded in `release-pr-guard.yml`, so update them there if the App is ever recreated.
 - Environment `release-plz`: deployments limited to `main`, no reviewers, holds the secret
   `RELEASE_PLZ_PRIVATE_KEY`. Both release-plz jobs run in it.
 - Environment `release`: required reviewer, deployments limited to tags `v[0-9]*.[0-9]*.[0-9]*`.
@@ -125,8 +125,8 @@ publish, and never re-tag a published version.
 | The tag exists but `release.yml` did not start. | The tag was not pushed with the App token, or the workflow is disabled. | Check that neither crate shows `X.Y.Z` on crates.io. Only then an admin removes and pushes the same tag at the same commit: `git push origin :refs/tags/vX.Y.Z`, then `git push origin vX.Y.Z`. |
 | `release-pr` skipped with a notice, or its pending check is red. | The notice means a tagged version is not yet on crates.io (pending, rejected, or only one crate out). Any other answer from crates.io fails the step rather than skip. | Pending: approve or wait. Rejected: first row. One crate missing: re-run failed jobs of the `release.yml` run. HTTP error: re-run failed jobs. |
 | `llm-discovery` is on crates.io and `llm-discovery-tui` is not. | The second publish failed after the first succeeded. | Fix the cause, re-run failed jobs of the same run. |
-| `release-pr-guard` is red on the release PR. | The log says which check failed: a file outside the allowed list; `Cargo.lock` changes more than the two versions; `<manifest> changes more than version strings:` (with a diff) or `<manifest> is new in the release PR`; the author is not the App (the log shows the author type and app id); `commits not made by ...` (SHA and login of each commit by anyone but the App or the owner) or `the release PR has no commits`; or the branch is from a fork. | Do not merge. Read the log. Close the PR and delete its `release-plz-...` branch (the next push to `main` creates a fresh one). If the log shows commits or changes you did not make, treat the App key as possibly exposed and rotate it. |
-| The commit-author step fails on a genuine release PR (the App's commits come back with no login, or a login that differs from the PR author). | The guard's assumption about how GitHub attributes the App's commits is wrong. This could not be tested before the first real release PR. | Do not bypass the guard. Tell the maintainer, who adjusts the guard in a `fix(ci)` pull request. |
+| `release-pr-guard` is red on the release PR. | The log says which check failed: a file outside the allowed list; `Cargo.lock` changes more than the two versions; `<manifest> changes more than version strings:` (with a diff) or `<manifest> is new in the release PR`; the author is not the App's bot account (the log shows the login and id); `commits not made by ...` (SHA and login of each commit by anyone but the App or the owner) or `the release PR has no commits`; or the branch is from a fork. | Do not merge. Read the log. Close the PR and delete its `release-plz-...` branch (the next push to `main` creates a fresh one). If the log shows commits or changes you did not make, treat the App key as possibly exposed and rotate it. |
+| The commit-author step fails on a genuine release PR (the App's commits come back with no login, or a login that differs from the PR author). | The guard's assumption about how GitHub attributes the App's commits is wrong. This could not be tested before the first real release PR. | Do not bypass the guard. Tell the maintainer, who adjusts the guard in a `ci:` pull request (not `fix`, which would add a user-facing changelog line). |
 
 ## Problems after a release
 

@@ -49,15 +49,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          # The numeric id of the release-plz GitHub App (Settings > Developer settings > GitHub Apps).
-          APP_ID: "6119144"
+          # The release-plz App's bot account. `performed_via_github_app` is null on a PR created
+          # with an installation token, so the account itself (login and user id) is the identity.
+          # Update both if the App is ever recreated.
+          BOT_LOGIN: "llm-discovery-release-plz[bot]"
+          BOT_ID: "366611259"
         run: |
           info=$(gh api "repos/$REPO/issues/$PR_NUMBER" \
-            --jq '[.user.type, (.performed_via_github_app.id // "none" | tostring)] | @tsv')
+            --jq '[.user.type, .user.login, (.user.id | tostring)] | @tsv')
           author_type=$(cut -f1 <<<"$info")
-          via_app=$(cut -f2 <<<"$info")
-          if [ "$author_type" != "Bot" ] || [ "$via_app" != "$APP_ID" ]; then
-            echo "::error::a release-plz-* PR must be opened by the release-plz App (author type '$author_type', app id '$via_app', expected Bot and $APP_ID)"
+          author_login=$(cut -f2 <<<"$info")
+          author_id=$(cut -f3 <<<"$info")
+          if [ "$author_type" != "Bot" ] || [ "$author_login" != "$BOT_LOGIN" ] || [ "$author_id" != "$BOT_ID" ]; then
+            echo "::error::a release-plz-* PR must be opened by the release-plz App's bot account (author type '$author_type', login '$author_login', id '$author_id'; expected Bot, '$BOT_LOGIN', $BOT_ID)"
             exit 1
           fi
 
