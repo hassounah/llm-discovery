@@ -70,6 +70,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           pr_user=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.user.login')
           commits=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" \
@@ -78,9 +79,11 @@ jobs:
             echo "::error::the release PR has no commits"
             exit 1
           fi
-          bad=$(awk -F'\t' -v user="$pr_user" '$2 != user { print $1 "  " $2 }' <<<"$commits")
+          # The App's commits, and the repository owner's (the owner may edit the changelog wording
+          # on the branch before merging). The file, manifest and lock checks below still apply.
+          bad=$(awk -F'\t' -v user="$pr_user" -v owner="$OWNER" '$2 != user && $2 != owner { print $1 "  " $2 }' <<<"$commits")
           if [ -n "$bad" ]; then
-            echo "::error::commits not made by $pr_user (SHA and login):"
+            echo "::error::commits not made by $pr_user or the repository owner $OWNER (SHA and login):"
             echo "$bad"
             exit 1
           fi
