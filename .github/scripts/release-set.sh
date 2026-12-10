@@ -43,15 +43,40 @@ TAG_REPO=.
 TAG_WAIT_COUNT=6
 TAG_WAIT_SECONDS=10
 FETCH_TAGS=yes
+FETCH_TRIES=3
+FETCH_RETRY_SECONDS=2
 # Empty means `cargo metadata`; the self-test points it at a fixture.
 META_FILE=
 # The self-test records every URL it fetches here.
 URL_LOG=
 WORK=
 
+# Ambient state that could redirect or weaken a network or git call: proxies, curl and CA settings, git
+# location overrides and exported shell functions that shadow a tool. Cleared at startup.
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
+  CURL_HOME CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR \
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
+unset -f curl git tar jq cargo sleep
+
+# die <message>: prints a workflow error and exits. `%`, CR and LF are escaped so that no value can end
+# the annotation and start another workflow command.
 die() {
-  echo "::error::$*" >&2
+  local message="$*"
+  message=${message//'%'/'%25'}
+  message=${message//$'\r'/'%0D'}
+  message=${message//$'\n'/'%0A'}
+  echo "::error::$message" >&2
   exit 1
+}
+
+# A crate name and a version are used in URLs and file names, so they must be plain.
+valid_name() {
+  [[ $1 =~ ^[A-Za-z0-9_-]+$ ]] || die "not a crate name: $1"
+}
+
+valid_version() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || die "not a version: $1"
 }
 
 # --- HTTP ---
@@ -63,17 +88,30 @@ http_get() {
   if [ -n "$URL_LOG" ]; then
     echo "$url" >>"$URL_LOG"
   fi
-  code=$(curl --silent --show-error --proto "$CURL_PROTO" --max-time 30 --retry "$CURL_RETRY" \
+  # curl writes nothing for an empty body, so a file left by an earlier call would be read as this answer.
+  rm -f "$out"
+  # -q first: ignore any .curlrc.
+  code=$(curl -q --silent --show-error --proto "$CURL_PROTO" --max-time 30 --retry "$CURL_RETRY" \
     --user-agent "$USER_AGENT" --output "$out" --write-out '%{http_code}' "$@" "$url") || code=000
   echo "$code"
 }
 
-# is_published <name> <version>: prints yes or no; any other answer fails.
+# is_published <name> <version>: prints yes or no. Only a 200 whose body is this version, not yanked, is
+# "yes" and only a 404 is "no"; any other answer, an empty or garbage 200 and a yanked version fail.
 is_published() {
   local code
+  valid_name "$1"
+  valid_version "$2"
   code=$(http_get "$CRATES_IO_API/api/v1/crates/$1/$2" "$WORK/version.json")
   case $code in
-    200) echo yes ;;
+    200)
+      jq -e -s --arg v "$2" '.[0] | (.version.num == $v) and (.version.yanked | type == "boolean")' \
+        "$WORK/version.json" >/dev/null || die "crates.io answered 200 for $1 $2 but the body is not that version"
+      if jq -e -s '.[0].version.yanked' "$WORK/version.json" >/dev/null; then
+        die "$1 $2 is yanked on crates.io; unyank it or release a new version"
+      fi
+      echo yes
+      ;;
     404) echo no ;;
     *) die "crates.io answered $code for $1 $2" ;;
   esac
@@ -86,17 +124,22 @@ check_owners() {
   local code
   code=$(http_get "$CRATES_IO_API/api/v1/crates/$1/owners" "$WORK/owners.json")
   [ "$code" = 200 ] || die "the owners lookup for $1 answered $code"
-  jq -e --arg owner "$EXPECTED_OWNER" \
-    '(.users | type == "array") and (.users | length == 1) and (.users[0].login == $owner) and (.users[0].kind == "user")' \
+  jq -e -s --arg owner "$EXPECTED_OWNER" \
+    '.[0] | (.users | type == "array") and (.users | length == 1) and (.users[0].login == $owner) and (.users[0].kind == "user")' \
     "$WORK/owners.json" >/dev/null || die "$1 is not owned by exactly $EXPECTED_OWNER"
 }
 
 # scan_crate <file> <prefix>: rejects anything that could write outside the extraction directory.
 scan_crate() {
   local file=$1 prefix=$2 names types kind entry
-  names=$(tar -tzf "$file") || die "$prefix.crate is not a readable gzip tar archive"
-  types=$(tar -tvzf "$file" | cut -c1) || die "$prefix.crate cannot be listed"
-  [ "$(wc -l <<<"$names")" = "$(wc -l <<<"$types")" ] || die "$prefix.crate has an entry name that spans lines"
+  # `--quoting-style=escape` prints a newline, a control character or a backslash in a name as a backslash
+  # sequence, so every entry is exactly one line and a name that needs escaping is recognisable.
+  names=$(LC_ALL=C tar --quoting-style=escape -tzf "$file") || die "$prefix.crate is not a readable gzip tar archive"
+  types=$(LC_ALL=C tar --quoting-style=escape -tvzf "$file" | cut -c1) || die "$prefix.crate cannot be listed"
+  [ "$(wc -l <<<"$names")" = "$(wc -l <<<"$types")" ] || die "$prefix.crate lists differently in its two passes"
+  case $names in
+    *\\*) die "$prefix.crate contains a name with a control character or a backslash" ;;
+  esac
   while IFS= read -r kind; do
     case $kind in
       - | d) ;;
@@ -127,6 +170,8 @@ fetch_crate() {
 
 verify_published() {
   local name=$1 version=$2 expected=$3 present dir actual
+  valid_name "$name"
+  valid_version "$version"
   [[ $expected =~ ^[0-9a-f]{64}$ ]] || die "the expected digest is not a sha256 hex string"
   # Owners first (S-M6): a squatted name is caught before anything is downloaded.
   check_owners "$name"
@@ -169,9 +214,35 @@ packages() {
   echo "$TUI $tui v$tui"
 }
 
-# The commit a tag points at, or nothing.
+# The commit a tag points at, or nothing when there is no such tag. `rev-parse --verify --quiet` exits 1
+# for a missing ref; any other failure (a broken repository, an unsafe directory) is an error, not an
+# absent tag.
 tag_commit() {
-  git -C "$TAG_REPO" rev-parse --quiet --verify "refs/tags/$1^{commit}" 2>/dev/null || true
+  local commit status=0
+  commit=$(git -C "$TAG_REPO" rev-parse --quiet --verify "refs/tags/$1^{commit}" 2>/dev/null) || status=$?
+  case $status in
+    0) echo "$commit" ;;
+    1) ;;
+    *) die "git failed (exit $status) while looking up tag $1" ;;
+  esac
+}
+
+# fetch_tags: brings the remote tags in, with a bounded retry. A failure is fatal: a tag that was never
+# fetched must not look like a tag that does not exist.
+fetch_tags() {
+  local attempt
+  if [ "$FETCH_TAGS" != yes ]; then
+    return 0
+  fi
+  for ((attempt = 1; attempt <= FETCH_TRIES; attempt++)); do
+    if git -C "$TAG_REPO" fetch --quiet --no-recurse-submodules --tags origin 2>/dev/null; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$FETCH_TRIES" ]; then
+      sleep "$FETCH_RETRY_SECONDS"
+    fi
+  done
+  die "could not fetch the tags from origin after $FETCH_TRIES tries"
 }
 
 # wait_for_tag <tag>: succeeds when the tag is at $GITHUB_SHA. A tag at another commit fails at once; a tag
@@ -179,10 +250,8 @@ tag_commit() {
 wait_for_tag() {
   local tag=$1 attempt commit
   for ((attempt = 1; attempt <= TAG_WAIT_COUNT; attempt++)); do
-    if [ "$FETCH_TAGS" = yes ]; then
-      git -C "$TAG_REPO" fetch --quiet --no-recurse-submodules --tags origin 2>/dev/null || true
-    fi
-    commit=$(tag_commit "$tag")
+    fetch_tags
+    commit=$(tag_commit "$tag") || exit 1
     if [ "$commit" = "$GITHUB_SHA" ]; then
       return 0
     fi
@@ -201,9 +270,11 @@ candidates() {
   [ -n "${GITHUB_SHA:-}" ] || die "GITHUB_SHA is not set"
   [ -n "${GITHUB_REF_NAME:-}" ] || die "GITHUB_REF_NAME is not set"
   list=$(packages) || exit 1
+  # Tags first: a tag that was not fetched yet must not be read as "no tag" and drop a crate (M2).
+  fetch_tags
   while read -r name version tag; do
     present=$(is_published "$name" "$version") || exit 1
-    commit=$(tag_commit "$tag")
+    commit=$(tag_commit "$tag") || exit 1
     if [ "$present" = no ] || [ "$commit" = "$GITHUB_SHA" ]; then
       wait_for_tag "$tag"
       chosen+=("$name $version $tag")
@@ -328,6 +399,24 @@ build_crate() {
       echo x >"$src/other/file"
       tar -czf "$out" -C "$src" "$top" other
       ;;
+    absolute)
+      echo evil >"$src/abs"
+      tar -P -czf "$out" -C "$src" --transform "s,^abs\$,/abs," "$top" abs
+      ;;
+    newline)
+      echo evil >"$src/$top/a"$'\n'"b"
+      tar -czf "$out" -C "$src" "$top"
+      ;;
+    fifo)
+      mkfifo "$src/$top/pipe"
+      tar -czf "$out" -C "$src" "$top"
+      ;;
+    not_gzip) tar -cf "$out" -C "$src" "$top" ;;
+    garbage) echo "this is not an archive" >"$out" ;;
+    big)
+      head -c 60000 /dev/urandom >"$src/$top/blob"
+      tar -czf "$out" -C "$src" "$top"
+      ;;
     *) die "unknown crate kind $kind" ;;
   esac
 }
@@ -371,7 +460,7 @@ world_owners() {
 world_publish() {
   local name=$1 version=$2 crate=${3:-"$FIX/$1-$2.crate"}
   mkdir -p "$WORLD/api/v1/crates/$name" "$WORLD/crates/$name"
-  echo "{\"version\":{\"num\":\"$version\"}}" >"$WORLD/api/v1/crates/$name/$version"
+  echo "{\"version\":{\"num\":\"$version\",\"yanked\":false}}" >"$WORLD/api/v1/crates/$name/$version"
   cp "$crate" "$WORLD/crates/$name/$name-$version.crate"
   world_owners "$name" hassounah
 }
@@ -426,10 +515,15 @@ run_self_test() {
   for tool in python3 git tar jq curl timeout; do
     command -v "$tool" >/dev/null || die "the self-test needs $tool"
   done
+  # The production settings, before the self-test replaces them (cases 18 and 19 check them).
+  prod_proto=$CURL_PROTO prod_retry=$CURL_RETRY prod_api=$CRATES_IO_API prod_static=$CRATES_IO_STATIC
+  prod_fetch=$FETCH_TAGS prod_max=$MAX_CRATE_BYTES
   CURL_PROTO='=http'
   CURL_RETRY=0
   TAG_WAIT_COUNT=2
   TAG_WAIT_SECONDS=0
+  FETCH_TRIES=2
+  FETCH_RETRY_SECONDS=0
   FETCH_TAGS=no
   URL_LOG="$WORK/urls.log"
   META_FILE="$WORK/meta.json"
@@ -537,6 +631,7 @@ run_self_test() {
   CASE="8c a team alone, with the right login shape"
   world_owners "$CORE" github:org:team
   run_case "$CASE" fail verify_published "$CORE" 0.1.2 "$d_core"
+  expect_err "not owned by exactly"
 
   CASE="9 an empty owners list"
   world_reset
@@ -552,6 +647,10 @@ run_self_test() {
       world_publish "$CORE" 0.1.2
       echo "$status" >"$WORLD/$path.status"
       run_case "$CASE (verify-published)" fail verify_published "$CORE" 0.1.2 "$d_core"
+      case $path in
+        */owners) expect_err "the owners lookup for $CORE answered $status" ;;
+        *) expect_err "crates.io answered $status for $CORE 0.1.2" ;;
+      esac
     done
     CASE="10 $status on the version lookup (candidates)"
     world_reset
@@ -625,6 +724,127 @@ run_self_test() {
   world_reset
   world_publish "$CORE" 0.1.2
   run_case "$CASE" fail verify_published "$CORE" 0.1.2 nonsense
+  expect_err "sha256 hex"
+
+  for kind in absolute newline fifo not_gzip garbage; do
+    CASE="18 a .crate that is $kind"
+    world_reset
+    build_crate "$WORK/bad.crate" "$CORE" 0.1.2 "$kind"
+    world_publish "$CORE" 0.1.2 "$WORK/bad.crate"
+    run_case "$CASE" fail verify_published "$CORE" 0.1.2 "$d_core"
+    case $kind in
+      not_gzip | garbage) expect_err "not a readable gzip tar archive" ;;
+      newline) expect_err "a name with a control character or a backslash" ;;
+      fifo) expect_err "a link or a special file" ;;
+      *) expect_err "$CORE-0.1.2.crate contains" ;;
+    esac
+  done
+
+  CASE="19 an oversize .crate"
+  world_reset
+  build_crate "$WORK/big.crate" "$CORE" 0.1.2 big
+  world_publish "$CORE" 0.1.2 "$WORK/big.crate"
+  MAX_CRATE_BYTES=5000
+  run_case "$CASE" fail verify_published "$CORE" 0.1.2 "$d_core"
+  expect_err "the download of $CORE 0.1.2 answered 000"
+  MAX_CRATE_BYTES=$prod_max
+
+  # A 200 that is not this version, whatever else it says, is not "published" (M1).
+  for body in "" "<html>captive portal</html>" '{"version":{"num":"9.9.9","yanked":false}}' '{"version":{"num":"0.1.2"}}' '{}'; do
+    CASE="20 a 200 version answer of: ${body:-(empty)}"
+    world_reset
+    mkdir -p "$WORLD/api/v1/crates/$CORE"
+    printf '%s' "$body" >"$WORLD/api/v1/crates/$CORE/0.1.2"
+    run_case "$CASE" fail is_published "$CORE" 0.1.2
+    expect_err "the body is not that version"
+  done
+  CASE="20 a yanked version"
+  world_reset
+  mkdir -p "$WORLD/api/v1/crates/$CORE"
+  echo '{"version":{"num":"0.1.2","yanked":true}}' >"$WORLD/api/v1/crates/$CORE/0.1.2"
+  run_case "$CASE" fail is_published "$CORE" 0.1.2
+  expect_err "is yanked"
+
+  CASE="21 a team owner whose login is the expected one"
+  world_reset
+  world_publish "$CORE" 0.1.2
+  echo '{"users":[{"login":"hassounah","kind":"team"}]}' >"$WORLD/api/v1/crates/$CORE/owners"
+  run_case "$CASE" fail verify_published "$CORE" 0.1.2 "$d_core"
+  expect_err "not owned by exactly"
+  CASE="21 owners that are not an array"
+  echo '{"users":{"login":"hassounah","kind":"user"}}' >"$WORLD/api/v1/crates/$CORE/owners"
+  run_case "$CASE" fail verify_published "$CORE" 0.1.2 "$d_core"
+  expect_err "not owned by exactly"
+  CASE="21 owners that are not JSON"
+  echo 'oops' >"$WORLD/api/v1/crates/$CORE/owners"
+  run_case "$CASE" fail verify_published "$CORE" 0.1.2 "$d_core"
+  expect_err "not owned by exactly"
+  CASE="21 owners with an empty body"
+  : >"$WORLD/api/v1/crates/$CORE/owners"
+  run_case "$CASE" fail verify_published "$CORE" 0.1.2 "$d_core"
+  expect_err "not owned by exactly"
+
+  # The production settings are https only, and a run with them cannot talk to the http stub.
+  CASE="22 the production settings"
+  [ "$prod_proto" = '=https' ] || die "self-test $CASE: the production curl protocol is $prod_proto"
+  [ "$prod_retry" = 3 ] || die "self-test $CASE: the production retry count is $prod_retry"
+  [ "$prod_api" = https://crates.io ] || die "self-test $CASE: the production API is $prod_api"
+  [ "$prod_static" = https://static.crates.io ] || die "self-test $CASE: the production static host is $prod_static"
+  [ "$prod_fetch" = yes ] || die "self-test $CASE: production does not fetch tags"
+  world_reset
+  world_publish "$CORE" 0.1.2
+  CURL_PROTO=$prod_proto
+  run_case "$CASE (an http URL is refused)" fail is_published "$CORE" 0.1.2
+  expect_err "answered 000"
+  CURL_PROTO='=http'
+
+  CASE="23 the tag fetch fails closed"
+  world_reset
+  world_tag "$tag_core" "$NEW_SHA"
+  world_tag "$tag_client" "$NEW_SHA"
+  FETCH_TAGS=yes
+  run_case "$CASE" fail candidates
+  expect_err "could not fetch the tags"
+  FETCH_TAGS=no
+  CASE="23 a broken repository is an error, not an absent tag"
+  TAG_REPO="$WORK/not-a-repo"
+  mkdir -p "$TAG_REPO"
+  run_case "$CASE" fail candidates
+  expect_err "git failed"
+  TAG_REPO="$FIX/repo"
+
+  # Tags are fetched before anything reads them (M2): the published crates' tags exist only on the remote
+  # here, and reading before fetching would silently drop core and the TUI from the list.
+  CASE="26 tags that exist only on the remote are fetched first"
+  world_reset
+  rm -rf "$FIX/clone"
+  git clone --quiet --no-tags "$FIX/repo" "$FIX/clone"
+  world_publish "$CORE" 0.1.2
+  world_publish "$TUI" 0.1.2
+  world_tag "$tag_core" "$NEW_SHA"
+  world_tag "$tag_client" "$NEW_SHA"
+  export GITHUB_REF_NAME=$tag_client
+  TAG_REPO="$FIX/clone"
+  FETCH_TAGS=yes
+  run_case "$CASE" ok candidates
+  expect_out "$ALL_THREE"
+  FETCH_TAGS=no
+  TAG_REPO="$FIX/repo"
+
+  CASE="24 a crate name or version that is not plain"
+  world_reset
+  for pair in "$CORE x/../owners" "$CORE 0.1.2/../../x" "../etc 0.1.2" "$CORE 0.1.2?x=1" "a%2fb 0.1.2" "$CORE 1.2"; do
+    # shellcheck disable=SC2086 # the pair is split on purpose
+    run_case "$CASE: $pair" fail is_published $pair
+    expect_err "not a"
+  done
+  run_case "$CASE (verify-published)" fail verify_published "$CORE" "0.1.2/x" "$d_core"
+  expect_err "not a version"
+
+  CASE="25 die escapes workflow-command characters"
+  run_case "$CASE" fail die $'one\ntwo%three\rfour'
+  [ "$(wc -l <"$WORK/err")" = 1 ] || die "self-test $CASE: the annotation spans lines"
+  expect_err "one%0Atwo%25three%0Dfour"
 
   cases=$SELF_TEST_PASSED
   echo "self-test: $cases checks passed" >&2
