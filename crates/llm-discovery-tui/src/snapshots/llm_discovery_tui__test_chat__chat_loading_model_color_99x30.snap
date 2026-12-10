@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render_with_styles(app, &colour(), w, h)"
+---
+{Cyan+bold|llm-discovery}  {DarkGray|done}
+┌{Cyan+bold|llama3.2:latest · Ollama · http://192.168.1.20:11434}─────────────────────────────{Yellow+bold|| loading model…}┐
+│{Cyan+bold|You:} hello                                                                                       │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│┌{DarkGray|Message}────────────────────────────────────────────────────────────────────────────────────────┐│
+││{DarkGray|>}                                                                                              ││
+│└───────────────────────────────────────────────────────────────────────────────────────────────┘│
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+{DarkGray|Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit}

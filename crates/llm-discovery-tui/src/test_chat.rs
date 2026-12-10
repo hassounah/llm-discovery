@@ -3,10 +3,16 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use std::time::Duration;
+
 use crate::app::{App, CachedInfo, Effect, Focus, InputMode, SelectionKey};
+use crate::chat::DISABLED_MESSAGE;
+use crate::chat::key_choice;
+use crate::chat::state::ChatState;
 use crate::chat::task::{ChatEnvelope, ChatMsg, Finish, SafeText, Usage};
-use crate::test_render::render;
-use crate::test_results::{code, found, plain};
+use crate::style::Styles;
+use crate::test_render::{render, render_with_styles};
+use crate::test_results::{code, colour, found, plain};
 
 fn ctrl(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
@@ -265,4 +271,264 @@ fn a_scan_restart_keeps_the_open_chat() {
     assert!(matches!(app.mode, InputMode::Chat));
     assert!(app.chat_visible());
     assert!(format!("{:?}", app.chat_history()).contains("stay"));
+}
+
+// ---- The rest of the T17 screens, the colour variants, and the modal and NO_COLOR behaviour ----
+
+const SIZES: [(u16, u16); 3] = [(100, 30), (80, 24), (99, 30)];
+
+/// Moves the app's clock `secs` ahead of where it was, so a spinner frame is the same on every run.
+fn later(app: &mut App, secs: u64) {
+    let at = app.now + Duration::from_secs(secs);
+    app.chat_tick(at);
+}
+
+fn snap_color(name: &str, app: &App, w: u16, h: u16) {
+    insta::assert_snapshot!(name.to_owned(), render_with_styles(app, &colour(), w, h));
+}
+
+fn finished(app: &mut App, finish: Finish) {
+    let done = msg(
+        app,
+        ChatMsg::Done {
+            finish,
+            usage: None,
+        },
+    );
+    app.on_chat_msg(done);
+    later(app, 1);
+}
+
+fn long_text(lines: usize) -> String {
+    (0..lines)
+        .map(|i| format!("line {i} of a long answer"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn hostile(w: u16, h: u16) -> App {
+    let mut app = asked(w, h, "hi");
+    let t = msg(&app, text("\u{1b}[2Jclear\u{202e}rtl\u{7}bell\u{200b}zero"));
+    app.on_chat_msg(t);
+    let tool = msg(
+        &app,
+        ChatMsg::ToolCall {
+            name: SafeText::line("get\u{1b}[31m_weather"),
+            arguments: SafeText::multiline("{\"city\":\"\u{1b}]0;title\u{7}Oslo\"}"),
+        },
+    );
+    app.on_chat_msg(tool);
+    later(&mut app, 1);
+    app
+}
+
+#[test]
+fn the_remaining_chat_screens_at_every_size() {
+    for (w, h) in SIZES {
+        let mut loading = asked(w, h, "hello");
+        later(&mut loading, 16);
+        assert!(render(&loading, &plain(), w, h).contains("loading model"));
+        snap(&format!("chat_loading_model_{w}x{h}"), &loading, w, h);
+        snap_color(&format!("chat_loading_model_color_{w}x{h}"), &loading, w, h);
+
+        let mut streaming = asked(w, h, "What is the capital of Norway?");
+        let t = msg(&streaming, text("The capital of Norway is Oslo."));
+        streaming.on_chat_msg(t);
+        later(&mut streaming, 1);
+        snap_color(&format!("chat_streaming_color_{w}x{h}"), &streaming, w, h);
+
+        let mut thought = asked(w, h, "why?");
+        let r = msg(
+            &thought,
+            ChatMsg::Reasoning(SafeText::multiline("Weigh both.")),
+        );
+        thought.on_chat_msg(r);
+        let a = msg(&thought, text("Because."));
+        thought.on_chat_msg(a);
+        finished(&mut thought, Finish::Stop);
+        snap_color(
+            &format!("chat_reasoning_hidden_color_{w}x{h}"),
+            &thought,
+            w,
+            h,
+        );
+
+        let mut tool = asked(w, h, "weather in Oslo?");
+        let call = msg(
+            &tool,
+            ChatMsg::ToolCall {
+                name: SafeText::line("get_weather"),
+                arguments: SafeText::multiline("{\"city\": \"Oslo\"}"),
+            },
+        );
+        tool.on_chat_msg(call);
+        finished(&mut tool, Finish::ToolCalls);
+        assert!(render(&tool, &plain(), w, h).contains("get_weather"));
+        snap(&format!("chat_tool_requested_{w}x{h}"), &tool, w, h);
+
+        let mut cut = asked(w, h, "tell me everything");
+        let t = msg(&cut, text("It begins with"));
+        cut.on_chat_msg(t);
+        finished(&mut cut, Finish::Length);
+        snap(&format!("chat_truncated_length_{w}x{h}"), &cut, w, h);
+
+        let mut auth = opened(w, h);
+        auth.set_chat_notice(Some(
+            "this server needs a key: set OLLAMA_API_KEY (or LLM_DISCOVERY_API_KEY) and press `s` to rescan",
+        ));
+        snap(&format!("chat_auth_required_{w}x{h}"), &auth, w, h);
+
+        let mut rejected = opened(w, h);
+        rejected.set_chat_notice(Some(
+            "the key OLLAMA_API_KEY was tried during the scan and refused",
+        ));
+        snap(&format!("chat_rejected_{w}x{h}"), &rejected, w, h);
+
+        let mut tls = opened(w, h);
+        tls.set_chat_notice(Some(key_choice::NOTICE_UNVERIFIED_TLS));
+        snap(&format!("chat_tls_unverified_notice_{w}x{h}"), &tls, w, h);
+
+        let mut status = asked(w, h, "hi");
+        let e = msg(
+            &status,
+            ChatMsg::Error(SafeText::line("the server answered HTTP 500")),
+        );
+        status.on_chat_msg(e);
+        snap(&format!("chat_error_status_{w}x{h}"), &status, w, h);
+
+        let mut stalled = asked(w, h, "hi");
+        let e = msg(
+            &stalled,
+            ChatMsg::Error(SafeText::line(
+                "no first byte within 300 s; raise first_byte_timeout",
+            )),
+        );
+        stalled.on_chat_msg(e);
+        snap(&format!("chat_stalled_first_byte_{w}x{h}"), &stalled, w, h);
+
+        let mut below = asked(w, h, "long please");
+        let t = msg(&below, text(&long_text(80)));
+        below.on_chat_msg(t);
+        later(&mut below, 1);
+        below.on_key(&code(KeyCode::PageUp));
+        let more = msg(&below, text("\nfresh text below the reading position"));
+        below.on_chat_msg(more);
+        later(&mut below, 2);
+        let screen = render(&below, &plain(), w, h);
+        assert!(screen.contains("new text below"), "{screen}");
+        snap(&format!("chat_new_text_below_{w}x{h}"), &below, w, h);
+
+        let mut disabled = asked(w, h, "hi");
+        disabled.chat_start_failed(DISABLED_MESSAGE);
+        snap(&format!("chat_disabled_{w}x{h}"), &disabled, w, h);
+
+        let hostile = hostile(w, h);
+        snap(&format!("chat_hostile_output_{w}x{h}"), &hostile, w, h);
+        snap_color(
+            &format!("chat_hostile_output_color_{w}x{h}"),
+            &hostile,
+            w,
+            h,
+        );
+    }
+}
+
+#[test]
+fn the_narrow_footer_is_a_snapshot() {
+    let app = opened(80, 24);
+    snap("chat_footer_narrow_80x24", &app, 80, 24);
+    let mut tiny = opened(80, 24);
+    tiny.on_key(&alt('x'));
+    snap("chat_footer_confirm_80x24", &tiny, 80, 24);
+}
+
+#[test]
+fn the_spinner_holds_still_without_colour_and_moves_with_it() {
+    let mut app = asked(100, 30, "hi");
+    let frame = |app: &App, styles: &Styles| {
+        render(app, styles, 100, 30)
+            .lines()
+            .find(|l| l.contains("generating"))
+            .map(str::to_owned)
+            .expect("a status row")
+    };
+    let first_plain = frame(&app, &plain());
+    let first_color = frame(&app, &colour());
+    // 100 ms is one frame.
+    later(&mut app, 0);
+    let t = app.now + Duration::from_millis(100);
+    app.chat_tick(t);
+    assert_eq!(first_plain, frame(&app, &plain()), "NO_COLOR: no animation");
+    assert_ne!(
+        first_color,
+        frame(&app, &colour()),
+        "colour: the frame moves"
+    );
+}
+
+#[test]
+fn chat_events_are_applied_while_the_help_modal_is_open_and_follow_survives() {
+    let mut app = asked(100, 30, "hi");
+    let t = msg(&app, text(&long_text(80)));
+    app.on_chat_msg(t);
+    later(&mut app, 1);
+    app.on_key(&code(KeyCode::PageUp));
+    let before = app.chat.as_ref().map(ChatState::follow);
+    assert_eq!(before, Some(false));
+    app.on_key(&alt('h'));
+    assert!(matches!(app.mode, InputMode::Modal(_)));
+    let more = msg(&app, text("\nwhile help was open"));
+    app.on_chat_msg(more);
+    later(&mut app, 1);
+    app.on_key(&code(KeyCode::Esc));
+    assert!(matches!(app.mode, InputMode::Chat));
+    assert_eq!(
+        app.chat.as_ref().map(ChatState::follow),
+        before,
+        "still reading, not following"
+    );
+    assert!(
+        app.chat.as_ref().is_some_and(ChatState::new_below),
+        "the new text is counted"
+    );
+    app.on_key(&code(KeyCode::End));
+    let screen = render(&app, &plain(), 100, 30);
+    assert!(screen.contains("while help was open"), "{screen}");
+}
+
+#[test]
+fn ctrl_c_quits_from_the_help_modal_over_a_chat() {
+    let mut app = opened(100, 30);
+    app.on_key(&alt('h'));
+    assert!(matches!(app.mode, InputMode::Modal(_)));
+    assert_eq!(app.on_key(&ctrl('c')), Effect::Quit);
+}
+
+#[test]
+fn no_snapshot_mentions_a_function_key() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/snapshots");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir).expect("snapshot dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|e| e != "snap") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        if !name.contains("__test_chat__") {
+            continue;
+        }
+        let body = std::fs::read_to_string(&path).expect("snapshot");
+        for word in body.split(|c: char| !c.is_ascii_alphanumeric()) {
+            assert!(
+                !matches!(word, "F1" | "F2" | "F5"),
+                "{name} mentions {word}"
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked >= 50, "only {checked} chat snapshots were found");
 }
