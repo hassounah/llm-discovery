@@ -78,6 +78,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
       - run: cargo test -p llm-discovery --no-default-features --locked
+      # The chat pane with the disabled backend.
+      - run: cargo test -p llm-discovery-tui --no-default-features --locked
 
   doctest:
     name: doctest
@@ -107,8 +109,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.88 --profile minimal
-      - run: cargo +1.88 check -p llm-discovery-tui --all-features --locked
+      - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: cargo +1.97.1 check -p llm-discovery-tui --all-features --locked
+
+  msrv-client:
+    name: msrv-client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: cargo +1.97.1 check -p llm-discovery-client --all-features --locked
+      - run: cargo +1.97.1 check -p llm-discovery-client --no-default-features --locked
 
   # ---- Supply-chain gates (plan step 0.2b) ----
 
@@ -201,6 +214,7 @@ jobs:
       - run: cargo install --locked --version 0.6.47 cargo-hack
       # No --locked: --no-dev-deps rewrites the manifest, which prunes dev-only entries from the lockfile.
       - run: cargo hack --feature-powerset --no-dev-deps -p llm-discovery check
+      - run: cargo hack --feature-powerset --no-dev-deps -p llm-discovery-client check
       # hack may rewrite Cargo.lock; the committed lockfile must already be what it produces.
       - run: git diff --exit-code Cargo.lock
 
@@ -227,6 +241,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install nightly-2026-11-20 --profile minimal
       - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery --all-features --locked
+      # The client's docs.rs feature set, not --all-features (which adds the test hooks).
+      - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery-client --features blocking,schemars --locked
 
   package:
     name: package
@@ -236,7 +252,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
-      - run: cargo package -p llm-discovery -p llm-discovery-tui --locked
+      - run: cargo package -p llm-discovery -p llm-discovery-tui -p llm-discovery-client --locked
       # The release workflow compares package digests between two jobs. Prove the digest does not
       # depend on file times: package again after touching sources, and the digests must match.
       - name: Package digests are stable
@@ -244,9 +260,9 @@ jobs:
           first=$(bash .github/scripts/package-digest.sh)
           echo "$first"
           sleep 2
-          touch crates/llm-discovery/src/lib.rs crates/llm-discovery-tui/src/main.rs
+          touch crates/llm-discovery/src/lib.rs crates/llm-discovery-tui/src/main.rs crates/llm-discovery-client/src/lib.rs
           rm -f target/package/*.crate
-          cargo package -p llm-discovery -p llm-discovery-tui --locked --no-verify
+          cargo package -p llm-discovery -p llm-discovery-tui -p llm-discovery-client --locked --no-verify
           second=$(bash .github/scripts/package-digest.sh)
           if [ "$first" != "$second" ]; then
             echo "::error::the package digests changed after touching the sources"
@@ -289,3 +305,94 @@ jobs:
       - run: rustup toolchain install --profile minimal
       - run: cargo install --locked --version 0.52.0 cargo-semver-checks
       - run: cargo semver-checks --package llm-discovery --default-features --features blocking
+      # The client has no baseline until its first release: skip only when crates.io says the crate does
+      # not exist (HTTP 404). Any other answer, or a failed request, fails the job, so a lookup that
+      # cannot tell never looks like "unpublished".
+      - name: Is the client published?
+        id: client
+        run: |
+          status=$(curl -sS --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
+            -o /dev/null -w '%{http_code}' \
+            -H 'User-Agent: llm-discovery-release (github.com/hassounah/llm-discovery)' \
+            "https://crates.io/api/v1/crates/llm-discovery-client") || {
+            echo "::error::could not ask crates.io about llm-discovery-client"
+            exit 1
+          }
+          case "$status" in
+            200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::llm-discovery-client is not on crates.io yet; its semver check is skipped"
+              ;;
+            *)
+              echo "::error::crates.io answered HTTP $status for llm-discovery-client"
+              exit 1
+              ;;
+          esac
+      - if: steps.client.outputs.published == 'true'
+        run: cargo semver-checks --package llm-discovery-client --default-features --features blocking,schemars
+
+  # Every example must be usable without arguments: it prints how to use it and exits with 2.
+  examples:
+    name: examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo build -p llm-discovery-client --examples --all-features --locked
+      - name: Each example exits with 2 when run with no arguments
+        run: |
+          # target/debug/examples also holds the other crates' examples: take the client's names from its sources.
+          count=0
+          for source in crates/llm-discovery-client/examples/*.rs; do
+            example="target/debug/examples/$(basename "$source" .rs)"
+            if [ ! -x "$example" ]; then
+              echo "::error::$example was not built"
+              exit 1
+            fi
+            count=$((count + 1))
+            status=0
+            "$example" > /dev/null 2>&1 < /dev/null || status=$?
+            if [ "$status" -ne 2 ]; then
+              echo "::error::$example exited with $status, not 2, when run with no arguments"
+              exit 1
+            fi
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no example was built"
+            exit 1
+          fi
+          echo "$count examples exit with 2"
+
+  # D62: every dependency requirement's lower bound must still build. Blocking on a release PR,
+  # advisory elsewhere (the first release PR is what raises the floors). It asks crates.io and uses no secret.
+  dep-floors:
+    name: dep-floors
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - name: Advisory outside a release PR
+        if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+        run: echo "::warning::dep-floors is advisory here; it blocks on release-plz-* branches"
+      - run: cargo xtask check-floors
+
+  # The release script's own tests: shellcheck, then the full D38 matrix against local stubs.
+  release-set:
+    name: release-set
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck .github/scripts/release-set.sh
+      - run: bash .github/scripts/release-set.sh --self-test
+      - name: The release guard's manifest normalisation
+        run: bash .github/tests/release-pr-guard.sh

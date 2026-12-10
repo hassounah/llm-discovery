@@ -57,3 +57,20 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
       - run: cargo test -p llm-discovery --locked --test rss -- --ignored --nocapture
+
+  # The newest rig-core that the manifest's requirement allows. The client wraps rig behind its own
+  # types, so a rig release that changes behaviour shows up here before it reaches a user. No cache and
+  # no credential: the job reads the repository and the registry only. The live suites join in step 3.4.
+  rig-latest:
+    name: rig-latest (client against the newest rig-core)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo update -p rig-core
+      # The unit tests and every integration test (the golden suites and schemars_derive among them).
+      - run: cargo test -p llm-discovery-client --all-features --lib --tests
