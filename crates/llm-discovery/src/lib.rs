@@ -37,8 +37,8 @@ pub use event::{
     ScanWarning, StageStats,
 };
 pub use model::{
-    AuthStatus, Confidence, DiscoveredEndpoint, DiscoveredModel, Identification, LoadState,
-    ModelCard, ModelFeature, Source, TlsStatus,
+    AuthStatus, Confidence, DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, Identification,
+    LoadState, ModelCard, ModelFeature, Source, TlsStatus,
 };
 pub use options::{
     ConnectTimeout, HostOrder, Limits, OptionsError, ScanOptions, ScanOptionsBuilder,
@@ -49,7 +49,7 @@ pub use provider::{
 };
 #[cfg(feature = "unstable-provider-dsl")]
 pub use provider::{ProviderDefBuilder, dsl};
-pub use sanitize::sanitize_display;
+pub use sanitize::{sanitize_display, sanitize_multiline};
 pub use scanner::{
     ModelAccumulator, ScanStream, Scanner, probe, probe_with, scan, scan_stream, scan_stream_with,
     scan_with,

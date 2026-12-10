@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::provider::ProviderId;
+use crate::sanitize;
 use crate::target::HostRef;
 
 /// Serde helpers that write URLs without a trailing slash.
@@ -322,6 +323,49 @@ impl ModelCard {
             enriched: false,
         }
     }
+
+    /// A card for a model the caller names, with only an id and an unknown load state.
+    ///
+    /// Infallible: the id is taken as given. For ids from a server, use [`ModelCard::new_checked`].
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self::basic(id.into(), LoadState::Unknown)
+    }
+
+    /// Like [`ModelCard::new`], but applies the scan's id rule: `None` for an id that is empty, longer
+    /// than 512 bytes, or contains hidden or invisible characters.
+    #[must_use]
+    pub fn new_checked(id: &str) -> Option<Self> {
+        sanitize::valid_id(id).map(Self::new)
+    }
+}
+
+/// Why a URL is not a usable endpoint origin. Every variant prints only `scheme://host:port` and
+/// "(path and query removed)", never the path, query or credentials.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EndpointUrlError {
+    /// The scheme is not `http` or `https`.
+    #[error("{origin}: only http and https are supported")]
+    UnsupportedScheme {
+        /// The redacted origin, `scheme://host:port (path and query removed)`.
+        origin: String,
+    },
+    /// The URL has no host.
+    #[error("the URL has no host")]
+    NoHost,
+    /// The URL carries a username or password.
+    #[error("{origin}: the URL must not contain credentials")]
+    Userinfo {
+        /// The redacted origin, `scheme://host:port (path and query removed)`.
+        origin: String,
+    },
+    /// The URL has a path, query or fragment.
+    #[error("{origin}: expected an origin (scheme://host:port) with no path, query or fragment")]
+    NotAnOrigin {
+        /// The redacted origin, `scheme://host:port (path and query removed)`.
+        origin: String,
+    },
 }
 
 /// What a model can do. `Other` carries a provider-specific feature name.
@@ -581,5 +625,42 @@ pub(crate) mod tests {
     #[test]
     fn load_state_defaults_to_unknown() {
         assert_eq!(LoadState::default(), LoadState::Unknown);
+    }
+
+    #[test]
+    fn model_card_new_is_unchecked_and_unknown() {
+        let card = ModelCard::new("llama3:8b");
+        assert_eq!(card.id, "llama3:8b");
+        assert_eq!(card.load_state, LoadState::Unknown);
+        assert!(!card.enriched);
+        assert_eq!(ModelCard::new(String::from("")).id, "");
+    }
+
+    #[test]
+    fn model_card_new_checked_applies_the_id_rule() {
+        assert_eq!(ModelCard::new_checked("ok-id").unwrap().id, "ok-id");
+        assert!(ModelCard::new_checked("").is_none());
+        assert!(ModelCard::new_checked("a\u{1b}b").is_none());
+        assert!(ModelCard::new_checked("a\u{200b}b").is_none());
+        assert!(ModelCard::new_checked(&"x".repeat(513)).is_none());
+    }
+
+    #[test]
+    fn endpoint_url_error_display_names_the_origin_only() {
+        let origin = "ftp://host:21 (path and query removed)".to_owned();
+        let e = EndpointUrlError::UnsupportedScheme {
+            origin: origin.clone(),
+        };
+        assert_eq!(
+            e.to_string(),
+            format!("{origin}: only http and https are supported")
+        );
+        assert_eq!(EndpointUrlError::NoHost.to_string(), "the URL has no host");
+        let e = EndpointUrlError::Userinfo {
+            origin: origin.clone(),
+        };
+        assert!(e.to_string().contains("must not contain credentials"));
+        let e = EndpointUrlError::NotAnOrigin { origin };
+        assert!(e.to_string().contains("no path, query or fragment"));
     }
 }
