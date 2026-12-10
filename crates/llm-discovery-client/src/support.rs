@@ -38,8 +38,6 @@ impl Support {
 
     /// The support a card implies for `feature`: `Unknown` for a card that was never enriched.
     #[must_use]
-    // Used by the clients from step 2.1c.
-    #[allow(dead_code)]
     pub(crate) fn of_card(card: &ModelCard, feature: &ModelFeature) -> Self {
         if !card.enriched {
             Self::Unknown

@@ -749,7 +749,6 @@ pub struct ChatClient {
 
 impl ChatClient {
     /// Assembles a client from its parts. The factories (2.3a-1) are the only callers.
-    #[allow(dead_code)]
     pub(crate) fn from_parts(
         backend: Arc<dyn Backend>,
         info: ModelInfo,

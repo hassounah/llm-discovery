@@ -38,7 +38,6 @@ pub enum ApiKeyError {
 #[derive(Clone)]
 pub struct ApiKey {
     // Read by the transport (step 2.2-i); until then only the accessor below touches it.
-    #[allow(dead_code)]
     header: HeaderValue,
 }
 
@@ -120,7 +119,6 @@ impl ApiKey {
 
     /// The sensitive header value, cloned for one request.
     #[must_use]
-    #[allow(dead_code)] // first used by the transport in step 2.2-i
     pub(crate) fn header_value(&self) -> HeaderValue {
         self.header.clone()
     }

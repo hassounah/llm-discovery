@@ -1,8 +1,9 @@
 //! The rig-backed implementation. Everything here is private: rig and its types never appear in the
 //! crate's public API (D36).
 //!
-//! `chat` builds one chat model on the crate's own transport (F3): a static dialect, the base URL from the
-//! target, no catalog facts (D20) and rig's own idle timer off (D23), because the transport times replies.
+//! [`RigBackend`] builds one chat model on the crate's own transport (F3): a static dialect, the base URL
+//! from the target, no catalog facts (D20) and rig's own idle timer off (D23), because the transport times
+//! replies. It maps requests and errors in `convert`.
 
 mod convert;
 mod dialects;
@@ -14,17 +15,101 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 
+use super::{Backend, BoxFuture};
+use crate::chat::{ChatRequest, ChatResponse, ChatStream, FinishReason};
 use crate::dispatch::Target;
+use crate::embed::{EmbeddingRequest, Embeddings};
+use crate::error::ClientError;
+use crate::key::ApiKey;
+use crate::message::AiMessage;
 use crate::options::Protocol;
 use crate::transport::Transport;
+
+use convert::ErrorContext;
 
 /// The chat model for `target`, sending through `transport`.
 pub(crate) fn chat(target: &Target, transport: Transport) -> DynModel<Completion> {
     match target.protocol {
         Protocol::OllamaNative => ollama::chat(target, transport),
         _ => openai::chat(target, transport),
+    }
+}
+
+/// A [`Backend`] over rig: one transport bound to one origin, and one chat model on it.
+pub(crate) struct RigBackend {
+    target: Target,
+    transport: Transport,
+    /// Held to scrub server text (D13). The transport holds the header value.
+    key: Option<ApiKey>,
+    model: DynModel<Completion>,
+    /// The request origin as text, for errors and logs.
+    origin: String,
+}
+
+impl RigBackend {
+    /// Builds the backend for a resolved target on a transport bound to its origin.
+    pub(crate) fn new(target: Target, transport: Transport, key: Option<ApiKey>) -> Self {
+        let model = chat(&target, transport.clone());
+        let origin = target.origin.ascii_serialization();
+        Self {
+            target,
+            transport,
+            key,
+            model,
+            origin,
+        }
+    }
+
+    fn context(&self) -> ErrorContext<'_> {
+        ErrorContext {
+            origin: &self.origin,
+            model: &self.target.model,
+            key: self.key.as_ref(),
+        }
+    }
+}
+
+impl Backend for RigBackend {
+    fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatResponse, ClientError>> {
+        Box::pin(async move {
+            let mapped = convert::request(&request, self.target.protocol)?;
+            // D31: the operation, origin, model and protocol; never a body, a query or the key.
+            tracing::debug!(
+                operation = "chat",
+                origin = %self.origin,
+                model = %self.target.model,
+                protocol = ?self.target.protocol,
+                "sending"
+            );
+            let reply = self
+                .model
+                .call(mapped)
+                .await
+                .map_err(|e| convert::map_error(&e, &self.context()))?;
+            // The real unary mapper (tool calls, usage, finish reason) is step 2.3a-2.
+            Ok(ChatResponse::new(
+                AiMessage::new(reply.text()),
+                FinishReason::Stop,
+            ))
+        })
+    }
+
+    fn stream(&self, request: ChatRequest) -> ChatStream {
+        stream::stream(&self.model, request, self.target.protocol, self.context())
+    }
+
+    fn embed(&self, request: EmbeddingRequest) -> BoxFuture<'_, Result<Embeddings, ClientError>> {
+        Box::pin(embed::embed(request))
+    }
+
+    fn with_model(&self, model_id: &str) -> Arc<dyn Backend> {
+        let mut target = self.target.clone();
+        model_id.clone_into(&mut target.model);
+        Arc::new(Self::new(target, self.transport.clone(), self.key.clone()))
     }
 }
