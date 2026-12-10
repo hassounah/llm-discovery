@@ -104,7 +104,12 @@ impl Backend for RigBackend {
     }
 
     fn embed(&self, request: EmbeddingRequest) -> BoxFuture<'_, Result<Embeddings, ClientError>> {
-        Box::pin(embed::embed(request))
+        Box::pin(embed::embed(
+            &self.transport,
+            &self.target,
+            self.context(),
+            request,
+        ))
     }
 
     fn with_model(&self, model_id: &str) -> Arc<dyn Backend> {

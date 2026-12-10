@@ -1,0 +1,22 @@
+---
+source: crates/llm-discovery-client/tests/golden_stream.rs
+expression: sent_body(&server).await
+---
+{
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "max_tokens": 64,
+  "messages": [
+    {
+      "content": "hi",
+      "role": "user"
+    }
+  ],
+  "model": "tiny",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "top_k": 5
+}
