@@ -30,8 +30,6 @@ pub(crate) struct Scrubber<'a> {
     key: Option<&'a str>,
 }
 
-// The clients and `map_error` use these from step 2.3a-1; until then only tests do.
-#[allow(dead_code)]
 impl<'a> Scrubber<'a> {
     /// A scrubber for text from a server that was sent `key`.
     pub(crate) fn new(key: Option<&'a ApiKey>) -> Self {
@@ -169,7 +167,6 @@ fn decode_json_escapes(text: &str) -> String {
 }
 
 /// `scheme://host:port` of a URL: the only form of a URL that an error prints (S-M6).
-#[allow(dead_code)] // used by the factories from step 2.3a-1
 pub(crate) fn origin_text(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
@@ -436,9 +433,7 @@ impl ClientError {
     }
 }
 
-// The constructors below scrub server text. `map_error` and the clients call them from step 2.3a-1;
-// `arguments_as` and `parse_json` already use `decode` and `structured_output`.
-#[allow(dead_code)]
+// The constructors below scrub server text; `map_error` and the clients call them.
 impl ClientError {
     /// A `Connect` error.
     pub(crate) fn connect(origin: &str, model: &str, reason: &str, scrub: Scrubber<'_>) -> Self {

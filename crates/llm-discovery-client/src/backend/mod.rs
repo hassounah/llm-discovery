@@ -14,6 +14,8 @@ use crate::error::ClientError;
 
 mod rig;
 
+pub(crate) use rig::RigBackend;
+
 /// A boxed, sendable future.
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
