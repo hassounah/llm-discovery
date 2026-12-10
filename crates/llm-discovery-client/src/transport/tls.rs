@@ -1,7 +1,7 @@
 //! TLS for the transport (D30): an explicit ring `ClientConfig` with three trust modes.
 //!
 //! This duplicates `llm-discovery`'s `http/tls.rs` on purpose, because the two crates version
-//! independently (K11). **Keep the two in step**; a parity test feeds the same rcgen chains to both.
+//! independently (K11). **The two copies are kept in step by review**; there is no parity test.
 //! The core's copy carries the matching comment.
 
 use std::error::Error as StdError;
