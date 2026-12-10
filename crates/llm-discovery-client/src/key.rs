@@ -108,6 +108,16 @@ impl ApiKey {
         })
     }
 
+    /// The key text, borrowed from the header value, for the scrub pipeline only.
+    #[must_use]
+    pub(crate) fn secret(&self) -> &str {
+        self.header
+            .to_str()
+            .ok()
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default()
+    }
+
     /// The sensitive header value, cloned for one request.
     #[must_use]
     #[allow(dead_code)] // first used by the transport in step 2.2-i

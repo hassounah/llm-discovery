@@ -1,0 +1,50 @@
+---
+source: crates/llm-discovery-client/src/error.rs
+expression: "lines.join(\"\\n\")"
+---
+cannot talk to model 'llama3': the record has no openai_base_url; call DiscoveredEndpoint::with_provider or with_openai_base_url
+invalid option user_agent: must not be empty
+the API key is empty
+http://127.0.0.1:11434: refusing to send an API key over unverified TLS; verify the certificate (ca_file) or set send_key_over_unverified_tls
+invalid request: request to another origin refused
+message 1, part 2: an image URL cannot be sent over Ollama native; send the image as base64
+seed cannot be sent over OpenAI-compatible; drop it
+could not connect to http://127.0.0.1:11434 (model 'llama3'): connection refused
+TLS with http://127.0.0.1:11434 failed: unknown issuer; pass the server's CA with ca_file
+http://127.0.0.1:11434 answered HTTP 401 for 'llama3': it needs an API key; pass one to the factory
+http://127.0.0.1:11434 answered HTTP 403 for 'llama3': the API key was rejected
+http://127.0.0.1:11434 answered HTTP 429 for 'llama3': slow down
+http://127.0.0.1:11434 answered HTTP 502 for 'llama3': bad gateway
+http://127.0.0.1:11434 answered with a redirect (HTTP 302); point the record at the final URL
+http://127.0.0.1:11434 sent nothing for 600s ('llama3'): no first byte; the model may still be loading — raise first_byte_timeout, or use stream()
+http://127.0.0.1:11434 sent nothing for 300s ('llama3'): the reply stopped mid-way; raise stream_idle_timeout for slow models
+http://127.0.0.1:11434 ended the reply early ('llama3')
+the reply from http://127.0.0.1:11434 exceeded 33554432 bytes (unary body)
+the request to http://127.0.0.1:11434 took longer than 30s (request_timeout)
+could not read the reply from http://127.0.0.1:11434: expected value at line 1
+the reply is not the requested JSON: expected value
+backend error from http://127.0.0.1:11434: something odd
+NoEndpointReason: the record has no openai_base_url; call DiscoveredEndpoint::with_provider or with_openai_base_url
+NoEndpointReason: only http and https URLs are supported
+NoEndpointReason: the URL contains credentials; pass the key as an ApiKey instead
+NoEndpointReason: the URL has a query or fragment; use the bare origin or base path
+NoEndpointReason: the model id is empty
+NoEndpointReason: the model is served from a different origin than this endpoint client; use chat_model() for it
+PartKind: a non-text system part
+PartKind: an image URL
+PartKind: a base64 image
+PartKind: audio
+PartKind: an audio URL
+PartKind: video
+PartKind: a PDF
+PartKind: a binary document
+PartKind: a document URL
+StallPhase: no first byte; the model may still be loading — raise first_byte_timeout, or use stream()
+StallPhase: the reply stopped mid-way; raise stream_idle_timeout for slow models
+ApiKeyError: the API key is empty
+ApiKeyError: the API key contains a character an HTTP header cannot carry
+ApiKeyError: environment variable K is not valid Unicode
+ApiKeyError: environment variable K is not set
+Protocol: automatic
+Protocol: OpenAI-compatible
+Protocol: Ollama native

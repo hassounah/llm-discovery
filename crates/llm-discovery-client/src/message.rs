@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
-use crate::error::ClientError;
+use crate::error::{ClientError, Scrubber};
 
 /// One turn of a conversation.
 ///
@@ -507,13 +507,19 @@ impl ToolCall {
     /// [`ClientError::Decode`] when the arguments do not match `T`.
     pub fn arguments_as<T: DeserializeOwned>(&self) -> Result<T, ClientError> {
         let parsed = match &self.arguments {
-            serde_json::Value::String(text) => serde_json::from_str(text),
+            // JSON text inside a string is parsed; when it is not JSON, the string itself is the
+            // value (so `arguments_as::<String>()` works on a plain string).
+            serde_json::Value::String(text) => serde_json::from_str(text)
+                .or_else(|_| serde_json::from_value(self.arguments.clone())),
             value => serde_json::from_value(value.clone()),
         };
-        parsed.map_err(|e| ClientError::Decode {
-            origin: format!("tool call '{}'", self.name),
-            model: String::new(),
-            reason: e.to_string(),
+        parsed.map_err(|e| {
+            ClientError::decode(
+                &format!("tool call '{}'", self.name),
+                None,
+                &e.to_string(),
+                Scrubber::none(),
+            )
         })
     }
 }
@@ -715,6 +721,58 @@ mod tests {
             wrong.arguments_as::<Args>(),
             Err(ClientError::Decode { .. })
         ));
+    }
+
+    #[test]
+    fn arguments_as_a_string_works_on_plain_text() {
+        let plain = ToolCall::new("1", "w", json!("Oslo"));
+        assert_eq!(plain.arguments_as::<String>().unwrap(), "Oslo");
+        let quoted = ToolCall::new("1", "w", json!("\"Oslo\""));
+        assert_eq!(quoted.arguments_as::<String>().unwrap(), "Oslo");
+    }
+
+    #[test]
+    fn decode_errors_from_arguments_are_sanitized() {
+        let call = ToolCall::new("1", "w\u{1b}[31m\u{202E}x", json!("not json"));
+        let Err(ClientError::Decode {
+            origin,
+            model,
+            reason,
+        }) = call.arguments_as::<serde_json::Map<String, serde_json::Value>>()
+        else {
+            panic!("expected Decode");
+        };
+        assert_eq!(origin, "tool call 'w[31mx'");
+        assert_eq!(model, None);
+        assert!(
+            !reason.contains('\u{1b}') && reason.len() <= 512,
+            "{reason}"
+        );
+        // serde echoes unexpected input in its message; ESC and BiDi bytes must not survive.
+        let hostile = ToolCall::new("1", "w", json!("{\"\u{1b}[31m\u{202E}k\": 1}"));
+        let err = hostile.arguments_as::<Vec<u8>>().unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{202E}'),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn wrong_typed_content_and_unknown_roles_are_rejected() {
+        for bad in [
+            json!({"role": "human", "content": 5}),
+            json!({"role": "human", "content": [5]}),
+            json!({"role": "human", "content": [{"type": "hologram"}]}),
+            json!({"role": "robot", "content": "hi"}),
+            json!({"content": "no role"}),
+            json!({"role": "tool", "tool_call_id": 1, "result": {"type": "text", "text": "x"}}),
+        ] {
+            assert!(
+                serde_json::from_value::<Message>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
