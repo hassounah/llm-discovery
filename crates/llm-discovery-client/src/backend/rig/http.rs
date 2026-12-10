@@ -1,0 +1,1 @@
+//! Rig backend `http` (placeholder).
