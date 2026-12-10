@@ -1,0 +1,64 @@
+[package]
+name = "llm-discovery-client"
+version = "0.1.0"
+description = "Chat, tools, structured output and embeddings for LLM servers found by llm-discovery, through one typed client"
+edition.workspace = true
+rust-version = "1.97.1"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/llm-discovery-client"
+readme = "README.md"
+keywords = ["llm", "ollama", "vllm", "chat", "client"]
+categories = ["api-bindings", "asynchronous"]
+include = ["src/**", "!src/**/snapshots/**", "examples/**", "docs/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+features = ["blocking", "schemars"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+blocking = ["tokio/rt-multi-thread"]
+schemars = []                 # exposes the typed-schema helpers; the dependency is always present (rig needs it)
+__test-support = ["blocking"]
+
+[dependencies]
+# Three parts on purpose; the first release PR raises it to "0.1.2" (D41), and dep-floors enforces it (D62).
+llm-discovery = { path = "../llm-discovery", version = "0.1.1", default-features = false }
+rig-core = { version = "0.47.2", default-features = false }
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream"] }
+rustls = { workspace = true }
+rustls-pki-types = "1"
+rustls-platform-verifier = "0.7"
+webpki-roots = "1.0"
+http = "1"
+bytes = "1"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+schemars = "1"                # pinned major; features as rig enables them (F11)
+base64 = "0.23"
+thiserror = "2.0"
+tracing = "0.1"
+url = { version = "2.5", features = ["serde"] }
+
+[dev-dependencies]
+wiremock = "0.6.5"
+insta = { version = "1", features = ["json"] }
+static_assertions = "1.1"
+tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blocking"] }
+
+[[example]]
+name = "blocking"
+required-features = ["blocking"]
+[[example]]
+name = "typed"
+required-features = ["schemars"]
+
+[lints]
+workspace = true
