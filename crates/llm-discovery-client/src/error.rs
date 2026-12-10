@@ -54,18 +54,37 @@ impl<'a> Scrubber<'a> {
 
     /// The D13 pipeline, cut to `cap` bytes.
     pub(crate) fn clean(&self, text: &str, cap: usize) -> String {
-        let decoded = decode_u_escapes(text);
+        // The raw text is redacted first: a key with a backslash in it matches before any decoding.
+        let raw_scrubbed = self.redact(text);
+        let decoded = decode_json_escapes(&raw_scrubbed);
         let first = self.redact(&decoded);
         let stripped = sanitize_multiline(&first);
-        let folded: String = stripped
+        // A key split by a newline or a tab is found by removing those characters; the text is only
+        // flattened that way when it does contain the key.
+        let joined: String = stripped
             .chars()
-            .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+            .filter(|c| !matches!(c, '\n' | '\t' | '\r'))
             .collect();
-        let mut out = cut(&self.redact(&folded), cap).to_owned();
+        let base: String = if self.key.is_some_and(|k| joined.contains(k)) {
+            joined
+        } else {
+            stripped
+                .chars()
+                .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+                .collect()
+        };
+        let mut out = cut(&self.redact(&base), cap).to_owned();
         if let Some(key) = self.key {
-            for n in (MIN_PARTIAL_KEY..=key.len().min(out.len())).rev() {
-                if out.ends_with(&key[..n]) {
-                    out.truncate(out.len() - n);
+            // The cap may leave the start of the key at the end; dropping it can expose another.
+            loop {
+                let before = out.len();
+                for n in (MIN_PARTIAL_KEY..=key.len().min(out.len())).rev() {
+                    if key.is_char_boundary(n) && out.ends_with(&key[..n]) {
+                        out.truncate(out.len() - n);
+                        break;
+                    }
+                }
+                if out.len() == before {
                     break;
                 }
             }
@@ -83,18 +102,44 @@ fn cut(text: &str, cap: usize) -> &str {
     &text[..end]
 }
 
-/// Replaces JSON `\uXXXX` escapes (with surrogate pairs) by the characters they stand for, so a key
-/// echoed in escaped form is found by the scrub. Other text, including a malformed escape, is kept.
-fn decode_u_escapes(text: &str) -> String {
-    if !text.contains("\\u") {
+/// Replaces JSON string escapes (`\/ \\ \" \b \f \n \r \t` and `\uXXXX` with surrogate pairs) by the
+/// characters they stand for, so a key echoed in escaped form is found by the scrub. Other text,
+/// including a malformed escape, is kept.
+fn decode_json_escapes(text: &str) -> String {
+    if !text.contains('\\') {
         return text.to_owned();
     }
-    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    let hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(s, 16).ok())
+            .flatten()
+    };
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find("\\u") {
+    while let Some(at) = rest.find('\\') {
         out.push_str(&rest[..at]);
-        let after = &rest[at + 2..];
+        let after = &rest[at + 1..];
+        let simple = after.chars().next().and_then(|c| match c {
+            '/' | '\\' | '"' => Some(c),
+            'b' => Some('\u{8}'),
+            'f' => Some('\u{c}'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            _ => None,
+        });
+        if let Some(c) = simple {
+            out.push(c);
+            rest = &after[1..];
+            continue;
+        }
+        if !after.starts_with('u') {
+            out.push('\\');
+            rest = after;
+            continue;
+        }
+        let after = &after[1..];
         let unit = after.get(..4).and_then(hex);
         let decoded = match unit {
             Some(hi @ 0xD800..=0xDBFF) => after
@@ -398,8 +443,8 @@ impl ClientError {
     /// A `Connect` error.
     pub(crate) fn connect(origin: &str, model: &str, reason: &str, scrub: Scrubber<'_>) -> Self {
         Self::Connect {
-            origin: origin.to_owned(),
-            model: model.to_owned(),
+            origin: shown(origin),
+            model: shown(model),
             reason: scrub.clean(reason, MAX_TEXT_BYTES),
         }
     }
@@ -407,9 +452,88 @@ impl ClientError {
     /// A `Tls` error.
     pub(crate) fn tls(origin: &str, model: &str, reason: &str, scrub: Scrubber<'_>) -> Self {
         Self::Tls {
-            origin: origin.to_owned(),
-            model: model.to_owned(),
+            origin: shown(origin),
+            model: shown(model),
             reason: scrub.clean(reason, MAX_TEXT_BYTES),
+        }
+    }
+
+    /// A `NoUsableEndpoint` error.
+    pub(crate) fn no_usable_endpoint(model: &str, reason: NoEndpointReason) -> Self {
+        Self::NoUsableEndpoint {
+            model: shown(model),
+            reason,
+        }
+    }
+
+    /// An `Options` error. The reason may quote a caller-supplied value.
+    pub(crate) fn options(option: &'static str, reason: &str) -> Self {
+        Self::Options {
+            option,
+            reason: shown(reason),
+        }
+    }
+
+    /// A `KeyOverUnverifiedTls` error.
+    pub(crate) fn key_over_unverified_tls(origin: &str) -> Self {
+        Self::KeyOverUnverifiedTls {
+            origin: shown(origin),
+        }
+    }
+
+    /// An `Unauthorized` error.
+    pub(crate) fn unauthorized(origin: &str, model: &str, status: u16, key_sent: bool) -> Self {
+        Self::Unauthorized {
+            origin: shown(origin),
+            model: shown(model),
+            status,
+            key_sent,
+        }
+    }
+
+    /// A `Redirect` error.
+    pub(crate) fn redirect(origin: &str, model: &str, status: u16) -> Self {
+        Self::Redirect {
+            origin: shown(origin),
+            model: shown(model),
+            status,
+        }
+    }
+
+    /// A `Stalled` error.
+    pub(crate) fn stalled(origin: &str, model: &str, after: Duration, phase: StallPhase) -> Self {
+        Self::Stalled {
+            origin: shown(origin),
+            model: shown(model),
+            after,
+            phase,
+        }
+    }
+
+    /// A `Truncated` error.
+    pub(crate) fn truncated(origin: &str, model: &str) -> Self {
+        Self::Truncated {
+            origin: shown(origin),
+            model: shown(model),
+        }
+    }
+
+    /// A `TooLarge` error.
+    pub(crate) fn too_large(origin: &str, model: &str, limit: usize, what: &'static str) -> Self {
+        Self::TooLarge {
+            origin: shown(origin),
+            model: shown(model),
+            limit,
+            what,
+        }
+    }
+
+    /// A `Timeout` error.
+    pub(crate) fn timeout(origin: &str, model: &str, after: Duration) -> Self {
+        Self::Timeout {
+            origin: shown(origin),
+            model: shown(model),
+            after,
         }
     }
 
@@ -424,10 +548,13 @@ impl ClientError {
         scrub: Scrubber<'_>,
     ) -> Self {
         Self::Status {
-            origin: origin.to_owned(),
-            model: model.to_owned(),
+            origin: shown(origin),
+            model: shown(model),
             status,
-            message: parse_error_message(raw_body).map(|m| scrub.clean(&m, MAX_TEXT_BYTES)),
+            // The key is redacted before the JSON is parsed: parsing decodes escapes, which could turn a
+            // key written with a literal backslash into something that no longer matches.
+            message: parse_error_message(&scrub.redact(raw_body))
+                .map(|m| scrub.clean(&m, MAX_TEXT_BYTES)),
             body: scrub.clean(raw_body, MAX_TEXT_BYTES),
         }
     }
@@ -441,8 +568,8 @@ impl ClientError {
         scrub: Scrubber<'_>,
     ) -> Self {
         Self::Decode {
-            origin: sanitize_display(origin).into_owned(),
-            model: model.map(|m| sanitize_display(m).into_owned()),
+            origin: shown(origin),
+            model: model.map(shown),
             reason: scrub.clean(reason, MAX_TEXT_BYTES),
         }
     }
@@ -450,7 +577,7 @@ impl ClientError {
     /// A `Backend` error.
     pub(crate) fn backend(origin: &str, reason: &str, scrub: Scrubber<'_>) -> Self {
         Self::Backend {
-            origin: origin.to_owned(),
+            origin: shown(origin),
             reason: scrub.clean(reason, MAX_TEXT_BYTES),
         }
     }
@@ -462,6 +589,11 @@ impl ClientError {
             raw: scrub.clean(raw, MAX_RAW_BYTES),
         }
     }
+}
+
+/// An origin, model id or option reason as an error prints it: no control or BiDi characters (D52).
+fn shown(text: &str) -> String {
+    sanitize_display(text).into_owned()
 }
 
 /// The server's message from the common error body shapes, if there is one.
@@ -677,12 +809,12 @@ mod tests {
 
     #[test]
     fn u_escapes_decode_pairs_and_leave_malformed_ones() {
-        assert_eq!(decode_u_escapes("a\\u0041b"), "aAb");
-        assert_eq!(decode_u_escapes("\\ud83d\\ude00"), "\u{1F600}");
-        assert_eq!(decode_u_escapes("\\ud83d alone"), "\\ud83d alone");
-        assert_eq!(decode_u_escapes("\\u12"), "\\u12");
-        assert_eq!(decode_u_escapes("\\uzzzz"), "\\uzzzz");
-        assert_eq!(decode_u_escapes("plain"), "plain");
+        assert_eq!(decode_json_escapes("a\\u0041b"), "aAb");
+        assert_eq!(decode_json_escapes("\\ud83d\\ude00"), "\u{1F600}");
+        assert_eq!(decode_json_escapes("\\ud83d alone"), "\\ud83d alone");
+        assert_eq!(decode_json_escapes("\\u12"), "\\u12");
+        assert_eq!(decode_json_escapes("\\uzzzz"), "\\uzzzz");
+        assert_eq!(decode_json_escapes("plain"), "plain");
     }
 
     #[test]
@@ -976,5 +1108,105 @@ mod tests {
     #[test]
     fn scrubber_without_a_key_only_sanitizes() {
         assert_eq!(Scrubber::new(None).clean("plain", 512), "plain");
+    }
+
+    /// JSON-escapes a string the way a server echoing it inside a JSON string would.
+    fn json_escaped(s: &str) -> String {
+        let quoted = serde_json::to_string(s).unwrap();
+        quoted[1..quoted.len() - 1].to_owned()
+    }
+
+    #[test]
+    fn keys_with_json_special_characters_are_scrubbed_raw_and_escaped() {
+        for text in [
+            "sk-ab/cd\"ef\\gh-0123456789",
+            "sk-ab\\ncd-0123456789",
+            "sk-ab\\u0041-0123456789",
+            "sk-slash/only-0123456789",
+        ] {
+            let key = ApiKey::new(text).unwrap();
+            let scrub = Scrubber::new(Some(&key));
+            let escaped = json_escaped(text);
+            let forms = [
+                text.to_owned(),
+                escaped.clone(),
+                escaped.replace('/', "\\/"),
+                text.replace('/', "\\/"),
+            ];
+            for form in forms {
+                let body = format!("{{\"error\":{{\"message\":\"bad {form} end\"}}}}");
+                let err = ClientError::status_error("http://h:1", "m", 400, &body, scrub);
+                let shown = format!("{err} {err:?}");
+                assert!(!shown.contains(text), "{text} / {form}: {shown}");
+                assert!(!shown.contains(&escaped), "{text} / {form}: {shown}");
+                let ClientError::Status { body, message, .. } = err else {
+                    panic!("expected Status");
+                };
+                assert!(!body.contains("0123456789"), "{text} / {form}: {body}");
+                assert!(
+                    !message.unwrap_or_default().contains("0123456789"),
+                    "{text} / {form}"
+                );
+                let so = ClientError::structured_output(&form, &form, scrub);
+                let dec = ClientError::decode("o", Some("m"), &form, scrub);
+                let shown = format!("{so:?} {dec:?}");
+                assert!(!shown.contains("0123456789"), "{text} / {form}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_split_by_a_newline_or_a_tab_is_scrubbed() {
+        let key = key();
+        for sep in ["\n", "\t", "\r\n", "\\n", "\\t"] {
+            let text = format!("x {}{sep}{} y", &KEY[..10], &KEY[10..]);
+            let cleaned = scrub(&key).clean(&text, 512);
+            assert!(!cleaned.contains("0123456789"), "{sep:?}: {cleaned}");
+            assert!(!cleaned.contains("canary"), "{sep:?}: {cleaned}");
+        }
+        // Text without the key keeps its line structure as spaces.
+        assert_eq!(scrub(&key).clean("a\nb\tc", 512), "a b c");
+    }
+
+    #[test]
+    fn overlapping_key_fragments_at_the_cap_are_all_dropped() {
+        let key = key();
+        let text = format!("{}{KEY}{}", "a".repeat(480), &KEY[..16]);
+        let cleaned = scrub(&key).clean(&text, 512);
+        assert!(!cleaned.contains("canary"), "{cleaned}");
+        // Two partial keys back to back at the cap: both go.
+        let doubled = format!("{}{}{}", "a".repeat(490), &KEY[..9], &KEY[..9]);
+        assert_eq!(scrub(&key).clean(&doubled, 512), "a".repeat(490));
+    }
+
+    #[test]
+    fn every_variant_sanitizes_origin_and_model() {
+        let dirty = "h\u{1b}[31m\u{202E}x";
+        let clean_text = "h[31mx";
+        let none = Scrubber::none();
+        let errors = [
+            ClientError::connect(dirty, dirty, "r", none),
+            ClientError::tls(dirty, dirty, "r", none),
+            ClientError::status_error(dirty, dirty, 500, "b", none),
+            ClientError::decode(dirty, Some(dirty), "r", none),
+            ClientError::backend(dirty, "r", none),
+            ClientError::no_usable_endpoint(dirty, NoEndpointReason::EmptyModelId),
+            ClientError::options("user_agent", dirty),
+            ClientError::key_over_unverified_tls(dirty),
+            ClientError::unauthorized(dirty, dirty, 401, true),
+            ClientError::redirect(dirty, dirty, 302),
+            ClientError::stalled(dirty, dirty, Duration::from_secs(1), StallPhase::FirstByte),
+            ClientError::truncated(dirty, dirty),
+            ClientError::too_large(dirty, dirty, 5, "unary body"),
+            ClientError::timeout(dirty, dirty, Duration::from_secs(1)),
+        ];
+        for err in errors {
+            let shown = format!("{err} {err:?}");
+            assert!(
+                !shown.contains('\u{1b}') && !shown.contains('\u{202E}'),
+                "{shown}"
+            );
+            assert!(shown.contains(clean_text), "{shown}");
+        }
     }
 }

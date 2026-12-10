@@ -506,6 +506,14 @@ impl ToolCall {
     ///
     /// [`ClientError::Decode`] when the arguments do not match `T`.
     pub fn arguments_as<T: DeserializeOwned>(&self) -> Result<T, ClientError> {
+        self.arguments_scrubbed(Scrubber::none())
+    }
+
+    /// [`arguments_as`](Self::arguments_as) with the client's key scrubber. The clients call this one.
+    pub(crate) fn arguments_scrubbed<T: DeserializeOwned>(
+        &self,
+        scrub: Scrubber<'_>,
+    ) -> Result<T, ClientError> {
         let parsed = match &self.arguments {
             // JSON text inside a string is parsed; when it is not JSON, the string itself is the
             // value (so `arguments_as::<String>()` works on a plain string).
@@ -518,7 +526,7 @@ impl ToolCall {
                 &format!("tool call '{}'", self.name),
                 None,
                 &e.to_string(),
-                Scrubber::none(),
+                scrub,
             )
         })
     }
@@ -721,6 +729,17 @@ mod tests {
             wrong.arguments_as::<Args>(),
             Err(ClientError::Decode { .. })
         ));
+    }
+
+    #[test]
+    fn scrubbed_arguments_hide_an_echoed_key() {
+        let key = crate::key::ApiKey::new("sk-canary-0123456789abcdef").unwrap();
+        let call = ToolCall::new("1", "w", json!("sk-canary-0123456789abcdef"));
+        let Err(err) = call.arguments_scrubbed::<u32>(Scrubber::new(Some(&key))) else {
+            panic!("expected an error");
+        };
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("canary"), "{shown}");
     }
 
     #[test]

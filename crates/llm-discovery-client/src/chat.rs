@@ -311,9 +311,17 @@ impl ChatResponse {
     /// [`ClientError::StructuredOutput`] when the text is not the requested JSON. Text before the JSON
     /// (such as think tags) is not stripped; the error carries the (capped) raw text.
     pub fn parse_json<T: DeserializeOwned>(&self) -> Result<T, ClientError> {
-        serde_json::from_str(self.text()).map_err(|e| {
-            ClientError::structured_output(&e.to_string(), self.text(), Scrubber::none())
-        })
+        self.parse_json_scrubbed(Scrubber::none())
+    }
+
+    /// [`parse_json`](Self::parse_json) with the client's key scrubber, so an echoed key never reaches
+    /// the error. The clients call this one.
+    pub(crate) fn parse_json_scrubbed<T: DeserializeOwned>(
+        &self,
+        scrub: Scrubber<'_>,
+    ) -> Result<T, ClientError> {
+        serde_json::from_str(self.text())
+            .map_err(|e| ClientError::structured_output(&e.to_string(), self.text(), scrub))
     }
 }
 
@@ -684,6 +692,23 @@ mod tests {
         for secret in ["canary", "user", "/v1/x", "k="] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
         }
+    }
+
+    #[test]
+    fn the_scrubbed_parse_hides_an_echoed_key() {
+        let key = crate::key::ApiKey::new("sk-canary-0123456789abcdef").unwrap();
+        let resp = ChatResponse::new(
+            AiMessage::new("your key sk-canary-0123456789abcdef is wrong"),
+            FinishReason::Stop,
+        );
+        let Err(err) = resp.parse_json_scrubbed::<u32>(Scrubber::new(Some(&key))) else {
+            panic!("expected an error");
+        };
+        let shown = format!("{err} {err:?}");
+        assert!(
+            !shown.contains("canary") && shown.contains("[redacted]"),
+            "{shown}"
+        );
     }
 
     #[test]
