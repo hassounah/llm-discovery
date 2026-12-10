@@ -35,6 +35,25 @@ mod schema;
 mod support;
 mod transport;
 
+pub use chat::{
+    ChatEvent, ChatRequest, ChatResponse, FinishReason, JsonSchemaFormat, ModelInfo,
+    ReasoningEffort, ResponseFormat, Usage,
+};
+pub use embed::{EmbeddingRequest, Embeddings};
 pub use error::ClientError;
 pub use key::{ApiKey, ApiKeyError};
+pub use llm_discovery::{
+    DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, ModelCard, ModelFeature, ProbeReport,
+    ProviderId,
+};
+pub use message::{
+    AiMessage, ContentPart, DocumentSource, HumanMessage, MediaSource, Message, SystemMessage,
+    ToolCall, ToolChoice, ToolMessage, ToolOutput, ToolSpec,
+};
 pub use options::{ClientOptions, ClientOptionsBuilder, Protocol};
+pub use support::Support;
+pub use url::Url;
+
+#[cfg(feature = "schemars")]
+#[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
+pub use schemars;
