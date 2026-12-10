@@ -1,8 +1,14 @@
-//! JSON schema helpers. The only module (with the rig converter) that names `schemars`.
+//! JSON schema helpers. The only module (with the rig converter) that names `schemars` (D18); the rest of
+//! the crate reaches the `JsonSchema` bound and the re-export through here.
+
+/// The `schemars` crate and its `JsonSchema` trait, for the re-export in `lib.rs` and the bounds in
+/// `chat.rs` and `message.rs`.
+#[cfg(feature = "schemars")]
+pub use schemars::{self, JsonSchema};
 
 /// The JSON schema of `T`.
 #[cfg(feature = "schemars")]
-pub(crate) fn schema_of<T: schemars::JsonSchema>() -> serde_json::Value {
+pub(crate) fn schema_of<T: JsonSchema>() -> serde_json::Value {
     schemars::schema_for!(T).to_value()
 }
 
