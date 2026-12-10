@@ -40,10 +40,10 @@ mod support;
 mod transport;
 
 pub use chat::{
-    ChatEvent, ChatRequest, ChatResponse, FinishReason, JsonSchemaFormat, ModelInfo,
-    ReasoningEffort, ResponseFormat, Usage,
+    ChatClient, ChatEvent, ChatModel, ChatModelExt, ChatRequest, ChatResponse, ChatStream,
+    FinishReason, JsonSchemaFormat, ModelInfo, ReasoningEffort, ResponseFormat, Usage,
 };
-pub use embed::{EmbeddingRequest, Embeddings};
+pub use embed::{EmbeddingClient, EmbeddingModel, EmbeddingModelExt, EmbeddingRequest, Embeddings};
 pub use error::{ApiKeyError, ClientError, ErrorKind, NoEndpointReason, PartKind, StallPhase};
 pub use key::ApiKey;
 pub use llm_discovery::{
@@ -60,4 +60,4 @@ pub use url::Url;
 
 #[cfg(feature = "schemars")]
 #[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
-pub use schemars;
+pub use schema::schemars;

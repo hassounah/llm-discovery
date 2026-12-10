@@ -458,6 +458,13 @@ impl ClientError {
         }
     }
 
+    /// An `InvalidRequest` error. The reason is text the crate wrote, sanitized anyway.
+    pub(crate) fn invalid_request(reason: &str) -> Self {
+        Self::InvalidRequest {
+            reason: shown(reason),
+        }
+    }
+
     /// A `NoUsableEndpoint` error.
     pub(crate) fn no_usable_endpoint(model: &str, reason: NoEndpointReason) -> Self {
         Self::NoUsableEndpoint {

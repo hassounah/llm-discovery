@@ -20,8 +20,8 @@ pub const PINNED_NIGHTLY: &str = "nightly-2026-11-20";
 /// that the walk below still reads the new shape.
 const EXPECTED_FORMAT_VERSION: u64 = 61;
 
-/// Whether `run` scans the client crate. Off until step 2.1c gives the client a public surface (B-M9).
-const SCAN_CLIENT: bool = false;
+/// Whether `run` scans the client crate. It was off until step 2.1c gave the client a public surface (B-M9).
+const SCAN_CLIENT: bool = true;
 
 /// Public items of `llm-discovery` that must appear in the rustdoc JSON. If none of the usual ones
 /// is seen the document was not read correctly, and an empty result would mean nothing.
@@ -74,9 +74,13 @@ const CLIENT_ALLOWED_TYPES: &[(&str, &str)] = &[
     ("serde_core", "DeserializeOwned"),
 ];
 
-/// Allowed only in the client's `schemars` pass: the bound and the crate re-export (path `["schemars"]`).
-const CLIENT_ALLOWED_WITH_SCHEMARS: &[(&str, &str)] =
-    &[("schemars", "JsonSchema"), ("schemars", "schemars")];
+/// Allowed only in the client's `schemars` pass: the bound, the crate re-export (path `["schemars"]`) and
+/// the `JsonSchema` derive macro that the re-exported crate carries.
+const CLIENT_ALLOWED_WITH_SCHEMARS: &[(&str, &str)] = &[
+    ("schemars", "JsonSchema"),
+    ("schemars", "schemars"),
+    ("schemars_derive", "JsonSchema"),
+];
 
 /// Whole crates the client may expose: its own core crate.
 const CLIENT_ALLOWED_CRATES: &[&str] = &["llm_discovery"];

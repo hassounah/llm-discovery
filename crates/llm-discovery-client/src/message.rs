@@ -465,7 +465,7 @@ impl ToolSpec {
     #[cfg(feature = "schemars")]
     #[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
     #[must_use]
-    pub fn from_type<T: schemars::JsonSchema>(
+    pub fn from_type<T: crate::schema::JsonSchema>(
         name: impl Into<String>,
         description: impl Into<String>,
     ) -> Self {
