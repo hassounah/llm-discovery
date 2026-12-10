@@ -15,18 +15,22 @@ use rig_core::completion::message::{
     VideoMediaType,
 };
 use rig_core::completion::{
-    AssistantMessage, CompletionRequest, Effort, Message as RigMessage, OnUnsupported, Reasoning,
-    ToolDefinition,
+    AssistantMessage, CompletionRequest, CompletionResponse, Effort, FinishReason as RigFinish,
+    Message as RigMessage, OnUnsupported, Reasoning, ToolDefinition,
 };
 use rig_core::error::ProviderError;
 use rig_core::http_client::Error as HttpError;
 use serde_json::{Map, Value, json};
 
-use crate::chat::{ChatRequest, ReasoningEffort, ResponseFormat};
+use crate::backend::{is_pdf, utf8_from_base64};
+use crate::chat::{
+    ChatRequest, ChatResponse, FinishReason, ReasoningEffort, ResponseFormat, Usage,
+};
 use crate::error::{ClientError, MAX_TEXT_BYTES, Scrubber, StallPhase};
 use crate::key::ApiKey;
 use crate::message::{
-    AiMessage, ContentPart, DocumentSource, MediaSource, Message, ToolChoice, ToolOutput, ToolSpec,
+    AiMessage, ContentPart, DocumentSource, MediaSource, Message, ToolCall, ToolChoice, ToolOutput,
+    ToolSpec,
 };
 use crate::options::Protocol;
 use crate::transport::{Phase, TransportError};
@@ -387,12 +391,106 @@ fn user_part(part: &ContentPart) -> UserContent {
             match source {
                 DocumentSource::Url { url } => UserContent::document_url(url.to_string(), media),
                 DocumentSource::Base64 { data } => {
-                    UserContent::document_base64(data.clone(), media)
+                    if is_pdf(data, mime_type.as_deref()) {
+                        UserContent::document_base64(data.clone(), Some(DocumentMediaType::PDF))
+                    } else if let Some(text) = utf8_from_base64(data) {
+                        // A UTF-8 document is text on every wire (§6.2).
+                        UserContent::document_text(text, media)
+                    } else {
+                        UserContent::document_base64(data.clone(), media)
+                    }
                 }
                 DocumentSource::Text { text } => UserContent::document_text(text.clone(), media),
             }
         }
     }
+}
+
+/// The most content blocks and the most tool calls a reply may hold (D27).
+const MAX_ITEMS: usize = 128;
+/// The most bytes of arguments one tool call may hold (D27).
+const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+
+/// Maps rig's unary reply to the crate's (D11, D27): the text, the reasoning, the tool calls (in order,
+/// each with its id), how the reply ended and the token counts.
+///
+/// # Errors
+///
+/// [`ClientError::TooLarge`] for more than 128 content blocks or tool calls, or a call whose arguments
+/// pass 1 MiB; [`ClientError::Backend`] for a reply that carries an error or was aborted.
+pub(crate) fn response(
+    reply: &CompletionResponse,
+    ctx: &ErrorContext<'_>,
+) -> Result<ChatResponse, ClientError> {
+    let (origin, model) = (ctx.origin, ctx.model);
+    if let Some(error) = reply.error.as_ref().or(reply.aborted.as_ref()) {
+        return Err(ClientError::backend(origin, error, ctx.scrub()));
+    }
+    let mut calls = Vec::new();
+    for call in reply.tool_calls() {
+        if calls.len() == MAX_ITEMS {
+            return Err(ClientError::too_large(
+                origin,
+                model,
+                MAX_ITEMS,
+                "tool calls",
+            ));
+        }
+        let arguments = match &call.function.invalid_arguments {
+            Some(raw) => Value::String(raw.clone()),
+            None => Value::Object(call.function.arguments.clone()),
+        };
+        let size = call
+            .function
+            .invalid_arguments
+            .as_ref()
+            .map_or_else(|| call.function.raw_arguments().len(), String::len);
+        if size > MAX_ARGUMENT_BYTES {
+            return Err(ClientError::too_large(
+                origin,
+                model,
+                MAX_ARGUMENT_BYTES,
+                "bytes of tool call arguments",
+            ));
+        }
+        calls.push(ToolCall::new(
+            call.id.wire().into_owned(),
+            call.function.name.to_string(),
+            arguments,
+        ));
+    }
+    if reply.choice.len() > MAX_ITEMS {
+        return Err(ClientError::too_large(origin, model, MAX_ITEMS, "choices"));
+    }
+    let finish = match reply.finish_reason() {
+        Some(RigFinish::Length) => FinishReason::Length,
+        Some(RigFinish::ContentFilter) => FinishReason::ContentFilter,
+        Some(RigFinish::ToolCalls) => FinishReason::ToolCalls,
+        Some(RigFinish::Other(other)) => match other.as_str() {
+            "stop" => FinishReason::Stop,
+            "length" => FinishReason::Length,
+            "tool_calls" => FinishReason::ToolCalls,
+            "content_filter" => FinishReason::ContentFilter,
+            _ => FinishReason::Other(other),
+        },
+        Some(RigFinish::Stop) | None if !calls.is_empty() => FinishReason::ToolCalls,
+        Some(_) | None => FinishReason::Stop,
+    };
+    let mut message = AiMessage::new(reply.text()).with_tool_calls(calls);
+    let reasoning = reply.reasoning();
+    if !reasoning.is_empty() {
+        message = message.with_reasoning(reasoning);
+    }
+    let mut out = ChatResponse::new(message, finish);
+    let usage = &reply.usage;
+    if usage.input_tokens.is_some() || usage.output_tokens.is_some() {
+        let mut counts = Usage::new(usage.input_tokens, usage.output_tokens);
+        if let Some(n) = usage.reasoning_tokens {
+            counts = counts.with_reasoning_tokens(n);
+        }
+        out = out.with_usage(counts);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

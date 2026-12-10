@@ -1244,7 +1244,7 @@ mod tests {
         assert_eq!(c.describe().model_id, "llama3");
         assert_eq!(c.supports(&ModelFeature::Tools), Support::Unknown);
         let shown = format!("{c:?}");
-        for secret in ["canary", "user", "pw", "s3cr3t", "/v1", "rig_core", "Rig"] {
+        for secret in ["canary", "user", "pw", "s3cr3t", "/v1", "rig-core", "Rig"] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
         }
         assert!(shown.contains("http://127.0.0.1:11434"), "{shown}");
