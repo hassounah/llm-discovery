@@ -108,11 +108,8 @@ impl MockChatModel {
     }
 
     /// Scripts a stream of events. `chat` collects them into a response.
-    ///
-    /// This builder method shares its name with [`ChatModel::stream`]; on the concrete mock the builder
-    /// wins, so call the trait method as `ChatModel::stream(&mock, request)` or through a `dyn ChatModel`.
     #[must_use]
-    pub fn stream(self, events: Vec<ChatEvent>) -> Self {
+    pub fn reply_stream(self, events: Vec<ChatEvent>) -> Self {
         self.push(ChatStep::Events(events))
     }
 
@@ -142,10 +139,14 @@ impl MockChatModel {
         lock(&self.state).requests.clone()
     }
 
-    fn next_step(&self, request: ChatRequest) -> Option<ChatStep> {
+    /// Records the request, then takes the next step. A request that cannot be sent fails first and
+    /// leaves the script alone, as a client would.
+    fn next_step(&self, request: ChatRequest) -> Result<Option<ChatStep>, ClientError> {
+        let invalid = request.validate();
         let mut state = lock(&self.state);
         state.requests.push(request);
-        state.steps.pop_front()
+        invalid?;
+        Ok(state.steps.pop_front())
     }
 }
 
@@ -198,7 +199,7 @@ impl ChatModel for MockChatModel {
         let step = self.next_step(request);
         let model = self.info.model_id.clone();
         Box::pin(async move {
-            match step {
+            match step? {
                 Some(ChatStep::Reply(response)) => Ok(response),
                 Some(ChatStep::Events(events)) => {
                     ChatStream::from_events(events.into_iter().map(Ok))
@@ -214,10 +215,15 @@ impl ChatModel for MockChatModel {
     fn stream(&self, request: ChatRequest) -> ChatStream {
         let model = &self.info.model_id;
         match self.next_step(request) {
-            Some(ChatStep::Reply(response)) => ChatStream::from_events(events_of(response)),
-            Some(ChatStep::Events(events)) => ChatStream::from_events(events.into_iter().map(Ok)),
-            Some(ChatStep::Fail(failure)) => ChatStream::from_events([Err(failure.error(model))]),
-            None => ChatStream::from_events([Err(nothing_scripted(model))]),
+            Err(e) => ChatStream::from_events([Err(e)]),
+            Ok(Some(ChatStep::Reply(response))) => ChatStream::from_events(events_of(response)),
+            Ok(Some(ChatStep::Events(events))) => {
+                ChatStream::from_events(events.into_iter().map(Ok))
+            }
+            Ok(Some(ChatStep::Fail(failure))) => {
+                ChatStream::from_events([Err(failure.error(model))])
+            }
+            Ok(None) => ChatStream::from_events([Err(nothing_scripted(model))]),
         }
     }
 
@@ -392,8 +398,8 @@ mod tests {
             ChatEvent::Done(done.clone()),
         ];
         let model = MockChatModel::new("m")
-            .stream(script.clone())
-            .stream(script.clone());
+            .reply_stream(script.clone())
+            .reply_stream(script.clone());
         let streamed: Vec<_> = ChatModel::stream(&model, "x".into()).collect().await;
         assert_eq!(streamed.len(), 3);
         // `chat` over a scripted stream collects it.
@@ -434,6 +440,35 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn the_mock_validates_requests_like_a_client() {
+        let model = MockChatModel::new("m").reply(reply("kept"));
+        let bad = ChatRequest::from("x").temperature(f64::NAN);
+        let err = model.chat(bad.clone()).await.unwrap_err();
+        assert!(matches!(err, ClientError::InvalidRequest { .. }), "{err:?}");
+        let mut s = ChatModel::stream(&model, bad);
+        assert!(matches!(
+            s.next().await,
+            Some(Err(ClientError::InvalidRequest { .. }))
+        ));
+        // The script was not consumed by the refused requests, and they were recorded.
+        assert_eq!(model.requests().len(), 2);
+        assert_eq!(model.invoke("ok").await.unwrap().text, "kept");
+    }
+
+    #[tokio::test]
+    async fn shared_embedding_models_forward() {
+        let model: Arc<dyn EmbeddingModel> =
+            Arc::new(MockEmbeddingModel::new("e").reply(Embeddings::new(vec![vec![1.0]])));
+        assert_eq!(model.model_id(), "e");
+        assert_eq!(model.describe().model_id, "e");
+        assert_eq!(model.supports(&ModelFeature::Embedding), Support::Unknown);
+        assert_eq!(model.embed_texts(vec!["a".into()]).await.unwrap().len(), 1);
+        let boxed: Box<dyn EmbeddingModel> = Box::new(MockEmbeddingModel::new("b"));
+        assert_eq!(boxed.model_id(), "b");
+        let by_ref: &dyn EmbeddingModel = &*boxed;
+        assert_eq!((&by_ref).model_id(), "b");
+    }
     #[test]
     fn supports_and_describe_are_configurable() {
         let model = MockChatModel::new("m")

@@ -332,18 +332,13 @@ impl ChatResponse {
     ///
     /// [`ClientError::StructuredOutput`] when the text is not the requested JSON. Text before the JSON
     /// (such as think tags) is not stripped; the error carries the (capped) raw text.
+    ///
+    /// The error text is sanitized and capped but knows no API key. [`ChatModelExt::structured`] parses
+    /// and also removes the key of the client that made the call.
     pub fn parse_json<T: DeserializeOwned>(&self) -> Result<T, ClientError> {
-        self.parse_json_scrubbed(Scrubber::none())
-    }
-
-    /// [`parse_json`](Self::parse_json) with the client's key scrubber, so an echoed key never reaches
-    /// the error. The clients call this one.
-    pub(crate) fn parse_json_scrubbed<T: DeserializeOwned>(
-        &self,
-        scrub: Scrubber<'_>,
-    ) -> Result<T, ClientError> {
-        serde_json::from_str(self.text())
-            .map_err(|e| ClientError::structured_output(&e.to_string(), self.text(), scrub))
+        serde_json::from_str(self.text()).map_err(|e| {
+            ClientError::structured_output(&e.to_string(), self.text(), Scrubber::none())
+        })
     }
 }
 
@@ -586,6 +581,14 @@ pub trait ChatModelExt: ChatModel {
         schema: serde_json::Value,
     ) -> impl Future<Output = Result<T, ClientError>> + Send;
 
+    /// Decodes a tool call's arguments as `T`, removing this client's API key from the error text if the
+    /// model echoed it. Prefer it to [`ToolCall::arguments_as`] for calls that came from a keyed client.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Decode`] when the arguments do not match `T`.
+    fn tool_arguments<T: DeserializeOwned>(&self, call: &ToolCall) -> Result<T, ClientError>;
+
     /// [`structured`](Self::structured) with the schema derived from `T`.
     #[cfg(feature = "schemars")]
     #[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
@@ -596,6 +599,10 @@ pub trait ChatModelExt: ChatModel {
 }
 
 impl<M: ChatModel + ?Sized> ChatModelExt for M {
+    fn tool_arguments<T: DeserializeOwned>(&self, call: &ToolCall) -> Result<T, ClientError> {
+        call.arguments_cleaned(|text, cap| self.scrub_server_text(text, cap))
+    }
+
     fn invoke(
         &self,
         request: impl Into<ChatRequest>,
@@ -765,10 +772,16 @@ impl ChatClient {
     ///
     /// [`ClientError::InvalidRequest`] for a request that cannot be sent, otherwise whatever the call
     /// returns.
-    pub async fn chat(&self, request: impl Into<ChatRequest>) -> Result<ChatResponse, ClientError> {
+    pub fn chat(
+        &self,
+        request: impl Into<ChatRequest>,
+    ) -> impl Future<Output = Result<ChatResponse, ClientError>> + Send + '_ {
+        // Converted before the future exists, so the future is `Send` whatever the argument type is.
         let request = request.into();
-        request.validate()?;
-        self.inner.backend.chat(request).await
+        async move {
+            request.validate()?;
+            self.inner.backend.chat(request).await
+        }
     }
 
     /// One streamed call. A request that cannot be sent is the first (and only) item of the stream.
@@ -844,6 +857,43 @@ impl ChatModel for ChatClient {
         Scrubber::new(self.inner.key.as_ref()).clean(text, cap)
     }
 }
+
+/// Forwards every method, including the hidden `scrub_server_text`, so a wrapper never loses the key
+/// scrub. A hand-written wrapper of a [`ChatModel`] must forward `scrub_server_text` and `describe` too.
+macro_rules! forward_chat_model {
+    ($($ty:ty),+) => {$(
+        impl<M: ChatModel + ?Sized> ChatModel for $ty {
+            fn model_id(&self) -> &str {
+                (**self).model_id()
+            }
+
+            fn supports(&self, feature: &ModelFeature) -> Support {
+                (**self).supports(feature)
+            }
+
+            fn chat(
+                &self,
+                request: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<ChatResponse, ClientError>> + Send + '_>> {
+                (**self).chat(request)
+            }
+
+            fn stream(&self, request: ChatRequest) -> ChatStream {
+                (**self).stream(request)
+            }
+
+            fn describe(&self) -> ModelInfo {
+                (**self).describe()
+            }
+
+            fn scrub_server_text(&self, text: &str, cap: usize) -> String {
+                (**self).scrub_server_text(text, cap)
+            }
+        }
+    )+};
+}
+
+forward_chat_model!(Arc<M>, Box<M>, &M);
 
 impl fmt::Debug for ChatClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1043,23 +1093,6 @@ mod tests {
         for secret in ["canary", "user", "/v1/x", "k="] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
         }
-    }
-
-    #[test]
-    fn the_scrubbed_parse_hides_an_echoed_key() {
-        let key = crate::key::ApiKey::new("sk-canary-0123456789abcdef").unwrap();
-        let resp = ChatResponse::new(
-            AiMessage::new("your key sk-canary-0123456789abcdef is wrong"),
-            FinishReason::Stop,
-        );
-        let Err(err) = resp.parse_json_scrubbed::<u32>(Scrubber::new(Some(&key))) else {
-            panic!("expected an error");
-        };
-        let shown = format!("{err} {err:?}");
-        assert!(
-            !shown.contains("canary") && shown.contains("[redacted]"),
-            "{shown}"
-        );
     }
 
     #[test]
@@ -1358,6 +1391,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tool_arguments_hide_the_clients_key_and_a_keyless_client_shows_the_text() {
+        let key = "sk-canary-0123456789abcdef";
+        let call = ToolCall::new("1", "w", json!(key));
+        let keyed = client("", Some(key));
+        let err = keyed.tool_arguments::<u32>(&call).unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(
+            !shown.contains("canary") && shown.contains("[redacted]"),
+            "{shown}"
+        );
+        // Through a trait object and an Arc as well.
+        let shared: Arc<dyn ChatModel> = Arc::new(client("", Some(key)));
+        let err = shared.tool_arguments::<u32>(&call).unwrap_err();
+        assert!(!format!("{err:?}").contains("canary"));
+        // No key: nothing to hide, so the echoed text is still there.
+        let err = client("", None).tool_arguments::<u32>(&call).unwrap_err();
+        assert!(format!("{err:?}").contains("canary"));
+        let ok: u32 = keyed
+            .tool_arguments(&ToolCall::new("1", "w", json!(7)))
+            .unwrap();
+        assert_eq!(ok, 7);
+    }
+
+    #[tokio::test]
+    async fn forwarding_impls_keep_the_scrub_and_describe() {
+        let key = "sk-canary-0123456789abcdef";
+        let c = client(&format!("echo {key}"), Some(key));
+        let boxed: Box<dyn ChatModel> = Box::new(c.clone());
+        let arc: Arc<ChatClient> = Arc::new(c.clone());
+        let by_ref: &ChatClient = &c;
+        for m in [&boxed as &dyn ChatModel, &arc, &by_ref] {
+            assert_eq!(m.model_id(), "llama3");
+            assert_eq!(m.describe().model_id, "llama3");
+            assert_eq!(m.supports(&ModelFeature::Tools), Support::Unknown);
+            assert_eq!(m.scrub_server_text(key, 512), "[redacted]");
+            let err = m.structured::<u32>("x", json!({})).await.unwrap_err();
+            assert!(!format!("{err:?}").contains("canary"), "{err:?}");
+            assert_eq!(
+                m.chat("x".into()).await.unwrap().text(),
+                format!("llama3:echo {key}")
+            );
+            assert!(m.stream("x".into()).collect_response().await.is_ok());
+        }
+    }
+
+    #[test]
+    fn chat_returns_a_send_future_for_a_non_send_argument() {
+        #[allow(dead_code)] // held only to make the type non-Send
+        struct NotSend(std::rc::Rc<()>);
+        impl From<NotSend> for ChatRequest {
+            fn from(_: NotSend) -> Self {
+                ChatRequest::default()
+            }
+        }
+        fn assert_send<T: Send>(_: &T) {}
+        let c = client("hi", None);
+        let future = c.chat(NotSend(std::rc::Rc::new(())));
+        assert_send(&future);
+    }
     #[test]
     fn a_default_scrub_hides_nothing_and_sanitizes() {
         struct Fake;

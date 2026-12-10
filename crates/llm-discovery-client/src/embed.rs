@@ -239,6 +239,33 @@ impl EmbeddingModel for EmbeddingClient {
     }
 }
 
+macro_rules! forward_embedding_model {
+    ($($ty:ty),+) => {$(
+        impl<M: EmbeddingModel + ?Sized> EmbeddingModel for $ty {
+            fn model_id(&self) -> &str {
+                (**self).model_id()
+            }
+
+            fn supports(&self, feature: &ModelFeature) -> Support {
+                (**self).supports(feature)
+            }
+
+            fn embed(
+                &self,
+                request: EmbeddingRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<Embeddings, ClientError>> + Send + '_>> {
+                (**self).embed(request)
+            }
+
+            fn describe(&self) -> ModelInfo {
+                (**self).describe()
+            }
+        }
+    )+};
+}
+
+forward_embedding_model!(Arc<M>, Box<M>, &M);
+
 impl fmt::Debug for EmbeddingClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmbeddingClient")

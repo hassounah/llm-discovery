@@ -502,17 +502,22 @@ impl ToolCall {
 
     /// Parses the arguments; a `Value::String` holding JSON text is parsed too.
     ///
+    /// The error text is sanitized and capped but knows no API key. When the call came from a client that
+    /// holds a key, use [`ChatModelExt::tool_arguments`](crate::ChatModelExt::tool_arguments), which also
+    /// removes the key.
+    ///
     /// # Errors
     ///
     /// [`ClientError::Decode`] when the arguments do not match `T`.
     pub fn arguments_as<T: DeserializeOwned>(&self) -> Result<T, ClientError> {
-        self.arguments_scrubbed(Scrubber::none())
+        self.arguments_cleaned(|text, cap| Scrubber::none().clean(text, cap))
     }
 
-    /// [`arguments_as`](Self::arguments_as) with the client's key scrubber. The clients call this one.
-    pub(crate) fn arguments_scrubbed<T: DeserializeOwned>(
+    /// [`arguments_as`](Self::arguments_as) with a text cleaner: the clients pass the one that removes
+    /// their API key, so a key the model echoed into the arguments never reaches the error.
+    pub(crate) fn arguments_cleaned<T: DeserializeOwned>(
         &self,
-        scrub: Scrubber<'_>,
+        clean: impl Fn(&str, usize) -> String,
     ) -> Result<T, ClientError> {
         let parsed = match &self.arguments {
             // JSON text inside a string is parsed; when it is not JSON, the string itself is the
@@ -522,11 +527,11 @@ impl ToolCall {
             value => serde_json::from_value(value.clone()),
         };
         parsed.map_err(|e| {
-            ClientError::decode(
+            ClientError::decode_with(
                 &format!("tool call '{}'", self.name),
                 None,
                 &e.to_string(),
-                scrub,
+                clean,
             )
         })
     }
@@ -735,7 +740,9 @@ mod tests {
     fn scrubbed_arguments_hide_an_echoed_key() {
         let key = crate::key::ApiKey::new("sk-canary-0123456789abcdef").unwrap();
         let call = ToolCall::new("1", "w", json!("sk-canary-0123456789abcdef"));
-        let Err(err) = call.arguments_scrubbed::<u32>(Scrubber::new(Some(&key))) else {
+        let Err(err) =
+            call.arguments_cleaned::<u32>(|t, cap| Scrubber::new(Some(&key)).clean(t, cap))
+        else {
             panic!("expected an error");
         };
         let shown = format!("{err} {err:?}");

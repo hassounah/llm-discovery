@@ -574,10 +574,21 @@ impl ClientError {
         reason: &str,
         scrub: Scrubber<'_>,
     ) -> Self {
+        Self::decode_with(origin, model, reason, |text, cap| scrub.clean(text, cap))
+    }
+
+    /// A `Decode` error whose reason is cleaned by `clean(text, cap)`, for callers that hold the scrub
+    /// behind a trait method rather than a [`Scrubber`].
+    pub(crate) fn decode_with(
+        origin: &str,
+        model: Option<&str>,
+        reason: &str,
+        clean: impl FnOnce(&str, usize) -> String,
+    ) -> Self {
         Self::Decode {
             origin: shown(origin),
             model: model.map(shown),
-            reason: scrub.clean(reason, MAX_TEXT_BYTES),
+            reason: clean(reason, MAX_TEXT_BYTES),
         }
     }
 
