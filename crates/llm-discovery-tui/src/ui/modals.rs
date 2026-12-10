@@ -24,18 +24,26 @@ pub fn modal_area(area: Rect) -> Rect {
     )
 }
 
-/// The lines of the help modal, generated from the keymap table.
+/// The lines of the help modal for the mode it was opened from, generated from the keymap table. From
+/// Normal these are exactly the Normal rows and the global ones. From Chat they are the chat rows, the
+/// typed fallback and the notes about the pane.
 #[must_use]
-pub fn help_lines() -> Vec<String> {
-    keymap::help_rows(Mode::Normal)
+pub fn help_lines(origin: Mode) -> Vec<String> {
+    let mut lines: Vec<String> = keymap::help_rows(origin)
         .map(|b| format!("{:<30} {}", b.keys, b.help))
-        .collect()
+        .collect();
+    if origin == Mode::Chat {
+        lines.push(view::CHAT_HELP_TYPED.to_owned());
+        lines.push(view::CHAT_HELP_ONE_LINE.to_owned());
+        lines.push(view::CHAT_HELP_CONTEXT.to_owned());
+    }
+    lines
 }
 
 /// `text` wrapped at spaces into rows of at most `width` characters (a word longer than a row is
 /// cut), each with `style`. Wrapping happens here, not in the widget, so the number of rows is
 /// known and the scroll range can be exact.
-fn wrap_rows(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+pub(crate) fn wrap_rows(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     let width = width.max(1);
     let mut rows: Vec<String> = Vec::new();
     let mut row = String::new();
@@ -73,11 +81,19 @@ fn modal_rows(
     let plain = Style::default();
     match modal {
         Modal::Help => {
+            let origin = if app.chat_behind_modal {
+                Mode::Chat
+            } else {
+                Mode::Normal
+            };
             let cache = app.cache_path.as_deref().unwrap_or(view::HELP_NO_CACHE);
-            let mut lines: Vec<Line> = help_lines()
+            let mut lines: Vec<Line> = help_lines(origin)
                 .iter()
                 .flat_map(|l| wrap_rows(l, width, plain))
                 .collect();
+            if origin == Mode::Chat {
+                return (view::HELP_TITLE, lines);
+            }
             lines.push(Line::raw(""));
             lines.extend(wrap_rows(view::HELP_SCOPE, width, styles.dim()));
             lines.extend(wrap_rows(
@@ -161,12 +177,38 @@ mod tests {
 
     #[test]
     fn help_lists_every_normal_binding_and_ctrl_c() {
-        let help = help_lines().join("\n");
+        let help = help_lines(Mode::Normal).join("\n");
         for row in keymap::BINDINGS
             .iter()
             .filter(|b| matches!(b.mode, Mode::Normal | Mode::Any))
         {
             assert!(help.contains(row.keys), "{}", row.keys);
         }
+        assert!(
+            !help.contains("Alt-S"),
+            "the chat keys are not in Normal help"
+        );
+    }
+
+    #[test]
+    fn chat_help_lists_every_chat_binding_the_fallback_and_the_notes() {
+        let help = help_lines(Mode::Chat).join("\n");
+        for row in keymap::BINDINGS
+            .iter()
+            .filter(|b| matches!(b.mode, Mode::Chat | Mode::Any))
+        {
+            assert!(help.contains(row.keys), "{}", row.keys);
+        }
+        for text in [
+            "/reasoning",
+            "/retry",
+            "/new",
+            "/help",
+            "Input is one line. Tools the model requests are shown, never run.",
+            "Ollama",
+        ] {
+            assert!(help.contains(text), "{text}");
+        }
+        assert!(!help.contains("Tab / Shift-Tab"), "no Normal-mode rows");
     }
 }

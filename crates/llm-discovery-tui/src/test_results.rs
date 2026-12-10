@@ -6,7 +6,7 @@ use llm_discovery::ScanEvent;
 use ratatui::style::Color;
 use serde_json::{Value, json};
 
-use crate::app::{App, CachedInfo, EndpointView, Focus, SelectionKey};
+use crate::app::{App, CachedInfo, EndpointView, Focus, InputMode, SelectionKey};
 use crate::msg::{AppMsg, Envelope};
 use crate::style::{ColorMode, Styles};
 use crate::test_render::{colors_used, render, render_with_styles};
@@ -33,19 +33,19 @@ fn pane(screen: &str) -> String {
         .join(" ")
 }
 
-fn plain() -> Styles {
+pub(crate) fn plain() -> Styles {
     Styles::new(ColorMode::Plain)
 }
 
-fn colour() -> Styles {
+pub(crate) fn colour() -> Styles {
     Styles::new(ColorMode::Color)
 }
 
-fn code(code: KeyCode) -> KeyEvent {
+pub(crate) fn code(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-fn endpoint(ip: &str, port: u16, extra: &Value) -> Value {
+pub(crate) fn endpoint(ip: &str, port: u16, extra: &Value) -> Value {
     let mut base = json!({
         "base_url": format!("http://{ip}:{port}"), "host": {"ip": ip}, "port": port,
         "provider": "ollama", "provider_name": "Ollama", "version": "0.13.1",
@@ -58,7 +58,7 @@ fn endpoint(ip: &str, port: u16, extra: &Value) -> Value {
     base
 }
 
-fn model(ep: &Value, id: &str, card: &Value) -> Value {
+pub(crate) fn model(ep: &Value, id: &str, card: &Value) -> Value {
     let mut c = json!({"id": id, "load_state": "unknown", "enriched": false});
     for (k, v) in card.as_object().expect("object") {
         c[k] = v.clone();
@@ -66,12 +66,12 @@ fn model(ep: &Value, id: &str, card: &Value) -> Value {
     json!({"schema_version": 1, "endpoint": ep, "card": c})
 }
 
-fn started(caps: &[&str]) -> Value {
+pub(crate) fn started(caps: &[&str]) -> Value {
     json!({"event": "started", "scan_id": "s1", "targets": ["192.168.1.0/24"], "hosts": 254,
         "ports": [11434], "capabilities": caps, "permits": {"connect": 4, "http": 2}})
 }
 
-fn finished(hosts: u64, alive: Option<u64>, cancelled: bool) -> Value {
+pub(crate) fn finished(hosts: u64, alive: Option<u64>, cancelled: bool) -> Value {
     let mut v = json!({"event": "finished", "scan_id": "s1", "duration_ms": 5, "hosts": hosts,
         "ports_probed": 11, "ports_open": 3, "endpoints": 0, "endpoints_auth_required": 0,
         "endpoints_tls_failed": 0, "models": 0, "warnings": 0, "cancelled": cancelled,
@@ -89,7 +89,7 @@ fn sweep_stats(timed_out: u64) -> Value {
         "budget_exhausted": 0, "suppressed": 0}})
 }
 
-fn feed(app: &mut App, events: &[Value]) {
+pub(crate) fn feed(app: &mut App, events: &[Value]) {
     for e in events {
         let ev: ScanEvent = serde_json::from_value(e.clone()).expect("event");
         let msg = match ev {
@@ -103,14 +103,14 @@ fn feed(app: &mut App, events: &[Value]) {
     }
 }
 
-fn fresh(w: u16, h: u16) -> App {
+pub(crate) fn fresh(w: u16, h: u16) -> App {
     let mut app = App::new(w, h);
     app.scan_started(GEN);
     app
 }
 
 /// Two Ollama models (one enriched), an SGLang server that wants a key, and an open port.
-fn found(w: u16, h: u16) -> App {
+pub(crate) fn found(w: u16, h: u16) -> App {
     let mut app = fresh(w, h);
     let ollama = endpoint("192.168.1.20", 11434, &json!({}));
     let sglang = endpoint(
@@ -382,8 +382,11 @@ fn collapsing_from_a_card_moves_the_selection_to_the_header() {
     app.on_key(&code(KeyCode::Down));
     app.on_key(&code(KeyCode::Down));
     assert!(matches!(app.selection, Some(SelectionKey::Model(..))));
-    // Enter on a card does not fold.
+    // Enter on a card does not fold: it opens the chat, and Ctrl-D on the empty input closes it again.
     app.on_key(&code(KeyCode::Enter));
+    assert!(matches!(app.mode, InputMode::Chat));
+    app.on_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(matches!(app.mode, InputMode::Normal));
     assert!(matches!(app.selection, Some(SelectionKey::Model(..))));
     app.on_key(&code(KeyCode::Left));
     assert!(

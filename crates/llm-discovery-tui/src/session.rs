@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::app::{App, CachedInfo, CopyPayload, EndpointView};
 use crate::cache::{self, Cache, CacheEntry, MAX_ID_BYTES, MAX_MODEL_IDS, Notice};
+use crate::chat::{ChatBackend, DisabledBackend};
 use crate::cli::Cli;
 use crate::clipboard::{self, System, Toast};
 use crate::clock::Clock;
@@ -266,19 +267,33 @@ pub fn start_scan(
 pub struct Session<C: Clock> {
     clipboard: System,
     clock: C,
+    chat: Box<dyn ChatBackend>,
 }
 
 impl<C: Clock> Session<C> {
-    /// Hooks that tell time with `clock`.
+    /// Hooks that tell time with `clock`. Chat is refused until [`Session::with_chat`] says otherwise.
     pub fn new(clock: C) -> Self {
         Self {
             clipboard: System::default(),
             clock,
+            chat: Box::new(DisabledBackend),
         }
+    }
+
+    /// The same hooks, with `backend` answering chat turns (step 3.2c passes the client adapter).
+    #[must_use]
+    #[allow(dead_code)] // Used by main.rs once the adapter exists.
+    pub fn with_chat(mut self, backend: Box<dyn ChatBackend>) -> Self {
+        self.chat = backend;
+        self
     }
 }
 
 impl<C: Clock> Hooks for Session<C> {
+    fn chat(&self) -> &dyn ChatBackend {
+        self.chat.as_ref()
+    }
+
     fn copy(&mut self, app: &App, payload: &CopyPayload) -> Toast {
         let label = view::render_safe(&payload.label);
         let size = view::bytes_label(u64::try_from(payload.json.len()).unwrap_or(u64::MAX));

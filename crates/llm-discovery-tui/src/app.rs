@@ -1,18 +1,22 @@
 //! Application state and its transitions (TRD 3.7.4). Pure: no I/O, no terminal.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
 use llm_discovery::{
-    Capabilities, Capability, DiscoveredEndpoint, ModelAccumulator, Progress, ProviderId,
-    Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, StageStats, Target, Targets,
+    Capabilities, Capability, DiscoveredEndpoint, DiscoveredModel, ModelAccumulator, Progress,
+    ProviderId, Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, StageStats, Target,
+    Targets,
 };
 
 use crate::advice;
 use crate::cache::{Cache, CacheEntry};
+use crate::chat::ChatTurn;
+use crate::chat::state::{ChatState, Outcome};
+use crate::chat::task::ChatEnvelope;
 use crate::clipboard::Toast;
 use crate::groups;
 use crate::input::TextInput;
@@ -69,6 +73,8 @@ pub enum InputMode {
     Filter(TextInput),
     /// A modal is open.
     Modal(Modal),
+    /// The chat pane is open. Its text lives in [`App::chat`].
+    Chat,
 }
 
 impl InputMode {
@@ -80,6 +86,7 @@ impl InputMode {
             Self::EditTargets(_) => Mode::EditTargets,
             Self::Filter(_) => Mode::Filter,
             Self::Modal(_) => Mode::Modal,
+            Self::Chat => Mode::Chat,
         }
     }
 }
@@ -161,6 +168,21 @@ pub enum Effect {
     CancelScan,
     /// Copy the selection: the loop asks [`App::copy_payload`] what to copy.
     Copy,
+    /// The chat was opened: the loop works out the key notice (D34).
+    OpenChat,
+    /// Start a turn for the last user message: the loop stops any running one first, then starts a
+    /// turn from [`App::chat_history`] with [`App::chat_generation`].
+    SendChat,
+    /// Same as `SendChat`, from the retry key.
+    RetryChat,
+    /// Stop the running turn.
+    CancelChat,
+    /// The chat was closed: stop any running turn.
+    CloseChat,
+    /// The conversation was cleared: stop any running turn.
+    ClearChat,
+    /// Reasoning was shown or hidden. Nothing to do but redraw.
+    ToggleReasoning,
 }
 
 /// What the copy key puts on the clipboard.
@@ -254,6 +276,18 @@ pub struct App {
     pub generation: u64,
     /// Whether the screen must be redrawn.
     pub dirty: bool,
+    /// The open chat, when there is one (also while a modal is open over it).
+    pub chat: Option<ChatState>,
+    /// The model the open chat talks to.
+    pub chat_model: Option<DiscoveredModel>,
+    /// The (origin, model id) of the open chat.
+    chat_key: Option<(String, String)>,
+    /// Closed chats, kept until the TUI exits so that reopening restores the transcript.
+    chat_cache: HashMap<(String, String), ChatState>,
+    /// The help modal was opened from the chat, so closing it returns there.
+    pub chat_behind_modal: bool,
+    /// The time of the last tick, for the flash, the spinner and the loading label.
+    pub now: Instant,
 }
 
 /// The most warnings kept; a noisy scan must not grow memory without bound.
@@ -340,6 +374,12 @@ impl App {
             warnings_dropped: 0,
             generation: 0,
             dirty: true,
+            chat: None,
+            chat_model: None,
+            chat_key: None,
+            chat_cache: HashMap::new(),
+            chat_behind_modal: false,
+            now: Instant::now(),
         }
     }
 
@@ -622,6 +662,7 @@ impl App {
             return Effect::Quit;
         }
         let before = self.mode.keymap_mode();
+        let had_chat_behind = self.chat_behind_modal;
         let effect = match &mut self.mode {
             InputMode::EditTargets(input) | InputMode::Filter(input) => {
                 if matches!(action, Action::Commit | Action::Cancel) {
@@ -631,9 +672,18 @@ impl App {
                 }
                 Effect::None
             }
+            InputMode::Chat => self.apply_chat(action),
             InputMode::Modal(_) => {
                 match action {
-                    Action::CloseModal => self.mode = InputMode::Normal,
+                    Action::CloseModal => {
+                        // Help opened from the chat returns to it, draft and scroll untouched.
+                        self.mode = if self.chat_behind_modal && self.chat.is_some() {
+                            InputMode::Chat
+                        } else {
+                            InputMode::Normal
+                        };
+                        self.chat_behind_modal = false;
+                    }
                     Action::Up
                     | Action::Down
                     | Action::PageUp
@@ -649,8 +699,145 @@ impl App {
         debug_assert!(
             before == self.mode.keymap_mode()
                 || keymap::next_mode(before, action) == self.mode.keymap_mode()
+                // Two moves the keymap cannot know, because they depend on state: Enter on a model
+                // opens the chat, and closing the help modal returns to a chat only when one is behind it.
+                || (before == Mode::Normal
+                    && self.mode.keymap_mode() == Mode::Chat
+                    && effect == Effect::OpenChat)
+                || (before == Mode::Modal
+                    && self.mode.keymap_mode() == Mode::Chat
+                    && had_chat_behind)
         );
         effect
+    }
+
+    // --- Chat ---
+
+    /// Whether the chat pane is on screen: open, or behind the help modal.
+    #[must_use]
+    pub fn chat_visible(&self) -> bool {
+        self.chat.is_some() && (matches!(self.mode, InputMode::Chat) || self.chat_behind_modal)
+    }
+
+    /// The generation of the open chat's current turn.
+    #[must_use]
+    pub fn chat_generation(&self) -> u64 {
+        self.chat.as_ref().map_or(0, ChatState::generation)
+    }
+
+    /// The turns to send for the open chat.
+    #[must_use]
+    pub fn chat_history(&self) -> &[ChatTurn] {
+        self.chat.as_ref().map_or(&[], ChatState::history)
+    }
+
+    /// Applies a message from the chat turn. A message from another generation, or for a chat that is
+    /// closed, is dropped.
+    pub fn on_chat_msg(&mut self, envelope: ChatEnvelope) {
+        if let Some(chat) = &mut self.chat
+            && chat.on_msg(envelope, self.now)
+        {
+            self.dirty = true;
+        }
+    }
+
+    /// Sets the key notice of the open chat (D34).
+    pub fn set_chat_notice(&mut self, notice: Option<&str>) {
+        if let Some(chat) = &mut self.chat {
+            chat.set_notice(notice);
+            self.dirty = true;
+        }
+    }
+
+    /// The backend could not start the turn.
+    pub fn chat_start_failed(&mut self, reason: &str) {
+        if let Some(chat) = &mut self.chat {
+            chat.start_failed(reason);
+            self.dirty = true;
+        }
+    }
+
+    /// Every tick: moves the clock, lets held-back text into the transcript, and keeps the spinner and
+    /// the loading label moving while a reply runs.
+    pub fn chat_tick(&mut self, now: Instant) {
+        self.now = now;
+        if let Some(chat) = &mut self.chat
+            && (chat.tick(now) || chat.streaming())
+        {
+            self.dirty = true;
+        }
+    }
+
+    fn apply_chat(&mut self, action: Action) -> Effect {
+        let Some(chat) = self.chat.as_mut() else {
+            self.mode = InputMode::Normal;
+            return Effect::None;
+        };
+        match chat.apply(action, self.now) {
+            Outcome::None if action == Action::ChatReasoning => Effect::ToggleReasoning,
+            Outcome::None => Effect::None,
+            Outcome::Start { .. } if action == Action::ChatRetry => Effect::RetryChat,
+            Outcome::Start { .. } => Effect::SendChat,
+            Outcome::Stop => Effect::CancelChat,
+            Outcome::Close { .. } => {
+                self.close_chat();
+                Effect::CloseChat
+            }
+            Outcome::Help => {
+                self.open_modal(Modal::Help);
+                Effect::None
+            }
+            Outcome::Cleared { .. } => Effect::ClearChat,
+        }
+    }
+
+    /// Opens the chat for the selected model, or says why it cannot be.
+    fn open_chat(&mut self) -> Effect {
+        let Some(SelectionKey::Model(origin, id)) = self.selection.clone() else {
+            return Effect::None;
+        };
+        let cached = self
+            .endpoints
+            .values()
+            .any(|v| groups::origin(&v.endpoint) == origin && v.cached.is_some());
+        if cached {
+            self.toast_text(view::CHAT_CACHED);
+            return Effect::None;
+        }
+        let found = self
+            .models
+            .models()
+            .iter()
+            .find(|m| groups::origin(&m.endpoint) == origin && m.id() == id)
+            .cloned();
+        let Some(model) = found else {
+            self.toast_text(view::CHAT_NO_MODEL);
+            return Effect::None;
+        };
+        let key = (origin, id);
+        self.chat = Some(self.chat_cache.remove(&key).unwrap_or_default());
+        self.chat_model = Some(model);
+        self.chat_key = Some(key);
+        self.overlay_open = false;
+        self.status = None;
+        self.mode = InputMode::Chat;
+        Effect::OpenChat
+    }
+
+    /// Closes the chat and keeps its transcript for when it is opened again.
+    fn close_chat(&mut self) {
+        if let (Some(chat), Some(key)) = (self.chat.take(), self.chat_key.take()) {
+            self.chat_cache.insert(key, chat);
+        }
+        self.chat_model = None;
+        self.chat_behind_modal = false;
+        self.mode = InputMode::Normal;
+    }
+
+    /// Shows `text` in the footer for the usual toast time.
+    fn toast_text(&mut self, text: &str) {
+        self.status = Some(view::render_safe(text).into_owned());
+        self.toast_at = Some(self.now);
     }
 
     /// Moves the open modal's first visible row, staying within what the last draw reported.
@@ -673,6 +860,7 @@ impl App {
     fn open_modal(&mut self, modal: Modal) {
         self.modal_scroll = 0;
         self.modal_limit.set(0);
+        self.chat_behind_modal = matches!(self.mode, InputMode::Chat);
         self.mode = InputMode::Modal(modal);
     }
 
@@ -767,10 +955,6 @@ impl App {
             Action::Collapse => true,
             _ => !view.collapsed,
         };
-        // Enter on a model card has nothing to fold.
-        if on_model && action == Action::ToggleGroup {
-            return;
-        }
         view.collapsed = collapse;
         if collapse && on_model {
             self.selection = Some(SelectionKey::Endpoint(origin));
@@ -836,6 +1020,13 @@ impl App {
             | Action::Home
             | Action::End => self.move_cursor(action),
             Action::ToggleCheck => self.toggle_at_cursor(),
+            // Enter on a model opens its chat; on a group header it folds the group.
+            Action::ToggleGroup
+                if self.focus == Focus::Results
+                    && matches!(self.selection, Some(SelectionKey::Model(..))) =>
+            {
+                return self.open_chat();
+            }
             Action::ToggleGroup | Action::Expand | Action::Collapse
                 if self.focus == Focus::Results =>
             {

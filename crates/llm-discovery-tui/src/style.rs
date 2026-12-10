@@ -39,6 +39,13 @@ impl Styles {
         Self { mode }
     }
 
+    /// Whether moving parts (a spinner frame) may change between frames. With `NO_COLOR` the screen holds
+    /// still, which is also what a screen reader or a log of the screen wants.
+    #[must_use]
+    pub fn animated(&self) -> bool {
+        self.mode == ColorMode::Color
+    }
+
     fn tint(&self, color: Color) -> Style {
         match self.mode {
             ColorMode::Color => Style::new().fg(color),

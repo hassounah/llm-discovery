@@ -9,9 +9,12 @@ use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{App, CopyPayload, Effect};
+use crate::chat::task::{ChatEnvelope, forward as forward_chat};
+use crate::chat::{ChatBackend, ChatHandle, DisabledBackend, key_choice};
 use crate::clipboard::Toast;
 use crate::forwarder::TICK;
 use crate::msg::{CHANNEL_CAPACITY, Envelope};
@@ -36,6 +39,61 @@ pub trait Hooks {
     fn copy(&mut self, app: &App, payload: &CopyPayload) -> Toast;
     /// A scan ended, by finishing or failing. Remembers what should be remembered.
     fn scan_ended(&mut self, app: &mut App);
+    /// The backend that answers chat turns. Without the `chat` feature, and in tests that do not care,
+    /// it refuses to start one.
+    fn chat(&self) -> &dyn ChatBackend {
+        &DisabledBackend
+    }
+    /// An environment variable, for the chat's key choice (D34). Tests override it.
+    fn env(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+}
+
+/// How many chat messages can wait for the loop.
+pub const CHAT_CHANNEL_CAPACITY: usize = 64;
+
+/// A running chat turn: the backend's handle, and the task that sanitizes and forwards its events.
+struct ChatRun {
+    handle: ChatHandle,
+    forwarder: JoinHandle<()>,
+}
+
+impl ChatRun {
+    fn stop(mut self) {
+        self.handle.cancel();
+        self.forwarder.abort();
+    }
+}
+
+fn stop_chat(run: &mut Option<ChatRun>) {
+    if let Some(run) = run.take() {
+        run.stop();
+    }
+}
+
+/// Starts the turn the chat state has asked for. The old turn, if any, stops first.
+fn start_turn(
+    app: &mut App,
+    hooks: &dyn Hooks,
+    tx: &mpsc::Sender<ChatEnvelope>,
+    run: &mut Option<ChatRun>,
+) {
+    stop_chat(run);
+    let Some(model) = app.chat_model.clone() else {
+        return;
+    };
+    let choice = key_choice::choose(&model, |name| hooks.env(name));
+    app.set_chat_notice(choice.notice.as_deref());
+    let key = choice.key.map(key_choice::ChatKey::into_string);
+    match hooks.chat().start(&model, key, app.chat_history()) {
+        Ok(mut handle) => {
+            let events = handle.take_events();
+            let forwarder = tokio::spawn(forward_chat(app.chat_generation(), events, tx.clone()));
+            *run = Some(ChatRun { handle, forwarder });
+        }
+        Err(reason) => app.chat_start_failed(&reason),
+    }
 }
 
 /// Hooks that do nothing: a copy fails with a toast, and nothing is remembered.
@@ -115,6 +173,8 @@ where
     let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let (chat_tx, mut chat_rx) = mpsc::channel(CHAT_CHANNEL_CAPACITY);
+    let mut chat_run: Option<ChatRun> = None;
     let mut handle: Option<ScanHandle> = None;
     let mut stats = Stats { draws: 0 };
     if auto_start && app.request_start() == Effect::StartScan {
@@ -124,9 +184,22 @@ where
         tokio::select! {
             event = events.next() => match event {
                 None => break,
-                Some(Err(e)) => return finish(handle, Err(e)),
+                Some(Err(e)) => return finish(handle, chat_run, Err(e)),
                 Some(Ok(Event::Key(key))) => match app.on_key(&key) {
                     Effect::Quit => break,
+                    Effect::OpenChat => {
+                        if let Some(model) = &app.chat_model {
+                            let notice = key_choice::choose(model, |name| hooks.env(name)).notice;
+                            app.set_chat_notice(notice.as_deref());
+                        }
+                    }
+                    Effect::SendChat | Effect::RetryChat => {
+                        start_turn(app, &*hooks, &chat_tx, &mut chat_run);
+                    }
+                    Effect::CancelChat | Effect::CloseChat | Effect::ClearChat => {
+                        stop_chat(&mut chat_run);
+                    }
+                    Effect::ToggleReasoning => {}
                     Effect::StartScan => begin(app, start, &tx, &mut handle),
                     Effect::CancelScan => {
                         if let Some(h) = &handle {
@@ -158,8 +231,10 @@ where
                     }
                 }
             }
+            Some(envelope) = chat_rx.recv() => app.on_chat_msg(envelope),
             _ = tick.tick() => {
-                app.expire_toast(Instant::now());
+                app.chat_tick(Instant::now());
+                app.expire_toast(app.now);
                 if app.dirty {
                     terminal
                         .draw(|frame| ui::draw(frame, app, &styles))
@@ -170,7 +245,7 @@ where
             }
         }
     }
-    finish(handle, Ok(stats))
+    finish(handle, chat_run, Ok(stats))
 }
 
 /// Starts a scan as the next generation.
@@ -190,10 +265,16 @@ fn begin(
     }
 }
 
-fn finish(handle: Option<ScanHandle>, result: io::Result<Stats>) -> io::Result<Stats> {
+/// Leaving the loop: stops the scan and the chat turn.
+fn finish(
+    handle: Option<ScanHandle>,
+    mut chat_run: Option<ChatRun>,
+    result: io::Result<Stats>,
+) -> io::Result<Stats> {
     if let Some(h) = handle {
         (h.cancel)();
     }
+    stop_chat(&mut chat_run);
     result
 }
 
