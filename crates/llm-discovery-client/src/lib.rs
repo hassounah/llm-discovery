@@ -18,11 +18,14 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// `backend`, `dispatch` and `transport` have no caller until the factories land (2.3a-1); the allows go then.
+#[allow(dead_code)]
 mod backend;
 #[cfg(feature = "blocking")]
 #[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
 pub mod blocking;
 mod chat;
+#[allow(dead_code)]
 mod dispatch;
 mod embed;
 mod endpoint;
@@ -33,6 +36,7 @@ pub mod mock;
 mod options;
 mod schema;
 mod support;
+#[allow(dead_code)]
 mod transport;
 
 pub use chat::{
