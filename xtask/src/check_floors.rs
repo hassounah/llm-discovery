@@ -1,0 +1,862 @@
+//! `cargo xtask check-floors` (D62): every workspace dependency requirement's lower bound must build.
+//!
+//! For each workspace edge C -> D (a normal dependency with both `path` and `version`, from a
+//! publishable C), let L be the requirement's lower bound:
+//!
+//! - if D's local version is not on crates.io and L equals it, the edge passes (D ships from this tree);
+//! - otherwise L must be on crates.io, and C must build against it: in a temporary copy of the
+//!   workspace C's line becomes `version = "=L"` with no `path`, and `cargo check -p C --locked` runs.
+//!
+//! The registry is queried through the sparse index and fails closed: anything but a 200 or a 404 is
+//! an error. Never run this in a job that holds a registry token.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
+use serde_json::Value;
+
+/// Sent on every crates.io request (D38).
+pub const USER_AGENT: &str = "llm-discovery-release (github.com/hassounah/llm-discovery)";
+
+/// A `major.minor.patch` version. A missing minor or patch counts as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+impl Version {
+    /// Parses `1`, `1.2` or `1.2.3`, ignoring a leading operator, `v`, `*` fields and any
+    /// pre-release or build suffix.
+    fn parse(text: &str) -> Option<Self> {
+        let text = text
+            .trim()
+            .trim_start_matches(['^', '~', '=', '>', '<', 'v', ' ']);
+        let core = text.split(['-', '+']).next().unwrap_or_default();
+        let mut parts = core.split('.');
+        let mut next = || match parts.next() {
+            None | Some("*" | "x" | "X") => Some(0),
+            Some(p) => p.parse::<u64>().ok(),
+        };
+        let major = next()?;
+        let minor = next()?;
+        let patch = next()?;
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// The lower bound of a version requirement: `"0.1"`, `"0.1.1"`, `"^0.1.2"` and `"=0.1.2"` give their
+/// stated version, and `">=0.1, <0.3"` gives `0.1.0`. Upper-bound comparators are ignored; with several
+/// lower bounds the highest one is the bound of the intersection.
+///
+/// # Errors
+///
+/// Returns a message when the requirement has no lower bound or cannot be read.
+pub fn lower_bound(req: &str) -> Result<Version, String> {
+    let mut best: Option<Version> = None;
+    for part in req.split(',') {
+        let part = part.trim();
+        if part.is_empty() || part.starts_with('<') {
+            continue;
+        }
+        let v = Version::parse(part)
+            .ok_or_else(|| format!("cannot read the version requirement `{req}`"))?;
+        best = Some(best.map_or(v, |b| b.max(v)));
+    }
+    best.ok_or_else(|| format!("the version requirement `{req}` has no lower bound"))
+}
+
+/// A workspace dependency edge to check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    /// The depending (publishable) package, C.
+    pub from: String,
+    /// The dependency, D.
+    pub to: String,
+    /// The requirement as written.
+    pub req: String,
+    /// Its lower bound, L.
+    pub lower: Version,
+    /// D's version in this tree.
+    pub local: Version,
+}
+
+/// Reads the edges to check from `cargo metadata --format-version 1` output.
+///
+/// # Errors
+///
+/// Returns a message when the document lacks the expected fields or a requirement cannot be read.
+pub fn edges(metadata: &Value) -> Result<Vec<Edge>, String> {
+    let members: BTreeSet<&str> = metadata
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .ok_or("cargo metadata has no `workspace_members`")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let packages = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or("cargo metadata has no `packages`")?;
+    let workspace: Vec<&Value> = packages
+        .iter()
+        .filter(|p| {
+            p.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| members.contains(id))
+        })
+        .collect();
+    if workspace.is_empty() {
+        return Err("cargo metadata lists no workspace package".to_owned());
+    }
+    let local_version = |name: &str| -> Option<Version> {
+        workspace
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|p| p.get("version").and_then(Value::as_str))
+            .and_then(Version::parse)
+    };
+    let mut out = Vec::new();
+    for pkg in &workspace {
+        // `publish = false` is `[]`; `null` means any registry.
+        if pkg
+            .get("publish")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
+        let from = pkg
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("a workspace package has no name")?;
+        let deps = pkg
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for dep in deps {
+            let normal = dep.get("kind").is_none_or(Value::is_null);
+            let has_path = dep.get("path").is_some_and(Value::is_string);
+            let req = dep.get("req").and_then(Value::as_str).unwrap_or("*");
+            let name = dep.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !normal || !has_path || req == "*" {
+                continue;
+            }
+            let Some(local) = local_version(name) else {
+                continue;
+            };
+            out.push(Edge {
+                from: from.to_owned(),
+                to: name.to_owned(),
+                req: req.to_owned(),
+                lower: lower_bound(req).map_err(|e| format!("{from} -> {name}: {e}"))?,
+                local,
+            });
+        }
+    }
+    out.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    Ok(out)
+}
+
+/// A version listed in the sparse index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The version string.
+    pub vers: String,
+    /// Whether it was yanked.
+    pub yanked: bool,
+}
+
+/// What crates.io knows about a crate.
+pub trait Registry {
+    /// The versions of `name`, or `None` when the crate is not published (HTTP 404).
+    ///
+    /// # Errors
+    ///
+    /// Anything other than a 200 or a 404 is an error: the check fails closed.
+    fn versions(&self, name: &str) -> Result<Option<Vec<Published>>, String>;
+}
+
+/// The sparse-index path of a crate name: `1/n`, `2/n`, `3/c/name` or `ab/cd/name`.
+pub fn index_path(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.len() {
+        0 => String::new(),
+        1 | 2 => format!("{}/{lower}", lower.len()),
+        3 => format!("3/{}/{lower}", &lower[..1]),
+        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+    }
+}
+
+/// Parses the sparse-index body: one JSON object per line with `vers` and `yanked`.
+///
+/// # Errors
+///
+/// Returns a message for a line that is not such an object, or for an empty body.
+pub fn parse_index(body: &str) -> Result<Vec<Published>, String> {
+    let mut out = Vec::new();
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("invalid index line: {e}"))?;
+        let vers = v
+            .get("vers")
+            .and_then(Value::as_str)
+            .ok_or("an index line has no `vers`")?;
+        let yanked = v.get("yanked").and_then(Value::as_bool).unwrap_or(false);
+        out.push(Published {
+            vers: vers.to_owned(),
+            yanked,
+        });
+    }
+    if out.is_empty() {
+        return Err("the index answered 200 with no versions".to_owned());
+    }
+    Ok(out)
+}
+
+/// Queries `index.crates.io` through `curl`.
+pub struct CurlRegistry;
+
+impl Registry for CurlRegistry {
+    fn versions(&self, name: &str) -> Result<Option<Vec<Published>>, String> {
+        let url = format!("https://index.crates.io/{}", index_path(name));
+        let output = Command::new("curl")
+            .args(["--proto", "=https", "--max-time", "30", "--retry", "3"])
+            .args(["--silent", "--show-error", "--user-agent", USER_AGENT])
+            .args(["--write-out", "\n%{http_code}", &url])
+            .output()
+            .map_err(|e| format!("failed to run curl: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "curl {url} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        interpret(&String::from_utf8_lossy(&output.stdout), &url)
+    }
+}
+
+/// Splits curl's `body\nstatus` output and applies the fail-closed status rule.
+fn interpret(stdout: &str, url: &str) -> Result<Option<Vec<Published>>, String> {
+    let (body, status) = stdout
+        .rsplit_once('\n')
+        .ok_or_else(|| format!("{url}: no HTTP status in the curl output"))?;
+    match status.trim() {
+        "404" => Ok(None),
+        "200" => parse_index(body).map(Some),
+        other => Err(format!("{url}: unexpected HTTP status `{other}`")),
+    }
+}
+
+/// What to do with one edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// D ships from this tree at exactly the required version.
+    Pass,
+    /// L is on crates.io, so C must build against it.
+    Build,
+    /// The edge fails, with the reason and the fix.
+    Fail(String),
+}
+
+/// The decision table of D62, given what crates.io lists for D (`None`: not published).
+pub fn decide(edge: &Edge, published: Option<&[Published]>) -> Verdict {
+    let local = edge.local.to_string();
+    let lower = edge.lower.to_string();
+    let local_published = published.is_some_and(|p| p.iter().any(|v| v.vers == local));
+    if !local_published && edge.lower == edge.local {
+        return Verdict::Pass;
+    }
+    let lower_usable = published.is_some_and(|p| p.iter().any(|v| v.vers == lower && !v.yanked));
+    if lower_usable {
+        Verdict::Build
+    } else {
+        Verdict::Fail(format!(
+            "requirement `{}` has lower bound {lower}, which is not on crates.io (or is yanked) and is not \
+             the version in this tree; raise the requirement to {local}",
+            edge.req
+        ))
+    }
+}
+
+/// Builds C against D at L.
+pub trait Builder {
+    /// Runs the build check for `edge`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the output that explains the failure.
+    fn check(&self, edge: &Edge) -> Result<(), String>;
+}
+
+/// Checks every edge. Returns one problem line per failing edge.
+///
+/// # Errors
+///
+/// Returns a message when the registry cannot be queried (fail closed).
+pub fn check_edges(
+    edges: &[Edge],
+    registry: &dyn Registry,
+    builder: &dyn Builder,
+) -> Result<Vec<String>, String> {
+    let mut problems = Vec::new();
+    for edge in edges {
+        let published = registry.versions(&edge.to)?;
+        match decide(edge, published.as_deref()) {
+            Verdict::Pass => println!(
+                "check-floors: {} -> {} `{}`: ok (ships from this tree)",
+                edge.from, edge.to, edge.req
+            ),
+            Verdict::Fail(why) => problems.push(format!("{} -> {}: {why}", edge.from, edge.to)),
+            Verdict::Build => match builder.check(edge) {
+                Ok(()) => println!(
+                    "check-floors: {} -> {} `{}`: ok (builds against {})",
+                    edge.from, edge.to, edge.req, edge.lower
+                ),
+                Err(output) => problems.push(format!(
+                    "{} -> {}: does not build against {} {}; raise the requirement to {}\n{output}",
+                    edge.from, edge.to, edge.to, edge.lower, edge.local
+                )),
+            },
+        }
+    }
+    Ok(problems)
+}
+
+/// Rewrites the `dep` entries of a manifest to `version = "=lower"` with no `path`.
+///
+/// Only inline-table entries in a dependencies section are rewritten (normal, dev and build alike, so
+/// the temporary workspace has no second copy of D).
+///
+/// # Errors
+///
+/// Fails closed when no entry is found or one has a form this does not understand.
+pub fn rewrite_manifest(manifest: &str, dep: &str, lower: Version) -> Result<String, String> {
+    let path_re = Regex::new(r#"\s*path\s*=\s*"[^"]*"\s*,?"#).map_err(|e| e.to_string())?;
+    let version_re = Regex::new(r#"version\s*=\s*"[^"]*""#).map_err(|e| e.to_string())?;
+    let entry =
+        Regex::new(&format!(r"^\s*{}\s*=\s*\{{", regex::escape(dep))).map_err(|e| e.to_string())?;
+    let mut in_deps = false;
+    let mut changed = 0;
+    let mut out = String::with_capacity(manifest.len());
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_deps = trimmed.contains("dependencies");
+        }
+        if in_deps && entry.is_match(line) {
+            if line.contains("workspace") || !version_re.is_match(line) {
+                return Err(format!("cannot rewrite the `{dep}` entry: {trimmed}"));
+            }
+            let no_path = path_re.replace(line, "");
+            let rewritten = version_re.replace(&no_path, format!(r#"version = "={lower}""#));
+            out.push_str(&rewritten);
+            changed += 1;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if changed == 0 {
+        return Err(format!("found no `{dep}` dependency entry to rewrite"));
+    }
+    Ok(out)
+}
+
+/// The `(name, version, source)` of every `[[package]]` in a `Cargo.lock`.
+fn lock_entries(lock: &str) -> BTreeSet<(String, String, String)> {
+    let mut out = BTreeSet::new();
+    let (mut name, mut version, mut source) = (String::new(), String::new(), String::new());
+    let mut flush = |n: &mut String, v: &mut String, s: &mut String| {
+        if !n.is_empty() {
+            out.insert((std::mem::take(n), std::mem::take(v), std::mem::take(s)));
+        }
+    };
+    for line in lock.lines() {
+        let line = line.trim();
+        if line == "[[package]]" {
+            flush(&mut name, &mut version, &mut source);
+        } else if let Some(v) = line.strip_prefix("name = ") {
+            name = v.trim_matches('"').to_owned();
+        } else if let Some(v) = line.strip_prefix("version = ") {
+            version = v.trim_matches('"').to_owned();
+        } else if let Some(v) = line.strip_prefix("source = ") {
+            source = v.trim_matches('"').to_owned();
+        }
+    }
+    flush(&mut name, &mut version, &mut source);
+    out
+}
+
+/// Checks that going from `before` to `after` removed or changed no locked package other than `dep`.
+///
+/// Packages may be added: D at L brings its own dependencies. A locked third-party package that moved
+/// would mean the check ran against newer versions than the repository tests.
+///
+/// # Errors
+///
+/// Returns the packages that changed.
+pub fn lock_diff_only_adds_or_touches(before: &str, after: &str, dep: &str) -> Result<(), String> {
+    let (before, after) = (lock_entries(before), lock_entries(after));
+    let changed: Vec<String> = before
+        .difference(&after)
+        .filter(|(name, _, _)| name != dep)
+        .map(|(n, v, _)| format!("{n} {v}"))
+        .collect();
+    if changed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the temporary lock file changed packages other than `{dep}`: {}",
+            changed.join(", ")
+        ))
+    }
+}
+
+/// Copies the workspace without `target/` and `.git/`.
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let to = dst.join(&name);
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &to)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &to)
+                .map_err(|e| format!("copy {}: {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds C against D at L in a temporary copy of the workspace.
+pub struct CargoBuilder {
+    root: PathBuf,
+}
+
+impl CargoBuilder {
+    /// A builder for the workspace at `root`.
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+        }
+    }
+
+    fn cargo(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        Command::new("timeout")
+            .arg("1800")
+            .arg(cargo)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run cargo: {e}"))
+    }
+
+    fn check_in(&self, tmp: &Path, edge: &Edge) -> Result<(), String> {
+        copy_tree(&self.root, tmp)?;
+        let pkg_dir = fs::read_dir(tmp.join("crates"))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                fs::read_to_string(p.join("Cargo.toml"))
+                    .is_ok_and(|t| t.contains(&format!("name = \"{}\"", edge.from)))
+            })
+            .ok_or_else(|| format!("no crate directory for `{}`", edge.from))?;
+        let manifest_path = pkg_dir.join("Cargo.toml");
+        let manifest = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+        let rewritten = rewrite_manifest(&manifest, &edge.to, edge.lower)?;
+        fs::write(&manifest_path, rewritten).map_err(|e| e.to_string())?;
+        let lock_path = tmp.join("Cargo.lock");
+        let before = fs::read_to_string(&lock_path).unwrap_or_default();
+        // An unlocked `cargo metadata` adds the registry copy of D to the lock file and leaves every
+        // other locked package where it is; `cargo update --precise` cannot, as D is not in the lock yet.
+        let meta = Self::cargo(tmp, &["metadata", "--format-version", "1"])?;
+        if !meta.status.success() {
+            return Err(format!(
+                "resolution failed (a third-party or registry problem, not necessarily a floor failure):\n{}",
+                String::from_utf8_lossy(&meta.stderr)
+            ));
+        }
+        let after = fs::read_to_string(&lock_path).map_err(|e| e.to_string())?;
+        lock_diff_only_adds_or_touches(&before, &after, &edge.to)?;
+        let check = Self::cargo(tmp, &["check", "-p", &edge.from, "--locked"])?;
+        if check.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&check.stderr).into_owned())
+        }
+    }
+}
+
+impl Builder for CargoBuilder {
+    fn check(&self, edge: &Edge) -> Result<(), String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "check-floors-{}-{}-{nanos}",
+            std::process::id(),
+            edge.from
+        ));
+        let result = self.check_in(&tmp, edge);
+        // Best effort: a leftover temp directory is not a check failure.
+        let _ = fs::remove_dir_all(&tmp);
+        result
+    }
+}
+
+/// Runs the check over the workspace at `root`.
+///
+/// # Errors
+///
+/// Returns a message when `cargo metadata` or the registry cannot be read.
+pub fn run(root: &Path) -> Result<Vec<String>, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .output()
+        .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let metadata: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid cargo metadata: {e}"))?;
+    let edges = edges(&metadata)?;
+    if edges.is_empty() {
+        return Err("found no workspace dependency edge with a path and a version".to_owned());
+    }
+    check_edges(&edges, &CurlRegistry, &CargoBuilder::new(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    fn edge(req: &str, local: &str) -> Edge {
+        Edge {
+            from: "client".into(),
+            to: "core".into(),
+            req: req.into(),
+            lower: lower_bound(req).unwrap(),
+            local: v(local),
+        }
+    }
+
+    fn published(versions: &[&str]) -> Vec<Published> {
+        versions
+            .iter()
+            .map(|s| Published {
+                vers: (*s).into(),
+                yanked: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_five_bound_forms() {
+        assert_eq!(lower_bound("0.1").unwrap(), v("0.1.0"));
+        assert_eq!(lower_bound("0.1.1").unwrap(), v("0.1.1"));
+        assert_eq!(lower_bound("^0.1.2").unwrap(), v("0.1.2"));
+        assert_eq!(lower_bound("=0.1.2").unwrap(), v("0.1.2"));
+        assert_eq!(lower_bound(">=0.1, <0.3").unwrap(), v("0.1.0"));
+    }
+
+    #[test]
+    fn other_requirement_shapes() {
+        assert_eq!(lower_bound("~1.2").unwrap(), v("1.2.0"));
+        assert_eq!(lower_bound("1").unwrap(), v("1.0.0"));
+        assert_eq!(lower_bound(">=0.1.0, >=0.1.4, <0.2").unwrap(), v("0.1.4"));
+        assert_eq!(lower_bound("0.1.*").unwrap(), v("0.1.0"));
+        assert_eq!(lower_bound("1.2.3-alpha.1").unwrap(), v("1.2.3"));
+        assert!(lower_bound("<0.3").is_err());
+        assert!(lower_bound("not-a-version").is_err());
+        assert_eq!(v("0.1.2").to_string(), "0.1.2");
+    }
+
+    #[test]
+    fn index_paths() {
+        assert_eq!(index_path("a"), "1/a");
+        assert_eq!(index_path("ab"), "2/ab");
+        assert_eq!(index_path("abc"), "3/a/abc");
+        assert_eq!(index_path("llm-discovery"), "ll/m-/llm-discovery");
+        assert_eq!(index_path("Serde"), "se/rd/serde");
+    }
+
+    #[test]
+    fn index_bodies() {
+        let body = "{\"name\":\"x\",\"vers\":\"0.1.0\",\"yanked\":false}\n{\"vers\":\"0.1.1\",\"yanked\":true}\n";
+        let parsed = parse_index(body).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[1].yanked);
+        assert!(parse_index("").is_err());
+        assert!(parse_index("not json").is_err());
+        assert!(parse_index("{\"yanked\":false}").is_err());
+    }
+
+    #[test]
+    fn the_status_rule_fails_closed() {
+        let body = "{\"vers\":\"0.1.0\"}\n";
+        let ok = interpret(&format!("{body}\n200"), "u").unwrap().unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(interpret("\n404", "u").unwrap(), None);
+        for status in ["500", "503", "301", "000", ""] {
+            assert!(
+                interpret(&format!("{body}\n{status}"), "u").is_err(),
+                "{status}"
+            );
+        }
+        assert!(interpret("no newline", "u").is_err());
+    }
+
+    #[test]
+    fn the_decision_table() {
+        // D ships from this tree: unpublished local version, requirement equals it.
+        let e = edge("0.1.2", "0.1.2");
+        assert_eq!(decide(&e, Some(&published(&["0.1.1"]))), Verdict::Pass);
+        assert_eq!(decide(&e, None), Verdict::Pass);
+        // Local version already published: the lower bound must build.
+        let e = edge("0.1.1", "0.1.1");
+        assert_eq!(decide(&e, Some(&published(&["0.1.1"]))), Verdict::Build);
+        // Lower bound on crates.io but below the local version.
+        let e = edge("0.1", "0.1.2");
+        assert_eq!(
+            decide(&e, Some(&published(&["0.1.0", "0.1.1"]))),
+            Verdict::Build
+        );
+        // Lower bound neither local nor published.
+        let e = edge("0.1.5", "0.1.2");
+        let Verdict::Fail(why) = decide(&e, Some(&published(&["0.1.1"]))) else {
+            panic!("expected a failure");
+        };
+        assert!(why.contains("raise the requirement to 0.1.2"), "{why}");
+        // Never published and requirement differs from the local version.
+        assert!(matches!(
+            decide(&edge("0.1.1", "0.1.2"), None),
+            Verdict::Fail(_)
+        ));
+        // A yanked lower bound cannot be built against.
+        let yanked = vec![Published {
+            vers: "0.1.1".into(),
+            yanked: true,
+        }];
+        assert!(matches!(
+            decide(&edge("0.1.1", "0.1.1"), Some(&yanked)),
+            Verdict::Fail(_)
+        ));
+    }
+
+    struct FakeRegistry(Result<Option<Vec<Published>>, String>);
+
+    impl Registry for FakeRegistry {
+        fn versions(&self, _: &str) -> Result<Option<Vec<Published>>, String> {
+            self.0.clone()
+        }
+    }
+
+    struct FakeBuilder {
+        result: Result<(), String>,
+        calls: RefCell<u32>,
+    }
+
+    impl FakeBuilder {
+        fn new(result: Result<(), String>) -> Self {
+            Self {
+                result,
+                calls: RefCell::new(0),
+            }
+        }
+    }
+
+    impl Builder for FakeBuilder {
+        fn check(&self, _: &Edge) -> Result<(), String> {
+            *self.calls.borrow_mut() += 1;
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn a_registry_failure_fails_the_whole_check() {
+        for why in ["HTTP 500", "timeout"] {
+            let registry = FakeRegistry(Err(why.into()));
+            let builder = FakeBuilder::new(Ok(()));
+            let res = check_edges(&[edge("0.1.1", "0.1.1")], &registry, &builder);
+            assert_eq!(res.unwrap_err(), why);
+            assert_eq!(*builder.calls.borrow(), 0);
+        }
+    }
+
+    #[test]
+    fn a_failing_build_is_reported_with_the_fix() {
+        let registry = FakeRegistry(Ok(Some(published(&["0.1.1"]))));
+        let builder = FakeBuilder::new(Err("error[E0599]: no method".into()));
+        let problems = check_edges(&[edge("0.1.1", "0.1.2")], &registry, &builder).unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("client -> core"));
+        assert!(problems[0].contains("raise the requirement to 0.1.2"));
+        assert!(problems[0].contains("E0599"));
+    }
+
+    #[test]
+    fn passing_edges_do_not_build_and_building_edges_pass() {
+        let builder = FakeBuilder::new(Ok(()));
+        let ship = FakeRegistry(Ok(None));
+        assert!(
+            check_edges(&[edge("0.1.0", "0.1.0")], &ship, &builder)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(*builder.calls.borrow(), 0);
+        let live = FakeRegistry(Ok(Some(published(&["0.1.1"]))));
+        assert!(
+            check_edges(&[edge("0.1.1", "0.1.1")], &live, &builder)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(*builder.calls.borrow(), 1);
+    }
+
+    fn metadata() -> Value {
+        json!({
+            "workspace_members": ["core 0.1.1", "client 0.1.0", "tui 0.1.1", "xtask 0.0.0"],
+            "packages": [
+                {"id": "core 0.1.1", "name": "core", "version": "0.1.1", "publish": null, "dependencies": []},
+                {"id": "client 0.1.0", "name": "client", "version": "0.1.0", "publish": null, "dependencies": [
+                    {"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"},
+                    {"name": "core", "req": "^0.1.1", "kind": "dev", "path": "/w/core"},
+                    {"name": "serde", "req": "^1", "kind": null, "path": null}
+                ]},
+                {"id": "tui 0.1.1", "name": "tui", "version": "0.1.1", "publish": null, "dependencies": [
+                    {"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"},
+                    {"name": "client", "req": "^0.1", "kind": null, "path": "/w/client"}
+                ]},
+                {"id": "xtask 0.0.0", "name": "xtask", "version": "0.0.0", "publish": [], "dependencies": [
+                    {"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"}
+                ]},
+                {"id": "outsider 1.0.0", "name": "outsider", "version": "1.0.0", "dependencies": []}
+            ]
+        })
+    }
+
+    #[test]
+    fn edges_are_normal_path_and_version_edges_of_publishable_packages() {
+        let found = edges(&metadata()).unwrap();
+        let names: Vec<(&str, &str, String)> = found
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str(), e.lower.to_string()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("client", "core", "0.1.1".to_owned()),
+                ("tui", "client", "0.1.0".to_owned()),
+                ("tui", "core", "0.1.1".to_owned()),
+            ]
+        );
+        assert_eq!(found[1].local, v("0.1.0"));
+    }
+
+    #[test]
+    fn malformed_metadata_is_an_error() {
+        assert!(edges(&json!({})).is_err());
+        assert!(edges(&json!({"workspace_members": [], "packages": []})).is_err());
+    }
+
+    const CLIENT_MANIFEST: &str = r#"[package]
+name = "client"
+
+[dependencies]
+llm-discovery = { path = "../llm-discovery", version = "0.1.1", default-features = false }
+serde = "1"
+
+[dev-dependencies]
+llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blocking"] }
+"#;
+
+    #[test]
+    fn the_manifest_rewrite_pins_the_floor_and_drops_the_path() {
+        let out = rewrite_manifest(CLIENT_MANIFEST, "llm-discovery", v("0.1.1")).unwrap();
+        assert!(
+            out.contains(r#"llm-discovery = { version = "=0.1.1", default-features = false }"#)
+        );
+        assert!(out.contains(r#"llm-discovery = { version = "=0.1.1", features = ["blocking"] }"#));
+        assert!(!out.contains("path ="));
+        assert!(out.contains("serde = \"1\""));
+    }
+
+    #[test]
+    fn the_manifest_rewrite_fails_closed() {
+        assert!(rewrite_manifest(CLIENT_MANIFEST, "absent", v("0.1.1")).is_err());
+        let ws = "[dependencies]\nllm-discovery = { workspace = true }\n";
+        assert!(rewrite_manifest(ws, "llm-discovery", v("0.1.1")).is_err());
+        let nov = "[dependencies]\nllm-discovery = { path = \"../x\" }\n";
+        assert!(rewrite_manifest(nov, "llm-discovery", v("0.1.1")).is_err());
+        let outside = "[package]\nllm-discovery = { path = \"x\", version = \"1\" }\n";
+        assert!(rewrite_manifest(outside, "llm-discovery", v("0.1.1")).is_err());
+    }
+
+    #[test]
+    fn the_lock_diff_may_only_touch_the_dependency() {
+        let before = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"core\"\nversion = \"0.1.1\"\n";
+        let added = format!(
+            "{before}\n[[package]]\nname = \"core\"\nversion = \"0.1.1\"\nsource = \"registry+x\"\n\n[[package]]\nname = \"new\"\nversion = \"2.0.0\"\n"
+        );
+        assert!(lock_diff_only_adds_or_touches(before, &added, "core").is_ok());
+        let moved = before.replace("1.0.0", "1.0.1");
+        let err = lock_diff_only_adds_or_touches(before, &moved, "core").unwrap_err();
+        assert!(err.contains("a 1.0.0"), "{err}");
+        let dropped = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n";
+        assert!(lock_diff_only_adds_or_touches(before, dropped, "core").is_ok());
+    }
+
+    #[test]
+    fn copy_tree_skips_target_and_git() {
+        let base = std::env::temp_dir().join(format!("check-floors-test-{}", std::process::id()));
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        for dir in ["a", "target", ".git"] {
+            fs::create_dir_all(src.join(dir)).unwrap();
+            fs::write(src.join(dir).join("f.txt"), "x").unwrap();
+        }
+        fs::write(src.join("Cargo.toml"), "x").unwrap();
+        copy_tree(&src, &dst).unwrap();
+        assert!(dst.join("a/f.txt").exists() && dst.join("Cargo.toml").exists());
+        assert!(!dst.join("target").exists() && !dst.join(".git").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
