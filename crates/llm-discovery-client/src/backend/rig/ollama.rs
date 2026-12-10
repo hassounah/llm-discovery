@@ -1,0 +1,1 @@
+//! Rig backend `ollama` (placeholder).
