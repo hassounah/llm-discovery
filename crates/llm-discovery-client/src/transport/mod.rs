@@ -13,8 +13,6 @@
 //!
 //! This mirrors the core's client (`llm-discovery`, `http/client.rs`) on purpose; the TLS side is
 //! duplicated in [`tls`] with cross-reference comments (K11).
-// First used by `backend::rig::http` in step 2.2b.
-#![allow(dead_code)]
 
 mod timers;
 mod tls;
