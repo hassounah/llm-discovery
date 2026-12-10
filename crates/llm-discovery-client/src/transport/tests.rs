@@ -321,8 +321,39 @@ impl Subscriber for Capture {
     fn exit(&self, _: &Id) {}
 }
 
-#[tokio::test]
+/// Runs the logging checks in a fresh process: tracing caches a callsite's interest globally, so in a
+/// shared test process another test that sends first (with no subscriber) can leave this callsite
+/// disabled and the capture would see nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_debug_log_has_the_operation_origin_path_status_and_latency_only() {
+    let out = tokio::task::spawn_blocking(|| {
+        Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "transport::tests::debug_log_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_VAR, "log")
+            .output()
+            .expect("spawn child")
+    })
+    .await
+    .expect("join");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("CHILD_OK log"),
+        "child failed.\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Does something only when re-executed by the test above.
+#[tokio::test]
+async fn debug_log_child() {
+    if std::env::var(CHILD_VAR).as_deref() != Ok("log") {
+        return;
+    }
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     let server = ok_server().await;
@@ -351,6 +382,7 @@ async fn the_debug_log_has_the_operation_origin_path_status_and_latency_only() {
     for leaked in ["api_key", "prompt", "hello", CANARY, "canary", "?"] {
         assert!(!line.contains(leaked), "{leaked} in {line}");
     }
+    println!("CHILD_OK log");
 }
 
 // ---- Proxies (D26) ----
