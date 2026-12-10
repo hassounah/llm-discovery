@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version = "1.97.1"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/llm-discovery-client"
 readme = "README.md"
 keywords = ["llm", "ollama", "vllm", "chat", "client"]
