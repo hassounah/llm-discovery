@@ -1,12 +1,14 @@
 //! Chat requests, responses, events and model info (TRD 4.4). The traits, `ChatStream` and
 //! `ChatClient` arrive in step 2.1c.
 
+use std::fmt;
+
 use llm_discovery::ProviderId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
-use crate::error::ClientError;
+use crate::error::{ClientError, Scrubber, origin_text};
 use crate::message::{AiMessage, Message, ToolCall, ToolChoice, ToolSpec};
 use crate::options::Protocol;
 
@@ -309,8 +311,9 @@ impl ChatResponse {
     /// [`ClientError::StructuredOutput`] when the text is not the requested JSON. Text before the JSON
     /// (such as think tags) is not stripped; the error carries the (capped) raw text.
     pub fn parse_json<T: DeserializeOwned>(&self) -> Result<T, ClientError> {
-        serde_json::from_str(self.text())
-            .map_err(|e| ClientError::structured_output(e.to_string(), self.text()))
+        serde_json::from_str(self.text()).map_err(|e| {
+            ClientError::structured_output(&e.to_string(), self.text(), Scrubber::none())
+        })
     }
 }
 
@@ -326,7 +329,9 @@ pub enum FinishReason {
     ToolCalls,
     /// The server filtered the content.
     ContentFilter,
-    /// Any other reason, as the server wrote it.
+    /// Any other reason, as the server wrote it. Do not build this with one of the names above
+    /// (`"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`): it would read back as the named
+    /// variant.
     Other(String),
 }
 
@@ -452,8 +457,11 @@ impl ChatEvent {
 }
 
 /// What a client knows about its model.
+///
+/// `Debug` prints the origin as `scheme://host:port` only, so a record's userinfo, path or query never
+/// reaches a log through it.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     /// The model id.
     pub model_id: String,
@@ -475,6 +483,17 @@ impl ModelInfo {
             origin: None,
             protocol: None,
         }
+    }
+}
+
+impl fmt::Debug for ModelInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelInfo")
+            .field("model_id", &self.model_id)
+            .field("provider", &self.provider)
+            .field("origin", &self.origin.as_ref().map(origin_text))
+            .field("protocol", &self.protocol)
+            .finish()
     }
 }
 
@@ -651,5 +670,52 @@ mod tests {
         let info = ModelInfo::new("m");
         assert_eq!(info.model_id, "m");
         assert!(info.provider.is_none() && info.origin.is_none() && info.protocol.is_none());
+    }
+
+    #[test]
+    fn model_info_debug_prints_only_scheme_host_and_port() {
+        let mut info = ModelInfo::new("m");
+        info.origin = Some(
+            Url::parse("https://user:s3cr3t-canary@h.example:8443/v1/x?k=s3cr3t-canary").unwrap(),
+        );
+        info.protocol = Some(Protocol::OllamaNative);
+        let shown = format!("{info:?} {info:#?}");
+        assert!(shown.contains("https://h.example:8443"), "{shown}");
+        for secret in ["canary", "user", "/v1/x", "k="] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+    }
+
+    #[test]
+    fn parse_json_error_text_is_sanitized_and_capped() {
+        let resp = ChatResponse::new(
+            AiMessage::new(format!("\u{1b}[31m\u{202E}{}", "x".repeat(6000))),
+            FinishReason::Stop,
+        );
+        let Err(ClientError::StructuredOutput { reason, raw }) = resp.parse_json::<u32>() else {
+            panic!("expected StructuredOutput");
+        };
+        assert!(!reason.contains('\u{1b}') && !reason.contains('\u{202E}'));
+        assert!(reason.len() <= 512, "{}", reason.len());
+        assert!(!raw.contains('\u{1b}') && raw.len() <= 4096);
+    }
+
+    #[test]
+    fn a_structured_reason_with_escape_bytes_is_clean() {
+        // serde's own message echoes the offending token; an ESC inside a string key is quoted back.
+        let resp = ChatResponse::new(AiMessage::new("{\"a\u{1b}[31m\": }"), FinishReason::Stop);
+        let err = resp.parse_json::<serde_json::Value>().unwrap_err();
+        assert!(!err.to_string().contains('\u{1b}'), "{err}");
+    }
+
+    #[test]
+    fn unknown_finish_reasons_and_bad_shapes_are_rejected_or_kept() {
+        assert!(
+            serde_json::from_value::<ChatResponse>(
+                json!({"message": {"text": 1}, "finish_reason": "stop"})
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_value::<FinishReason>(json!(7)).is_err());
     }
 }

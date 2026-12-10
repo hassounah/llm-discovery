@@ -40,8 +40,8 @@ pub use chat::{
     ReasoningEffort, ResponseFormat, Usage,
 };
 pub use embed::{EmbeddingRequest, Embeddings};
-pub use error::ClientError;
-pub use key::{ApiKey, ApiKeyError};
+pub use error::{ApiKeyError, ClientError, ErrorKind, NoEndpointReason, PartKind, StallPhase};
+pub use key::ApiKey;
 pub use llm_discovery::{
     DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, ModelCard, ModelFeature, ProbeReport,
     ProviderId,

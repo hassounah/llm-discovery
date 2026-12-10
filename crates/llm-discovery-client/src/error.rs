@@ -1,15 +1,147 @@
-//! Errors. Steps 2.1b-1 and 2.1a land only the variants that options, keys and messages need;
-//! 2.1b-2 completes the enum (kind, Display snapshots, the scrub pipeline).
+//! Errors and the scrub pipeline for server text (TRD 4.6: D13, D52).
+//!
+//! Every server-derived string in an error passes through [`Scrubber::clean`]: decode `\uXXXX`
+//! escapes, scrub the API key, strip hidden characters (`sanitize_multiline`, which keeps no cap) and
+//! fold newlines, scrub again (the stripping can reassemble a key that was split by zero-width
+//! characters), cut to the cap on a char boundary, then drop a trailing fragment of the key that the
+//! cap left behind.
 
-use crate::key::ApiKeyError;
+use std::time::Duration;
 
+use llm_discovery::{sanitize_display, sanitize_multiline};
+use serde_json::Value;
+use url::Url;
+
+use crate::key::ApiKey;
+pub use crate::key::ApiKeyError;
+use crate::options::Protocol;
+
+/// The most text a server-derived error field keeps.
+pub(crate) const MAX_TEXT_BYTES: usize = 512;
 /// The most raw reply text a `StructuredOutput` error keeps.
-const MAX_RAW_BYTES: usize = 4096;
+pub(crate) const MAX_RAW_BYTES: usize = 4096;
+/// The shortest key prefix that is scrubbed when the cap leaves one at the end.
+const MIN_PARTIAL_KEY: usize = 8;
+const REDACTED: &str = "[redacted]";
+
+/// Scrubs server text for one client. Borrows the key; it never copies it.
+#[derive(Clone, Copy)]
+pub(crate) struct Scrubber<'a> {
+    key: Option<&'a str>,
+}
+
+// The clients and `map_error` use these from step 2.3a-1; until then only tests do.
+#[allow(dead_code)]
+impl<'a> Scrubber<'a> {
+    /// A scrubber for text from a server that was sent `key`.
+    pub(crate) fn new(key: Option<&'a ApiKey>) -> Self {
+        Self {
+            key: key.map(ApiKey::secret).filter(|k| !k.is_empty()),
+        }
+    }
+
+    /// A scrubber with no key to hide, for text that did not come from a keyed request.
+    pub(crate) fn none() -> Self {
+        Self { key: None }
+    }
+
+    fn redact(&self, text: &str) -> String {
+        match self.key {
+            Some(key) => text.replace(key, REDACTED),
+            None => text.to_owned(),
+        }
+    }
+
+    /// The D13 pipeline, cut to `cap` bytes.
+    pub(crate) fn clean(&self, text: &str, cap: usize) -> String {
+        let decoded = decode_u_escapes(text);
+        let first = self.redact(&decoded);
+        let stripped = sanitize_multiline(&first);
+        let folded: String = stripped
+            .chars()
+            .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+            .collect();
+        let mut out = cut(&self.redact(&folded), cap).to_owned();
+        if let Some(key) = self.key {
+            for n in (MIN_PARTIAL_KEY..=key.len().min(out.len())).rev() {
+                if out.ends_with(&key[..n]) {
+                    out.truncate(out.len() - n);
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Cuts `text` to at most `cap` bytes on a char boundary.
+fn cut(text: &str, cap: usize) -> &str {
+    let mut end = text.len().min(cap);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Replaces JSON `\uXXXX` escapes (with surrogate pairs) by the characters they stand for, so a key
+/// echoed in escaped form is found by the scrub. Other text, including a malformed escape, is kept.
+fn decode_u_escapes(text: &str) -> String {
+    if !text.contains("\\u") {
+        return text.to_owned();
+    }
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\\u") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let unit = after.get(..4).and_then(hex);
+        let decoded = match unit {
+            Some(hi @ 0xD800..=0xDBFF) => after
+                .get(4..6)
+                .filter(|s| *s == "\\u")
+                .and_then(|_| after.get(6..10))
+                .and_then(hex)
+                .filter(|lo| (0xDC00..=0xDFFF).contains(lo))
+                .and_then(|lo| char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)))
+                .map(|c| (c, 10)),
+            Some(u) => char::from_u32(u).map(|c| (c, 4)),
+            None => None,
+        };
+        match decoded {
+            Some((c, used)) => {
+                out.push(c);
+                rest = &after[used..];
+            }
+            None => {
+                out.push_str("\\u");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `scheme://host:port` of a URL: the only form of a URL that an error prints (S-M6).
+#[allow(dead_code)] // used by the factories from step 2.3a-1
+pub(crate) fn origin_text(url: &Url) -> String {
+    url.origin().ascii_serialization()
+}
 
 /// Everything the client can fail with.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    /// The record names nothing the client can talk to.
+    #[non_exhaustive]
+    #[error("cannot talk to model '{model}': {reason}")]
+    NoUsableEndpoint {
+        /// The model id.
+        model: String,
+        /// Why the record is unusable.
+        reason: NoEndpointReason,
+    },
     /// An option is invalid.
     #[non_exhaustive]
     #[error("invalid option {option}: {reason}")]
@@ -22,72 +154,827 @@ pub enum ClientError {
     /// The API key is unusable.
     #[error(transparent)]
     ApiKey(#[from] ApiKeyError),
-    /// A reply (or tool-call arguments) could not be read.
+    /// A key was about to travel over a connection whose certificate is not verified.
+    #[non_exhaustive]
+    #[error(
+        "{origin}: refusing to send an API key over unverified TLS; verify the certificate (ca_file) or set send_key_over_unverified_tls"
+    )]
+    KeyOverUnverifiedTls {
+        /// The request origin, `scheme://host:port`.
+        origin: String,
+    },
+    /// The request is invalid.
+    #[non_exhaustive]
+    #[error("invalid request: {reason}")]
+    InvalidRequest {
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A message part cannot be sent over the chosen protocol.
+    #[non_exhaustive]
+    #[error("message {message}, part {part}: {kind} cannot be sent over {protocol}; {advice}")]
+    UnencodablePart {
+        /// The message index.
+        message: usize,
+        /// The part index.
+        part: usize,
+        /// What the part is.
+        kind: PartKind,
+        /// The protocol in use.
+        protocol: Protocol,
+        /// What to send instead.
+        advice: &'static str,
+    },
+    /// A request option cannot be sent over the chosen protocol.
+    #[non_exhaustive]
+    #[error("{option} cannot be sent over {protocol}; {advice}")]
+    UnsupportedOption {
+        /// The option name.
+        option: &'static str,
+        /// The protocol in use.
+        protocol: Protocol,
+        /// What to do instead.
+        advice: &'static str,
+    },
+    /// The connection could not be made.
+    #[non_exhaustive]
+    #[error("could not connect to {origin} (model '{model}'): {reason}")]
+    Connect {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// Why (scrubbed).
+        reason: String,
+    },
+    /// The TLS handshake failed.
+    #[non_exhaustive]
+    #[error("TLS with {origin} failed: {reason}; pass the server's CA with ca_file")]
+    Tls {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// Why (scrubbed).
+        reason: String,
+    },
+    /// The server answered 401 or 403.
+    #[non_exhaustive]
+    #[error("{}", unauthorized_text(.origin, .model, *.status, *.key_sent))]
+    Unauthorized {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// The HTTP status.
+        status: u16,
+        /// Whether a key was sent. `false`: pass one to the factory. `true`: the key was rejected.
+        key_sent: bool,
+    },
+    /// The server answered with another error status.
+    #[non_exhaustive]
+    #[error("{origin} answered HTTP {status} for '{model}': {}", message.as_deref().unwrap_or(body))]
+    Status {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// The HTTP status.
+        status: u16,
+        /// The server's own message, parsed from the common error shapes (scrubbed).
+        message: Option<String>,
+        /// The start of the body (scrubbed).
+        body: String,
+    },
+    /// The server answered with a redirect. Redirects are never followed.
+    #[non_exhaustive]
+    #[error("{origin} answered with a redirect (HTTP {status}); point the record at the final URL")]
+    Redirect {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// The HTTP status.
+        status: u16,
+    },
+    /// The server sent nothing for too long.
+    #[non_exhaustive]
+    #[error("{origin} sent nothing for {after:?} ('{model}'): {phase}")]
+    Stalled {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// How long the client waited.
+        after: Duration,
+        /// Which timer fired.
+        phase: StallPhase,
+    },
+    /// The server closed the connection before the reply was complete.
+    #[non_exhaustive]
+    #[error("{origin} ended the reply early ('{model}')")]
+    Truncated {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+    },
+    /// The reply is larger than a limit.
+    #[non_exhaustive]
+    #[error("the reply from {origin} exceeded {limit} bytes ({what})")]
+    TooLarge {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// The limit in bytes.
+        limit: usize,
+        /// Which limit.
+        what: &'static str,
+    },
+    /// The total deadline passed.
+    #[non_exhaustive]
+    #[error("the request to {origin} took longer than {after:?} (request_timeout)")]
+    Timeout {
+        /// The request origin.
+        origin: String,
+        /// The model id.
+        model: String,
+        /// The deadline.
+        after: Duration,
+    },
+    /// The reply (or tool-call arguments) could not be read.
     #[non_exhaustive]
     #[error("could not read the reply from {origin}: {reason}")]
     Decode {
         /// Where the data came from.
         origin: String,
-        /// The model id, when known.
-        model: String,
-        /// What went wrong.
+        /// The model id, when the data came from a model call.
+        model: Option<String>,
+        /// What went wrong (scrubbed).
         reason: String,
     },
     /// The reply is not the requested JSON.
     #[non_exhaustive]
     #[error("the reply is not the requested JSON: {reason}")]
     StructuredOutput {
-        /// What went wrong.
+        /// What went wrong (scrubbed).
         reason: String,
-        /// The reply text, sanitized and capped at 4 KiB.
+        /// The reply text, scrubbed and capped at 4 KiB.
         raw: String,
+    },
+    /// Any other backend failure, sanitized. Never carries a backend type.
+    #[non_exhaustive]
+    #[error("backend error from {origin}: {reason}")]
+    Backend {
+        /// The request origin.
+        origin: String,
+        /// What went wrong (scrubbed).
+        reason: String,
     },
 }
 
+fn unauthorized_text(origin: &str, model: &str, status: u16, key_sent: bool) -> String {
+    let what = if key_sent {
+        "the API key was rejected"
+    } else {
+        "it needs an API key; pass one to the factory"
+    };
+    format!("{origin} answered HTTP {status} for '{model}': {what}")
+}
+
 impl ClientError {
-    /// A `StructuredOutput` error with `raw` stripped of control characters and capped.
-    pub(crate) fn structured_output(reason: String, raw: &str) -> Self {
-        let clean = llm_discovery::sanitize_multiline(raw);
-        let mut end = clean.len().min(MAX_RAW_BYTES);
-        while !clean.is_char_boundary(end) {
-            end -= 1;
-        }
-        Self::StructuredOutput {
-            reason,
-            raw: clean[..end].to_owned(),
+    /// What kind of failure this is, for branching.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::NoUsableEndpoint { .. }
+            | Self::Options { .. }
+            | Self::ApiKey(_)
+            | Self::KeyOverUnverifiedTls { .. }
+            | Self::InvalidRequest { .. } => ErrorKind::Config,
+            Self::UnencodablePart { .. } | Self::UnsupportedOption { .. } => ErrorKind::Unsupported,
+            Self::Connect { .. } => ErrorKind::Connect,
+            Self::Tls { .. } => ErrorKind::Tls,
+            Self::Unauthorized { .. } => ErrorKind::Auth,
+            Self::Status { .. } => ErrorKind::Server,
+            Self::Redirect { .. }
+            | Self::Truncated { .. }
+            | Self::Decode { .. }
+            | Self::Backend { .. } => ErrorKind::Protocol,
+            Self::Stalled { .. } | Self::Timeout { .. } => ErrorKind::Timeout,
+            Self::TooLarge { .. } => ErrorKind::Limit,
+            Self::StructuredOutput { .. } => ErrorKind::Output,
         }
     }
+
+    /// Whether trying again may succeed: HTTP 408, 425, 429 and 5xx, a failed connection and a stalled
+    /// server (rig's retry table). The client never retries on its own.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Status { status, .. } => matches!(status, 408 | 425 | 429 | 500..=599),
+            Self::Connect { .. } | Self::Stalled { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The HTTP status, for the variants that carry one.
+    #[must_use]
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Status { status, .. }
+            | Self::Unauthorized { status, .. }
+            | Self::Redirect { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+// The constructors below scrub server text. `map_error` and the clients call them from step 2.3a-1;
+// `arguments_as` and `parse_json` already use `decode` and `structured_output`.
+#[allow(dead_code)]
+impl ClientError {
+    /// A `Connect` error.
+    pub(crate) fn connect(origin: &str, model: &str, reason: &str, scrub: Scrubber<'_>) -> Self {
+        Self::Connect {
+            origin: origin.to_owned(),
+            model: model.to_owned(),
+            reason: scrub.clean(reason, MAX_TEXT_BYTES),
+        }
+    }
+
+    /// A `Tls` error.
+    pub(crate) fn tls(origin: &str, model: &str, reason: &str, scrub: Scrubber<'_>) -> Self {
+        Self::Tls {
+            origin: origin.to_owned(),
+            model: model.to_owned(),
+            reason: scrub.clean(reason, MAX_TEXT_BYTES),
+        }
+    }
+
+    /// A `Status` error from the raw (already size-capped) body: the `message` is parsed from the
+    /// common `{"error":{"message":..}}`, `{"error":".."}` and `{"detail":".."}` shapes, and both it
+    /// and the body go through the scrub pipeline.
+    pub(crate) fn status_error(
+        origin: &str,
+        model: &str,
+        status: u16,
+        raw_body: &str,
+        scrub: Scrubber<'_>,
+    ) -> Self {
+        Self::Status {
+            origin: origin.to_owned(),
+            model: model.to_owned(),
+            status,
+            message: parse_error_message(raw_body).map(|m| scrub.clean(&m, MAX_TEXT_BYTES)),
+            body: scrub.clean(raw_body, MAX_TEXT_BYTES),
+        }
+    }
+
+    /// A `Decode` error. `origin` and `model` are sanitized too: either can come from a record or a
+    /// server.
+    pub(crate) fn decode(
+        origin: &str,
+        model: Option<&str>,
+        reason: &str,
+        scrub: Scrubber<'_>,
+    ) -> Self {
+        Self::Decode {
+            origin: sanitize_display(origin).into_owned(),
+            model: model.map(|m| sanitize_display(m).into_owned()),
+            reason: scrub.clean(reason, MAX_TEXT_BYTES),
+        }
+    }
+
+    /// A `Backend` error.
+    pub(crate) fn backend(origin: &str, reason: &str, scrub: Scrubber<'_>) -> Self {
+        Self::Backend {
+            origin: origin.to_owned(),
+            reason: scrub.clean(reason, MAX_TEXT_BYTES),
+        }
+    }
+
+    /// A `StructuredOutput` error: `reason` is capped at 512 bytes and `raw` at 4 KiB, both scrubbed.
+    pub(crate) fn structured_output(reason: &str, raw: &str, scrub: Scrubber<'_>) -> Self {
+        Self::StructuredOutput {
+            reason: scrub.clean(reason, MAX_TEXT_BYTES),
+            raw: scrub.clean(raw, MAX_RAW_BYTES),
+        }
+    }
+}
+
+/// The server's message from the common error body shapes, if there is one.
+fn parse_error_message(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    match value.get("error") {
+        Some(Value::String(s)) => return Some(s.clone()),
+        Some(error) => {
+            if let Some(m) = error.get("message").and_then(text) {
+                return Some(m);
+            }
+        }
+        None => {}
+    }
+    value.get("detail").and_then(text)
+}
+
+/// Why a record cannot be used.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NoEndpointReason {
+    /// The record has no `openai_base_url`.
+    #[error(
+        "the record has no openai_base_url; call DiscoveredEndpoint::with_provider or with_openai_base_url"
+    )]
+    MissingOpenAiBaseUrl,
+    /// The URL scheme is not http or https.
+    #[error("only http and https URLs are supported")]
+    UnsupportedScheme,
+    /// The URL has a username or password.
+    #[error("the URL contains credentials; pass the key as an ApiKey instead")]
+    UserinfoInUrl,
+    /// The URL has a query or fragment.
+    #[error("the URL has a query or fragment; use the bare origin or base path")]
+    QueryInUrl,
+    /// The model id is empty.
+    #[error("the model id is empty")]
+    EmptyModelId,
+    /// The model is served from another origin than the endpoint client's.
+    #[error(
+        "the model is served from a different origin than this endpoint client; use chat_model() for it"
+    )]
+    OtherEndpoint,
+}
+
+/// What a message part is, for `UnencodablePart`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PartKind {
+    /// A system message part that is not text.
+    #[error("a non-text system part")]
+    SystemNonText,
+    /// An image given by URL.
+    #[error("an image URL")]
+    ImageUrl,
+    /// A base64 image.
+    #[error("a base64 image")]
+    ImageBase64,
+    /// Audio.
+    #[error("audio")]
+    Audio,
+    /// Audio given by URL.
+    #[error("an audio URL")]
+    AudioUrl,
+    /// Video.
+    #[error("video")]
+    Video,
+    /// A PDF.
+    #[error("a PDF")]
+    DocumentPdf,
+    /// A binary document that is not a PDF.
+    #[error("a binary document")]
+    DocumentOther,
+    /// A document given by URL.
+    #[error("a document URL")]
+    DocumentUrl,
+}
+
+/// Which timer expired in a `Stalled` error.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StallPhase {
+    /// Nothing arrived after the request was sent.
+    #[error(
+        "no first byte; the model may still be loading — raise first_byte_timeout, or use stream()"
+    )]
+    FirstByte,
+    /// The reply stopped part-way.
+    #[error("the reply stopped mid-way; raise stream_idle_timeout for slow models")]
+    BetweenChunks,
+}
+
+/// A coarse class of [`ClientError`], for branching.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The caller's setup is wrong: the record, an option, the key or the request.
+    Config,
+    /// The server refused the credentials, or wants some.
+    Auth,
+    /// The connection could not be made.
+    Connect,
+    /// The TLS handshake failed.
+    Tls,
+    /// A timer or deadline expired.
+    Timeout,
+    /// The server answered with an error status.
+    Server,
+    /// The reply broke the protocol: a redirect, a cut-off or unreadable reply.
+    Protocol,
+    /// The request uses something the protocol cannot carry.
+    Unsupported,
+    /// A size limit was exceeded.
+    Limit,
+    /// The reply is not the requested output.
+    Output,
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    #[test]
-    fn structured_output_strips_controls_and_caps_on_a_char_boundary() {
-        let raw = format!("a\u{1b}[31mb{}", "\u{e9}".repeat(5000));
-        let ClientError::StructuredOutput { raw, .. } =
-            ClientError::structured_output("r".into(), &raw)
-        else {
-            panic!("wrong variant");
-        };
-        assert!(raw.starts_with("a[31mb"));
-        assert!(raw.len() <= MAX_RAW_BYTES);
-        assert!(raw.chars().all(|c| c == 'a'
-            || c == 'b'
-            || c == '['
-            || c == '3'
-            || c == '1'
-            || c == 'm'
-            || c == '\u{e9}'));
+    const KEY: &str = "sk-canary-0123456789abcdef";
+
+    fn key() -> ApiKey {
+        ApiKey::new(KEY).unwrap()
+    }
+
+    fn scrub(key: &ApiKey) -> Scrubber<'_> {
+        Scrubber::new(Some(key))
     }
 
     #[test]
-    fn display_names_the_problem() {
-        let e = ClientError::structured_output("expected value".into(), "x");
+    fn the_key_is_scrubbed_wherever_it_sits() {
+        let key = key();
+        let s = scrub(&key);
+        assert_eq!(
+            s.clean(&format!("bad {KEY} here"), 512),
+            "bad [redacted] here"
+        );
+        let at_the_cap = format!("{}{KEY}", "x".repeat(500));
+        let cleaned = s.clean(&at_the_cap, 512);
+        assert!(
+            !cleaned.contains("canary") && cleaned.len() <= 512,
+            "{cleaned}"
+        );
+        let long = format!("{}{KEY}{}", "y".repeat(500), "z".repeat(600));
+        assert!(!s.clean(&long, 512).contains("sk-canary"));
+    }
+
+    #[test]
+    fn a_key_split_by_zero_width_characters_is_still_scrubbed() {
+        let key = key();
+        let split = KEY.replace("canary", "ca\u{200B}nary");
+        let cleaned = scrub(&key).clean(&format!("echo {split}"), 512);
+        assert_eq!(cleaned, "echo [redacted]");
+    }
+
+    #[test]
+    fn a_json_escaped_key_is_scrubbed() {
+        let key = key();
+        let escaped = "sk-\\u0063anary-0123456789abcdef";
+        let cleaned = scrub(&key).clean(&format!("{{\"message\":\"{escaped}\"}}"), 512);
+        assert!(
+            !cleaned.contains("anary") && cleaned.contains("[redacted]"),
+            "{cleaned}"
+        );
+        let err = ClientError::status_error(
+            "http://h:1",
+            "m",
+            400,
+            &format!("{{\"error\":{{\"message\":\"bad {escaped}\"}}}}"),
+            scrub(&key),
+        );
+        let ClientError::Status { message, body, .. } = &err else {
+            panic!("wrong variant");
+        };
+        assert_eq!(message.as_deref(), Some("bad [redacted]"));
+        assert!(!body.contains("anary"), "{body}");
+        assert!(!format!("{err} {err:?}").contains("sk-canary"));
+    }
+
+    #[test]
+    fn a_key_prefix_left_at_the_cap_is_dropped() {
+        let key = key();
+        // The cap leaves the first 8 bytes of the key at the end: dropped.
+        let text = format!("{}{}", "a".repeat(504), &KEY[..10]);
+        assert_eq!(scrub(&key).clean(&text, 512), "a".repeat(504));
+        // A whole prefix that fits exactly is dropped too.
+        let exact = format!("{}{}", "a".repeat(502), &KEY[..10]);
+        assert_eq!(scrub(&key).clean(&exact, 512), "a".repeat(502));
+        // Fewer than 8 bytes are kept.
+        let short = format!("{}{}", "a".repeat(505), &KEY[..7]);
+        assert!(scrub(&key).clean(&short, 512).ends_with(&KEY[..7]));
+    }
+
+    #[test]
+    fn control_and_bidi_characters_never_survive() {
+        let cleaned = Scrubber::none().clean("a\u{1b}[31mb\u{202E}c\r\nd\te\u{2028}f", 512);
+        assert_eq!(cleaned, "a[31mbc d ef");
+    }
+
+    #[test]
+    fn the_cap_falls_on_a_char_boundary() {
+        let cleaned = Scrubber::none().clean(&"\u{e9}".repeat(400), 512);
+        assert_eq!(cleaned.len(), 512);
+        let tiny = Scrubber::none().clean("\u{e9}\u{e9}", 3);
+        assert_eq!(tiny, "\u{e9}");
+    }
+
+    #[test]
+    fn u_escapes_decode_pairs_and_leave_malformed_ones() {
+        assert_eq!(decode_u_escapes("a\\u0041b"), "aAb");
+        assert_eq!(decode_u_escapes("\\ud83d\\ude00"), "\u{1F600}");
+        assert_eq!(decode_u_escapes("\\ud83d alone"), "\\ud83d alone");
+        assert_eq!(decode_u_escapes("\\u12"), "\\u12");
+        assert_eq!(decode_u_escapes("\\uzzzz"), "\\uzzzz");
+        assert_eq!(decode_u_escapes("plain"), "plain");
+    }
+
+    #[test]
+    fn status_message_shapes_are_parsed() {
+        let msg = |body: &str| parse_error_message(body);
+        assert_eq!(
+            msg("{\"error\":{\"message\":\"nope\"}}").as_deref(),
+            Some("nope")
+        );
+        assert_eq!(msg("{\"error\":\"plain\"}").as_deref(), Some("plain"));
+        assert_eq!(msg("{\"detail\":\"d\"}").as_deref(), Some("d"));
+        assert_eq!(msg("{\"detail\":[1]}"), None);
+        assert_eq!(msg("{\"error\":{\"code\":1}}"), None);
+        assert_eq!(msg("<html>oops</html>"), None);
+    }
+
+    #[test]
+    fn status_falls_back_to_the_body_in_display() {
+        let e = ClientError::status_error(
+            "http://h:1",
+            "m",
+            500,
+            "<html>\nboom</html>",
+            Scrubber::none(),
+        );
         assert_eq!(
             e.to_string(),
+            "http://h:1 answered HTTP 500 for 'm': <html> boom</html>"
+        );
+        let e = ClientError::status_error(
+            "http://h:1",
+            "m",
+            400,
+            "{\"error\":\"bad\"}",
+            Scrubber::none(),
+        );
+        assert_eq!(e.to_string(), "http://h:1 answered HTTP 400 for 'm': bad");
+    }
+
+    fn one_of_each() -> Vec<ClientError> {
+        let origin = || "http://127.0.0.1:11434".to_owned();
+        let model = || "llama3".to_owned();
+        vec![
+            ClientError::NoUsableEndpoint {
+                model: model(),
+                reason: NoEndpointReason::MissingOpenAiBaseUrl,
+            },
+            ClientError::Options {
+                option: "user_agent",
+                reason: "must not be empty".into(),
+            },
+            ClientError::ApiKey(ApiKeyError::Empty),
+            ClientError::KeyOverUnverifiedTls { origin: origin() },
+            ClientError::InvalidRequest {
+                reason: "request to another origin refused".into(),
+            },
+            ClientError::UnencodablePart {
+                message: 1,
+                part: 2,
+                kind: PartKind::ImageUrl,
+                protocol: Protocol::OllamaNative,
+                advice: "send the image as base64",
+            },
+            ClientError::UnsupportedOption {
+                option: "seed",
+                protocol: Protocol::OpenAiCompatible,
+                advice: "drop it",
+            },
+            ClientError::Connect {
+                origin: origin(),
+                model: model(),
+                reason: "connection refused".into(),
+            },
+            ClientError::Tls {
+                origin: origin(),
+                model: model(),
+                reason: "unknown issuer".into(),
+            },
+            ClientError::Unauthorized {
+                origin: origin(),
+                model: model(),
+                status: 401,
+                key_sent: false,
+            },
+            ClientError::Unauthorized {
+                origin: origin(),
+                model: model(),
+                status: 403,
+                key_sent: true,
+            },
+            ClientError::status_error(
+                &origin(),
+                "llama3",
+                429,
+                "{\"error\":{\"message\":\"slow down\"}}",
+                Scrubber::none(),
+            ),
+            ClientError::status_error(&origin(), "llama3", 502, "bad gateway", Scrubber::none()),
+            ClientError::Redirect {
+                origin: origin(),
+                model: model(),
+                status: 302,
+            },
+            ClientError::Stalled {
+                origin: origin(),
+                model: model(),
+                after: Duration::from_secs(600),
+                phase: StallPhase::FirstByte,
+            },
+            ClientError::Stalled {
+                origin: origin(),
+                model: model(),
+                after: Duration::from_secs(300),
+                phase: StallPhase::BetweenChunks,
+            },
+            ClientError::Truncated {
+                origin: origin(),
+                model: model(),
+            },
+            ClientError::TooLarge {
+                origin: origin(),
+                model: model(),
+                limit: 33_554_432,
+                what: "unary body",
+            },
+            ClientError::Timeout {
+                origin: origin(),
+                model: model(),
+                after: Duration::from_secs(30),
+            },
+            ClientError::decode(
+                &origin(),
+                Some("llama3"),
+                "expected value at line 1",
+                Scrubber::none(),
+            ),
+            ClientError::structured_output("expected value", "not json", Scrubber::none()),
+            ClientError::backend(&origin(), "something odd", Scrubber::none()),
+        ]
+    }
+
+    #[test]
+    fn display_snapshot_of_every_variant_and_sub_enum() {
+        let mut lines: Vec<String> = one_of_each().iter().map(ToString::to_string).collect();
+        for r in [
+            NoEndpointReason::MissingOpenAiBaseUrl,
+            NoEndpointReason::UnsupportedScheme,
+            NoEndpointReason::UserinfoInUrl,
+            NoEndpointReason::QueryInUrl,
+            NoEndpointReason::EmptyModelId,
+            NoEndpointReason::OtherEndpoint,
+        ] {
+            lines.push(format!("NoEndpointReason: {r}"));
+        }
+        for k in [
+            PartKind::SystemNonText,
+            PartKind::ImageUrl,
+            PartKind::ImageBase64,
+            PartKind::Audio,
+            PartKind::AudioUrl,
+            PartKind::Video,
+            PartKind::DocumentPdf,
+            PartKind::DocumentOther,
+            PartKind::DocumentUrl,
+        ] {
+            lines.push(format!("PartKind: {k}"));
+        }
+        for p in [StallPhase::FirstByte, StallPhase::BetweenChunks] {
+            lines.push(format!("StallPhase: {p}"));
+        }
+        for e in [
+            ApiKeyError::Empty,
+            ApiKeyError::InvalidCharacter,
+            ApiKeyError::NotUnicode { var: "K".into() },
+            ApiKeyError::Missing { var: "K".into() },
+        ] {
+            lines.push(format!("ApiKeyError: {e}"));
+        }
+        for p in [
+            Protocol::Auto,
+            Protocol::OpenAiCompatible,
+            Protocol::OllamaNative,
+        ] {
+            lines.push(format!("Protocol: {p}"));
+        }
+        insta::assert_snapshot!(lines.join("\n"));
+    }
+
+    #[test]
+    fn the_kind_table() {
+        use ErrorKind::*;
+        let kinds: Vec<ErrorKind> = one_of_each().iter().map(ClientError::kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Config,
+                Config,
+                Config,
+                Config,
+                Config,
+                Unsupported,
+                Unsupported,
+                Connect,
+                Tls,
+                Auth,
+                Auth,
+                Server,
+                Server,
+                Protocol,
+                Timeout,
+                Timeout,
+                Protocol,
+                Limit,
+                Timeout,
+                Protocol,
+                Output,
+                Protocol
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_and_status_follow_the_retry_table() {
+        let status = |s: u16| ClientError::status_error("http://h:1", "m", s, "", Scrubber::none());
+        for s in [408, 425, 429, 500, 502, 599] {
+            assert!(status(s).is_transient(), "{s}");
+        }
+        for s in [400, 404, 422, 499, 600] {
+            assert!(!status(s).is_transient(), "{s}");
+        }
+        let all = one_of_each();
+        let transient: Vec<bool> = all.iter().map(ClientError::is_transient).collect();
+        // Connect, the 429, the 502 and both Stalled variants.
+        assert_eq!(transient.iter().filter(|t| **t).count(), 5, "{transient:?}");
+        assert!(all[7].is_transient() && all[14].is_transient() && all[15].is_transient());
+        let statuses: Vec<Option<u16>> = all.iter().map(ClientError::status).collect();
+        assert_eq!(statuses[9], Some(401));
+        assert_eq!(statuses[11], Some(429));
+        assert_eq!(statuses[13], Some(302));
+        assert_eq!(statuses[0], None);
+    }
+
+    #[test]
+    fn decode_sanitizes_origin_model_and_reason() {
+        let e = ClientError::decode(
+            "tool call '\u{1b}[31mname\u{202E}'",
+            Some("m\u{1b}[0m"),
+            "bad\u{1b}[31m value\u{202E}",
+            Scrubber::none(),
+        );
+        let ClientError::Decode {
+            origin,
+            model,
+            reason,
+        } = &e
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(origin, "tool call '[31mname'");
+        assert_eq!(model.as_deref(), Some("m[0m"));
+        assert_eq!(reason, "bad[31m value");
+    }
+
+    #[test]
+    fn structured_output_scrubs_and_caps_reason_and_raw() {
+        let key = key();
+        let e = ClientError::structured_output(
+            &format!("\u{1b}[31mexpected {KEY}{}", "r".repeat(600)),
+            &format!("a\u{1b}[31mb {KEY} {}", "\u{e9}".repeat(5000)),
+            scrub(&key),
+        );
+        let ClientError::StructuredOutput { reason, raw } = &e else {
+            panic!("wrong variant");
+        };
+        assert!(reason.starts_with("[31mexpected [redacted]") && reason.len() <= MAX_TEXT_BYTES);
+        assert!(raw.starts_with("a[31mb [redacted] ") && raw.len() <= MAX_RAW_BYTES);
+        assert!(!raw.contains('\u{1b}') && !reason.contains('\u{1b}'));
+        assert_eq!(
+            ClientError::structured_output("expected value", "x", Scrubber::none()).to_string(),
             "the reply is not the requested JSON: expected value"
         );
+    }
+
+    #[test]
+    fn the_origin_text_has_no_path_query_or_credentials() {
+        let url = Url::parse("https://user:s3cr3t-canary@host.example:8443/v1/x?k=s3cr3t-canary")
+            .unwrap();
+        assert_eq!(origin_text(&url), "https://host.example:8443");
+    }
+
+    #[test]
+    fn scrubber_without_a_key_only_sanitizes() {
+        assert_eq!(Scrubber::new(None).clean("plain", 512), "plain");
     }
 }

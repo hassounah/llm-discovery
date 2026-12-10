@@ -89,7 +89,7 @@ impl Embeddings {
         self.vectors.first().map(Vec::len)
     }
 
-    /// The vectors as slices.
+    /// The vectors as slices. (`impl Iterator` is already `#[must_use]`.)
     pub fn iter(&self) -> impl Iterator<Item = &[f32]> {
         self.vectors.iter().map(Vec::as_slice)
     }
