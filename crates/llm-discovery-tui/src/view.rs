@@ -23,6 +23,9 @@ pub const TOO_SMALL: &str = "terminal too small (need 80x24)";
 pub const IDLE_HINT: &str = "Press s to scan";
 /// The footer key hints.
 pub const FOOTER_HINT: &str = "s scan  x cancel  e targets  / filter  w warnings  ? help  q quit";
+/// The footer key hints while a model is selected: the same, with the key that opens its chat.
+pub const FOOTER_HINT_MODEL: &str =
+    "Enter chat  s scan  x cancel  e targets  / filter  w warnings  ? help  q quit";
 /// The title of the help modal.
 pub const HELP_TITLE: &str = "Help";
 /// The title of the warnings modal.

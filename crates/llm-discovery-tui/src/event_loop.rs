@@ -649,3 +649,174 @@ mod tests {
         assert!(cancelled.load(Ordering::SeqCst));
     }
 }
+
+#[cfg(test)]
+mod chat_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use llm_discovery::DiscoveredModel;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::chat::ChatTurn;
+    use crate::chat::task::RawEvent;
+    use crate::style::ColorMode;
+    use crate::test_results::found;
+
+    /// Counts a turn's task going away, however it ends.
+    struct Guard(Arc<AtomicUsize>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A backend that starts a task which says "partial" and then never finishes.
+    #[derive(Default)]
+    struct Scripted {
+        starts: Arc<AtomicUsize>,
+        ended: Arc<AtomicUsize>,
+        history_lens: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl ChatBackend for Scripted {
+        fn start(
+            &self,
+            _: &DiscoveredModel,
+            _: Option<String>,
+            history: &[ChatTurn],
+        ) -> Result<ChatHandle, String> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.history_lens.lock().expect("lock").push(history.len());
+            let (tx, rx) = mpsc::channel(8);
+            let guard = Guard(Arc::clone(&self.ended));
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                let _ = tx.send(RawEvent::Text("partial".into())).await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            });
+            Ok(ChatHandle::new(rx, Some(task.abort_handle())))
+        }
+    }
+
+    struct ChatHooks(Scripted);
+
+    impl Hooks for ChatHooks {
+        fn copy(&mut self, _: &App, _: &CopyPayload) -> Toast {
+            Toast {
+                text: String::new(),
+                sticky: false,
+            }
+        }
+
+        fn scan_ended(&mut self, _: &mut App) {}
+
+        fn chat(&self) -> &dyn ChatBackend {
+            &self.0
+        }
+
+        fn env(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn press(code: KeyCode, mods: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, mods))
+    }
+
+    fn plain(code: KeyCode) -> Event {
+        press(code, KeyModifiers::NONE)
+    }
+
+    /// Plays `keys` (a pause after each) into a loop over the found app, then returns the hooks.
+    async fn play(keys: Vec<Event>) -> ChatHooks {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(async move {
+            for k in keys {
+                tx.send(k).expect("send");
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        });
+        let mut app = found(100, 30);
+        app.focus = crate::app::Focus::Results;
+        let mut hooks = ChatHooks(Scripted::default());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        let mut starter = |_: &App, _: mpsc::Sender<Envelope>, _: u64| {
+            Err(StartError {
+                code: "start".to_owned(),
+                message: "not wired".to_owned(),
+            })
+        };
+        run_with(
+            &mut terminal,
+            &mut app,
+            Styles::new(ColorMode::Plain),
+            Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|e| (Ok(e), rx))
+            })),
+            &mut starter,
+            &mut hooks,
+            false,
+        )
+        .await
+        .expect("run");
+        driver.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hooks
+    }
+
+    /// Down, Down, Enter opens the first model's chat; then "hi" and Enter send it.
+    fn open_and_send() -> Vec<Event> {
+        vec![
+            plain(KeyCode::Down),
+            plain(KeyCode::Down),
+            plain(KeyCode::Enter),
+            plain(KeyCode::Char('h')),
+            plain(KeyCode::Char('i')),
+            plain(KeyCode::Enter),
+        ]
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_mid_stream_quits_and_aborts_the_chat_task() {
+        let mut keys = open_and_send();
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let hooks = play(keys).await;
+        assert_eq!(hooks.0.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks.0.ended.load(Ordering::SeqCst), 1, "the task is gone");
+    }
+
+    #[tokio::test]
+    async fn alt_a_during_a_stream_cancels_the_turn_and_resends() {
+        let mut keys = open_and_send();
+        keys.push(press(KeyCode::Char('a'), KeyModifiers::ALT));
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let hooks = play(keys).await;
+        assert_eq!(
+            hooks.0.starts.load(Ordering::SeqCst),
+            2,
+            "sent, then resent"
+        );
+        assert_eq!(
+            hooks.0.ended.load(Ordering::SeqCst),
+            2,
+            "the first turn was cancelled, the second ended with the quit"
+        );
+        let lens = hooks.0.history_lens.lock().expect("lock").clone();
+        assert_eq!(lens[0], lens[1], "the retry sends the same question again");
+    }
+
+    #[tokio::test]
+    async fn closing_the_chat_stops_its_turn() {
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Esc));
+        keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        keys.push(plain(KeyCode::Char('q')));
+        let hooks = play(keys).await;
+        assert_eq!(hooks.0.ended.load(Ordering::SeqCst), 1);
+    }
+}
