@@ -13,6 +13,7 @@ use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
+use crate::credentials::CredentialTier;
 use crate::provider::{ProviderId, Providers};
 use crate::sanitize;
 use crate::target::HostRef;
@@ -105,6 +106,12 @@ pub struct DiscoveredEndpoint {
     pub tls: TlsStatus,
     /// How the endpoint reached the scan.
     pub source: Source,
+    /// The credential tier the scan used when it set `auth` to `Authenticated` or `Rejected`.
+    ///
+    /// `None` for every other `auth`, for records built by hand and for records from older caches.
+    /// [`credential_env_var`](crate::credential_env_var) names the variable behind a tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_tier: Option<CredentialTier>,
     /// The same server seen at other local addresses.
     ///
     /// Populated on stream and outcome endpoints; empty on model copies.
@@ -195,6 +202,7 @@ impl DiscoveredEndpoint {
                 TlsStatus::None
             },
             source: Source::Manual,
+            credential_tier: None,
             also_reachable_at: Vec::new(),
         })
     }
@@ -616,6 +624,7 @@ pub(crate) mod tests {
             auth: AuthStatus::NotRequired,
             tls: TlsStatus::None,
             source: Source::Target,
+            credential_tier: None,
             also_reachable_at: vec![],
         }
     }
@@ -937,5 +946,34 @@ pub(crate) mod tests {
             serde_json::to_value(TlsStatus::Unknown).unwrap()["kind"],
             "unknown"
         );
+    }
+
+    #[test]
+    fn credential_tier_round_trips_and_an_old_record_deserializes_to_none() {
+        let mut ep = sample_endpoint();
+        assert_eq!(ep.credential_tier, None);
+        let json = serde_json::to_value(&ep).unwrap();
+        assert!(json.get("credential_tier").is_none(), "none is skipped");
+        let back: DiscoveredEndpoint = serde_json::from_value(json).unwrap();
+        assert_eq!(back.credential_tier, None);
+        for tier in [
+            CredentialTier::Endpoint,
+            CredentialTier::Host,
+            CredentialTier::Net,
+            CredentialTier::Provider,
+            CredentialTier::Global,
+        ] {
+            ep.credential_tier = Some(tier);
+            let json = serde_json::to_value(&ep).unwrap();
+            let back: DiscoveredEndpoint = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(back.credential_tier, Some(tier));
+            assert!(json["credential_tier"].is_string());
+        }
+    }
+
+    #[test]
+    fn the_d43_constructors_leave_the_tier_unset() {
+        let ep = DiscoveredEndpoint::new(&Url::parse("http://h:1").unwrap()).unwrap();
+        assert_eq!(ep.credential_tier, None);
     }
 }

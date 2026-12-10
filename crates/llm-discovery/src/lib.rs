@@ -30,6 +30,7 @@ pub use cancel::CancelToken;
 pub use capability::{Capabilities, CapabilitiesParseError, Capability};
 pub use credentials::{
     Credential, CredentialError, CredentialKind, CredentialTier, Credentials, HostMatcher,
+    credential_env_var,
 };
 pub use error::{NoHostsReason, ProbeError, ScanError, TargetParseError, UnreachableKind};
 pub use event::{

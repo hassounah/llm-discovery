@@ -258,6 +258,24 @@ pub enum CredentialTier {
     Global,
 }
 
+/// The environment variable that supplies a credential of `tier`, when one does.
+///
+/// `LLM_DISCOVERY_TOKEN` for [`CredentialTier::Global`] and `LLM_DISCOVERY_TOKEN_<ID>` for
+/// [`CredentialTier::Provider`], with the id normalised as [`Credentials::from_env`] does it. The
+/// `Provider` tier needs the provider: without one the answer is `None`, as it is for
+/// [`CredentialTier::Endpoint`], [`CredentialTier::Host`] and [`CredentialTier::Net`], which are set
+/// only in code.
+#[must_use]
+pub fn credential_env_var(tier: CredentialTier, provider: Option<&ProviderId>) -> Option<String> {
+    match tier {
+        CredentialTier::Global => Some(ENV_GLOBAL.to_owned()),
+        CredentialTier::Provider => {
+            provider.map(|id| format!("{ENV_PROVIDER_PREFIX}{}", id.env_suffix()))
+        }
+        CredentialTier::Endpoint | CredentialTier::Host | CredentialTier::Net => None,
+    }
+}
+
 /// Credentials offered to endpoints that challenge for them.
 ///
 /// Resolution goes from most to least specific: Endpoint, Host, Net (longest prefix), Provider,
@@ -1215,5 +1233,49 @@ mod tests {
     fn credentials_are_not_serialize() {
         static_assertions::assert_not_impl_any!(Credential: serde::Serialize);
         static_assertions::assert_not_impl_any!(Credentials: serde::Serialize);
+    }
+
+    #[test]
+    fn credential_env_var_names_the_variable_for_each_tier() {
+        let ollama = ProviderId::OLLAMA;
+        assert_eq!(
+            credential_env_var(CredentialTier::Global, None).as_deref(),
+            Some("LLM_DISCOVERY_TOKEN")
+        );
+        assert_eq!(
+            credential_env_var(CredentialTier::Global, Some(&ollama)).as_deref(),
+            Some("LLM_DISCOVERY_TOKEN")
+        );
+        assert_eq!(
+            credential_env_var(CredentialTier::Provider, Some(&ollama)).as_deref(),
+            Some("LLM_DISCOVERY_TOKEN_OLLAMA")
+        );
+        assert_eq!(credential_env_var(CredentialTier::Provider, None), None);
+        for tier in [
+            CredentialTier::Endpoint,
+            CredentialTier::Host,
+            CredentialTier::Net,
+        ] {
+            assert_eq!(credential_env_var(tier, Some(&ollama)), None, "{tier:?}");
+        }
+    }
+
+    #[test]
+    fn credential_env_var_matches_from_env_naming_for_every_built_in_and_custom_ids() {
+        let custom = ProviderId::custom("my-llama_x").expect("id");
+        let ids: Vec<&ProviderId> = ProviderId::builtin_ids().iter().chain([&custom]).collect();
+        for id in ids {
+            let name = credential_env_var(CredentialTier::Provider, Some(id)).expect("a name");
+            let creds = Credentials::from_vars([(name.clone(), "tok".to_owned())]);
+            assert!(
+                creds.provider_key(id).is_some(),
+                "{name} did not reach {id:?}"
+            );
+        }
+        let creds = Credentials::from_vars([(
+            credential_env_var(CredentialTier::Global, None).expect("a name"),
+            "tok".to_owned(),
+        )]);
+        assert!(creds.has_global());
     }
 }

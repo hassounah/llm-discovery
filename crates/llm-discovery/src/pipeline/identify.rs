@@ -572,6 +572,7 @@ impl<'t> Facts<'t> {
             auth,
             tls: self.tls.clone(),
             source: self.target.source,
+            credential_tier: None,
             also_reachable_at: Vec::new(),
         }
     }
@@ -702,6 +703,8 @@ async fn run<'a>(
     // The fetcher in use and the credential behind it, once one was accepted.
     let mut work = view.with_origin(view.origin().clone());
     let mut session: Option<(CredentialTier, &Credential)> = None;
+    // The tier behind the final `Authenticated` or `Rejected` (D57); `None` for any other outcome.
+    let mut recorded_tier: Option<CredentialTier> = None;
     let mut pre_events = Vec::new();
 
     let settled = match first.found {
@@ -732,7 +735,7 @@ async fn run<'a>(
                     &facts,
                     guess,
                     guess_confidence,
-                    AuthStatus::Required,
+                    (AuthStatus::Required, None),
                     events,
                     pre_events,
                     None,
@@ -749,6 +752,7 @@ async fn run<'a>(
                 Some(matched) => {
                     pre_events.push(presented(&facts, tier, CredentialOutcome::Authenticated));
                     session = Some((tier, credential));
+                    recorded_tier = Some(tier);
                     work = authed;
                     match settle(&work, providers, matched).await {
                         Settle::Endpoint(mut s) => {
@@ -765,7 +769,7 @@ async fn run<'a>(
                         &facts,
                         guess,
                         guess_confidence,
-                        AuthStatus::Rejected,
+                        (AuthStatus::Rejected, Some(tier)),
                         events,
                         pre_events,
                         None,
@@ -821,11 +825,13 @@ async fn run<'a>(
                     if resp.success().is_some() {
                         pre_events.push(presented(&facts, tier, CredentialOutcome::Authenticated));
                         session = Some((tier, credential));
+                        recorded_tier = Some(tier);
                         auth = AuthStatus::Authenticated;
                         work = authed;
                     } else if resp.is_challenge() {
                         pre_events.push(presented(&facts, tier, CredentialOutcome::Rejected));
                         auth = AuthStatus::Rejected;
+                        recorded_tier = Some(tier);
                         break;
                     } else if list_presented {
                         // An inconclusive answer (a 500, a timeout) is reported as Rejected and
@@ -909,6 +915,10 @@ async fn run<'a>(
         auth,
     );
     endpoint.version = version;
+    endpoint.credential_tier = match auth {
+        AuthStatus::Authenticated | AuthStatus::Rejected => recorded_tier,
+        _ => None,
+    };
 
     events.push(ScanEvent::ProviderIdentified {
         endpoint: endpoint.clone(),
@@ -938,16 +948,17 @@ fn finish_bare(
     facts: &Facts<'_>,
     guess: Option<&ProviderDef>,
     confidence: Confidence,
-    auth: AuthStatus,
+    (auth, tier): (AuthStatus, Option<CredentialTier>),
     events: &mut Vec<ScanEvent>,
     pre_events: Vec<ScanEvent>,
     credential: Option<Credential>,
 ) -> Identified {
-    let endpoint = facts.endpoint(
+    let mut endpoint = facts.endpoint(
         guess,
         identification(confidence, None, false, Vec::new()),
         auth,
     );
+    endpoint.credential_tier = tier;
     events.push(ScanEvent::ProviderIdentified {
         endpoint: endpoint.clone(),
     });

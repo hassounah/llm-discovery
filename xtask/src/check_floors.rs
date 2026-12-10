@@ -34,7 +34,7 @@ pub struct Version {
 impl Version {
     /// Parses `1`, `1.2` or `1.2.3`, ignoring a leading operator, `v`, `*` fields and any
     /// pre-release or build suffix.
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let text = text
             .trim()
             .trim_start_matches(['^', '~', '=', '>', '<', 'v', ' ']);
@@ -52,6 +52,17 @@ impl Version {
             minor,
             patch,
         })
+    }
+}
+
+impl Version {
+    /// The compatibility series: `(major, minor)` for a `0.x` version and `(major, 0)` from 1.0 on.
+    pub fn series(self) -> (u64, u64) {
+        if self.major == 0 {
+            (0, self.minor)
+        } else {
+            (self.major, 0)
+        }
     }
 }
 
@@ -530,12 +541,12 @@ impl Builder for CargoBuilder {
     }
 }
 
-/// Runs the check over the workspace at `root`.
+/// Reads the workspace edges to check with `cargo metadata --locked`.
 ///
 /// # Errors
 ///
-/// Returns a message when `cargo metadata` or the registry cannot be read.
-pub fn run(root: &Path) -> Result<Vec<String>, String> {
+/// Returns a message when `cargo metadata` fails or its output cannot be read.
+pub fn workspace_edges(root: &Path) -> Result<Vec<Edge>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .current_dir(root)
@@ -550,7 +561,16 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("invalid cargo metadata: {e}"))?;
-    let edges = edges(&metadata)?;
+    edges(&metadata)
+}
+
+/// Runs the check over the workspace at `root`.
+///
+/// # Errors
+///
+/// Returns a message when `cargo metadata` or the registry cannot be read.
+pub fn run(root: &Path) -> Result<Vec<String>, String> {
+    let edges = workspace_edges(root)?;
     if edges.is_empty() {
         return Err("found no workspace dependency edge with a path and a version".to_owned());
     }
