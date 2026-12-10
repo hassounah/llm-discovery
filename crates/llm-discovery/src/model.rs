@@ -6,13 +6,14 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::IpAddr;
 
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Host, Url};
 
-use crate::provider::ProviderId;
+use crate::provider::{ProviderId, Providers};
 use crate::sanitize;
 use crate::target::HostRef;
 
@@ -122,6 +123,119 @@ impl fmt::Display for DiscoveredEndpoint {
     }
 }
 
+impl DiscoveredEndpoint {
+    /// An endpoint for a server the caller names, without a scan.
+    ///
+    /// `origin` must be `http` or `https` with a host, no username or password, no query or fragment,
+    /// and a path of `/` or none. The rest is an honest unknown: no provider, `Unidentified`,
+    /// `AuthStatus::Unknown`, no credential tier, [`TlsStatus::None`] for http and [`TlsStatus::Unknown`]
+    /// for https, and [`Source::Manual`].
+    ///
+    /// A host name is not resolved: the record gets the unspecified address plus the name, and
+    /// [`has_resolved_host`](Self::has_resolved_host) is `false`. Only this constructor makes that
+    /// placeholder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EndpointUrlError`] naming the problem. It shows only `scheme://host:port`, never the
+    /// path, query or credentials.
+    pub fn new(origin: &Url) -> Result<Self, EndpointUrlError> {
+        let redacted = || {
+            let mut s = format!("{}://", origin.scheme());
+            if let Some(host) = origin.host_str() {
+                s.push_str(host);
+            }
+            if let Some(port) = origin.port() {
+                s.push_str(&format!(":{port}"));
+            }
+            s.push_str(" (path and query removed)");
+            s
+        };
+        let https = match origin.scheme() {
+            "http" => false,
+            "https" => true,
+            _ => return Err(EndpointUrlError::UnsupportedScheme { origin: redacted() }),
+        };
+        let host = match origin.host() {
+            None => return Err(EndpointUrlError::NoHost),
+            Some(Host::Ipv4(ip)) => HostRef::from_ip(IpAddr::V4(ip)),
+            Some(Host::Ipv6(ip)) => HostRef::from_ip(IpAddr::V6(ip)),
+            Some(Host::Domain(name)) => HostRef::unresolved(name.to_owned()),
+        };
+        if !origin.username().is_empty() || origin.password().is_some() {
+            return Err(EndpointUrlError::Userinfo { origin: redacted() });
+        }
+        if !matches!(origin.path(), "" | "/")
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            return Err(EndpointUrlError::NotAnOrigin { origin: redacted() });
+        }
+        let port = origin
+            .port_or_known_default()
+            .unwrap_or(if https { 443 } else { 80 });
+        Ok(Self {
+            base_url: origin.clone(),
+            openai_base_url: None,
+            host,
+            port,
+            provider: None,
+            provider_name: None,
+            version: None,
+            identification: Identification {
+                confidence: Confidence::Unidentified,
+                rule: None,
+                ambiguous: false,
+                alternatives: Vec::new(),
+            },
+            auth: AuthStatus::Unknown,
+            tls: if https {
+                TlsStatus::Unknown
+            } else {
+                TlsStatus::None
+            },
+            source: Source::Manual,
+            also_reachable_at: Vec::new(),
+        })
+    }
+
+    /// Labels the endpoint with a provider the caller knows it is.
+    ///
+    /// Sets [`Confidence::Declared`] and clears any rule, ambiguity and alternatives. For a built-in
+    /// provider it also sets the display name and the OpenAI-compatible base URL.
+    #[must_use]
+    pub fn with_provider(mut self, provider: ProviderId) -> Self {
+        if let Some(def) = Providers::builtin().get(&provider) {
+            self.provider_name = Some(sanitize::sanitize_display(def.display_name()).into_owned());
+            let mut url = self.base_url.clone();
+            url.set_path(def.openai_base_path());
+            self.openai_base_url = Some(url);
+        }
+        self.provider = Some(provider);
+        self.identification = Identification {
+            confidence: Confidence::Declared,
+            rule: None,
+            ambiguous: false,
+            alternatives: Vec::new(),
+        };
+        self
+    }
+
+    /// Sets the OpenAI-compatible base URL.
+    #[must_use]
+    pub fn with_openai_base_url(mut self, url: Url) -> Self {
+        self.openai_base_url = Some(url);
+        self
+    }
+
+    /// Whether the host is a real address. `false` for an endpoint made by [`DiscoveredEndpoint::new`]
+    /// from a host name, which has not been resolved.
+    #[must_use]
+    pub fn has_resolved_host(&self) -> bool {
+        !self.host.ip.is_unspecified()
+    }
+}
+
 /// How a provider was identified.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +268,8 @@ pub enum Confidence {
     PortGuess,
     /// Nothing matched.
     Unidentified,
+    /// The caller named the provider; nothing was probed. Never produced by a scan.
+    Declared,
 }
 
 /// Whether an endpoint required credentials.
@@ -189,6 +305,8 @@ pub enum TlsStatus {
         /// The sanitized, length-capped reason.
         reason: String,
     },
+    /// Not determined, as for a record built by hand for an https origin. Never produced by a scan.
+    Unknown,
 }
 
 /// How an endpoint reached the scan.
@@ -202,6 +320,8 @@ pub enum Source {
     Hint,
     /// Probed directly with `probe`.
     Probe,
+    /// Built by the caller, not found by a scan.
+    Manual,
 }
 
 /// One model on one endpoint. What `scan()` returns and what the TUI copies.
@@ -217,6 +337,31 @@ pub struct DiscoveredModel {
 }
 
 impl DiscoveredModel {
+    /// A record for an endpoint and a model, built without a scan.
+    #[must_use]
+    pub fn new(endpoint: DiscoveredEndpoint, card: ModelCard) -> Self {
+        Self {
+            schema_version: 1,
+            endpoint,
+            card,
+        }
+    }
+
+    /// A record for the server at `url` and the model `model_id`, built without a scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EndpointUrlError`] when `url` is not an origin, as [`DiscoveredEndpoint::new`]
+    /// describes. A string that is not a URL at all reports [`EndpointUrlError::NoHost`], so the error
+    /// never repeats the input.
+    pub fn at(url: &str, model_id: &str) -> Result<Self, EndpointUrlError> {
+        let origin = Url::parse(url).map_err(|_| EndpointUrlError::NoHost)?;
+        Ok(Self::new(
+            DiscoveredEndpoint::new(&origin)?,
+            ModelCard::new(model_id),
+        ))
+    }
+
     /// The model id to send in requests.
     #[must_use]
     pub fn id(&self) -> &str {
@@ -647,7 +792,7 @@ pub(crate) mod tests {
 
     #[test]
     fn endpoint_url_error_display_names_the_origin_only() {
-        let origin = "ftp://host:21 (path and query removed)".to_owned();
+        let origin = "ftp://host:2121 (path and query removed)".to_owned();
         let e = EndpointUrlError::UnsupportedScheme {
             origin: origin.clone(),
         };
@@ -662,5 +807,135 @@ pub(crate) mod tests {
         assert!(e.to_string().contains("must not contain credentials"));
         let e = EndpointUrlError::NotAnOrigin { origin };
         assert!(e.to_string().contains("no path, query or fragment"));
+    }
+
+    fn origin(s: &str) -> Result<DiscoveredEndpoint, EndpointUrlError> {
+        DiscoveredEndpoint::new(&Url::parse(s).unwrap())
+    }
+
+    #[test]
+    fn new_accepts_http_ip_origin() {
+        let ep = origin("http://192.168.1.20:11434").unwrap();
+        assert_eq!(ep.port, 11434);
+        assert_eq!(ep.host.ip, "192.168.1.20".parse::<IpAddr>().unwrap());
+        assert!(ep.host.hostname.is_none());
+        assert!(ep.has_resolved_host());
+        assert_eq!(ep.tls, TlsStatus::None);
+        assert_eq!(ep.source, Source::Manual);
+        assert_eq!(ep.auth, AuthStatus::Unknown);
+        assert_eq!(ep.identification.confidence, Confidence::Unidentified);
+        assert!(ep.provider.is_none() && ep.openai_base_url.is_none());
+    }
+
+    #[test]
+    fn new_accepts_https_name_with_sentinel_host_and_default_port() {
+        let ep = origin("https://llm.example.com/").unwrap();
+        assert_eq!(ep.port, 443);
+        assert_eq!(ep.tls, TlsStatus::Unknown);
+        assert!(!ep.has_resolved_host());
+        assert_eq!(ep.host.hostname.as_deref(), Some("llm.example.com"));
+        assert_eq!(origin("http://localhost").unwrap().port, 80);
+        assert!(origin("http://[::1]:8080").unwrap().has_resolved_host());
+    }
+
+    #[test]
+    fn new_rejects_each_bad_origin_without_leaking() {
+        let e = origin("ftp://user:s3cr3t-canary@host:2121/p?q=1").unwrap_err();
+        assert!(matches!(e, EndpointUrlError::UnsupportedScheme { .. }));
+        assert_eq!(
+            e.to_string(),
+            "ftp://host:2121 (path and query removed): only http and https are supported"
+        );
+        let e = DiscoveredEndpoint::new(
+            &Url::parse("http:/").unwrap_or_else(|_| Url::parse("file:///tmp").unwrap()),
+        )
+        .unwrap_err();
+        assert!(matches!(e, EndpointUrlError::UnsupportedScheme { .. }));
+        let e = origin("http://user:s3cr3t-canary@host:8080/p?k=s3cr3t-canary").unwrap_err();
+        assert!(matches!(e, EndpointUrlError::Userinfo { .. }));
+        assert!(!e.to_string().contains("canary"));
+        assert!(!e.to_string().contains("/p"));
+        assert!(
+            e.to_string()
+                .starts_with("http://host:8080 (path and query removed)")
+        );
+        let e = origin("http://u@host").unwrap_err();
+        assert!(matches!(e, EndpointUrlError::Userinfo { .. }));
+        for bad in [
+            "http://host/v1",
+            "http://host/?k=s3cr3t-canary",
+            "http://host/#frag",
+        ] {
+            let e = origin(bad).unwrap_err();
+            assert!(matches!(e, EndpointUrlError::NotAnOrigin { .. }), "{bad}");
+            assert!(!e.to_string().contains("canary"));
+        }
+    }
+
+    #[test]
+    fn at_reports_no_host_for_text_that_is_not_a_url() {
+        let e = DiscoveredModel::at("not a url", "m").unwrap_err();
+        assert_eq!(e, EndpointUrlError::NoHost);
+    }
+
+    #[test]
+    fn with_provider_declares_and_sets_openai_base_for_builtins() {
+        let ep = origin("http://10.0.0.5:11434")
+            .unwrap()
+            .with_provider(ProviderId::OLLAMA);
+        assert_eq!(ep.provider, Some(ProviderId::OLLAMA));
+        assert_eq!(ep.provider_name.as_deref(), Some("Ollama"));
+        assert_eq!(ep.identification.confidence, Confidence::Declared);
+        assert_eq!(
+            ep.openai_base_url.unwrap().as_str(),
+            "http://10.0.0.5:11434/v1"
+        );
+        let custom = origin("http://10.0.0.5:9")
+            .unwrap()
+            .with_provider(ProviderId::custom("acme").unwrap());
+        assert_eq!(custom.identification.confidence, Confidence::Declared);
+        assert!(custom.provider_name.is_none() && custom.openai_base_url.is_none());
+    }
+
+    #[test]
+    fn with_openai_base_url_sets_it() {
+        let u = Url::parse("http://h:1/api/v1").unwrap();
+        let ep = origin("http://h:1")
+            .unwrap()
+            .with_openai_base_url(u.clone());
+        assert_eq!(ep.openai_base_url, Some(u));
+    }
+
+    #[test]
+    fn declared_orders_after_unidentified() {
+        assert!(Confidence::Declared > Confidence::Unidentified);
+    }
+
+    #[test]
+    fn discovered_model_at_and_new() {
+        let m = DiscoveredModel::at("http://localhost:11434", "llama3").unwrap();
+        assert_eq!(m.id(), "llama3");
+        assert_eq!(m.schema_version, 1);
+        assert_eq!(m.base_url().as_str(), "http://localhost:11434/");
+        assert!(DiscoveredModel::at("http://h/path", "m").is_err());
+    }
+
+    #[test]
+    fn manual_records_round_trip_through_json() {
+        for url in ["http://localhost:11434", "https://h.example:8443"] {
+            let m = DiscoveredModel::at(url, "m").unwrap();
+            let json = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<DiscoveredModel>(&json).unwrap(), m);
+        }
+        let mut ep = sample_endpoint();
+        ep.identification.confidence = Confidence::Declared;
+        let json = serde_json::to_value(&ep).unwrap();
+        assert_eq!(json["identification"]["confidence"], "declared");
+        assert_eq!(json["source"], "target");
+        assert_eq!(serde_json::to_value(Source::Manual).unwrap(), "manual");
+        assert_eq!(
+            serde_json::to_value(TlsStatus::Unknown).unwrap()["kind"],
+            "unknown"
+        );
     }
 }

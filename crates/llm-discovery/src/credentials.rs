@@ -542,7 +542,7 @@ pub(crate) fn resolve<'c>(
         let eligible = match ctx.confidence {
             Confidence::Confirmed | Confidence::Probable => ctx.public,
             Confidence::PortGuess => creds.port_guess_providers.contains(id),
-            Confidence::Unidentified => false,
+            Confidence::Unidentified | Confidence::Declared => false,
         };
         if eligible {
             if let Some(c) = creds.provider_key(id) {
