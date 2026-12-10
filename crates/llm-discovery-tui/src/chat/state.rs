@@ -2,6 +2,7 @@
 //! state machines around them (D35, D58, D59). It is plain data driven by [`ChatState::apply`],
 //! [`ChatState::on_msg`] and [`ChatState::tick`], with the time passed in, so tests need no clock.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use super::keys::{self, Line};
@@ -46,14 +47,20 @@ pub enum Entry {
         /// The arguments.
         arguments: SafeText,
     },
-    /// A line from the pane itself or about the reply: how it ended, usage, an error.
+    /// A line from the pane itself or about the reply: how it ended, usage.
     Note(SafeText),
+    /// The turn failed or could not start. Drawn as an error.
+    Error(SafeText),
 }
 
 impl Entry {
     fn len(&self) -> usize {
         match self {
-            Self::User(t) | Self::Assistant(t) | Self::Reasoning(t) | Self::Note(t) => t.len(),
+            Self::User(t)
+            | Self::Assistant(t)
+            | Self::Reasoning(t)
+            | Self::Note(t)
+            | Self::Error(t) => t.len(),
             Self::Tool { name, arguments } => name.len() + arguments.len(),
         }
     }
@@ -121,12 +128,15 @@ pub struct ChatState {
     first_byte: Option<Instant>,
     pending: Option<(Kind, SafeText)>,
     assistant: String,
-    scroll: usize,
+    // Lines up from the bottom. The view reads and corrects it while drawing, hence the cells.
+    scroll: Cell<usize>,
+    last_total: Cell<usize>,
+    page: Cell<usize>,
     follow: bool,
     new_below: bool,
-    page: usize,
     flash: Option<(String, Instant)>,
     usage: Option<Usage>,
+    notice: Option<SafeText>,
 }
 
 impl Default for ChatState {
@@ -153,12 +163,14 @@ impl ChatState {
             first_byte: None,
             pending: None,
             assistant: String::new(),
-            scroll: 0,
+            scroll: Cell::new(0),
+            last_total: Cell::new(0),
+            page: Cell::new(DEFAULT_PAGE),
             follow: true,
             new_below: false,
-            page: DEFAULT_PAGE,
             flash: None,
             usage: None,
+            notice: None,
         }
     }
 
@@ -215,7 +227,26 @@ impl ChatState {
     /// Lines scrolled up from the bottom.
     #[must_use]
     pub fn scroll(&self) -> usize {
-        self.scroll
+        self.scroll.get()
+    }
+
+    /// The key notice (D34): why no key was sent, shown above the transcript.
+    #[must_use]
+    pub fn notice(&self) -> Option<&SafeText> {
+        self.notice.as_ref()
+    }
+
+    /// Sets or clears the key notice.
+    pub fn set_notice(&mut self, notice: Option<&str>) {
+        self.notice = notice.map(SafeText::line);
+    }
+
+    /// A counter that advances about every 100 ms while a reply runs, for the spinner frame.
+    #[must_use]
+    pub fn spinner_phase(&self, now: Instant) -> usize {
+        self.started.map_or(0, |s| {
+            usize::try_from(now.saturating_duration_since(s).as_millis() / 100).unwrap_or(0)
+        })
     }
 
     /// Whether text arrived below the part being read.
@@ -268,13 +299,31 @@ impl ChatState {
     // --- The view tells the state how big it is ---
 
     /// How many lines PgUp and PgDn move: the height of the transcript area.
-    pub fn set_page(&mut self, rows: usize) {
-        self.page = rows.max(1);
+    pub fn set_page(&self, rows: usize) {
+        self.page.set(rows.max(1));
     }
 
     /// Keeps the scroll within what the view can show.
-    pub fn clamp_scroll(&mut self, max: usize) {
-        self.scroll = self.scroll.min(max);
+    pub fn clamp_scroll(&self, max: usize) {
+        self.scroll.set(self.scroll.get().min(max));
+    }
+
+    /// Called by the view with the number of rendered rows and the rows it can show. Returns the first
+    /// row to draw. While the user is reading older text, rows added below move the scroll offset
+    /// with them so the text does not slide.
+    #[must_use]
+    pub fn window(&self, total: usize, height: usize) -> usize {
+        let limit = total.saturating_sub(height);
+        if self.follow {
+            self.scroll.set(0);
+        } else if total > self.last_total.get() {
+            self.scroll
+                .set(self.scroll.get() + (total - self.last_total.get()));
+        }
+        self.last_total.set(total);
+        self.set_page(height);
+        self.clamp_scroll(limit);
+        limit - self.scroll.get()
     }
 
     // --- Input ---
@@ -328,16 +377,16 @@ impl ChatState {
             }
             Action::ChatHelp => Outcome::Help,
             Action::PageUp => {
-                self.scroll_up(self.page);
+                self.scroll_up(self.page.get());
                 Outcome::None
             }
             Action::PageDown => {
-                self.scroll_down(self.page);
+                self.scroll_down(self.page.get());
                 Outcome::None
             }
             Action::End => {
                 if self.input.text().is_empty() {
-                    self.scroll = 0;
+                    self.scroll.set(0);
                     self.follow = true;
                     self.new_below = false;
                 } else {
@@ -363,7 +412,7 @@ impl ChatState {
                 self.trimmed = false;
                 self.pending = None;
                 self.usage = None;
-                self.scroll = 0;
+                self.scroll.set(0);
                 self.follow = true;
                 self.new_below = false;
                 // Late text from the cleared turn must not land in the new conversation.
@@ -432,7 +481,7 @@ impl ChatState {
         self.pending = None;
         self.assistant.clear();
         self.usage = None;
-        self.scroll = 0;
+        self.scroll.set(0);
         self.follow = true;
         self.new_below = false;
         Outcome::Start {
@@ -463,19 +512,19 @@ impl ChatState {
             self.input = TextInput::new(&turn.text);
         }
         let note = format!("could not start: {}", SafeText::line(reason).as_str());
-        self.push_entry(Entry::Note(SafeText::line(&note)));
+        self.push_entry(Entry::Error(SafeText::line(&note)));
     }
 
     // --- Scrolling ---
 
     fn scroll_up(&mut self, lines: usize) {
-        self.scroll = self.scroll.saturating_add(lines);
+        self.scroll.set(self.scroll.get().saturating_add(lines));
         self.follow = false;
     }
 
     fn scroll_down(&mut self, lines: usize) {
-        self.scroll = self.scroll.saturating_sub(lines);
-        if self.scroll == 0 {
+        self.scroll.set(self.scroll.get().saturating_sub(lines));
+        if self.scroll.get() == 0 {
             self.follow = true;
             self.new_below = false;
         }
@@ -524,7 +573,7 @@ impl ChatState {
                 self.flush();
                 self.discard_partial();
                 let note = format!("error: {}", text.as_str());
-                self.push_entry(Entry::Note(SafeText::line(&note)));
+                self.push_entry(Entry::Error(SafeText::line(&note)));
                 true
             }
         }
@@ -629,7 +678,11 @@ impl ChatState {
         {
             let before = last.len();
             match last {
-                Entry::User(t) | Entry::Assistant(t) | Entry::Reasoning(t) | Entry::Note(t) => {
+                Entry::User(t)
+                | Entry::Assistant(t)
+                | Entry::Reasoning(t)
+                | Entry::Note(t)
+                | Entry::Error(t) => {
                     t.trim_front(TRANSCRIPT_CAP);
                 }
                 Entry::Tool { arguments, .. } => arguments.trim_front(TRANSCRIPT_CAP / 2),
@@ -705,7 +758,7 @@ mod tests {
         chat.entries()
             .iter()
             .filter_map(|e| match e {
-                Entry::Note(t) => Some(t.as_str()),
+                Entry::Note(t) | Entry::Error(t) => Some(t.as_str()),
                 _ => None,
             })
             .collect()
@@ -815,6 +868,7 @@ mod tests {
                 Entry::Reasoning(_) => "reasoning",
                 Entry::Tool { .. } => "tool",
                 Entry::Note(_) => "note",
+                Entry::Error(_) => "error",
             })
             .collect();
         assert_eq!(kinds, ["user", "reasoning", "assistant", "reasoning"]);

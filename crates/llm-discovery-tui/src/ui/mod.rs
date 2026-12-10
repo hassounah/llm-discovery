@@ -13,6 +13,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use crate::app::{App, InputMode};
+use crate::chat;
 use crate::layout::{self, LayoutKind};
 use crate::style::Styles;
 use crate::view;
@@ -28,7 +29,12 @@ pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
         return;
     };
     frame.render_widget(Paragraph::new(header::line(app, styles)), areas.header);
-    results::draw(frame, areas.results, app, styles);
+    // The chat takes the results pane (and the whole body in Narrow); the left panel stays in Wide.
+    if app.chat_visible() {
+        chat::view::draw(frame, areas.results, app, styles);
+    } else {
+        results::draw(frame, areas.results, app, styles);
+    }
     // The Narrow overlay is drawn over the results.
     if let Some(left) = areas.left {
         if app.layout == LayoutKind::Narrow {
@@ -36,7 +42,11 @@ pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
         }
         draw_left(frame, left, app, styles);
     }
-    draw_footer(frame, areas.footer, app, styles);
+    if app.chat_visible() {
+        chat::view::draw_footer(frame, areas.footer, app, styles);
+    } else {
+        draw_footer(frame, areas.footer, app, styles);
+    }
     if let InputMode::Modal(modal) = &app.mode {
         modals::draw(frame, area, *modal, app, styles);
     }

@@ -9,6 +9,7 @@ pub mod key_choice;
 pub mod keys;
 pub mod state;
 pub mod task;
+pub mod view;
 
 use llm_discovery::DiscoveredModel;
 use tokio::sync::mpsc;
@@ -68,6 +69,13 @@ impl ChatHandle {
     #[must_use]
     pub fn new(events: mpsc::Receiver<RawEvent>, abort: Option<AbortHandle>) -> Self {
         Self { events, abort }
+    }
+
+    /// Takes the event receiver, leaving a closed one behind, so a forwarding task can own it while
+    /// the handle stays here to stop the turn.
+    pub fn take_events(&mut self) -> mpsc::Receiver<RawEvent> {
+        let (_, closed) = mpsc::channel(1);
+        std::mem::replace(&mut self.events, closed)
     }
 
     /// Stops the turn.

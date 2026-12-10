@@ -5,7 +5,8 @@
 mod advice;
 mod app;
 mod cache;
-// The pane is wired into the app in step 3.2b; until then only its tests use it.
+// The pane is wired in; what stays unused until step 3.2c is the real backend that builds
+// `ChatHandle`s from `RawEvent`s and calls `choose_from_env`.
 #[allow(dead_code)]
 mod chat;
 mod cli;
@@ -23,6 +24,8 @@ mod session;
 mod startup;
 mod style;
 mod terminal;
+#[cfg(test)]
+mod test_chat;
 #[cfg(test)]
 mod test_render;
 #[cfg(test)]
