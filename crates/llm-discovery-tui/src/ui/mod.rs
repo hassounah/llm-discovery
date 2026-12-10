@@ -12,7 +12,7 @@ use ratatui::layout::{Alignment, Position, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
-use crate::app::{App, InputMode};
+use crate::app::{App, InputMode, SelectionKey};
 use crate::chat;
 use crate::layout::{self, LayoutKind};
 use crate::style::Styles;
@@ -129,7 +129,11 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         _ => (
             app.status
                 .as_deref()
-                .unwrap_or(view::FOOTER_HINT)
+                .unwrap_or(if matches!(app.selection, Some(SelectionKey::Model(..))) {
+                    view::FOOTER_HINT_MODEL
+                } else {
+                    view::FOOTER_HINT
+                })
                 .to_owned(),
             None,
         ),

@@ -3,7 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::app::{App, Effect, Focus, InputMode};
+use crate::app::{App, CachedInfo, Effect, Focus, InputMode, SelectionKey};
 use crate::chat::task::{ChatEnvelope, ChatMsg, Finish, SafeText, Usage};
 use crate::test_render::render;
 use crate::test_results::{code, found, plain};
@@ -219,4 +219,50 @@ fn hostile_server_text_is_drawn_as_inert_characters() {
         assert!(!screen.contains(bad), "{bad:?} in {screen}");
     }
     snap("chat_hostile_output_100x30", &app, 100, 30);
+}
+
+#[test]
+fn a_selected_model_shows_the_chat_key_in_the_footer_and_a_header_does_not() {
+    let mut app = found(100, 30);
+    app.focus = Focus::Results;
+    app.on_key(&code(KeyCode::Down));
+    assert!(!render(&app, &plain(), 100, 30).contains("Enter chat"));
+    app.on_key(&code(KeyCode::Down));
+    let screen = render(&app, &plain(), 100, 30);
+    assert!(screen.contains("Enter chat"), "{screen}");
+    snap("footer_model_selected_100x30", &app, 100, 30);
+    let narrow = render(&app, &plain(), 80, 24);
+    assert!(
+        narrow.contains("Enter chat") && narrow.contains("q quit"),
+        "{narrow}"
+    );
+}
+
+#[test]
+fn a_cached_row_refuses_a_chat_with_a_toast() {
+    let mut app = found(100, 30);
+    let key = *app.endpoints.keys().next().expect("endpoint");
+    app.endpoints.get_mut(&key).expect("view").cached = Some(CachedInfo {
+        last_seen_unix: 0,
+        rechecked: true,
+    });
+    app.focus = Focus::Results;
+    app.on_key(&code(KeyCode::Down));
+    app.on_key(&code(KeyCode::Down));
+    assert!(matches!(app.selection, Some(SelectionKey::Model(..))));
+    assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::None);
+    assert!(!matches!(app.mode, InputMode::Chat));
+    assert!(!app.chat_visible());
+    assert_eq!(app.status.as_deref(), Some(crate::view::CHAT_CACHED));
+}
+
+#[test]
+fn a_scan_restart_keeps_the_open_chat() {
+    let mut app = asked(100, 30, "stay");
+    let t = msg(&app, text("here"));
+    app.on_chat_msg(t);
+    app.scan_started(2);
+    assert!(matches!(app.mode, InputMode::Chat));
+    assert!(app.chat_visible());
+    assert!(format!("{:?}", app.chat_history()).contains("stay"));
 }
