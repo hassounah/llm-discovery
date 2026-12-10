@@ -34,3 +34,7 @@ mod options;
 mod schema;
 mod support;
 mod transport;
+
+pub use error::ClientError;
+pub use key::{ApiKey, ApiKeyError};
+pub use options::{ClientOptions, ClientOptionsBuilder, Protocol};
