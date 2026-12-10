@@ -5,6 +5,9 @@
 mod advice;
 mod app;
 mod cache;
+// The pane is wired into the app in step 3.2b; until then only its tests use it.
+#[allow(dead_code)]
+mod chat;
 mod cli;
 mod clipboard;
 mod clock;

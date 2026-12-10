@@ -17,6 +17,8 @@ pub enum Mode {
     Filter,
     /// A modal is open.
     Modal,
+    /// The chat pane: plain keys are typed text, and exactly-Alt chords are commands (D58).
+    Chat,
     /// Bindings that apply in every mode (Ctrl-C).
     Any,
 }
@@ -103,8 +105,25 @@ pub enum Action {
     CursorHome,
     /// Move the text cursor to the end.
     CursorEnd,
-    /// Insert a literal character (edit and filter modes only; not in the table).
+    /// Insert a literal character (edit, filter and chat modes only; not in the table).
     Insert(char),
+    /// Open the chat for the selected model. Not in the table: the app takes it from Enter on a model row.
+    #[allow(dead_code)] // The app raises it in step 3.2b.
+    OpenChat,
+    /// Send the chat input.
+    ChatSend,
+    /// Stop the running reply. Does nothing when idle.
+    ChatStop,
+    /// Close the chat on an empty input; with text, delete the character under the cursor (Ctrl-D).
+    ChatClose,
+    /// Show or hide the model's reasoning.
+    ChatReasoning,
+    /// Send the last message again.
+    ChatRetry,
+    /// Start a new conversation, after asking.
+    ChatNew,
+    /// Open the help modal from the chat.
+    ChatHelp,
 }
 
 /// One key and the modifiers that must be held with it.
@@ -131,6 +150,14 @@ const fn ctrl(c: char) -> Chord {
     Chord {
         code: KeyCode::Char(c),
         mods: KeyModifiers::CONTROL,
+    }
+}
+
+/// An Alt chord. Matches only when Alt is the one modifier (Shift is removed by [`normalise`]).
+const fn alt(c: char) -> Chord {
+    Chord {
+        code: KeyCode::Char(c),
+        mods: KeyModifiers::ALT,
     }
 }
 
@@ -341,6 +368,71 @@ pub static BINDINGS: &[Binding] = &[
             (ch('w'), A::CloseModal),
         ],
     },
+    // Chat (D58): plain keys are text. No function keys, and no Ctrl or Alt letter that readline binds.
+    Binding {
+        mode: Mode::Chat,
+        keys: "Enter",
+        help: "Send the message",
+        entries: &[(key(KeyCode::Enter), A::ChatSend)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Esc",
+        help: "Stop the reply (does nothing when idle)",
+        entries: &[(key(KeyCode::Esc), A::ChatStop)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Ctrl-D",
+        help: "Close the chat on an empty input (the transcript is kept); otherwise delete a character",
+        entries: &[(ctrl('d'), A::ChatClose)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Alt-S",
+        help: "Show or hide the reasoning",
+        entries: &[(alt('s'), A::ChatReasoning)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Alt-A",
+        help: "Retry the last message",
+        entries: &[(alt('a'), A::ChatRetry)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Alt-X",
+        help: "New conversation (asks first)",
+        entries: &[(alt('x'), A::ChatNew)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Alt-H",
+        help: "This help",
+        entries: &[(alt('h'), A::ChatHelp)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "PgUp/PgDn, End",
+        help: "Scroll the transcript; End follows the newest text",
+        entries: &[
+            (key(KeyCode::PageUp), A::PageUp),
+            (key(KeyCode::PageDown), A::PageDown),
+            (key(KeyCode::End), A::End),
+        ],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Backspace, Delete, ←/→, Home",
+        help: "Edit the message",
+        entries: &[
+            (key(KeyCode::Backspace), A::Backspace),
+            (key(KeyCode::Delete), A::Delete),
+            (key(KeyCode::Left), A::CursorLeft),
+            (key(KeyCode::Right), A::CursorRight),
+            (key(KeyCode::Home), A::CursorHome),
+        ],
+    },
 ];
 
 /// A key reduced to what the table compares: Shift is ignored on character keys, where it only
@@ -350,10 +442,12 @@ fn normalise(event: &KeyEvent) -> Chord {
         KeyCode::Char(_) | KeyCode::BackTab => event.modifiers - KeyModifiers::SHIFT,
         _ => event.modifiers,
     };
-    Chord {
-        code: event.code,
-        mods,
-    }
+    // Alt-S and Alt-s are one chord: terminals report the shifted letter when Caps Lock is on.
+    let code = match event.code {
+        KeyCode::Char(c) if mods == KeyModifiers::ALT => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
+    };
+    Chord { code, mods }
 }
 
 fn lookup(mode: Mode, chord: Chord) -> Option<Action> {
@@ -389,7 +483,7 @@ pub fn dispatch(mode: Mode, event: &KeyEvent) -> Option<Action> {
         return Some(action);
     }
     match (mode, chord.code) {
-        (Mode::EditTargets | Mode::Filter, KeyCode::Char(c))
+        (Mode::EditTargets | Mode::Filter | Mode::Chat, KeyCode::Char(c))
             if is_text_modifiers(chord.mods) && !c.is_control() =>
         {
             Some(Action::Insert(c))
@@ -399,6 +493,9 @@ pub fn dispatch(mode: Mode, event: &KeyEvent) -> Option<Action> {
 }
 
 /// The mode after `action` was taken in `mode`.
+///
+/// `ChatClose` is bound to Ctrl-D whatever the input holds, so the chat state decides whether it closed
+/// (empty input) or deleted a character; the caller applies the `Chat` to `Normal` step only when it closed.
 #[must_use]
 pub fn next_mode(mode: Mode, action: Action) -> Mode {
     match (mode, action) {
@@ -407,6 +504,9 @@ pub fn next_mode(mode: Mode, action: Action) -> Mode {
         (Mode::Normal, A::ShowHelp | A::ShowWarnings) => Mode::Modal,
         (Mode::EditTargets | Mode::Filter, A::Commit | A::Cancel) => Mode::Normal,
         (Mode::Modal, A::CloseModal) => Mode::Normal,
+        (Mode::Normal, A::OpenChat) => Mode::Chat,
+        (Mode::Chat, A::ChatClose) => Mode::Normal,
+        (Mode::Chat, A::ChatHelp) => Mode::Modal,
         (mode, _) => mode,
     }
 }
@@ -441,7 +541,179 @@ mod tests {
         }
     }
 
-    const MODES: [Mode; 4] = [Mode::Normal, Mode::EditTargets, Mode::Filter, Mode::Modal];
+    const MODES: [Mode; 5] = [
+        Mode::Normal,
+        Mode::EditTargets,
+        Mode::Filter,
+        Mode::Modal,
+        Mode::Chat,
+    ];
+
+    fn alt_key(c: char, extra: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT | extra)
+    }
+
+    /// Letters readline binds with Ctrl or Alt (D58). No chat binding may use them, except Ctrl-D, which
+    /// keeps its readline meaning, and the four Alt letters the TRD chose because readline leaves them free.
+    const READLINE_CTRL: &str = "abefghklnoprstuvwxyz_";
+    const READLINE_ALT: &str = "bcdfgilnoprtuy";
+
+    #[test]
+    fn chat_dispatch_table() {
+        use Action::*;
+        let chat = |event: KeyEvent| dispatch(Mode::Chat, &event);
+        let cases: Vec<(KeyEvent, Option<Action>)> = vec![
+            (press(KeyCode::Enter), Some(ChatSend)),
+            (press(KeyCode::Esc), Some(ChatStop)),
+            (
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                Some(ChatClose),
+            ),
+            (alt_key('s', KeyModifiers::NONE), Some(ChatReasoning)),
+            (alt_key('a', KeyModifiers::NONE), Some(ChatRetry)),
+            (alt_key('x', KeyModifiers::NONE), Some(ChatNew)),
+            (alt_key('h', KeyModifiers::NONE), Some(ChatHelp)),
+            // Shift makes no difference (and neither does Caps Lock reporting a capital).
+            (alt_key('s', KeyModifiers::SHIFT), Some(ChatReasoning)),
+            (alt_key('S', KeyModifiers::NONE), Some(ChatReasoning)),
+            (alt_key('H', KeyModifiers::SHIFT), Some(ChatHelp)),
+            // Plain letters and the Normal-mode command keys are text.
+            (press(KeyCode::Char('s')), Some(Insert('s'))),
+            (press(KeyCode::Char('a')), Some(Insert('a'))),
+            (press(KeyCode::Char('x')), Some(Insert('x'))),
+            (press(KeyCode::Char('h')), Some(Insert('h'))),
+            (press(KeyCode::Char('?')), Some(Insert('?'))),
+            (press(KeyCode::Char('q')), Some(Insert('q'))),
+            (press(KeyCode::Char('/')), Some(Insert('/'))),
+            (press(KeyCode::Char(' ')), Some(Insert(' '))),
+            (
+                KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
+                Some(Insert('S')),
+            ),
+            // AltGr is Ctrl+Alt on Windows: text, never a command, and the letter keeps its case.
+            (alt_key('s', KeyModifiers::CONTROL), Some(Insert('s'))),
+            (alt_key('S', KeyModifiers::CONTROL), Some(Insert('S'))),
+            // An Alt letter that is not bound does nothing (macOS types a symbol instead, which is text).
+            (alt_key('z', KeyModifiers::NONE), None),
+            // Ctrl letters other than Ctrl-D and Ctrl-C do nothing.
+            (
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                None,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                None,
+            ),
+            (press(KeyCode::PageUp), Some(PageUp)),
+            (press(KeyCode::PageDown), Some(PageDown)),
+            (press(KeyCode::End), Some(End)),
+            (press(KeyCode::Home), Some(CursorHome)),
+            (press(KeyCode::Left), Some(CursorLeft)),
+            (press(KeyCode::Right), Some(CursorRight)),
+            (press(KeyCode::Backspace), Some(Backspace)),
+            (press(KeyCode::Delete), Some(Delete)),
+            (press(KeyCode::Tab), None),
+            (press(KeyCode::F(1)), None),
+            (press(KeyCode::Char('\u{1b}')), None),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(chat(event), expected, "{event:?}");
+        }
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('s')] {
+                assert_eq!(dispatch(Mode::Chat, &with_kind(code, kind)), None);
+            }
+            let released_alt = KeyEvent {
+                kind,
+                ..alt_key('s', KeyModifiers::NONE)
+            };
+            assert_eq!(dispatch(Mode::Chat, &released_alt), None);
+        }
+    }
+
+    #[test]
+    fn chat_mode_transitions() {
+        use Action::*;
+        assert_eq!(next_mode(Mode::Normal, OpenChat), Mode::Chat);
+        assert_eq!(next_mode(Mode::Chat, ChatClose), Mode::Normal);
+        assert_eq!(next_mode(Mode::Chat, ChatHelp), Mode::Modal);
+        assert_eq!(next_mode(Mode::Modal, CloseModal), Mode::Normal);
+        for action in [
+            ChatSend,
+            ChatStop,
+            ChatReasoning,
+            ChatRetry,
+            ChatNew,
+            Insert('a'),
+        ] {
+            assert_eq!(next_mode(Mode::Chat, action), Mode::Chat, "{action:?}");
+        }
+        // The chat actions do nothing outside the chat.
+        for mode in [Mode::Normal, Mode::EditTargets, Mode::Filter, Mode::Modal] {
+            for action in [ChatSend, ChatStop, ChatClose, ChatHelp] {
+                assert_eq!(next_mode(mode, action), mode, "{mode:?} {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_function_key_is_bound_in_any_mode() {
+        for (chord, _) in BINDINGS.iter().flat_map(|b| b.entries) {
+            assert!(!matches!(chord.code, KeyCode::F(_)), "{chord:?}");
+        }
+    }
+
+    #[test]
+    fn no_chat_binding_uses_a_readline_letter() {
+        let chat_chords = BINDINGS
+            .iter()
+            .filter(|b| b.mode == Mode::Chat)
+            .flat_map(|b| b.entries.iter().map(|(c, _)| *c));
+        for chord in chat_chords {
+            let KeyCode::Char(c) = chord.code else {
+                continue;
+            };
+            if chord.mods == KeyModifiers::CONTROL {
+                assert!(
+                    c == 'd' || !READLINE_CTRL.contains(c),
+                    "Ctrl-{c} is bound in readline"
+                );
+            }
+            if chord.mods == KeyModifiers::ALT {
+                assert!(!READLINE_ALT.contains(c), "Alt-{c} is bound in readline");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_bindings_are_exactly_the_documented_ones() {
+        let keys: Vec<_> = BINDINGS
+            .iter()
+            .filter(|b| b.mode == Mode::Chat)
+            .map(|b| b.keys)
+            .collect();
+        for expected in [
+            "Enter",
+            "Esc",
+            "Ctrl-D",
+            "Alt-S",
+            "Alt-A",
+            "Alt-X",
+            "Alt-H",
+            "PgUp/PgDn, End",
+        ] {
+            assert!(keys.contains(&expected), "{expected} is missing: {keys:?}");
+        }
+        // Every row has help text and shows in the help modal.
+        assert!(
+            BINDINGS
+                .iter()
+                .filter(|b| b.mode == Mode::Chat)
+                .all(|b| !b.help.is_empty())
+        );
+        assert!(help_rows(Mode::Chat).any(|b| b.keys == "Alt-H"));
+        assert!(help_rows(Mode::Chat).any(|b| b.keys == "Ctrl-C"));
+    }
 
     #[test]
     fn no_key_is_bound_twice_in_a_mode() {
