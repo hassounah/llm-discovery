@@ -303,10 +303,7 @@ impl ClientOptionsBuilder {
 }
 
 fn invalid(option: &'static str, reason: impl Into<String>) -> ClientError {
-    ClientError::Options {
-        option,
-        reason: reason.into(),
-    }
+    ClientError::options(option, &reason.into())
 }
 
 fn non_zero_duration(option: &'static str, d: Option<Duration>) -> Result<(), ClientError> {
