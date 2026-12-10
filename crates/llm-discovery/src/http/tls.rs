@@ -3,6 +3,8 @@
 //! The library builds the `rustls::ClientConfig` itself with the ring provider passed explicitly, and
 //! never installs a process-global default provider.
 
+// The client crate keeps a duplicate of this module in `llm-discovery-client`'s `transport/tls.rs` (K11).
+// Keep the two in step.
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
