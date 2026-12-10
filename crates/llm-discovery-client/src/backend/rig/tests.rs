@@ -41,6 +41,7 @@ fn model(server: &MockServer, protocol: Protocol, options: &ClientOptions) -> Dy
     let transport = Transport::new(origin.clone(), Some(&key), options).expect("transport");
     let target = Target {
         protocol,
+        provider: None,
         origin,
         base,
         model: "tiny".to_owned(),
