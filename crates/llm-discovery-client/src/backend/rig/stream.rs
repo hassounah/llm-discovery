@@ -259,7 +259,14 @@ fn response_of(response: &CompletionResponse, owned: &Owned) -> Result<ChatRespo
     let reasoning = response.reasoning();
     let mut message = AiMessage::new(response.text());
     message.reasoning = (!reasoning.is_empty()).then_some(reasoning);
-    message.tool_calls = response.tool_calls().map(tool_call).collect();
+    // A call the provider cut off (a `length` finish in the middle of its arguments) never completed, so it is
+    // not handed back as a call to run; the `Length` finish reason tells the caller why.
+    let cut_off: Vec<_> = response.cut_off_calls().map(|call| &call.id).collect();
+    message.tool_calls = response
+        .tool_calls()
+        .filter(|call| !cut_off.contains(&&call.id))
+        .map(tool_call)
+        .collect();
     let finish = finish_reason(
         response.finish_reason(),
         !message.tool_calls.is_empty(),
