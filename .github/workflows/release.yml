@@ -370,7 +370,9 @@ jobs:
             version=${key#"$name-"}
             present=$(release_set is-published "$name" "$version")
             if [ "$present" = yes ]; then
-              echo "$name $version was verified before the token; skipping"
+              # It may have appeared since the check before the token: verify it again, never trust it.
+              echo "$name $version is already published; verifying it"
+              release_set verify-published "$name" "$version" "$digest" || exit 1
               continue
             fi
             if ! env -u CRATES_IO_TOKEN CARGO_REGISTRY_TOKEN="$CRATES_IO_TOKEN" \
