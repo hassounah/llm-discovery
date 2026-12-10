@@ -944,3 +944,26 @@ mod tls_tests {
         assert_eq!(tls::tls_failure(&std::io::Error::other("plain")), None);
     }
 }
+
+#[tokio::test]
+async fn a_total_deadline_before_the_headers_is_a_timeout_and_replies_have_a_debug() {
+    let slow = raw_server(|mut s| async move {
+        read_head(&mut s).await;
+        sleep(5000 * MS).await;
+    })
+    .await;
+    let options = opts(|b| b.request_timeout(Some(200 * MS)).first_byte_timeout(None));
+    let t = Transport::new(origin_of(&slow), None, &options).expect("transport");
+    let err = get(&t, &slow).await.unwrap_err();
+    assert!(
+        matches!(err, TransportError::Timeout { after } if after == 200 * MS),
+        "{err:?}"
+    );
+
+    let ok = ok_server().await;
+    let t = transport(&ok.uri(), None);
+    let reply = get_stream(&t, &ok.uri()).await.expect("sent");
+    assert!(format!("{reply:?}").contains("StreamReply"));
+    let reply = get(&t, &ok.uri()).await.expect("sent");
+    assert!(format!("{reply:?}").contains("Body"));
+}
