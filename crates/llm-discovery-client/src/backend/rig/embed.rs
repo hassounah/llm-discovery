@@ -79,13 +79,13 @@ pub(super) async fn embed(
     decode(&text, &request, native, &ctx)
 }
 
-fn transport_error(error: TransportError, ctx: &ErrorContext<'_>) -> ClientError {
+pub(super) fn transport_error(error: TransportError, ctx: &ErrorContext<'_>) -> ClientError {
     convert::map_error(&ProviderError::Http(Arc::new(to_http_error(error))), ctx)
 }
 
 /// A non-success reply: the body is at most 64 KiB (the transport truncates it), and goes through the
 /// scrub pipeline.
-fn status_error(status: u16, body: &Bytes, ctx: &ErrorContext<'_>) -> ClientError {
+pub(super) fn status_error(status: u16, body: &Bytes, ctx: &ErrorContext<'_>) -> ClientError {
     match status {
         401 | 403 => ClientError::unauthorized(ctx.origin, ctx.model, status, ctx.key.is_some()),
         _ => ClientError::status_error(
