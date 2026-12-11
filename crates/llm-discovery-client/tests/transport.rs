@@ -5,11 +5,13 @@
 
 #![allow(clippy::expect_used)] // test helpers outside `#[test]` fns
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::Command;
 
 use llm_discovery_client::{
-    ApiKey, ChatRequest, ClientError, DiscoveredEndpoint, DiscoveredModel, ModelCard,
-    NoEndpointReason, ProviderId, Url, chat_model, endpoint_client,
+    ApiKey, ChatRequest, ClientError, ClientOptions, DiscoveredEndpoint, DiscoveredModel,
+    ModelCard, NoEndpointReason, ProviderId, Url, chat_model, chat_model_with, endpoint_client,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -50,6 +52,58 @@ fn ok() -> ResponseTemplate {
 
 async fn count(server: &MockServer) -> usize {
     server.received_requests().await.expect("recorded").len()
+}
+
+/// A server that sends the headers of a 100-byte body, a few bytes of it, and then closes the connection.
+fn resetting_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept");
+        let mut buf = [0_u8; 8192];
+        let _ = socket.read(&mut buf);
+        let _ = socket.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{\"id\":",
+        );
+        // Dropping the socket closes it with the body incomplete.
+    });
+    base
+}
+
+#[tokio::test]
+async fn a_connection_that_breaks_mid_reply_is_truncated_and_transient() {
+    let base = resetting_server();
+    let client = chat_model(&record(&base, &base), None).expect("a client");
+    let error = client
+        .chat(ChatRequest::from("hi"))
+        .await
+        .expect_err("a cut-off reply");
+    assert!(
+        matches!(error, ClientError::Truncated { .. }),
+        "expected Truncated, got {error:?}"
+    );
+    assert!(error.is_transient());
+    assert!(error.to_string().contains("mid-reply; retry"), "{error}");
+}
+
+#[tokio::test]
+async fn the_total_deadline_is_not_transient() {
+    let slow = serving(ok().set_delay(std::time::Duration::from_secs(3))).await;
+    let options = ClientOptions::builder()
+        .request_timeout(Some(std::time::Duration::from_millis(300)))
+        .build()
+        .expect("options");
+    let client =
+        chat_model_with(&record(&slow.uri(), &slow.uri()), None, &options).expect("a client");
+    let error = client
+        .chat(ChatRequest::from("hi"))
+        .await
+        .expect_err("a timeout");
+    assert!(matches!(error, ClientError::Timeout { .. }), "{error:?}");
+    assert!(!error.is_transient());
 }
 
 #[tokio::test]

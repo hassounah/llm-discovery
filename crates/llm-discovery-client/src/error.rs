@@ -241,7 +241,9 @@ pub enum ClientError {
     },
     /// The connection could not be made.
     #[non_exhaustive]
-    #[error("could not connect to {origin} (model '{model}'): {reason}")]
+    #[error(
+        "could not connect to {origin} (model '{model}'): {reason}; check that the server is running and the URL is right"
+    )]
     Connect {
         /// The request origin.
         origin: String,
@@ -315,7 +317,7 @@ pub enum ClientError {
     },
     /// The server closed the connection before the reply was complete.
     #[non_exhaustive]
-    #[error("{origin} ended the reply early ('{model}')")]
+    #[error("{origin} ('{model}'): the connection closed mid-reply; retry")]
     Truncated {
         /// The request origin.
         origin: String,
@@ -324,7 +326,7 @@ pub enum ClientError {
     },
     /// The reply is larger than a limit.
     #[non_exhaustive]
-    #[error("the reply from {origin} exceeded the limit of {limit} ({what})")]
+    #[error("{}", too_large_text(.origin, *.limit, .what))]
     TooLarge {
         /// The request origin.
         origin: String,
@@ -377,6 +379,26 @@ pub enum ClientError {
     },
 }
 
+/// The text of a `TooLarge`: a byte limit says so and names the option to raise (when there is one); a
+/// count says what was counted.
+fn too_large_text(origin: &str, limit: usize, what: &str) -> String {
+    let (bytes, option) = match what {
+        "response body" | "unary body" => (true, Some("max_response_bytes")),
+        "stream" => (true, Some("max_stream_bytes")),
+        "line or event" | "tool-call arguments" => (true, None),
+        _ => (false, None),
+    };
+    match (bytes, option) {
+        (true, Some(option)) => {
+            format!("the reply from {origin} exceeded {limit} bytes ({what}); raise {option}")
+        }
+        (true, None) => {
+            format!("the reply from {origin} exceeded {limit} bytes ({what}); this limit is fixed")
+        }
+        (false, _) => format!("the reply from {origin} has more than {limit} {what}"),
+    }
+}
+
 fn unauthorized_text(origin: &str, model: &str, status: u16, key_sent: bool) -> String {
     let what = if key_sent {
         "the API key was rejected"
@@ -411,13 +433,15 @@ impl ClientError {
         }
     }
 
-    /// Whether trying again may succeed: HTTP 408, 425, 429 and 5xx, a failed connection and a stalled
-    /// server (rig's retry table). The client never retries on its own.
+    /// Whether trying again may succeed: HTTP 408, 425, 429 and 5xx, a failed connection, a stalled server
+    /// and a reply the server cut short ([`ClientError::Truncated`]). The total deadline
+    /// ([`ClientError::Timeout`]) is not transient: raise `request_timeout` instead. The client never
+    /// retries on its own.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Status { status, .. } => matches!(status, 408 | 425 | 429 | 500..=599),
-            Self::Connect { .. } | Self::Stalled { .. } => true,
+            Self::Connect { .. } | Self::Stalled { .. } | Self::Truncated { .. } => true,
             _ => false,
         }
     }
@@ -438,6 +462,11 @@ impl ClientError {
 impl ClientError {
     /// A `Connect` error.
     pub(crate) fn connect(origin: &str, model: &str, reason: &str, scrub: Scrubber<'_>) -> Self {
+        // The transport's wrapper text repeats what the message already says.
+        let mut reason = reason;
+        for prefix in ["error sending request: ", "client error (Connect): "] {
+            reason = reason.strip_prefix(prefix).unwrap_or(reason);
+        }
         Self::Connect {
             origin: shown(origin),
             model: shown(model),
@@ -1081,6 +1110,45 @@ mod tests {
     }
 
     #[test]
+    fn a_too_large_error_names_the_unit_and_the_option_to_raise() {
+        let shown = |limit: usize, what: &'static str| {
+            ClientError::too_large("http://h:1", "m", limit, what).to_string()
+        };
+        assert!(shown(7, "unary body").contains("7 bytes"));
+        assert!(shown(7, "unary body").contains("raise max_response_bytes"));
+        assert!(shown(7, "response body").contains("raise max_response_bytes"));
+        assert!(shown(9, "stream").contains("9 bytes"));
+        assert!(shown(9, "stream").contains("raise max_stream_bytes"));
+        assert!(shown(5, "line or event").contains("this limit is fixed"));
+        assert!(shown(5, "tool-call arguments").contains("5 bytes"));
+        assert_eq!(
+            shown(10_000, "model ids"),
+            "the reply from http://h:1 has more than 10000 model ids"
+        );
+    }
+
+    #[test]
+    fn a_connect_error_drops_the_transport_wrapper_text_and_names_a_fix() {
+        let error = ClientError::connect(
+            "http://h:1",
+            "m",
+            "error sending request: client error (Connect): tcp connect error: Connection refused",
+            Scrubber::none(),
+        );
+        let text = error.to_string();
+        assert!(!text.contains("error sending request"), "{text}");
+        assert!(!text.contains("client error (Connect)"), "{text}");
+        assert!(
+            text.contains("tcp connect error: Connection refused"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("check that the server is running and the URL is right"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn transient_and_status_follow_the_retry_table() {
         let status = |s: u16| ClientError::status_error("http://h:1", "m", s, "", Scrubber::none());
         for s in [408, 425, 429, 500, 502, 599] {
@@ -1091,9 +1159,15 @@ mod tests {
         }
         let all = one_of_each();
         let transient: Vec<bool> = all.iter().map(ClientError::is_transient).collect();
-        // Connect, the 429, the 502 and both Stalled variants.
-        assert_eq!(transient.iter().filter(|t| **t).count(), 5, "{transient:?}");
+        // Connect, the 429, the 502, both Stalled variants and Truncated; the total deadline is not.
+        assert_eq!(transient.iter().filter(|t| **t).count(), 6, "{transient:?}");
         assert!(all[7].is_transient() && all[14].is_transient() && all[15].is_transient());
+        assert!(all[16].is_transient(), "Truncated is transient");
+        assert!(
+            !all[18].is_transient(),
+            "the total deadline is not transient"
+        );
+        assert!(matches!(all[18], ClientError::Timeout { .. }));
         let statuses: Vec<Option<u16>> = all.iter().map(ClientError::status).collect();
         assert_eq!(statuses[9], Some(401));
         assert_eq!(statuses[11], Some(429));

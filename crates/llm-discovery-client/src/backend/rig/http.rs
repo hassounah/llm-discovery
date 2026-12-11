@@ -15,13 +15,14 @@ use rig_core::http_client::{
 
 use crate::transport::{Body, BodyStream, Transport, TransportError};
 
-/// Which transport failures a retry may fix: a dropped connection, a stall, a timeout. The rest fail the
-/// same way again.
+/// Which transport failures a retry may fix: a failed connection, a stall, a connection that broke
+/// mid-reply. The rest fail the same way again; the total deadline too, because it expires again unless
+/// the caller raises it.
 pub(crate) fn to_http_error(error: TransportError) -> Error {
     match error {
         TransportError::Connect { .. }
         | TransportError::Stalled { .. }
-        | TransportError::Timeout { .. }
+        | TransportError::BodyReset
         | TransportError::Request { .. } => Error::transient(error),
         _ => Error::permanent(error),
     }
