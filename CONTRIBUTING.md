@@ -8,8 +8,8 @@ listeners only; never point a test at a real network.
 ### Toolchains
 
 - **Stable** (pinned in `rust-toolchain.toml`) for everyday work.
-- **1.85**, the minimum Rust version of the library: `rustup toolchain install 1.85`.
-- **1.88**, the minimum Rust version of the terminal UI: `rustup toolchain install 1.88`.
+- **1.85**, the core library's minimum Rust version: `rustup toolchain install 1.85`.
+- **1.97.1**, the minimum Rust version of the client and the terminal UI: `rustup toolchain install 1.97.1`.
 - **The pinned nightly** named in `.github/workflows/ci.yml` (search for `nightly-`), used only by
   the docs.rs build check and the public API scan.
 
@@ -33,18 +33,24 @@ listeners only; never point a test at a real network.
 | test (no default features) | `cargo test -p llm-discovery --no-default-features --locked` |
 | doctest | `cargo test --doc --workspace --all-features --locked` |
 | msrv-lib | `cargo +1.85 check -p llm-discovery --all-features --locked` |
-| msrv-tui | `cargo +1.88 check -p llm-discovery-tui --all-features --locked` |
+| msrv-tui | `cargo +1.97.1 check -p llm-discovery-tui --all-features --locked` |
+| msrv-client | `cargo +1.97.1 check -p llm-discovery-client --all-features --locked` (and `--no-default-features`) |
+| examples | `cargo build -p llm-discovery-client --examples --all-features --locked`; each example run with no arguments prints its usage and exits with 2 |
+| dep-floors | `cargo xtask check-floors` (blocking only on a release PR) |
+| release-set | `shellcheck .github/scripts/release-set.sh && bash .github/scripts/release-set.sh --self-test` |
 | deny | `cargo deny check bans sources licenses` (and `cargo deny check advisories`) |
 | check-deps, check-actions | `cargo xtask check-deps`, `cargo xtask check-actions` |
 | gitleaks | `gitleaks git --config .gitleaks.toml --redact .` |
 | hack | `cargo hack --feature-powerset --no-dev-deps -p llm-discovery check` |
 | docs-stable | `cargo doc --no-deps --workspace --locked` |
 | docs-nightly | `cargo +<pinned nightly> doc --no-deps -p llm-discovery --all-features --locked` |
-| package | `cargo package -p llm-discovery -p llm-discovery-tui --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
+| package | `cargo package -p llm-discovery -p llm-discovery-tui -p llm-discovery-client --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
 | api-scan | `cargo xtask api-scan` |
 | docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
-| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking` |
+| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking`, and the same for `llm-discovery-client` with `--features blocking,schemars` once it is on crates.io |
 | pr-title | `bash .github/scripts/check-pr-title.sh "<title>"` (and `--self-test` for the script's own table) |
+
+Live tests (ignored by default) run the client against a real server: `LLM_DISCOVERY_CLIENT_LIVE=<base-url> LLM_DISCOVERY_CLIENT_LIVE_MODEL=<id> cargo test -p llm-discovery-client --test live -- --ignored`.
 
 Set `CARGO_INCREMENTAL=0` if disk space is tight: incremental caches grow to many gigabytes.
 
@@ -105,14 +111,13 @@ scrolls`), not what you did (`fix stuff`), and do not put links or `@` mentions 
 
 ### Breaking changes
 
-If your change breaks the public API of `llm-discovery`, the `semver` job fails, and the bump is
+If your change breaks the public API of `llm-discovery` or `llm-discovery-client`, the `semver` job fails, and the bump is
 yours: release-plz's own semver check is off. In the same pull request, use a `!` title and bump the
 version to the next minor, with all three edits together, because Cargo rejects a path dependency
 whose requirement no longer matches:
 
-1. `[workspace.package] version` in the root `Cargo.toml`;
-2. the `version = "..."` requirement on `llm-discovery` in `crates/llm-discovery-tui/Cargo.toml` and
-   in `xtask/Cargo.toml`;
+1. the crate's version: `[workspace.package] version` in the root `Cargo.toml` for `llm-discovery`, or `version` in `crates/llm-discovery-client/Cargo.toml` for the client (a breaking `llm-discovery` release is a breaking client release too, so bump both);
+2. the `version = "..."` requirement on the bumped crate in the crates that depend on it (the TUI, the client and `xtask`);
 3. `Cargo.lock`, with `cargo update --workspace`.
 
 Or change only item 1 and run `release-plz update`, which rewrites items 2 and 3. If two pull
