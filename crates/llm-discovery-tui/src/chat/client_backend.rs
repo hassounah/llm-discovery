@@ -8,14 +8,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use llm_discovery::{DiscoveredModel, TlsStatus};
+use llm_discovery::{DiscoveredModel, TlsStatus, credential_env_var};
 use llm_discovery_client::{
-    ApiKey, ChatEvent, ChatModel, ChatRequest, ClientOptions, FinishReason, Message,
+    ApiKey, ChatEvent, ChatModel, ChatRequest, ClientError, ClientOptions, FinishReason, Message,
     chat_model_with,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use super::key_choice;
 use super::task::{RawEvent, RawFinish, Usage};
 use super::{ChatBackend, ChatHandle, ChatTurn, Role};
 
@@ -65,8 +66,43 @@ impl ChatBackend for ClientBackend {
         let key = key
             .map(|k| ApiKey::new(k).map_err(|e| e.to_string()))
             .transpose()?;
-        let client = chat_model_with(model, key, &options).map_err(|e| e.to_string())?;
-        Ok(spawn_turn(Arc::new(client), request_of(history)))
+        let client = chat_model_with(model, key, &options).map_err(|e| describe(&e, model))?;
+        Ok(spawn_turn(
+            Arc::new(client),
+            request_of(history),
+            model.clone(),
+        ))
+    }
+}
+
+/// An error as the TUI user should read it: the library's `Display`, except where its advice names a
+/// library option the TUI user cannot set. The wording is built only from the error's kind, its variant's
+/// fields (already scrubbed by the client) and environment variable *names*; no key value and no fresh
+/// `to_string()` of a body or a transport error is involved.
+fn describe(error: &ClientError, model: &DiscoveredModel) -> String {
+    let provider = model.endpoint.provider.as_ref();
+    match error {
+        ClientError::Stalled { after, .. } => format!(
+            "no reply after {} s; the model may still be loading. Alt-A retries",
+            after.as_secs()
+        ),
+        ClientError::Unauthorized {
+            key_sent: false, ..
+        } => key_choice::required_notice(provider),
+        ClientError::Unauthorized { key_sent: true, .. } => {
+            match model
+                .endpoint
+                .credential_tier
+                .and_then(|tier| credential_env_var(tier, provider))
+            {
+                Some(var) => format!("the key from {var} was refused"),
+                None => "the key was refused".to_owned(),
+            }
+        }
+        ClientError::Tls { origin, reason, .. } => format!(
+            "TLS with {origin} failed: {reason}; start the TUI with --ca-file <file> to trust this server"
+        ),
+        other => other.to_string(),
     }
 }
 
@@ -85,7 +121,11 @@ fn request_of(history: &[ChatTurn]) -> ChatRequest {
 
 /// Streams `request` on a task and hands its events to the loop. Aborting the task (the handle's
 /// `cancel`) drops the stream, which closes the connection.
-fn spawn_turn(model: Arc<dyn ChatModel>, request: ChatRequest) -> ChatHandle {
+fn spawn_turn(
+    model: Arc<dyn ChatModel>,
+    request: ChatRequest,
+    record: DiscoveredModel,
+) -> ChatHandle {
     let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
     let task = tokio::spawn(async move {
         let mut stream = model.stream(request);
@@ -98,7 +138,7 @@ fn spawn_turn(model: Arc<dyn ChatModel>, request: ChatRequest) -> ChatHandle {
                     }
                     None => continue,
                 },
-                Err(error) => (RawEvent::Error(error.to_string()), true),
+                Err(error) => (RawEvent::Error(describe(&error, &record)), true),
             };
             if tx.send(event).await.is_err() || last {
                 return;

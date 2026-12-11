@@ -4,8 +4,8 @@ expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
 ┌llama3.2:latest · Ollama · http://192.168.1.20:11434──────────────────────────┐
-│could not start: chat is not built in (install with default features)         │
-│                                                                              │
+│could not start: chat is not built in; reinstall with `cargo install          │
+│llm-discovery-tui`                                                            │
 │                                                                              │
 │                                                                              │
 │                                                                              │

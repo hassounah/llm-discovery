@@ -122,7 +122,7 @@ pub fn choose_from_env(model: &DiscoveredModel) -> KeyChoice {
     choose(model, |name| std::env::var(name).ok())
 }
 
-fn required_notice(provider: Option<&ProviderId>) -> String {
+pub(super) fn required_notice(provider: Option<&ProviderId>) -> String {
     let global = credential_env_var(CredentialTier::Global, None).unwrap_or_default();
     match credential_env_var(CredentialTier::Provider, provider) {
         Some(provider_var) => NOTICE_REQUIRED

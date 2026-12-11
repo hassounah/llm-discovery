@@ -6,7 +6,7 @@ llm-discovery  done
 ┌llama3.2:latest · Ollama · http://192.168.1.20:11434─────────────────────────────────────────────┐
 │You: hi                                                                                          │
 │                                                                                                 │
-│error: no first byte within 300 s; raise first_byte_timeout                                      │
+│error: no reply after 600 s; the model may still be loading. Alt-A retries                       │
 │                                                                                                 │
 │                                                                                                 │
 │                                                                                                 │

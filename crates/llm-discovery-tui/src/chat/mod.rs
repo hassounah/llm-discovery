@@ -109,6 +109,12 @@ pub trait ChatBackend: Send + Sync {
         key: Option<String>,
         history: &[ChatTurn],
     ) -> Result<ChatHandle, String>;
+
+    /// Whether this backend can chat at all. `false` makes Enter on a model say so at once instead of
+    /// opening a pane that could never answer.
+    fn available(&self) -> bool {
+        true
+    }
 }
 
 /// The backend used when the `chat` feature is off.
@@ -116,9 +122,14 @@ pub trait ChatBackend: Send + Sync {
 pub struct DisabledBackend;
 
 /// What Enter on a model shows when chat is not built in.
-pub const DISABLED_MESSAGE: &str = "chat is not built in (install with default features)";
+pub const DISABLED_MESSAGE: &str =
+    "chat is not built in; reinstall with `cargo install llm-discovery-tui`";
 
 impl ChatBackend for DisabledBackend {
+    fn available(&self) -> bool {
+        false
+    }
+
     fn start(
         &self,
         _model: &DiscoveredModel,
@@ -139,7 +150,8 @@ mod tests {
         let err = DisabledBackend
             .start(&model, None, &[ChatTurn::user("hi")])
             .unwrap_err();
-        assert_eq!(err, "chat is not built in (install with default features)");
+        assert_eq!(err, DISABLED_MESSAGE);
+        assert!(!DisabledBackend.available());
     }
 
     #[test]

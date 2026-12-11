@@ -749,6 +749,18 @@ impl App {
         }
     }
 
+    /// The backend cannot chat at all: drops the pane just opened, without keeping it, and says why in
+    /// the footer.
+    pub fn chat_unavailable(&mut self, reason: &str) {
+        self.chat = None;
+        self.chat_key = None;
+        self.chat_model = None;
+        self.chat_behind_modal = false;
+        self.mode = InputMode::Normal;
+        self.toast_text(reason);
+        self.dirty = true;
+    }
+
     /// The backend could not start the turn.
     pub fn chat_start_failed(&mut self, reason: &str) {
         if let Some(chat) = &mut self.chat {
