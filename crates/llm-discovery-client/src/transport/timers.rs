@@ -145,6 +145,19 @@ impl Body {
         }
     }
 
+    /// Like [`bytes`](Self::bytes), with the limit lowered to `cap` when `cap` is smaller. A truncated
+    /// (non-2xx) body keeps its own limit.
+    ///
+    /// # Errors
+    ///
+    /// As [`bytes`](Self::bytes).
+    pub(crate) async fn bytes_capped(mut self, cap: usize) -> Result<Bytes, TransportError> {
+        if !self.truncate {
+            self.limit = self.limit.min(cap);
+        }
+        self.bytes().await
+    }
+
     /// Reads the whole body.
     ///
     /// # Errors

@@ -45,10 +45,12 @@ async fn body_for(protocol: Protocol, provider: Option<ProviderId>, req: &ChatRe
     let origin = Url::parse(&server.uri()).expect("url").origin();
     let transport =
         Transport::new(origin.clone(), None, &ClientOptions::default()).expect("transport");
+    let origin_url = Url::parse(&server.uri()).expect("url");
     let target = Target {
         protocol,
         provider,
         origin,
+        origin_url,
         base,
         model: "tiny".to_owned(),
     };

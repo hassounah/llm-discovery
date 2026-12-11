@@ -39,10 +39,12 @@ fn model(server: &MockServer, protocol: Protocol, options: &ClientOptions) -> Dy
     let origin = Url::parse(&server.uri()).expect("url").origin();
     let key = ApiKey::new(CANARY).expect("key");
     let transport = Transport::new(origin.clone(), Some(&key), options).expect("transport");
+    let origin_url = Url::parse(&server.uri()).expect("url");
     let target = Target {
         protocol,
         provider: None,
         origin,
+        origin_url,
         base,
         model: "tiny".to_owned(),
     };

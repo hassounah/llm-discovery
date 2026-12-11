@@ -9,7 +9,7 @@ use llm_discovery_client::{
     Url, endpoint_client, endpoint_client_with,
 };
 use static_assertions::assert_impl_all;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 assert_impl_all!(EndpointClient: Clone, Send, Sync, std::fmt::Debug);
@@ -96,12 +96,16 @@ async fn same_origin_pages_are_followed_and_another_origin_is_refused_before_any
     let other = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .respond_with(json(r#"{"data":[{"id":"one"}],"next":"/v1/models-2"}"#))
+        .respond_with(json(
+            r#"{"data":[{"id":"one"}],"next":"/v1/models?page=2"}"#,
+        ))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/v1/models-2"))
+        .and(path("/v1/models"))
+        .and(query_param("page", "2"))
         .respond_with(json(r#"{"data":[{"id":"two"}]}"#))
+        .with_priority(1)
         .mount(&server)
         .await;
     let client =
@@ -390,26 +394,52 @@ async fn probe_models_with_a_rejected_key_says_the_key_was_sent() {
     assert!(!format!("{error} {error:?}").contains(CANARY));
 }
 
-#[tokio::test]
-async fn a_listing_is_capped_in_pages_and_in_ids() {
-    // A server whose next page is itself, forever: stopped at the page cap.
-    let looping = MockServer::start().await;
+/// A server whose page `p` links to page `p + 1` on the same path, up to `last` (never ending when it is
+/// `None`).
+async fn chain(last: Option<usize>) -> MockServer {
+    let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .respond_with(json(r#"{"data":[{"id":"x"}],"next":"/v1/models"}"#))
-        .mount(&looping)
+        .respond_with(json(r#"{"data":[{"id":"m0"}],"next":"/v1/models?p=1"}"#))
+        .with_priority(5)
+        .mount(&server)
         .await;
+    for p in 1..=last.unwrap_or(40) {
+        let next = if Some(p) == last {
+            String::new()
+        } else {
+            format!(r#","next":"/v1/models?p={}""#, p + 1)
+        };
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(query_param("p", p.to_string().as_str()))
+            .respond_with(json(&format!(r#"{{"data":[{{"id":"m{p}"}}]{next}}}"#)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn a_listing_is_capped_at_16_pages_and_10000_ids() {
+    let endless = chain(None).await;
     let client =
-        endpoint_client(&openai_endpoint(&looping.uri(), ProviderId::VLLM), None).expect("client");
+        endpoint_client(&openai_endpoint(&endless.uri(), ProviderId::VLLM), None).expect("client");
     assert!(matches!(
         client.list_models().await,
         Err(ClientError::TooLarge {
             what: "pages of models",
+            limit: 16,
             ..
         })
     ));
+    // 16 pages are fine.
+    let sixteen = chain(Some(15)).await;
+    let client =
+        endpoint_client(&openai_endpoint(&sixteen.uri(), ProviderId::VLLM), None).expect("client");
+    assert_eq!(client.list_models().await.expect("16 pages").len(), 16);
 
-    // More ids than the cap in one reply.
     let huge = MockServer::start().await;
     let data: Vec<String> = (0..10_001).map(|i| format!(r#"{{"id":"m{i}"}}"#)).collect();
     Mock::given(method("GET"))
@@ -425,4 +455,178 @@ async fn a_listing_is_capped_in_pages_and_in_ids() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn a_next_link_must_keep_the_path_and_may_not_repeat_or_run_long() {
+    let server = MockServer::start().await;
+    let pull = MockServer::start().await;
+    // Another path on the same origin (it could be an action endpoint): not requested, with or without a key.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(json(r#"{"data":[{"id":"a"}],"next":"/api/pull?name=x"}"#))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/pull"))
+        .respond_with(json(r#"{"data":[]}"#))
+        .mount(&server)
+        .await;
+    let client = endpoint_client(
+        &openai_endpoint(&server.uri(), ProviderId::VLLM),
+        Some(ApiKey::new(CANARY).expect("key")),
+    )
+    .expect("client");
+    assert!(matches!(
+        client.list_models().await,
+        Err(ClientError::Decode { .. })
+    ));
+    assert_eq!(
+        requests(&server).await,
+        1,
+        "only the first page was requested"
+    );
+
+    // A page that links to itself: stopped as a repeat, not at the page cap.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(json(r#"{"data":[{"id":"x"}],"next":"/v1/models"}"#))
+        .mount(&pull)
+        .await;
+    let client =
+        endpoint_client(&openai_endpoint(&pull.uri(), ProviderId::VLLM), None).expect("client");
+    match client.list_models().await {
+        Err(ClientError::Decode { reason, .. }) => assert!(reason.contains("repeats"), "{reason}"),
+        other => panic!("expected a Decode error, got {other:?}"),
+    }
+    assert_eq!(requests(&pull).await, 1, "the repeat was not requested");
+
+    // A link over 2 KiB.
+    let long = MockServer::start().await;
+    let next = format!("/v1/models?x={}", "a".repeat(3000));
+    Mock::given(method("GET"))
+        .respond_with(json(&format!(
+            r#"{{"data":[{{"id":"x"}}],"next":"{next}"}}"#
+        )))
+        .mount(&long)
+        .await;
+    let client =
+        endpoint_client(&openai_endpoint(&long.uri(), ProviderId::VLLM), None).expect("client");
+    assert!(matches!(
+        client.list_models().await,
+        Err(ClientError::Decode { .. })
+    ));
+    assert_eq!(requests(&long).await, 1);
+}
+
+#[tokio::test]
+async fn a_listing_reads_at_most_4_mib_and_keeps_only_sound_distinct_ids() {
+    let big = MockServer::start().await;
+    let body = format!(
+        r#"{{"data":[{{"id":"x"}}],"pad":"{}"}}"#,
+        "p".repeat(5 * 1024 * 1024)
+    );
+    Mock::given(method("GET"))
+        .respond_with(json(&body))
+        .mount(&big)
+        .await;
+    let client =
+        endpoint_client(&openai_endpoint(&big.uri(), ProviderId::VLLM), None).expect("client");
+    assert!(matches!(
+        client.list_models().await,
+        Err(ClientError::TooLarge { .. })
+    ));
+
+    let messy = MockServer::start().await;
+    let long_id = "z".repeat(600);
+    let body =
+        format!(r#"{{"data":[{{"id":"a"}},{{"id":"a"}},{{"id":"{long_id}"}},{{"id":"b"}}]}}"#);
+    Mock::given(method("GET"))
+        .respond_with(json(&body))
+        .mount(&messy)
+        .await;
+    let client =
+        endpoint_client(&openai_endpoint(&messy.uri(), ProviderId::VLLM), None).expect("client");
+    let ids: Vec<String> = client
+        .list_models()
+        .await
+        .expect("list")
+        .iter()
+        .map(|m| m.id().to_owned())
+        .collect();
+    assert_eq!(ids, ["a", "b"], "repeats and over-long ids are dropped");
+
+    // An empty `name` does not hide the `model`.
+    let tags = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(json(r#"{"models":[{"name":"","model":"real"}]}"#))
+        .mount(&tags)
+        .await;
+    let client = endpoint_client(&endpoint(&tags.uri(), ProviderId::OLLAMA), None).expect("client");
+    let ids: Vec<String> = client
+        .list_models()
+        .await
+        .expect("list")
+        .iter()
+        .map(|m| m.id().to_owned())
+        .collect();
+    assert_eq!(ids, ["real"]);
+}
+
+#[tokio::test]
+async fn probe_models_uses_the_clients_user_agent_and_settings() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ollama is running"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(json(r#"{"models":[{"name":"llama3","model":"llama3"}]}"#))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/version"))
+        .respond_with(json(r#"{"version":"0.5.0"}"#))
+        .mount(&server)
+        .await;
+    let options = ClientOptions::builder()
+        .user_agent("canary-agent/1.0")
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .request_timeout(Some(std::time::Duration::from_secs(5)))
+        .max_response_bytes(1024 * 1024)
+        .build()
+        .expect("options");
+    let client = endpoint_client_with(&endpoint(&server.uri(), ProviderId::OLLAMA), None, &options)
+        .expect("client");
+    client.probe_models().await.expect("a probe report");
+    let seen = server.received_requests().await.expect("recorded");
+    assert!(!seen.is_empty());
+    for request in &seen {
+        assert_eq!(
+            request
+                .headers
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok()),
+            Some("canary-agent/1.0")
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_https_endpoint_is_never_contacted_over_http_and_the_key_never_goes_in_clear() {
+    // A plain-http server on the port an https endpoint names: neither call may reach it with a request.
+    let server = MockServer::start().await;
+    let port = server.address().port();
+    let ep = endpoint(&format!("https://127.0.0.1:{port}"), ProviderId::OLLAMA);
+    let client = endpoint_client(&ep, Some(ApiKey::new(CANARY).expect("key"))).expect("client");
+    assert!(client.list_models().await.is_err());
+    assert!(client.probe_models().await.is_err());
+    assert_eq!(
+        requests(&server).await,
+        0,
+        "no HTTP request, so no key in clear"
+    );
 }
