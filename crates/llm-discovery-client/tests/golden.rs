@@ -214,3 +214,51 @@ async fn the_mapper_caps_tool_calls_at_128_and_arguments_at_1_mib() {
         other => panic!("expected TooLarge, got {other:?}"),
     }
 }
+
+fn openai_reply(calls: &[(&str, &str)], finish: &str) -> String {
+    let calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| {
+            serde_json::json!({"id": format!("call_{i}"), "type": "function",
+                "function": {"name": name, "arguments": arguments}})
+        })
+        .collect();
+    let message = if calls.is_empty() {
+        serde_json::json!({"role": "assistant", "content": "text"})
+    } else {
+        serde_json::json!({"role": "assistant", "content": null, "tool_calls": calls})
+    };
+    serde_json::json!({"id":"m","object":"chat.completion","created":1,"model":"tiny","choices":[{
+        "index":0,"message":message,"finish_reason":finish}]})
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_length_finish_drops_calls_whose_arguments_do_not_parse() {
+    let route = "/v1/chat/completions";
+    let body = openai_reply(&[("ok", r#"{"a":1}"#), ("cut", r#"{"city":"Os"#)], "length");
+    let (reply, _) = run(ProviderId::VLLM, true, route, 200, &body, hi()).await;
+    let reply = reply.expect("reply");
+    assert_eq!(reply.finish_reason, FinishReason::Length);
+    let names: Vec<&str> = reply.tool_calls().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["ok"], "only the complete call is returned");
+
+    // The same bad arguments on a normal finish are kept, as text, for the caller to see.
+    let body = openai_reply(&[("cut", r#"{"city":"Os"#)], "tool_calls");
+    let (reply, _) = run(ProviderId::VLLM, true, route, 200, &body, hi()).await;
+    let reply = reply.expect("reply");
+    assert_eq!(reply.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(reply.tool_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_tool_calls_finish_with_no_call_is_a_stop() {
+    let route = "/v1/chat/completions";
+    let body = openai_reply(&[], "tool_calls");
+    let (reply, _) = run(ProviderId::VLLM, true, route, 200, &body, hi()).await;
+    assert_eq!(reply.expect("reply").finish_reason, FinishReason::Stop);
+    let body = openai_reply(&[], "length");
+    let (reply, _) = run(ProviderId::VLLM, true, route, 200, &body, hi()).await;
+    assert_eq!(reply.expect("reply").finish_reason, FinishReason::Length);
+}

@@ -64,12 +64,12 @@ pub(crate) enum MediaClass {
     Video,
 }
 
-/// The most base64 text of a document that is sent as text (8 MiB; about 6 MiB of text).
-const MAX_DOCUMENT_BASE64: usize = 8 * 1024 * 1024;
+/// The most base64 text one part may carry (8 MiB; about 6 MiB of bytes): images, audio, video and documents.
+const MAX_BASE64_PART: usize = 8 * 1024 * 1024;
 
 /// The `extra_body` keys that are the request itself on the OpenAI-compatible wire: a caller may not
 /// replace them (the typed fields set what they carry).
-const RESERVED_KEYS: [&str; 7] = [
+const RESERVED_KEYS: [&str; 9] = [
     "model",
     "messages",
     "tools",
@@ -77,6 +77,8 @@ const RESERVED_KEYS: [&str; 7] = [
     "stream",
     "stream_options",
     "response_format",
+    "functions",
+    "function_call",
 ];
 
 /// Refuses what the wire format cannot express, before any I/O (D19). It never reads `card.features`
@@ -97,7 +99,9 @@ pub(crate) fn precheck(
     let native = protocol == Protocol::OllamaNative;
     if !native
         && let Some(extra) = &request.extra_body
-        && let Some(key) = RESERVED_KEYS.iter().find(|k| extra.contains_key(**k))
+        && let Some(key) = extra
+            .keys()
+            .find(|k| RESERVED_KEYS.iter().any(|r| r.eq_ignore_ascii_case(k)))
     {
         return Err(ClientError::invalid_request(&format!(
             "`{key}` cannot be set through extra_body on the OpenAI-compatible wire; use the typed field"
@@ -165,12 +169,41 @@ pub(crate) fn precheck(
 const UNTYPED: &str =
     "set a mime_type the wire knows (for example image/png, audio/wav, video/mp4)";
 
+/// The kind of a base64 part over [`MAX_BASE64_PART`], checked before any other rule of the part.
+fn oversized(part: &ContentPart) -> Option<PartKind> {
+    match part {
+        ContentPart::Image {
+            source: MediaSource::Base64 { data },
+            ..
+        } if data.len() > MAX_BASE64_PART => Some(PartKind::ImageBase64),
+        ContentPart::Audio {
+            source: MediaSource::Base64 { data },
+            ..
+        } if data.len() > MAX_BASE64_PART => Some(PartKind::Audio),
+        ContentPart::Video {
+            source: MediaSource::Base64 { data },
+            ..
+        } if data.len() > MAX_BASE64_PART => Some(PartKind::Video),
+        ContentPart::Document {
+            source: DocumentSource::Base64 { data },
+            ..
+        } if data.len() > MAX_BASE64_PART => Some(PartKind::DocumentOther),
+        _ => None,
+    }
+}
+
 /// The `N (ours)` cells for one user part.
 fn refused_part(
     native: bool,
     features: WireFeatures,
     part: &ContentPart,
 ) -> Option<(PartKind, &'static str)> {
+    if let Some(kind) = oversized(part) {
+        return Some((
+            kind,
+            "a part over 8 MiB of base64 cannot be sent; send less data",
+        ));
+    }
     match part {
         ContentPart::Text { .. } => None,
         ContentPart::Image { source, mime_type } => match source {
@@ -179,7 +212,7 @@ fn refused_part(
                 "download the image and send it as base64",
             )),
             MediaSource::Base64 { .. }
-                if !(features.typed)(MediaClass::Image, mime_type.as_deref()) =>
+                if !native && !(features.typed)(MediaClass::Image, mime_type.as_deref()) =>
             {
                 Some((PartKind::ImageBase64, UNTYPED))
             }
@@ -230,7 +263,7 @@ fn refused_part(
                         PartKind::DocumentPdf,
                         "extract the text and send it as a text document",
                     ))
-                } else if data.len() > MAX_DOCUMENT_BASE64 {
+                } else if data.len() > MAX_BASE64_PART {
                     Some((
                         PartKind::DocumentOther,
                         "a document over 8 MiB cannot be sent; send the relevant text",
@@ -388,7 +421,7 @@ mod tests {
         assert!(!is_pdf("JVBERkdH", None), "JVBER alone is not %PDF-");
         let huge = human(vec![ContentPart::Document {
             source: DocumentSource::Base64 {
-                data: "A".repeat(MAX_DOCUMENT_BASE64 + 4),
+                data: "A".repeat(MAX_BASE64_PART + 4),
             },
             mime_type: Some("text/plain".to_owned()),
         }]);

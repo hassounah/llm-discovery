@@ -356,9 +356,7 @@ fn user_part(part: &ContentPart) -> UserContent {
     match part {
         ContentPart::Text { text } => UserContent::text(text.clone()),
         ContentPart::Image { source, mime_type } => {
-            let media = mime_type
-                .as_deref()
-                .and_then(ImageMediaType::from_mime_type);
+            let media = mime_type.as_deref().and_then(image_type);
             match source {
                 MediaSource::Url { url } => UserContent::image_url(url.to_string(), media, None),
                 MediaSource::Base64 { data } => {
@@ -367,27 +365,21 @@ fn user_part(part: &ContentPart) -> UserContent {
             }
         }
         ContentPart::Audio { source, mime_type } => {
-            let media = mime_type
-                .as_deref()
-                .and_then(AudioMediaType::from_mime_type);
+            let media = mime_type.as_deref().and_then(audio_type);
             match source {
                 MediaSource::Url { url } => UserContent::audio_url(url.to_string(), media),
                 MediaSource::Base64 { data } => UserContent::audio_base64(data.clone(), media),
             }
         }
         ContentPart::Video { source, mime_type } => {
-            let media = mime_type
-                .as_deref()
-                .and_then(VideoMediaType::from_mime_type);
+            let media = mime_type.as_deref().and_then(video_type);
             match source {
                 MediaSource::Url { url } => UserContent::video_url(url.to_string(), media),
                 MediaSource::Base64 { data } => UserContent::video_base64(data.clone(), media),
             }
         }
         ContentPart::Document { source, mime_type } => {
-            let media = mime_type
-                .as_deref()
-                .and_then(DocumentMediaType::from_mime_type);
+            let media = mime_type.as_deref().and_then(document_type);
             match source {
                 DocumentSource::Url { url } => UserContent::document_url(url.to_string(), media),
                 DocumentSource::Base64 { data } => {
@@ -411,6 +403,23 @@ pub(super) const MAX_ITEMS: usize = 128;
 /// The most bytes of arguments one tool call may hold (D27).
 pub(super) const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 
+/// Media types are case-insensitive (RFC 2045): rig matches them in lower case.
+fn image_type(mime: &str) -> Option<ImageMediaType> {
+    ImageMediaType::from_mime_type(&mime.to_ascii_lowercase())
+}
+
+fn audio_type(mime: &str) -> Option<AudioMediaType> {
+    AudioMediaType::from_mime_type(&mime.to_ascii_lowercase())
+}
+
+fn video_type(mime: &str) -> Option<VideoMediaType> {
+    VideoMediaType::from_mime_type(&mime.to_ascii_lowercase())
+}
+
+fn document_type(mime: &str) -> Option<DocumentMediaType> {
+    DocumentMediaType::from_mime_type(&mime.to_ascii_lowercase())
+}
+
 /// Whether rig can type a base64 part of this class from `mime_type`. A part it cannot type is replaced by
 /// a placeholder text, which `precheck` must refuse first (K2).
 pub(crate) fn media_type_known(class: MediaClass, mime_type: Option<&str>) -> bool {
@@ -418,9 +427,9 @@ pub(crate) fn media_type_known(class: MediaClass, mime_type: Option<&str>) -> bo
         return false;
     };
     match class {
-        MediaClass::Image => ImageMediaType::from_mime_type(mime).is_some(),
-        MediaClass::Audio => AudioMediaType::from_mime_type(mime).is_some(),
-        MediaClass::Video => VideoMediaType::from_mime_type(mime).is_some(),
+        MediaClass::Image => image_type(mime).is_some(),
+        MediaClass::Audio => audio_type(mime).is_some(),
+        MediaClass::Video => video_type(mime).is_some(),
     }
 }
 
@@ -517,12 +526,20 @@ pub(super) fn usage_of(usage: &rig_core::completion::Usage) -> Option<Usage> {
 
 /// The reply as the crate's own type, from its finished calls: the text, the reasoning, the calls, how the
 /// reply ended and the counts. Shared by the unary and the stream mapper.
+///
+/// A reply that ended on the token cap (`Length`) loses the calls whose arguments are not valid JSON: they
+/// were cut off in the middle. A `ToolCalls` finish with no call left maps to `Stop`.
 pub(super) fn chat_response(
     reply: &CompletionResponse,
-    calls: Vec<ToolCall>,
+    mut calls: Vec<ToolCall>,
     scrub: &Scrubber<'_>,
 ) -> ChatResponse {
-    let finish = finish_reason(reply.finish_reason(), !calls.is_empty(), scrub);
+    let mut finish = finish_reason(reply.finish_reason(), !calls.is_empty(), scrub);
+    if finish == FinishReason::Length {
+        calls.retain(|call| !call.arguments.is_string());
+    } else if finish == FinishReason::ToolCalls && calls.is_empty() {
+        finish = FinishReason::Stop;
+    }
     let mut message = AiMessage::new(reply.text()).with_tool_calls(calls);
     let reasoning = reply.reasoning();
     if !reasoning.is_empty() {
