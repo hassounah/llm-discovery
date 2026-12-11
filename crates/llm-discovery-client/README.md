@@ -20,7 +20,19 @@ cargo add tokio --features rt-multi-thread,macros
 ```
 
 `llm-discovery` finds the servers and their models; this crate talks to them. You can also build a record by
-hand with `DiscoveredModel::at(url, model_id)` and skip the scan.
+hand and skip the scan. `DiscoveredModel::at(url, model_id)` names no provider, and the client needs the
+wire, so name the provider for an Ollama server, or give the OpenAI-compatible base URL for any other.
+Without one of them, `chat_model` fails with `NoUsableEndpoint`:
+
+```text
+let mut ollama = DiscoveredModel::at("http://127.0.0.1:11434", "llama3")?;
+ollama.endpoint = ollama.endpoint.with_provider(ProviderId::OLLAMA);
+
+let mut other = DiscoveredModel::at("http://127.0.0.1:8000", "my-model")?;
+other.endpoint = other.endpoint.with_openai_base_url(Url::parse("http://127.0.0.1:8000/v1")?);
+```
+
+The crate docs run this as a test.
 
 ## Quick start
 
@@ -168,8 +180,11 @@ and the server answers. The full table is the
 - Logging: this crate logs at `debug` only: the operation, the origin, the path (never the query), the status
   and the latency, never a body or a key. The backend library logs full request and reply bodies at `TRACE`
   under `rig::completions` and `rig::streaming` (and some records under `rig_core::`), which include your
-  prompts. Filter both out with `rig=off,rig_core=off` (for `tracing-subscriber`:
-  `EnvFilter::new("info,rig=off,rig_core=off")`); `rig=off` alone does not silence `rig_core::` records.
+  prompts. It also logs values the server sent, such as an unknown finish reason, at `WARN`, with no
+  scrubbing and no length cap, so a server that echoes your API key can put it into your logs at any level,
+  including `info`. Filter both targets out at every level with `rig=off,rig_core=off` (for
+  `tracing-subscriber`: `EnvFilter::new("info,rig=off,rig_core=off")`); `rig=off` alone does not silence
+  `rig_core::` records.
 
 ## Troubleshooting
 

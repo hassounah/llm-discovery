@@ -1,4 +1,4 @@
-//! Messages and content parts (TRD 4.3: D8, D9, D10, D45, D55).
+//! Messages and content parts.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

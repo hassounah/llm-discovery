@@ -1,5 +1,4 @@
-//! Chat requests, responses, events and model info (TRD 4.4), and the chat traits, `ChatStream` and
-//! `ChatClient` (TRD 4.2).
+//! Chat requests, responses, events and model info, and the chat traits, `ChatStream` and `ChatClient`.
 
 use std::fmt;
 use std::future::Future;
@@ -560,9 +559,9 @@ pub trait ChatModel: Send + Sync {
         ModelInfo::new(self.model_id())
     }
 
-    /// Cleans server text for an error this model raises (the D13 pipeline, with the client's API key
-    /// removed). The default knows no key. Used by [`ChatModelExt::structured`]; implementations need
-    /// not override it.
+    /// Cleans server text for an error this model raises (control characters removed, capped, and the
+    /// client's API key removed). The default knows no key. Used by [`ChatModelExt::structured`]; a fake
+    /// need not override it, but a wrapper of a [`ChatClient`] must forward it.
     #[doc(hidden)]
     fn scrub_server_text(&self, text: &str, cap: usize) -> String {
         Scrubber::none().clean(text, cap)
@@ -580,7 +579,7 @@ pub trait ChatModelExt: ChatModel {
     /// Asks for JSON matching `schema` and parses the reply as `T`.
     ///
     /// This **overrides** the request's `response_format` with a non-strict JSON schema named
-    /// `response` (D49); several local servers reject `strict`. For full control, set
+    /// `response`; several local servers reject `strict`. For full control, set
     /// [`ChatRequest::json_schema`], call `chat`, then [`ChatResponse::parse_json`].
     ///
     /// # Errors

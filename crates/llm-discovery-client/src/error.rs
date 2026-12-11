@@ -1,4 +1,4 @@
-//! Errors and the scrub pipeline for server text (TRD 4.6: D13, D52).
+//! Errors and the scrub pipeline for server text.
 //!
 //! Every server-derived string in an error passes through [`Scrubber::clean`]: decode `\uXXXX`
 //! escapes, scrub the API key, strip hidden characters (`sanitize_multiline`, which keeps no cap) and
@@ -50,7 +50,7 @@ impl<'a> Scrubber<'a> {
         }
     }
 
-    /// The D13 pipeline, cut to `cap` bytes.
+    /// The scrub pipeline, cut to `cap` bytes.
     pub(crate) fn clean(&self, text: &str, cap: usize) -> String {
         // The raw text is redacted first: a key with a backslash in it matches before any decoding.
         let raw_scrubbed = self.redact(text);
@@ -166,7 +166,7 @@ fn decode_json_escapes(text: &str) -> String {
     out
 }
 
-/// `scheme://host:port` of a URL: the only form of a URL that an error prints (S-M6).
+/// `scheme://host:port` of a URL: the only form of a URL that an error prints.
 pub(crate) fn origin_text(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
@@ -490,7 +490,7 @@ impl ClientError {
         }
     }
 
-    /// An `UnencodablePart` error: the wire format cannot express the part (D19).
+    /// An `UnencodablePart` error: the wire format cannot express the part.
     pub(crate) fn unencodable_part(
         message: usize,
         part: usize,
@@ -507,7 +507,7 @@ impl ClientError {
         }
     }
 
-    /// An `UnsupportedOption` error: the option cannot be sent over the protocol (D19).
+    /// An `UnsupportedOption` error: the option cannot be sent over the protocol.
     pub(crate) fn unsupported_option(
         option: &'static str,
         protocol: Protocol,
@@ -664,7 +664,7 @@ impl ClientError {
     }
 }
 
-/// An origin, model id or option reason as an error prints it: no control or BiDi characters (D52).
+/// An origin, model id or option reason as an error prints it: no control or BiDi characters.
 fn shown(text: &str) -> String {
     sanitize_display(text).into_owned()
 }

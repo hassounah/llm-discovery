@@ -1,4 +1,4 @@
-//! Scripted fakes of the chat and embedding traits, for tests (D46). Always compiled; no extra
+//! Scripted fakes of the chat and embedding traits, for tests. Always compiled; no extra
 //! dependencies.
 //!
 //! A mock answers its script in order: each call takes the next scripted step. A call with nothing

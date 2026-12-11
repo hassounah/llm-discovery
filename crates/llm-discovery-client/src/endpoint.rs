@@ -1,7 +1,7 @@
-//! The endpoint client: one server, one transport, one request origin (D6).
+//! The endpoint client: one server, one transport, one request origin.
 //!
 //! An [`EndpointClient`] is bound to the request origin of an endpoint (`base_url` for Ollama native,
-//! `openai_base_url` for the OpenAI-compatible wire, D24). It lists the server's models, probes it with
+//! `openai_base_url` for the OpenAI-compatible wire). It lists the server's models, probes it with
 //! the core's full identification, and makes chat and embedding clients that share its transport.
 
 use std::collections::HashSet;
@@ -182,7 +182,7 @@ impl EndpointClient {
     }
 
     /// A chat client for the model a record names, on this client's transport. The record is resolved as
-    /// `chat_model` would (D15, D16), so its protocol and dialect are its own.
+    /// `chat_model` would, so its protocol and dialect are its own.
     ///
     /// Only the **request origin** is compared with this client's. A record on the same origin but with
     /// another path or protocol (an Ollama record on `/api` and one on `/v1`, say) is accepted and talks

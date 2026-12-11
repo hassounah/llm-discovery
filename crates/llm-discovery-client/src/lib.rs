@@ -13,6 +13,30 @@
 //!
 //! The client connects to whatever the record names; checking that a record comes from a
 //! source you trust is the caller's job.
+//!
+//! # A record built by hand
+//!
+//! [`DiscoveredModel::at`] gives a record that names no provider, and the client needs the wire. Name the
+//! provider for an Ollama server, or give the OpenAI-compatible base URL for any other:
+//!
+//! ```
+//! use llm_discovery_client::{chat_model, DiscoveredModel, ProviderId, Url};
+//!
+//! // An Ollama server (native wire).
+//! let mut ollama = DiscoveredModel::at("http://127.0.0.1:11434", "llama3")?;
+//! ollama.endpoint = ollama.endpoint.with_provider(ProviderId::OLLAMA);
+//! assert!(chat_model(&ollama, None).is_ok());
+//!
+//! // Any OpenAI-compatible server (vLLM, llama.cpp, ...).
+//! let mut other = DiscoveredModel::at("http://127.0.0.1:8000", "my-model")?;
+//! other.endpoint = other.endpoint.with_openai_base_url(Url::parse("http://127.0.0.1:8000/v1")?);
+//! assert!(chat_model(&other, None).is_ok());
+//!
+//! // Without either, the factory says which URL is missing.
+//! let bare = DiscoveredModel::at("http://127.0.0.1:8000", "my-model")?;
+//! assert!(chat_model(&bare, None).is_err());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -75,7 +99,7 @@ pub use schema::schemars;
 
 /// A chat client for the model a record names, with default [`ClientOptions`].
 ///
-/// A factory does no network I/O: it resolves the record to a protocol and a request origin (D15, D16),
+/// A factory does no network I/O: it resolves the record to a protocol and a request origin,
 /// builds one transport bound to that origin, and returns. The `api_key` is sent only to that origin.
 ///
 /// The client connects to whatever the record names; checking that a record comes from a source you
