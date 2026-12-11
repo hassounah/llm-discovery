@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 
 use super::convert::{self, ErrorContext};
 use super::http::to_http_error;
+use crate::backend::is_one_of;
 use crate::chat::Usage;
 use crate::dispatch::Target;
 use crate::embed::{EmbeddingRequest, Embeddings};
@@ -139,7 +140,7 @@ fn body(request: &EmbeddingRequest, model: &str, native: bool) -> Result<Vec<u8>
         }
     } else {
         for (key, value) in extra {
-            if RESERVED.contains(&key.as_str()) {
+            if is_one_of(&key, &RESERVED) {
                 return Err(ClientError::invalid_request(&format!(
                     "`{key}` cannot be set through extra_body on an embedding request"
                 )));
