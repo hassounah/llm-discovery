@@ -5,7 +5,7 @@
 //! |------------------------------------|-------------------------------------------|
 //! | chat with one model                | [`chat_model`] → [`ChatClient`]           |
 //! | embed text                         | [`embedding_model`] → [`EmbeddingClient`] |
-//! | list or switch models on a server  | `endpoint_client` → `EndpointClient`      |
+//! | list or switch models on a server  | [`endpoint_client`] → [`EndpointClient`]  |
 //! | build a record without a scan      | [`DiscoveredModel::at`]                   |
 //! | test without a server              | [`mock::MockChatModel`]                   |
 //!
@@ -44,6 +44,7 @@ pub use chat::{
     FinishReason, JsonSchemaFormat, ModelInfo, ReasoningEffort, ResponseFormat, Usage,
 };
 pub use embed::{EmbeddingClient, EmbeddingModel, EmbeddingModelExt, EmbeddingRequest, Embeddings};
+pub use endpoint::EndpointClient;
 pub use error::{ApiKeyError, ClientError, ErrorKind, NoEndpointReason, PartKind, StallPhase};
 pub use key::ApiKey;
 pub use llm_discovery::{
@@ -153,6 +154,58 @@ pub fn embedding_model_with(
     ))
 }
 
+/// An endpoint client for a server, with default [`ClientOptions`].
+///
+/// A factory does no network I/O; see [`chat_model`]. The client is bound to the endpoint's request
+/// origin (`base_url` for Ollama native, `openai_base_url` otherwise) and the `api_key` goes only there.
+///
+/// The client connects to whatever the endpoint names; checking that it comes from a source you trust
+/// is the caller's job.
+///
+/// # Errors
+///
+/// [`ClientError::NoUsableEndpoint`] when the endpoint names nothing the client can talk to (an
+/// OpenAI-compatible protocol with no `openai_base_url`, a URL with userinfo, a query or a fragment, an
+/// unsupported scheme), and [`ClientError::KeyOverUnverifiedTls`] for a key with `accept_invalid_certs`.
+pub fn endpoint_client(
+    endpoint: &DiscoveredEndpoint,
+    api_key: Option<ApiKey>,
+) -> Result<EndpointClient, ClientError> {
+    endpoint_client_with(endpoint, api_key, &ClientOptions::default())
+}
+
+/// [`endpoint_client`] with explicit [`ClientOptions`].
+///
+/// # Errors
+///
+/// The same as [`endpoint_client`].
+pub fn endpoint_client_with(
+    endpoint: &DiscoveredEndpoint,
+    api_key: Option<ApiKey>,
+    options: &ClientOptions,
+) -> Result<EndpointClient, ClientError> {
+    let target = dispatch::resolve_endpoint(endpoint, "", options.protocol)?;
+    let transport = connect(&target, api_key.as_ref(), options)?;
+    Ok(EndpointClient::new(
+        endpoint, target, transport, api_key, options,
+    ))
+}
+
+/// Builds the transport bound to the target's request origin.
+fn connect(
+    target: &dispatch::Target,
+    key: Option<&ApiKey>,
+    options: &ClientOptions,
+) -> Result<transport::Transport, ClientError> {
+    let origin = target.origin.ascii_serialization();
+    transport::Transport::new(target.origin.clone(), key, options).map_err(|error| match error {
+        transport::TransportError::KeyOverUnverifiedTls => {
+            ClientError::key_over_unverified_tls(&origin)
+        }
+        other => ClientError::backend(&origin, &other.to_string(), error::Scrubber::none()),
+    })
+}
+
 /// Resolves a record, builds the transport bound to its request origin, and returns the backend and the
 /// public description of what it is bound to.
 fn bind(
@@ -162,14 +215,7 @@ fn bind(
 ) -> Result<(Arc<dyn backend::Backend>, ModelInfo), ClientError> {
     let target = dispatch::resolve(record, options.protocol)?;
     let origin = target.origin.ascii_serialization();
-    let transport = transport::Transport::new(target.origin.clone(), key, options).map_err(
-        |error| match error {
-            transport::TransportError::KeyOverUnverifiedTls => {
-                ClientError::key_over_unverified_tls(&origin)
-            }
-            other => ClientError::backend(&origin, &other.to_string(), error::Scrubber::none()),
-        },
-    )?;
+    let transport = connect(&target, key, options)?;
     let mut info = ModelInfo::new(target.model.clone());
     info.provider.clone_from(&target.provider);
     info.origin = ParsedUrl::parse(&origin).ok();
