@@ -6,7 +6,7 @@ mod support;
 
 use llm_discovery_client::{ChatEvent, blocking};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), support::Failure> {
     let (base, model) = support::arguments("blocking");
     let client = blocking::chat_model(&support::record(&base, &model)?, support::key()?)?;
 

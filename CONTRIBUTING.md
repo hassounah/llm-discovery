@@ -35,7 +35,7 @@ listeners only; never point a test at a real network.
 | msrv-lib | `cargo +1.85 check -p llm-discovery --all-features --locked` |
 | msrv-tui | `cargo +1.97.1 check -p llm-discovery-tui --all-features --locked` |
 | msrv-client | `cargo +1.97.1 check -p llm-discovery-client --all-features --locked` (and `--no-default-features`) |
-| examples | `cargo build -p llm-discovery-client --examples --all-features --locked`; each example run with no arguments prints its usage and exits with 2 |
+| examples | `cargo build -p llm-discovery-client --examples --all-features --locked`; each example run with no arguments prints its usage and exits with 2 (except `mock`, which needs no arguments and exits 0) |
 | dep-floors | `cargo xtask check-floors` (blocking only on a release PR) |
 | release-set | `shellcheck .github/scripts/release-set.sh && bash .github/scripts/release-set.sh --self-test` |
 | deny | `cargo deny check bans sources licenses` (and `cargo deny check advisories`) |

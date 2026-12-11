@@ -7,7 +7,7 @@ mod support;
 use llm_discovery_client::{ChatEvent, ChatRequest, DiscoveredModel, ProviderId, Url, chat_model};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), support::Failure> {
     let (base, model) = support::arguments("direct");
     // `at` takes the server's origin and the model id. Name the provider so the client uses the right wire;
     // an OpenAI-compatible server also needs the URL of its API.

@@ -104,7 +104,9 @@ jobs:
             echo "### Release $GITHUB_REF_NAME"
             echo '```'
             echo "commit  $GITHUB_SHA"
-            echo "subject $(git log -1 --format=%s "$GITHUB_SHA")"
+            # Backticks are removed so a subject cannot close the fence and put markdown in the summary.
+            subject=$(git log -1 --format=%s "$GITHUB_SHA")
+            echo "subject ${subject//\`/}"
             echo '```'
             echo "### Release set"
             echo '```'
