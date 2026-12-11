@@ -169,8 +169,8 @@ pub fn embedding_model_with(
 /// A factory does no network I/O; see [`chat_model`]. The client is bound to the endpoint's request
 /// origin (`base_url` for Ollama native, `openai_base_url` otherwise) and the `api_key` goes only there.
 ///
-/// The client connects to whatever the endpoint names; checking that it comes from a source you trust
-/// is the caller's job.
+/// The client connects to whatever the record names; checking that a record comes from a source you
+/// trust is the caller's job.
 ///
 /// # Errors
 ///
@@ -185,6 +185,9 @@ pub fn endpoint_client(
 }
 
 /// [`endpoint_client`] with explicit [`ClientOptions`].
+///
+/// The client connects to whatever the record names; checking that a record comes from a source you
+/// trust is the caller's job.
 ///
 /// # Errors
 ///
