@@ -86,6 +86,9 @@ struct State {
     owned: Owned,
     parts: HashMap<usize, Part>,
     tool_calls: usize,
+    /// Calls rig reported as ended. They are held until the reply concludes, because only then is it known
+    /// which ones finished: a call cut off by the token cap ends too, and is never surfaced.
+    ended: Vec<ToolCall>,
     ready: VecDeque<Result<ChatEvent, ClientError>>,
     finished: bool,
 }
@@ -101,6 +104,7 @@ impl State {
             owned,
             parts: HashMap::new(),
             tool_calls: 0,
+            ended: Vec::new(),
             ready,
             finished,
         }
@@ -136,11 +140,28 @@ impl State {
             return;
         };
         self.finished = true;
-        let event = match rig.finish().await {
-            Ok(response) => response_of(&response, &self.owned).map(ChatEvent::Done),
+        let outcome = match rig.finish().await {
+            Ok(response) => response_of(&response, &self.owned),
             Err(error) => Err(convert::map_error(&error, &self.owned.context())),
         };
-        self.ready.push_back(event);
+        match outcome {
+            Ok(done) => {
+                // Only the calls the final response keeps are announced as ended, in the order they ended.
+                let ended = std::mem::take(&mut self.ended);
+                for call in ended {
+                    if done
+                        .message
+                        .tool_calls
+                        .iter()
+                        .any(|kept| kept.id == call.id)
+                    {
+                        self.ready.push_back(Ok(ChatEvent::ToolCallEnd(call)));
+                    }
+                }
+                self.ready.push_back(Ok(ChatEvent::Done(done)));
+            }
+            Err(error) => self.ready.push_back(Err(error)),
+        }
     }
 
     fn item(&mut self, item: Item<StreamEvent>) {
@@ -164,8 +185,8 @@ impl State {
             StreamEvent::Arguments { part, json } => self.arguments(part.index(), json),
             StreamEvent::End { content, .. } => {
                 if let Some(call) = content.as_tool_call() {
-                    self.ready
-                        .push_back(Ok(ChatEvent::ToolCallEnd(tool_call(call))));
+                    // At most MAX_TOOL_CALLS: every call began with a `Start`, which is capped.
+                    self.ended.push(tool_call(call));
                 }
             }
         }
