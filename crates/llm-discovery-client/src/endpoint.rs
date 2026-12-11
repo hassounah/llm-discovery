@@ -4,13 +4,15 @@
 //! `openai_base_url` for the OpenAI-compatible wire, D24). It lists the server's models, probes it with
 //! the core's full identification, and makes chat and embedding clients that share its transport.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use llm_discovery::{
-    Credential, Credentials, DiscoveredEndpoint, DiscoveredModel, HostMatcher, ModelCard,
-    ProbeError, ProbeReport, Providers, ScanOptions, probe_with,
+    ConnectTimeout, Credential, Credentials, DiscoveredEndpoint, DiscoveredModel, HostMatcher,
+    Limits, ModelCard, ProbeError, ProbeReport, Providers, ScanOptions, probe_with,
 };
 use rustls_pki_types::CertificateDer;
 use url::{Host, Url};
@@ -73,9 +75,7 @@ impl EndpointClient {
         key: Option<ApiKey>,
         options: &ClientOptions,
     ) -> Self {
-        // A tuple origin always parses; the fallback keeps this total without a panic.
-        let origin = Url::parse(&target.origin.ascii_serialization())
-            .unwrap_or_else(|_| endpoint.base_url.clone());
+        let origin = target.origin_url.clone();
         let mut info = ModelInfo::new(String::new());
         info.provider.clone_from(&target.provider);
         info.origin = Some(origin.clone());
@@ -107,20 +107,36 @@ impl EndpointClient {
     /// transport. This is the lightweight listing: the cards are basic (`enriched` is false, so
     /// `supports` is `Unknown`). Use [`probe_models`](Self::probe_models) for full identification.
     ///
-    /// Pagination is followed only on the same origin. An id that fails the core's id rule (empty, over
-    /// 512 bytes, hidden or invisible characters) is dropped. The records carry this client's endpoint.
+    /// Pagination is followed only on the same origin and the same path (only the query may change). An
+    /// id that fails the core's id rule (empty, over 512 bytes, hidden or invisible characters) is
+    /// dropped, and so is a repeated id. The records carry this client's endpoint. The whole listing is
+    /// bounded: 4 MiB of body, 16 pages and 10 000 ids.
     ///
     /// # Errors
     ///
     /// The transport and server errors of any call: [`ClientError::Connect`], [`ClientError::Tls`],
-    /// [`ClientError::Unauthorized`], [`ClientError::Status`], [`ClientError::Decode`] and the like.
+    /// [`ClientError::Unauthorized`], [`ClientError::Status`], [`ClientError::Decode`] and the like, and
+    /// [`ClientError::TooLarge`] past the bounds above.
     pub async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ClientError> {
         let ids = self.backend.list_models().await?;
-        Ok(ids
+        let listed = ids.len();
+        let mut seen = HashSet::new();
+        let models: Vec<DiscoveredModel> = ids
             .iter()
+            .filter(|id| seen.insert(id.as_str()))
             .filter_map(|id| ModelCard::new_checked(id))
             .map(|card| DiscoveredModel::new(self.endpoint.clone(), card))
-            .collect())
+            .collect();
+        // D31: counts only, never an id.
+        tracing::debug!(
+            operation = "list_models",
+            origin = %self.origin,
+            listed,
+            kept = models.len(),
+            "dropped {} ids that were repeated or failed the id rule",
+            listed - models.len()
+        );
+        Ok(models)
     }
 
     /// The core's full probe of the endpoint's `base_url`: identification and enrichment, with a fresh
@@ -167,6 +183,10 @@ impl EndpointClient {
 
     /// A chat client for the model a record names, on this client's transport. The record is resolved as
     /// `chat_model` would (D15, D16), so its protocol and dialect are its own.
+    ///
+    /// Only the **request origin** is compared with this client's. A record on the same origin but with
+    /// another path or protocol (an Ollama record on `/api` and one on `/v1`, say) is accepted and talks
+    /// its own wire; the API key still goes only to the bound origin.
     ///
     /// # Errors
     ///
@@ -216,6 +236,32 @@ impl EndpointClient {
         if !self.options.ca.is_empty() {
             builder = builder.ca_pem(pem_of(&self.options.ca));
         }
+        builder = builder
+            .send_credentials_over_unverified_tls(self.options.send_key_over_unverified_tls)
+            .connect_timeout(ConnectTimeout::Fixed(
+                self.options
+                    .connect_timeout
+                    .clamp(CORE_CONNECT.0, CORE_CONNECT.1),
+            ));
+        if let Some(each) = self.options.request_timeout {
+            // The core times each request and the whole stage; the deadline never undercuts the timeout.
+            let each = each.clamp(CORE_REQUEST.0, CORE_REQUEST.1);
+            builder = builder
+                .identify_timeout(each)
+                .enrich_timeout(each)
+                .identify_deadline(each.max(CORE_IDENTIFY_DEADLINE))
+                .enrich_deadline(each.max(CORE_ENRICH_DEADLINE));
+        }
+        // The core's body cap can only go down: a probe never reads more than the client would.
+        let body_cap = self
+            .options
+            .max_response_bytes
+            .clamp(CORE_MIN_BODY_BYTES, CORE_BODY_BYTES);
+        builder = builder.limits(
+            Limits::default()
+                .user_agent(self.options.user_agent.as_str())
+                .max_response_bytes(body_cap),
+        );
         if let Some(key) = &self.key {
             let host = match base.host() {
                 Some(Host::Domain(name)) => name.to_owned(),
@@ -234,11 +280,28 @@ impl EndpointClient {
                 Credential::bearer(key.secret()),
             ));
         }
-        builder
-            .build()
-            .map_err(|e| ClientError::invalid_request(&e.to_string()))
+        builder.build().map_err(|e| {
+            ClientError::invalid_request(
+                &Scrubber::new(self.key.as_ref()).clean(&e.to_string(), OPTIONS_ERROR_BYTES),
+            )
+        })
     }
 }
+
+/// The core's valid range for a connect timeout (50 ms to 30 s).
+const CORE_CONNECT: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(30));
+/// The core's valid range for a per-request timeout (100 ms to 120 s).
+const CORE_REQUEST: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(120));
+/// The core's default whole-Identify deadline.
+const CORE_IDENTIFY_DEADLINE: Duration = Duration::from_secs(10);
+/// The core's default whole-Enrich deadline.
+const CORE_ENRICH_DEADLINE: Duration = Duration::from_secs(60);
+/// The core's default cap for model-list and enrich bodies (4 MiB).
+const CORE_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// The core's identify-body cap (64 KiB), which the body cap may not undercut.
+const CORE_MIN_BODY_BYTES: usize = 64 * 1024;
+/// The longest options error text shown.
+const OPTIONS_ERROR_BYTES: usize = 512;
 
 /// The CA certificates as one PEM text, for the core's options.
 fn pem_of(certificates: &[CertificateDer<'static>]) -> Vec<u8> {
@@ -279,9 +342,9 @@ fn probe_error(error: &ProbeError, key: Option<&ApiKey>) -> ClientError {
         ProbeError::CredentialsRejected { url } => {
             ClientError::unauthorized(&origin_text(url), "", 401, key.is_some())
         }
-        ProbeError::InvalidUrl { .. } | ProbeError::Options(_) => {
-            ClientError::invalid_request(&error.to_string())
-        }
+        ProbeError::InvalidUrl { .. } | ProbeError::Options(_) => ClientError::invalid_request(
+            &Scrubber::new(key).clean(&error.to_string(), OPTIONS_ERROR_BYTES),
+        ),
         ProbeError::NotIdentified { url } | ProbeError::DeadlineExceeded { url } => {
             ClientError::backend(&origin_text(url), &error.to_string(), scrub())
         }

@@ -19,6 +19,8 @@ pub(crate) struct Target {
     pub(crate) provider: Option<ProviderId>,
     /// The origin every request goes to (D24).
     pub(crate) origin: Origin,
+    /// The same origin as a URL (`scheme://host:port/`), for the endpoint client.
+    pub(crate) origin_url: Url,
     /// The base URL the wire resolves its paths against, without a trailing slash.
     pub(crate) base: String,
     /// The model id.
@@ -77,10 +79,15 @@ pub(crate) fn resolve_endpoint(
             .as_ref()
             .ok_or_else(|| reject(NoEndpointReason::MissingOpenAiBaseUrl))?,
     };
+    let mut origin_url = url.clone();
+    origin_url.set_path("/");
+    origin_url.set_query(None);
+    origin_url.set_fragment(None);
     Ok(Target {
         protocol,
         provider: endpoint.provider.clone(),
         origin: url.origin(),
+        origin_url,
         base: url.as_str().trim_end_matches('/').to_owned(),
         model: model.to_owned(),
     })
