@@ -5,6 +5,8 @@
 //! `chat` feature (step 3.2c) and implements [`ChatBackend`]; without it the TUI passes
 //! [`DisabledBackend`].
 
+#[cfg(feature = "chat")]
+pub mod client_backend;
 pub mod key_choice;
 pub mod keys;
 pub mod state;
