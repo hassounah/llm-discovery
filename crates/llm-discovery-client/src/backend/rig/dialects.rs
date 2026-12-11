@@ -113,7 +113,15 @@ pub(super) fn features(protocol: Protocol, provider: Option<&ProviderId>) -> Wir
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    use url::Url;
+
     use super::*;
+    use crate::backend::precheck;
+    use crate::chat::{ChatRequest, ResponseFormat};
+    use crate::message::{ContentPart, DocumentSource, MediaSource, Message, ToolChoice, ToolSpec};
 
     #[test]
     fn each_builtin_provider_gets_its_own_dialect_and_the_rest_share_the_generic_one() {
@@ -156,5 +164,200 @@ mod tests {
         let d = for_provider(Some(&ProviderId::LLAMA_CPP));
         assert!(d.quirks.supports_image_tool_results);
         assert_eq!(d.quirks.verify_path, LLAMACPP.quirks.verify_path);
+    }
+
+    // The providers page (D64): its "what the client refuses" table is rendered from `precheck`.
+
+    const BEGIN: &str = "<!-- generated:begin -->";
+    const END: &str = "<!-- generated:end -->";
+    const REGEN: &str = "LLM_DISCOVERY_CLIENT_REGEN_DOCS";
+
+    fn part(label: &'static str, content: ContentPart) -> (&'static str, ChatRequest) {
+        (
+            label,
+            ChatRequest::new(vec![Message::human_parts(vec![content])]),
+        )
+    }
+
+    fn tool() -> ToolSpec {
+        ToolSpec::new("t", "a tool", serde_json::json!({"type": "object"}))
+    }
+
+    /// The probes, one per column: a request that uses exactly one thing.
+    fn probes() -> Vec<(&'static str, ChatRequest)> {
+        let image = |source| ContentPart::Image {
+            source,
+            mime_type: Some("image/png".to_owned()),
+        };
+        let audio = |source| ContentPart::Audio {
+            source,
+            mime_type: Some("audio/wav".to_owned()),
+        };
+        let base64 = || MediaSource::Base64 {
+            data: "aGk=".to_owned(),
+        };
+        let remote = || MediaSource::Url {
+            url: Url::parse("https://example.com/a").expect("url"),
+        };
+        let text = || ChatRequest::new(vec![Message::human("hi")]);
+        vec![
+            part("Image (base64)", image(base64())),
+            part("Image (URL)", image(remote())),
+            part("Audio (base64)", audio(base64())),
+            part("Audio (URL)", audio(remote())),
+            part(
+                "Video",
+                ContentPart::Video {
+                    source: base64(),
+                    mime_type: Some("video/mp4".to_owned()),
+                },
+            ),
+            part(
+                "PDF",
+                ContentPart::Document {
+                    source: DocumentSource::Base64 {
+                        data: "JVBERi0xLjQ=".to_owned(),
+                    },
+                    mime_type: Some("application/pdf".to_owned()),
+                },
+            ),
+            part(
+                "Text document",
+                ContentPart::Document {
+                    source: DocumentSource::Text {
+                        text: "notes".to_owned(),
+                    },
+                    mime_type: None,
+                },
+            ),
+            ("Tools", text().tool(tool())),
+            (
+                "`tool_choice`",
+                text().tool(tool()).tool_choice(ToolChoice::Auto),
+            ),
+            (
+                "`response_format`",
+                text().response_format(ResponseFormat::json_object()),
+            ),
+        ]
+    }
+
+    /// The rows, as (label, protocol, provider): every built-in provider on its own wire, Ollama on both,
+    /// and the fallback.
+    fn rows() -> Vec<(String, Protocol, Option<ProviderId>)> {
+        let mut rows = Vec::new();
+        for id in ProviderId::builtin_ids() {
+            if *id == ProviderId::OLLAMA {
+                rows.push((
+                    "`ollama` (native)".to_owned(),
+                    Protocol::OllamaNative,
+                    Some(id.clone()),
+                ));
+                rows.push((
+                    "`ollama` via `/v1`".to_owned(),
+                    Protocol::OpenAiCompatible,
+                    Some(id.clone()),
+                ));
+            } else {
+                rows.push((
+                    format!("`{}`", id.as_str()),
+                    Protocol::OpenAiCompatible,
+                    Some(id.clone()),
+                ));
+            }
+        }
+        rows.push((
+            "a custom id, or none".to_owned(),
+            Protocol::OpenAiCompatible,
+            None,
+        ));
+        rows
+    }
+
+    /// The generated table.
+    fn refusal_table() -> String {
+        let probes = probes();
+        let mut out = String::from("| Server |");
+        for (label, _) in &probes {
+            write!(out, " {label} |").expect("write");
+        }
+        out.push_str("\n| --- |");
+        for _ in &probes {
+            out.push_str(" --- |");
+        }
+        out.push('\n');
+        for (label, protocol, provider) in rows() {
+            write!(out, "| {label} |").expect("write");
+            let wire = features(protocol, provider.as_ref());
+            for (_, request) in &probes {
+                let cell = match precheck(protocol, wire, request) {
+                    Ok(()) => "sent",
+                    Err(_) => "**refused**",
+                };
+                write!(out, " {cell} |").expect("write");
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn page_path() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/providers.md")
+    }
+
+    /// The page with its generated section replaced by `table`.
+    fn page_with(page: &str, table: &str) -> String {
+        let start = page.find(BEGIN).expect("the begin marker") + BEGIN.len();
+        let end = page.find(END).expect("the end marker");
+        assert!(start <= end, "the markers are out of order");
+        format!("{}\n\n{}\n{}", &page[..start], table, &page[end..])
+    }
+
+    #[test]
+    fn providers_page_matches_the_precheck_table() {
+        let path = page_path();
+        let page = std::fs::read_to_string(&path).expect("docs/providers.md");
+        let want = page_with(&page, &refusal_table());
+        if std::env::var_os(REGEN).is_some() {
+            std::fs::write(&path, &want).expect("write docs/providers.md");
+            return;
+        }
+        assert!(
+            page == want,
+            "docs/providers.md is out of date with the precheck table; regenerate it with\n    \
+             {REGEN}=1 cargo test -p llm-discovery-client --lib providers_page\n"
+        );
+    }
+
+    #[test]
+    fn the_refusal_table_has_the_cells_the_trd_table_has() {
+        let table = refusal_table();
+        let row = |name: &str| -> Vec<String> {
+            table
+                .lines()
+                .find(|l| l.starts_with(&format!("| {name} |")))
+                .unwrap_or_else(|| panic!("no row {name}"))
+                .split('|')
+                .skip(2)
+                .map(|c| c.trim().to_owned())
+                .collect()
+        };
+        // Columns: image b64, image URL, audio b64, audio URL, video, PDF, text doc, tools, tool_choice,
+        // response_format.
+        let refused = "**refused**";
+        let native = row("`ollama` (native)");
+        assert_eq!(native[1], refused, "Ollama native takes no image URL");
+        assert_eq!(native[2], refused);
+        assert_eq!(native[4], refused);
+        assert_eq!(native[5], refused);
+        assert_eq!(native[8], refused, "no tool_choice on Ollama native");
+        let llama = row("`llama_cpp`");
+        assert_eq!(llama[4], refused, "llama.cpp expects input_video");
+        assert_eq!(llama[1], "sent");
+        let vllm = row("`vllm`");
+        assert!(vllm[..3].iter().all(|c| c == "sent"));
+        for name in ["`vllm`", "`litellm`", "a custom id, or none"] {
+            assert_eq!(row(name)[3], refused, "{name}: audio is base64 only");
+        }
     }
 }

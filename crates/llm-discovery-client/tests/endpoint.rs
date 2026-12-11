@@ -630,3 +630,115 @@ async fn an_https_endpoint_is_never_contacted_over_http_and_the_key_never_goes_i
         "no HTTP request, so no key in clear"
     );
 }
+
+#[tokio::test]
+async fn the_4_mib_budget_is_shared_by_all_pages() {
+    // Three pages of 1.5 MiB: each is under any per-body cap, the third passes the shared 4 MiB.
+    let server = MockServer::start().await;
+    let pad = "p".repeat(3 * 512 * 1024);
+    for page in 0..3 {
+        let next = if page < 2 {
+            format!(r#","next":"/v1/models?p={}""#, page + 1)
+        } else {
+            String::new()
+        };
+        let body = format!(r#"{{"data":[{{"id":"m{page}"}}],"pad":"{pad}"{next}}}"#);
+        let mock = Mock::given(method("GET")).and(path("/v1/models"));
+        let mock = if page == 0 {
+            mock.respond_with(json(&body)).with_priority(5)
+        } else {
+            mock.and(query_param("p", page.to_string().as_str()))
+                .respond_with(json(&body))
+                .with_priority(1)
+        };
+        mock.mount(&server).await;
+    }
+    let client =
+        endpoint_client(&openai_endpoint(&server.uri(), ProviderId::VLLM), None).expect("client");
+    assert!(matches!(
+        client.list_models().await,
+        Err(ClientError::TooLarge { .. })
+    ));
+    assert_eq!(
+        requests(&server).await,
+        3,
+        "the third page is what runs out"
+    );
+}
+
+#[tokio::test]
+async fn a_next_link_with_another_scheme_port_userinfo_or_fragment_is_not_followed() {
+    let other = MockServer::start().await;
+    let server = MockServer::start().await;
+    let (host, port) = (server.address().ip().to_string(), server.address().port());
+    let other_port = other.address().port();
+    let links = [
+        format!("https://{host}:{port}/v1/models?p=1"),
+        format!("http://{host}:{other_port}/v1/models?p=1"),
+        format!("http://user:pw@{host}:{port}/v1/models?p=1"),
+        "/v1/models?p=1#frag".to_owned(),
+        format!("//{host}:{other_port}/v1/models?p=1"),
+        "/v1/%6Dodels?p=1".to_owned(),
+    ];
+    for link in links {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(json(&format!(
+                r#"{{"data":[{{"id":"a"}}],"next":"{link}"}}"#
+            )))
+            .mount(&server)
+            .await;
+        let client = endpoint_client(
+            &openai_endpoint(&server.uri(), ProviderId::VLLM),
+            Some(ApiKey::new(CANARY).expect("key")),
+        )
+        .expect("client");
+        let outcome = client.list_models().await;
+        // Another origin, userinfo, a fragment or a path spelled differently (`%6D` is `m`): the string
+        // comparison refuses all of them, and none reaches the other server.
+        assert!(
+            matches!(outcome, Err(ClientError::Decode { .. })),
+            "{link}: {outcome:?}"
+        );
+        assert_eq!(requests(&server).await, 1, "{link}: only the first page");
+        assert_eq!(requests(&other).await, 0, "{link}: nothing else was asked");
+    }
+}
+
+#[tokio::test]
+async fn a_next_link_of_exactly_2048_bytes_is_followed_and_one_more_is_not() {
+    for (length, followed) in [(2048_usize, true), (2049, false)] {
+        let server = MockServer::start().await;
+        let prefix = "/v1/models?x=";
+        let link = format!("{prefix}{}", "a".repeat(length - prefix.len()));
+        assert_eq!(link.len(), length);
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(query_param("x", "a".repeat(length - prefix.len()).as_str()))
+            .respond_with(json(r#"{"data":[{"id":"two"}]}"#))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(json(&format!(
+                r#"{{"data":[{{"id":"one"}}],"next":"{link}"}}"#
+            )))
+            .with_priority(5)
+            .mount(&server)
+            .await;
+        let client = endpoint_client(&openai_endpoint(&server.uri(), ProviderId::VLLM), None)
+            .expect("client");
+        let outcome = client.list_models().await;
+        if followed {
+            assert_eq!(outcome.expect("both pages").len(), 2, "{length} bytes");
+        } else {
+            assert!(
+                matches!(outcome, Err(ClientError::Decode { .. })),
+                "{length} bytes: {outcome:?}"
+            );
+            assert_eq!(requests(&server).await, 1);
+        }
+    }
+}

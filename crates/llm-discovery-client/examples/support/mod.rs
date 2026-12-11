@@ -1,5 +1,7 @@
 //! What the runnable examples share: reading `<base-url> <model-id>` and building the record.
 
+#![allow(dead_code)] // each example uses a part of this module
+
 use llm_discovery_client::{ApiKey, DiscoveredModel, Url};
 
 /// The two command-line arguments. With either missing it prints a one-line usage message and exits with 2.

@@ -59,6 +59,16 @@ pub use options::{ClientOptions, ClientOptionsBuilder, Protocol};
 pub use support::Support;
 pub use url::Url;
 
+/// Troubleshooting: the errors the client returns and what to do about each.
+#[cfg(doc)]
+#[doc = include_str!("../docs/errors.md")]
+pub mod troubleshooting {}
+
+/// The providers: which wire each uses, what each server accepts and what the client refuses before sending.
+#[cfg(doc)]
+#[doc = include_str!("../docs/providers.md")]
+pub mod providers {}
+
 #[cfg(feature = "schemars")]
 #[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
 pub use schema::schemars;

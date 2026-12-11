@@ -171,7 +171,8 @@ pub(crate) fn origin_text(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
-/// Everything the client can fail with.
+/// Everything the client can fail with. The `troubleshooting` page (docs.rs: `llm_discovery_client::troubleshooting`,
+/// source `docs/errors.md`) says what to do about each [`ErrorKind`].
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -1250,6 +1251,100 @@ mod tests {
                 "{shown}"
             );
             assert!(shown.contains(clean_text), "{shown}");
+        }
+    }
+
+    const ERRORS_PAGE: &str = include_str!("../docs/errors.md");
+
+    /// Every kind, by an exhaustive match: a new `ErrorKind` fails to compile here until it is listed, and
+    /// then fails the page test until `docs/errors.md` has a row for it.
+    fn every_kind() -> Vec<ErrorKind> {
+        let kinds = [
+            ErrorKind::Config,
+            ErrorKind::Auth,
+            ErrorKind::Connect,
+            ErrorKind::Tls,
+            ErrorKind::Timeout,
+            ErrorKind::Server,
+            ErrorKind::Protocol,
+            ErrorKind::Unsupported,
+            ErrorKind::Limit,
+            ErrorKind::Output,
+        ];
+        for kind in kinds {
+            match kind {
+                ErrorKind::Config
+                | ErrorKind::Auth
+                | ErrorKind::Connect
+                | ErrorKind::Tls
+                | ErrorKind::Timeout
+                | ErrorKind::Server
+                | ErrorKind::Protocol
+                | ErrorKind::Unsupported
+                | ErrorKind::Limit
+                | ErrorKind::Output => {}
+            }
+        }
+        kinds.to_vec()
+    }
+
+    #[test]
+    fn the_errors_page_has_a_row_for_every_error_kind() {
+        for kind in every_kind() {
+            let row = format!("| `{kind:?}` |");
+            assert!(
+                ERRORS_PAGE.contains(&row),
+                "docs/errors.md has no row {row} in its ErrorKind table"
+            );
+        }
+    }
+
+    #[test]
+    fn the_errors_page_names_each_stall_phase_and_the_option_to_raise() {
+        for phase in [StallPhase::FirstByte, StallPhase::BetweenChunks] {
+            match phase {
+                StallPhase::FirstByte => {
+                    assert!(ERRORS_PAGE.contains("StallPhase::FirstByte"));
+                    assert!(ERRORS_PAGE.contains("`first_byte_timeout`"));
+                }
+                StallPhase::BetweenChunks => {
+                    assert!(ERRORS_PAGE.contains("StallPhase::BetweenChunks"));
+                    assert!(ERRORS_PAGE.contains("`stream_idle_timeout`"));
+                }
+            }
+        }
+        for option in [
+            "`connect_timeout`",
+            "`request_timeout`",
+            "`max_response_bytes`",
+        ] {
+            assert!(ERRORS_PAGE.contains(option), "{option}");
+        }
+        // The stall messages themselves name the same options.
+        assert!(
+            StallPhase::FirstByte
+                .to_string()
+                .contains("first_byte_timeout")
+        );
+        assert!(
+            StallPhase::BetweenChunks
+                .to_string()
+                .contains("stream_idle_timeout")
+        );
+    }
+
+    #[test]
+    fn the_errors_page_has_the_troubleshooting_items() {
+        for needle in [
+            "--jinja",
+            "--mmproj",
+            "--media-allow-private-urls",
+            "num_ctx",
+            "--enable-auto-tool-choice",
+            "The caller runs tools",
+            "first_byte_timeout",
+        ] {
+            assert!(ERRORS_PAGE.contains(needle), "the page lacks {needle}");
         }
     }
 }
