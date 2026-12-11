@@ -734,3 +734,66 @@ async fn tool_call_ordinals_ignore_the_text_part_that_came_first() {
         "rig numbers the text part 0; the tool call is still ordinal 0"
     );
 }
+
+#[tokio::test]
+async fn a_tool_call_cut_off_by_length_is_not_returned_as_a_call() {
+    let server = MockServer::start().await;
+    serve_sse(
+        &server,
+        sse(&[
+            chunk(
+                &json!({"tool_calls": [{"index": 0, "id": "c", "type": "function",
+                    "function": {"name": "f", "arguments": "{\"city\":\"Os"}}]}),
+                None,
+            ),
+            chunk(&json!({}), Some("length")),
+        ]),
+    )
+    .await;
+    let events = collect(&openai(&server, None)).await;
+    let response = done(&events);
+    assert_eq!(response.finish_reason, FinishReason::Length);
+    assert!(
+        response.tool_calls().is_empty(),
+        "{:?}",
+        response.tool_calls()
+    );
+}
+
+#[tokio::test]
+async fn a_cut_off_call_is_not_announced_as_ended_but_a_finished_one_is() {
+    let server = MockServer::start().await;
+    serve_sse(
+        &server,
+        sse(&[
+            chunk(
+                &json!({"tool_calls": [{"index": 0, "id": "done", "type": "function",
+                    "function": {"name": "f", "arguments": "{\"a\":1}"}}]}),
+                None,
+            ),
+            chunk(
+                &json!({"tool_calls": [{"index": 1, "id": "cut", "type": "function",
+                    "function": {"name": "g", "arguments": "{\"city\":\"Os"}}]}),
+                None,
+            ),
+            chunk(&json!({}), Some("length")),
+        ]),
+    )
+    .await;
+    let events = collect(&openai(&server, None)).await;
+    let ended: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ChatEvent::ToolCallEnd(call)) => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, ["done"], "only the finished call is announced");
+    let response = done(&events);
+    assert_eq!(response.tool_calls().len(), 1);
+    assert_eq!(response.tool_calls()[0].id, "done");
+    assert!(
+        matches!(events.last(), Some(Ok(ChatEvent::Done(_)))),
+        "Done stays last"
+    );
+}

@@ -284,15 +284,28 @@ jobs:
           EXPECTED: ${{ needs.digest.outputs.sums }}
         run: |
           args=()
-          while read -r key _; do
-            case "$key" in
-              llm-discovery-[0-9]* | llm-discovery-client-[0-9]* | llm-discovery-tui-[0-9]*) ;;
-              *)
-                echo "::error::unexpected package in the digest list: $key"
+          # Every line must be "<name>-<version> <sha256>", for a known package, once.
+          valid='^(llm-discovery|llm-discovery-client|llm-discovery-tui)-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$'
+          seen=" "
+          total=0
+          while read -r line; do
+            if [[ ! $line =~ $valid ]]; then
+              echo "::error::malformed line in the digest list"
+              exit 1
+            fi
+            case "$seen" in
+              *" ${BASH_REMATCH[1]} "*)
+                echo "::error::${BASH_REMATCH[1]} appears twice in the digest list"
                 exit 1
                 ;;
             esac
+            seen="$seen${BASH_REMATCH[1]} "
+            total=$((total + 1))
           done <<<"$EXPECTED"
+          if [ "$total" -lt 1 ]; then
+            echo "::error::the digest list is empty"
+            exit 1
+          fi
           for name in llm-discovery llm-discovery-client llm-discovery-tui; do
             if grep -Eq "^$name-[0-9]" <<<"$EXPECTED"; then
               args+=(-p "$name")
@@ -363,6 +376,30 @@ jobs:
             echo "::error::$1 $2 is not visible on crates.io after the wait"
             return 1
           }
+          # Every line must be "<name>-<version> <sha256>", for a known package, once; and every line must
+          # be handled below, so a crate is never silently skipped.
+          valid='^(llm-discovery|llm-discovery-client|llm-discovery-tui)-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$'
+          seen=" "
+          total=0
+          while read -r line; do
+            if [[ ! $line =~ $valid ]]; then
+              echo "::error::malformed line in the digest list"
+              exit 1
+            fi
+            case "$seen" in
+              *" ${BASH_REMATCH[1]} "*)
+                echo "::error::${BASH_REMATCH[1]} appears twice in the digest list"
+                exit 1
+                ;;
+            esac
+            seen="$seen${BASH_REMATCH[1]} "
+            total=$((total + 1))
+          done <<<"$EXPECTED"
+          if [ "$total" -lt 1 ]; then
+            echo "::error::the digest list is empty"
+            exit 1
+          fi
+          handled=0
           for name in llm-discovery llm-discovery-client llm-discovery-tui; do
             line=$(grep -E "^$name-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$" <<<"$EXPECTED" || true)
             [ -n "$line" ] || continue
@@ -373,11 +410,18 @@ jobs:
               # It may have appeared since the check before the token: verify it again, never trust it.
               echo "$name $version is already published; verifying it"
               release_set verify-published "$name" "$version" "$digest" || exit 1
+              handled=$((handled + 1))
               continue
             fi
-            if ! env -u CRATES_IO_TOKEN CARGO_REGISTRY_TOKEN="$CRATES_IO_TOKEN" \
+            # The token goes in env's environment, not its arguments, so it is not in any argv.
+            if ! CARGO_REGISTRY_TOKEN="$CRATES_IO_TOKEN" env -u CRATES_IO_TOKEN \
               cargo publish -p "$name" --locked --no-verify; then
               echo "::warning::cargo publish failed for $name; checking whether it is on crates.io"
             fi
             confirm "$name" "$version" "$digest"
+            handled=$((handled + 1))
           done
+          if [ "$handled" -ne "$total" ]; then
+            echo "::error::handled $handled of $total crates in the digest list"
+            exit 1
+          fi
