@@ -1,0 +1,335 @@
+//! T10, the transport through the public API (D24, D25, D26, S-M2, S-M5, B-M8): where requests and the key can
+//! go, what the client never follows, and what the scrubbed error text may show.
+//!
+//! The unit tests in `src/transport` cover the transport on its own; these start from a record and a client.
+
+#![allow(clippy::expect_used)] // test helpers outside `#[test]` fns
+
+use std::process::Command;
+
+use llm_discovery_client::{
+    ApiKey, ChatRequest, ClientError, DiscoveredEndpoint, DiscoveredModel, ModelCard,
+    NoEndpointReason, ProviderId, Url, chat_model, endpoint_client,
+};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const KEY: &str = "sk-transport-canary-91c4e7b2d0a35f68";
+const CHAT_OK: &str = r#"{"id":"c","object":"chat.completion","created":1,"model":"tiny","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}"#;
+
+fn key() -> ApiKey {
+    ApiKey::new(KEY).expect("a usable key")
+}
+
+/// A record whose discovery origin is `base` and whose OpenAI-compatible URL is `openai`.
+fn record(base: &str, openai: &str) -> DiscoveredModel {
+    let origin = Url::parse(base).expect("the base URL");
+    let endpoint = DiscoveredEndpoint::new(&origin)
+        .expect("an origin")
+        .with_provider(ProviderId::VLLM)
+        .with_openai_base_url(Url::parse(&format!("{openai}/v1")).expect("the OpenAI base URL"));
+    DiscoveredModel::new(
+        endpoint,
+        ModelCard::new_checked("tiny").expect("a model id"),
+    )
+}
+
+/// A server that answers every request with `reply`.
+async fn serving(reply: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(reply)
+        .mount(&server)
+        .await;
+    server
+}
+
+fn ok() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(CHAT_OK, "application/json")
+}
+
+async fn count(server: &MockServer) -> usize {
+    server.received_requests().await.expect("recorded").len()
+}
+
+#[tokio::test]
+async fn a_redirect_is_refused_and_its_target_receives_nothing() {
+    for status in [301, 302, 303, 307, 308] {
+        let target = serving(ok()).await;
+        let origin = serving(
+            ResponseTemplate::new(status)
+                .insert_header("location", format!("{}/v1/chat/completions", target.uri())),
+        )
+        .await;
+        let client =
+            chat_model(&record(&origin.uri(), &origin.uri()), Some(key())).expect("a client");
+        let error = client.chat("hi").await.expect_err("a redirect");
+        assert!(
+            matches!(error, ClientError::Redirect { status: s, .. } if s == status),
+            "{status}: {error:?}"
+        );
+        // The Location is never in the text, and the target never saw the request or the key.
+        let shown = format!("{error} {error:?}");
+        assert!(
+            !shown.contains(&target.uri()) && !shown.contains(KEY),
+            "{shown}"
+        );
+        assert_eq!(
+            count(&target).await,
+            0,
+            "{status}: the redirect target was contacted"
+        );
+        assert_eq!(count(&origin).await, 1, "{status}: followed or retried");
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_redirect_is_refused_too() {
+    let target = serving(ok()).await;
+    let origin = serving(
+        ResponseTemplate::new(307).insert_header("location", format!("{}/x", target.uri())),
+    )
+    .await;
+    let client = chat_model(&record(&origin.uri(), &origin.uri()), Some(key())).expect("a client");
+    let first = client.stream(ChatRequest::from("hi")).next().await;
+    assert!(
+        matches!(first, Some(Err(ClientError::Redirect { .. }))),
+        "{first:?}"
+    );
+    assert_eq!(count(&target).await, 0);
+}
+
+/// The proxy variables point at a server that must never be contacted. They are set only in a child
+/// process, so no other test in this binary sees them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_environment_variables_are_ignored() {
+    let proxy = serving(ok()).await;
+    let proxy_url = proxy.uri();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(std::env::current_exe().expect("current_exe"));
+        command.args(["--exact", "proxy_child", "--nocapture", "--test-threads=1"]);
+        command.env("TRANSPORT_TEST_CHILD", "proxy");
+        for var in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(var, &proxy_url);
+        }
+        // `NO_PROXY` would hide a proxy bug for loopback; make sure the child does not have it.
+        command.env_remove("NO_PROXY").env_remove("no_proxy");
+        command.output().expect("spawn the child")
+    })
+    .await
+    .expect("join");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("CHILD_OK proxy"),
+        "child failed.\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(count(&proxy).await, 0, "the proxy was contacted");
+}
+
+/// Runs only when re-executed by the test above.
+#[tokio::test]
+async fn proxy_child() {
+    if std::env::var("TRANSPORT_TEST_CHILD").as_deref() != Ok("proxy") {
+        return;
+    }
+    let target = serving(ok()).await;
+    let client = chat_model(&record(&target.uri(), &target.uri()), None).expect("a client");
+    let reply = client.chat("hi").await.expect("a direct request");
+    assert_eq!(reply.text(), "hello");
+    assert_eq!(count(&target).await, 1);
+    println!("CHILD_OK proxy");
+}
+
+#[tokio::test]
+async fn a_cross_origin_openai_base_url_gets_the_traffic_and_the_key() {
+    // The record names one server for discovery and another for the OpenAI API: the client talks to the
+    // second, carries the key there (D25: the record is the caller's to trust), and never touches the first.
+    let discovery = serving(ok()).await;
+    let api = serving(ok()).await;
+    let client = chat_model(&record(&discovery.uri(), &api.uri()), Some(key())).expect("a client");
+    client.chat("hi").await.expect("a reply");
+    assert_eq!(
+        count(&discovery).await,
+        0,
+        "the discovery origin got traffic"
+    );
+    let seen = api.received_requests().await.expect("recorded");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn the_endpoint_client_refuses_another_origin_before_any_io() {
+    let bound = serving(ok()).await;
+    let other = serving(ok()).await;
+    let origin = Url::parse(&bound.uri()).expect("url");
+    let endpoint = DiscoveredEndpoint::new(&origin)
+        .expect("an origin")
+        .with_provider(ProviderId::VLLM)
+        .with_openai_base_url(Url::parse(&format!("{}/v1", bound.uri())).expect("url"));
+    let client = endpoint_client(&endpoint, Some(key())).expect("an endpoint client");
+
+    // A record for a model on another server.
+    let elsewhere = record(&other.uri(), &other.uri());
+    let error = client
+        .chat_model_for(&elsewhere)
+        .expect_err("another origin");
+    assert!(
+        matches!(
+            error,
+            ClientError::NoUsableEndpoint {
+                reason: NoEndpointReason::OtherEndpoint,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // An endpoint whose `base_url` is not the bound origin cannot be probed.
+    let split = record(&other.uri(), &bound.uri());
+    let client = endpoint_client(&split.endpoint, Some(key())).expect("an endpoint client");
+    let error = client.probe_models().await.expect_err("another origin");
+    assert!(
+        matches!(
+            error,
+            ClientError::NoUsableEndpoint {
+                reason: NoEndpointReason::OtherEndpoint,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        count(&bound).await + count(&other).await,
+        0,
+        "something was sent"
+    );
+}
+
+#[tokio::test]
+async fn list_models_follows_a_next_link_only_on_the_bound_origin() {
+    let other = serving(ok()).await;
+    let bound = MockServer::start().await;
+    // Page one links to the other server: refused before a request goes anywhere.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"data":[{{"id":"a"}}],"next":"{}/v1/models?page=2"}}"#,
+                other.uri()
+            ),
+            "application/json",
+        ))
+        .mount(&bound)
+        .await;
+    let origin = Url::parse(&bound.uri()).expect("url");
+    let endpoint = DiscoveredEndpoint::new(&origin)
+        .expect("an origin")
+        .with_provider(ProviderId::VLLM)
+        .with_openai_base_url(Url::parse(&format!("{}/v1", bound.uri())).expect("url"));
+    let client = endpoint_client(&endpoint, Some(key())).expect("an endpoint client");
+    let error = client
+        .list_models()
+        .await
+        .expect_err("a cross-origin next link");
+    assert!(matches!(error, ClientError::Decode { .. }), "{error:?}");
+    assert!(!format!("{error} {error:?}").contains(&other.uri()));
+    assert_eq!(count(&other).await, 0, "the other origin got the key");
+    assert_eq!(count(&bound).await, 1);
+}
+
+#[tokio::test]
+async fn probe_models_of_an_unspecified_address_names_list_models() {
+    // B-M8: the core never probes `0.0.0.0` or cloud-metadata addresses.
+    let origin = Url::parse("http://0.0.0.0:8000").expect("url");
+    let endpoint = DiscoveredEndpoint::new(&origin)
+        .expect("an origin")
+        .with_provider(ProviderId::VLLM)
+        .with_openai_base_url(Url::parse("http://0.0.0.0:8000/v1").expect("url"));
+    let client = endpoint_client(&endpoint, None).expect("an endpoint client");
+    let error = client.probe_models().await.expect_err("out of scope");
+    let ClientError::InvalidRequest { .. } = &error else {
+        panic!("expected InvalidRequest, got {error:?}");
+    };
+    let shown = error.to_string();
+    assert!(
+        shown.contains("list_models()") && shown.contains("http://0.0.0.0:8000"),
+        "{shown}"
+    );
+}
+
+// ---- The scrub pipeline on a failing reply (S-M2) ----
+
+/// What the client shows for a 400 whose body is `body`.
+async fn shown_for(body: String) -> String {
+    let server = serving(ResponseTemplate::new(400).set_body_raw(body, "application/json")).await;
+    let client = chat_model(&record(&server.uri(), &server.uri()), Some(key())).expect("a client");
+    let error = client.chat("hi").await.expect_err("a 400");
+    let ClientError::Status { message, body, .. } = &error else {
+        panic!("expected Status, got {error:?}");
+    };
+    format!(
+        "{} | {} | {error} | {error:?}",
+        message.as_deref().unwrap_or(""),
+        body
+    )
+}
+
+/// A piece of the key long enough to identify it: the first and the last 12 characters.
+fn fragments() -> [&'static str; 2] {
+    [&KEY[..12], &KEY[KEY.len() - 12..]]
+}
+
+fn assert_no_key(shown: &str) {
+    assert!(!shown.contains(KEY), "the key is shown: {shown}");
+    for piece in fragments() {
+        assert!(
+            !shown.contains(piece),
+            "a piece of the key ({piece}) is shown: {shown}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_key_in_the_error_body_is_redacted_in_every_form() {
+    // The plain key.
+    assert_no_key(
+        &shown_for(format!(
+            r#"{{"error":{{"message":"bad key {KEY} given"}}}}"#
+        ))
+        .await,
+    );
+
+    // At bytes 500 to 540 of a long message, where the cap falls in or next to it.
+    for offset in [480, 500, 520, 540] {
+        let message = format!("{}{KEY}{}", "x".repeat(offset), "y".repeat(100));
+        assert_no_key(&shown_for(format!(r#"{{"error":{{"message":"{message}"}}}}"#)).await);
+    }
+
+    // Split by a zero-width space.
+    let split = format!("{}\u{200B}{}", &KEY[..16], &KEY[16..]);
+    assert_no_key(&shown_for(format!(r#"{{"error":{{"message":"echo: {split}"}}}}"#)).await);
+
+    // Escaped as JSON `\uXXXX` for every character.
+    let escaped: String = KEY
+        .chars()
+        .map(|c| format!("\\u{:04x}", u32::from(c)))
+        .collect();
+    assert_no_key(&shown_for(format!(r#"{{"error":{{"message":"echo: {escaped}"}}}}"#)).await);
+
+    // A body that is not JSON at all.
+    assert_no_key(&shown_for(format!("plain text with {KEY} inside")).await);
+}
