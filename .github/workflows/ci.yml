@@ -342,20 +342,27 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
       - run: cargo build -p llm-discovery-client --examples --all-features --locked
-      - name: Each example exits with 2 when run with no arguments
+      - name: Each example exits with 2 when run with no arguments (mock needs none and prints its reply)
         run: |
           # target/debug/examples also holds the other crates' examples: take the client's names from its sources.
           count=0
           for source in crates/llm-discovery-client/examples/*.rs; do
-            example="target/debug/examples/$(basename "$source" .rs)"
+            name="$(basename "$source" .rs)"
+            example="target/debug/examples/$name"
             if [ ! -x "$example" ]; then
               echo "::error::$example was not built"
               exit 1
             fi
             count=$((count + 1))
             status=0
-            "$example" > /dev/null 2>&1 < /dev/null || status=$?
-            if [ "$status" -ne 2 ]; then
+            output=$("$example" 2>/dev/null < /dev/null) || status=$?
+            # `mock` uses no server, so it takes no arguments: it must exit 0 and print its scripted reply.
+            if [ "$name" = "mock" ]; then
+              if [ "$status" -ne 0 ] || ! grep -q "Hello from the mock model" <<<"$output"; then
+                echo "::error::$example exited with $status or did not print its scripted reply"
+                exit 1
+              fi
+            elif [ "$status" -ne 2 ]; then
               echo "::error::$example exited with $status, not 2, when run with no arguments"
               exit 1
             fi
@@ -364,7 +371,7 @@ jobs:
             echo "::error::no example was built"
             exit 1
           fi
-          echo "$count examples exit with 2"
+          echo "$count examples checked"
 
   # D62: every dependency requirement's lower bound must still build. Blocking on a release PR,
   # advisory elsewhere (the first release PR is what raises the floors). It asks crates.io and uses no secret.

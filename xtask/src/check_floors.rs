@@ -341,14 +341,29 @@ pub fn check_edges(
                     "check-floors: {} -> {} `{}`: ok (builds against {})",
                     edge.from, edge.to, edge.req, edge.lower
                 ),
-                Err(output) => problems.push(format!(
-                    "{} -> {}: does not build against {} {}; raise the requirement to {}\n{output}",
-                    edge.from, edge.to, edge.to, edge.lower, edge.local
-                )),
+                Err(output) => problems.push(build_failure(edge, &output)),
             },
         }
     }
     Ok(problems)
+}
+
+/// The problem line for an edge whose crate does not build against its lower bound. When the requirement is
+/// already the version in this tree, raising it changes nothing: the published release lacks items that this
+/// crate uses, so the dependency has to be released first.
+fn build_failure(edge: &Edge, output: &str) -> String {
+    if edge.lower == edge.local {
+        format!(
+            "{} -> {}: does not build against the published {} {}, which lacks items {} uses; release {} \
+             first (release-plz bumps it), the requirement already names this tree's version\n{output}",
+            edge.from, edge.to, edge.to, edge.lower, edge.from, edge.to
+        )
+    } else {
+        format!(
+            "{} -> {}: does not build against {} {}; raise the requirement to {}\n{output}",
+            edge.from, edge.to, edge.to, edge.lower, edge.local
+        )
+    }
 }
 
 /// Rewrites the `dep` entries of a manifest to `version = "=lower"` with no `path`.
@@ -755,6 +770,33 @@ mod tests {
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("client -> core"));
         assert!(problems[0].contains("raise the requirement to 0.1.2"));
+        assert!(problems[0].contains("E0599"));
+    }
+
+    #[test]
+    fn a_failing_build_at_the_local_version_says_to_release_the_dependency_first() {
+        // The requirement already names this tree's version and that version is published, so raising the
+        // requirement would change nothing: the published release lacks items the crate uses.
+        let registry = FakeRegistry(Ok(Some(published(&["0.1.1"]))));
+        let builder = FakeBuilder::new(Err("error[E0599]: no method".into()));
+        let problems = check_edges(&[edge("0.1.1", "0.1.1")], &registry, &builder).unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("client -> core"), "{}", problems[0]);
+        assert!(
+            problems[0].contains("lacks items client uses"),
+            "{}",
+            problems[0]
+        );
+        assert!(
+            problems[0].contains("release core first"),
+            "{}",
+            problems[0]
+        );
+        assert!(
+            !problems[0].contains("raise the requirement"),
+            "{}",
+            problems[0]
+        );
         assert!(problems[0].contains("E0599"));
     }
 
