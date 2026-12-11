@@ -5,8 +5,8 @@
 
 use llm_discovery_client::{
     ApiKey, ChatModel, ClientError, ClientOptions, DiscoveredEndpoint, DiscoveredModel,
-    EmbeddingModel, EndpointClient, ModelCard, NoEndpointReason, Protocol, ProviderId, Support,
-    Url, endpoint_client, endpoint_client_with,
+    EmbeddingModel, EmbeddingRequest, EndpointClient, ModelCard, NoEndpointReason, Protocol,
+    ProviderId, Support, Url, endpoint_client, endpoint_client_with,
 };
 use static_assertions::assert_impl_all;
 use wiremock::matchers::{header, method, path, query_param};
@@ -36,6 +36,41 @@ fn json(body: &str) -> ResponseTemplate {
 
 async fn requests(server: &MockServer) -> usize {
     server.received_requests().await.expect("recorded").len()
+}
+
+#[tokio::test]
+async fn an_empty_model_id_is_refused_on_the_first_call_and_sends_nothing() {
+    let server = MockServer::start().await;
+    let client =
+        endpoint_client(&openai_endpoint(&server.uri(), ProviderId::VLLM), None).expect("client");
+    let chat = client.chat_model("");
+    assert!(matches!(
+        chat.chat("hi").await,
+        Err(ClientError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        chat.stream("hi").next().await,
+        Some(Err(ClientError::InvalidRequest { .. }))
+    ));
+    assert!(matches!(
+        client.chat_model("tiny").with_model("").chat("hi").await,
+        Err(ClientError::InvalidRequest { .. })
+    ));
+    let embedder = client.embedding_model("  ");
+    assert!(matches!(
+        embedder
+            .embed(EmbeddingRequest::new(vec!["a".to_owned()]))
+            .await,
+        Err(ClientError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        embedder
+            .with_model("")
+            .embed(EmbeddingRequest::new(vec!["a".to_owned()]))
+            .await,
+        Err(ClientError::InvalidRequest { .. })
+    ));
+    assert_eq!(requests(&server).await, 0);
 }
 
 #[tokio::test]
@@ -439,6 +474,17 @@ async fn a_listing_is_capped_at_16_pages_and_10000_ids() {
     let client =
         endpoint_client(&openai_endpoint(&sixteen.uri(), ProviderId::VLLM), None).expect("client");
     assert_eq!(client.list_models().await.expect("16 pages").len(), 16);
+
+    // Exactly 10,000 ids are fine; one more is not.
+    let exact = MockServer::start().await;
+    let data: Vec<String> = (0..10_000).map(|i| format!(r#"{{"id":"m{i}"}}"#)).collect();
+    Mock::given(method("GET"))
+        .respond_with(json(&format!(r#"{{"data":[{}]}}"#, data.join(","))))
+        .mount(&exact)
+        .await;
+    let client =
+        endpoint_client(&openai_endpoint(&exact.uri(), ProviderId::VLLM), None).expect("client");
+    assert_eq!(client.list_models().await.expect("10000 ids").len(), 10_000);
 
     let huge = MockServer::start().await;
     let data: Vec<String> = (0..10_001).map(|i| format!(r#"{{"id":"m{i}"}}"#)).collect();
