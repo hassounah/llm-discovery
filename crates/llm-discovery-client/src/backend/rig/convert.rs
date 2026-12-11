@@ -15,18 +15,22 @@ use rig_core::completion::message::{
     VideoMediaType,
 };
 use rig_core::completion::{
-    AssistantMessage, CompletionRequest, Effort, Message as RigMessage, OnUnsupported, Reasoning,
-    ToolDefinition,
+    AssistantMessage, CompletionRequest, CompletionResponse, Effort, FinishReason as RigFinish,
+    Message as RigMessage, OnUnsupported, Reasoning, ToolDefinition,
 };
 use rig_core::error::ProviderError;
 use rig_core::http_client::Error as HttpError;
 use serde_json::{Map, Value, json};
 
-use crate::chat::{ChatRequest, ReasoningEffort, ResponseFormat};
+use crate::backend::{MediaClass, is_pdf, utf8_from_base64};
+use crate::chat::{
+    ChatRequest, ChatResponse, FinishReason, ReasoningEffort, ResponseFormat, Usage,
+};
 use crate::error::{ClientError, MAX_TEXT_BYTES, Scrubber, StallPhase};
 use crate::key::ApiKey;
 use crate::message::{
-    AiMessage, ContentPart, DocumentSource, MediaSource, Message, ToolChoice, ToolOutput, ToolSpec,
+    AiMessage, ContentPart, DocumentSource, MediaSource, Message, ToolCall, ToolChoice, ToolOutput,
+    ToolSpec,
 };
 use crate::options::Protocol;
 use crate::transport::{Phase, TransportError};
@@ -42,7 +46,7 @@ pub(crate) struct ErrorContext<'a> {
 }
 
 impl ErrorContext<'_> {
-    fn scrub(&self) -> Scrubber<'_> {
+    pub(super) fn scrub(&self) -> Scrubber<'_> {
         Scrubber::new(self.key)
     }
 }
@@ -387,12 +391,163 @@ fn user_part(part: &ContentPart) -> UserContent {
             match source {
                 DocumentSource::Url { url } => UserContent::document_url(url.to_string(), media),
                 DocumentSource::Base64 { data } => {
-                    UserContent::document_base64(data.clone(), media)
+                    if is_pdf(data, mime_type.as_deref()) {
+                        UserContent::document_base64(data.clone(), Some(DocumentMediaType::PDF))
+                    } else if let Some(text) = utf8_from_base64(data) {
+                        // A UTF-8 document is text on every wire (§6.2).
+                        UserContent::document_text(text, media)
+                    } else {
+                        UserContent::document_base64(data.clone(), media)
+                    }
                 }
                 DocumentSource::Text { text } => UserContent::document_text(text.clone(), media),
             }
         }
     }
+}
+
+/// The most content blocks and the most tool calls a reply may hold (D27).
+pub(super) const MAX_ITEMS: usize = 128;
+/// The most bytes of arguments one tool call may hold (D27).
+pub(super) const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+
+/// Whether rig can type a base64 part of this class from `mime_type`. A part it cannot type is replaced by
+/// a placeholder text, which `precheck` must refuse first (K2).
+pub(crate) fn media_type_known(class: MediaClass, mime_type: Option<&str>) -> bool {
+    let Some(mime) = mime_type else {
+        return false;
+    };
+    match class {
+        MediaClass::Image => ImageMediaType::from_mime_type(mime).is_some(),
+        MediaClass::Audio => AudioMediaType::from_mime_type(mime).is_some(),
+        MediaClass::Video => VideoMediaType::from_mime_type(mime).is_some(),
+    }
+}
+
+/// The finished tool calls of a reply, in order, under the D27 caps. A call that rig marks unfinished
+/// (cut off by the token cap) is never returned: its arguments are not what the model meant to send.
+///
+/// # Errors
+///
+/// [`ClientError::TooLarge`] for more than 128 calls or content blocks, or a call whose arguments pass 1 MiB.
+pub(super) fn finished_calls(
+    reply: &CompletionResponse,
+    ctx: &ErrorContext<'_>,
+) -> Result<Vec<ToolCall>, ClientError> {
+    let (origin, model) = (ctx.origin, ctx.model);
+    // Counted before anything is copied, tool calls first (they are also content blocks).
+    if reply.tool_calls().count() > MAX_ITEMS {
+        return Err(ClientError::too_large(
+            origin,
+            model,
+            MAX_ITEMS,
+            "tool calls",
+        ));
+    }
+    if reply.choice.len() > MAX_ITEMS {
+        return Err(ClientError::too_large(origin, model, MAX_ITEMS, "choices"));
+    }
+    let unfinished: Vec<_> = reply.unfinished_calls().map(|call| &call.id).collect();
+    let mut calls = Vec::new();
+    for call in reply.tool_calls() {
+        if unfinished.contains(&&call.id) {
+            continue;
+        }
+        let size = call
+            .function
+            .invalid_arguments
+            .as_ref()
+            .map_or_else(|| call.function.raw_arguments().len(), String::len);
+        if size > MAX_ARGUMENT_BYTES {
+            return Err(ClientError::too_large(
+                origin,
+                model,
+                MAX_ARGUMENT_BYTES,
+                "bytes of tool call arguments",
+            ));
+        }
+        let arguments = match &call.function.invalid_arguments {
+            Some(raw) => Value::String(raw.clone()),
+            None => Value::Object(call.function.arguments.clone()),
+        };
+        calls.push(ToolCall::new(
+            call.id.wire().into_owned(),
+            call.function.name.to_string(),
+            arguments,
+        ));
+    }
+    Ok(calls)
+}
+
+/// How a reply ended. A reason the server wrote itself goes through the scrub pipeline.
+pub(super) fn finish_reason(
+    finish: Option<RigFinish>,
+    has_tool_calls: bool,
+    scrub: &Scrubber<'_>,
+) -> FinishReason {
+    match finish {
+        Some(RigFinish::Stop) | None if has_tool_calls => FinishReason::ToolCalls,
+        Some(RigFinish::Stop) | None => FinishReason::Stop,
+        Some(RigFinish::Length) => FinishReason::Length,
+        Some(RigFinish::ToolCalls) => FinishReason::ToolCalls,
+        Some(RigFinish::ContentFilter) => FinishReason::ContentFilter,
+        Some(RigFinish::Other(reason)) => match reason.as_str() {
+            "stop" => FinishReason::Stop,
+            "length" => FinishReason::Length,
+            "tool_calls" => FinishReason::ToolCalls,
+            "content_filter" => FinishReason::ContentFilter,
+            _ => FinishReason::Other(scrub.clean(&reason, MAX_TEXT_BYTES)),
+        },
+        Some(_) => FinishReason::Other("unknown".to_owned()),
+    }
+}
+
+/// The token counts of a reply, or nothing when the server sent none.
+pub(super) fn usage_of(usage: &rig_core::completion::Usage) -> Option<Usage> {
+    if usage.input_tokens.is_none()
+        && usage.output_tokens.is_none()
+        && usage.reasoning_tokens.is_none()
+    {
+        return None;
+    }
+    let mut counts = Usage::new(usage.input_tokens, usage.output_tokens);
+    counts.reasoning_tokens = usage.reasoning_tokens;
+    Some(counts)
+}
+
+/// The reply as the crate's own type, from its finished calls: the text, the reasoning, the calls, how the
+/// reply ended and the counts. Shared by the unary and the stream mapper.
+pub(super) fn chat_response(
+    reply: &CompletionResponse,
+    calls: Vec<ToolCall>,
+    scrub: &Scrubber<'_>,
+) -> ChatResponse {
+    let finish = finish_reason(reply.finish_reason(), !calls.is_empty(), scrub);
+    let mut message = AiMessage::new(reply.text()).with_tool_calls(calls);
+    let reasoning = reply.reasoning();
+    if !reasoning.is_empty() {
+        message = message.with_reasoning(reasoning);
+    }
+    let mut out = ChatResponse::new(message, finish);
+    out.usage = usage_of(&reply.usage);
+    out
+}
+
+/// Maps rig's unary reply to the crate's (D11, D27).
+///
+/// # Errors
+///
+/// [`ClientError::TooLarge`] past the D27 caps; [`ClientError::Backend`] for a reply that carries an error
+/// or was aborted.
+pub(crate) fn response(
+    reply: &CompletionResponse,
+    ctx: &ErrorContext<'_>,
+) -> Result<ChatResponse, ClientError> {
+    if let Some(error) = reply.error.as_ref().or(reply.aborted.as_ref()) {
+        return Err(ClientError::backend(ctx.origin, error, ctx.scrub()));
+    }
+    let calls = finished_calls(reply, ctx)?;
+    Ok(chat_response(reply, calls, &ctx.scrub()))
 }
 
 #[cfg(test)]

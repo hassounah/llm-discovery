@@ -6,6 +6,9 @@
 //! (D20), so no catalog price or fact applies. A quirk changes only with a fixture or live test that
 //! proves it, and the documentation reference goes beside the const.
 
+use super::convert::media_type_known;
+use crate::backend::WireFeatures;
+use crate::options::Protocol;
 use llm_discovery::ProviderId;
 use rig_core::providers::openai::wire::{Auth, Dialect, LLAMACPP, Quirks};
 
@@ -81,6 +84,26 @@ pub(super) fn for_provider(provider: Option<&ProviderId>) -> &'static Dialect {
         "tgi" => &TGI,
         "litellm" => &LITELLM,
         _ => &GENERIC,
+    }
+}
+
+/// What `precheck` needs to know about the wire for `protocol` and `provider` (D19, §6.2).
+pub(super) fn features(protocol: Protocol, provider: Option<&ProviderId>) -> WireFeatures {
+    if protocol == Protocol::OllamaNative {
+        return WireFeatures {
+            response_format: true,
+            tools: true,
+            video: false,
+            typed: media_type_known,
+        };
+    }
+    let dialect = for_provider(provider);
+    WireFeatures {
+        response_format: dialect.quirks.supports_response_format,
+        tools: dialect.quirks.supports_tools,
+        // llama-server expects `input_video`, which rig does not send: refused rather than mis-sent.
+        video: provider != Some(&ProviderId::LLAMA_CPP),
+        typed: media_type_known,
     }
 }
 

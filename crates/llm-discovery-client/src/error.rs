@@ -323,13 +323,13 @@ pub enum ClientError {
     },
     /// The reply is larger than a limit.
     #[non_exhaustive]
-    #[error("the reply from {origin} exceeded {limit} bytes ({what})")]
+    #[error("the reply from {origin} exceeded the limit of {limit} ({what})")]
     TooLarge {
         /// The request origin.
         origin: String,
         /// The model id.
         model: String,
-        /// The limit in bytes.
+        /// The limit: bytes, or a count when `what` names items.
         limit: usize,
         /// Which limit.
         what: &'static str,
@@ -457,6 +457,36 @@ impl ClientError {
     pub(crate) fn invalid_request(reason: &str) -> Self {
         Self::InvalidRequest {
             reason: shown(reason),
+        }
+    }
+
+    /// An `UnencodablePart` error: the wire format cannot express the part (D19).
+    pub(crate) fn unencodable_part(
+        message: usize,
+        part: usize,
+        kind: PartKind,
+        protocol: Protocol,
+        advice: &'static str,
+    ) -> Self {
+        Self::UnencodablePart {
+            message,
+            part,
+            kind,
+            protocol,
+            advice,
+        }
+    }
+
+    /// An `UnsupportedOption` error: the option cannot be sent over the protocol (D19).
+    pub(crate) fn unsupported_option(
+        option: &'static str,
+        protocol: Protocol,
+        advice: &'static str,
+    ) -> Self {
+        Self::UnsupportedOption {
+            option,
+            protocol,
+            advice,
         }
     }
 

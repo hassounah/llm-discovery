@@ -19,7 +19,7 @@ http://127.0.0.1:11434 answered with a redirect (HTTP 302); point the record at 
 http://127.0.0.1:11434 sent nothing for 600s ('llama3'): no first byte; the model may still be loading — raise first_byte_timeout, or use stream()
 http://127.0.0.1:11434 sent nothing for 300s ('llama3'): the reply stopped mid-way; raise stream_idle_timeout for slow models
 http://127.0.0.1:11434 ended the reply early ('llama3')
-the reply from http://127.0.0.1:11434 exceeded 33554432 bytes (unary body)
+the reply from http://127.0.0.1:11434 exceeded the limit of 33554432 (unary body)
 the request to http://127.0.0.1:11434 took longer than 30s (request_timeout)
 could not read the reply from http://127.0.0.1:11434: expected value at line 1
 the reply is not the requested JSON: expected value

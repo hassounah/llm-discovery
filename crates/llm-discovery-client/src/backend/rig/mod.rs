@@ -5,6 +5,8 @@
 //! from the target, no catalog facts (D20) and rig's own idle timer off (D23), because the transport times
 //! replies. It maps requests and errors in `convert`.
 
+#[cfg(test)]
+mod conformance_tests;
 mod convert;
 mod dialects;
 mod embed;
@@ -21,12 +23,11 @@ use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 
 use super::{Backend, BoxFuture};
-use crate::chat::{ChatRequest, ChatResponse, ChatStream, FinishReason};
+use crate::chat::{ChatRequest, ChatResponse, ChatStream};
 use crate::dispatch::Target;
 use crate::embed::{EmbeddingRequest, Embeddings};
 use crate::error::ClientError;
 use crate::key::ApiKey;
-use crate::message::AiMessage;
 use crate::options::Protocol;
 use crate::transport::Transport;
 
@@ -77,6 +78,11 @@ impl RigBackend {
 impl Backend for RigBackend {
     fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatResponse, ClientError>> {
         Box::pin(async move {
+            super::precheck(
+                self.target.protocol,
+                dialects::features(self.target.protocol, self.target.provider.as_ref()),
+                &request,
+            )?;
             let mapped = convert::request(&request, self.target.protocol)?;
             // D31: the operation, origin, model and protocol; never a body, a query or the key.
             tracing::debug!(
@@ -91,15 +97,15 @@ impl Backend for RigBackend {
                 .call(mapped)
                 .await
                 .map_err(|e| convert::map_error(&e, &self.context()))?;
-            // The real unary mapper (tool calls, usage, finish reason) is step 2.3a-2.
-            Ok(ChatResponse::new(
-                AiMessage::new(reply.text()),
-                FinishReason::Stop,
-            ))
+            convert::response(&reply, &self.context())
         })
     }
 
     fn stream(&self, request: ChatRequest) -> ChatStream {
+        let features = dialects::features(self.target.protocol, self.target.provider.as_ref());
+        if let Err(error) = super::precheck(self.target.protocol, features, &request) {
+            return ChatStream::from_events([Err(error)]);
+        }
         stream::stream(&self.model, request, self.target.protocol, self.context())
     }
 
