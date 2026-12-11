@@ -167,8 +167,9 @@ and the server answers. The full table is the
   connection forever.
 - Logging: this crate logs at `debug` only: the operation, the origin, the path (never the query), the status
   and the latency, never a body or a key. The backend library logs full request and reply bodies at `TRACE`
-  under `rig::completions` and `rig::streaming`, which include your prompts. Filter them out with
-  `rig=off` (for `tracing-subscriber`: `EnvFilter::new("info,rig=off")`).
+  under `rig::completions` and `rig::streaming` (and some records under `rig_core::`), which include your
+  prompts. Filter both out with `rig=off,rig_core=off` (for `tracing-subscriber`:
+  `EnvFilter::new("info,rig=off,rig_core=off")`); `rig=off` alone does not silence `rig_core::` records.
 
 ## Troubleshooting
 
