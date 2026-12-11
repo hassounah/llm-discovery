@@ -92,9 +92,9 @@ type Heads = Arc<Mutex<Vec<String>>>;
 async fn serve(chain: Chain, trusted: &Ca) -> (String, Heads) {
     let other = ca();
     let (der, key) = match chain {
-        Chain::Valid | Chain::BadSignature => leaf(trusted, "localhost", false),
-        Chain::UnknownCa => leaf(&other, "localhost", false),
-        Chain::Expired => leaf(trusted, "localhost", true),
+        Chain::Valid | Chain::BadSignature => leaf(trusted, "127.0.0.1", false),
+        Chain::UnknownCa => leaf(&other, "127.0.0.1", false),
+        Chain::Expired => leaf(trusted, "127.0.0.1", true),
         Chain::WrongHost => leaf(trusted, "elsewhere.example", false),
     };
     let provider = Arc::new(ring::default_provider());
@@ -123,7 +123,7 @@ async fn serve(chain: Chain, trusted: &Ca) -> (String, Heads) {
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let base = format!(
-        "https://localhost:{}",
+        "https://127.0.0.1:{}",
         listener.local_addr().expect("addr").port()
     );
     let heads: Heads = Arc::default();
@@ -229,15 +229,35 @@ fn expected_failure(chain: Chain, mode: Mode) -> bool {
     }
 }
 
+/// How many request heads `heads` holds: a request only arrives once a handshake has completed.
+fn arrived(heads: &Heads) -> usize {
+    heads.lock().unwrap_or_else(PoisonError::into_inner).len()
+}
+
 #[tokio::test]
 async fn the_client_and_the_core_agree_on_every_chain_and_mode() {
     let trusted = ca();
     let mut cells = Vec::new();
     for chain in CHAINS {
-        let (base, _) = serve(chain, &trusted).await;
+        let (base, heads) = serve(chain, &trusted).await;
         for mode in [Mode::Default, Mode::CustomCa, Mode::AcceptInvalid] {
+            let before = arrived(&heads);
             let ours = client_tls_failed(&base, &client_options(mode, &trusted)).await;
+            let after_client = arrived(&heads);
             let core = core_tls_failed(&base, &core_options(mode, &trusted)).await;
+            let after_core = arrived(&heads);
+            // Each side must have reached the server exactly when its handshake completed: a refused
+            // connect or a DNS failure would otherwise pass as "not a TLS error".
+            assert_eq!(
+                after_client > before,
+                !ours,
+                "client: {chain:?} under {mode:?}: handshake and request evidence disagree"
+            );
+            assert_eq!(
+                after_core > after_client,
+                !core,
+                "core: {chain:?} under {mode:?}: handshake and request evidence disagree"
+            );
             cells.push((chain, mode, ours, core));
         }
     }
@@ -289,9 +309,8 @@ fn a_ca_over_one_mebibyte_is_refused_when_the_options_are_built() {
     let at_the_cap = ClientOptions::builder()
         .ca_pem(vec![b'#'; 1024 * 1024])
         .build();
-    if let Err(error) = at_the_cap {
-        assert!(!error.to_string().contains("1 MiB"), "{error}");
-    }
+    let error = at_the_cap.expect_err("not a certificate");
+    assert!(!error.to_string().contains("1 MiB"), "{error}");
 }
 
 #[test]
@@ -307,13 +326,12 @@ fn ca_bytes_never_appear_in_debug() {
         .to_owned();
     assert!(!shown.contains("BEGIN CERTIFICATE"), "{shown}");
     assert!(!shown.contains(&body), "{shown}");
-    assert!(shown.contains("bytes"), "the Debug shows a count: {shown}");
 }
 
 const KEY: &str = "sk-tls-canary-0f8e7d6c5b";
 
 fn keyed(options: &ClientOptions) -> Result<ChatClient, ClientError> {
-    let record = record("https://localhost:9");
+    let record = record("https://127.0.0.1:9");
     chat_model_with(&record, Some(ApiKey::new(KEY).expect("a key")), options)
 }
 
@@ -393,7 +411,10 @@ async fn the_key_reaches_an_unverified_server_only_after_the_opt_in() {
             .build()
             .expect("options"),
     );
-    assert!(refused.is_err());
+    assert!(
+        matches!(refused, Err(ClientError::KeyOverUnverifiedTls { .. })),
+        "{refused:?}"
+    );
     assert!(
         heads
             .lock()

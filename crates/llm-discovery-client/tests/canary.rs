@@ -1,21 +1,26 @@
 //! T11, the canary: a canary key and a canary prompt go through every call kind while a TRACE-level
 //! subscriber records every event and span field in the process.
 //!
-//! - the key appears in no record at all (D31);
-//! - the prompt appears only in records whose target is `rig_core::*` (the client itself logs no prompt);
-//! - `Debug` of the clients and of an error holds neither the key nor the name of the backend library.
+//! - the key (or a piece of it) appears in no record at all (D31) and in no `Debug` or `Display` of the key,
+//!   the options, the clients, `ModelInfo` or any error, across chat, stream, embed, `list_models`,
+//!   `probe_models`, `chat_model_for`, a redirect, a 401, a TLS failure, a stall and a decode failure;
+//! - the prompt appears only in records whose target is the backend library's (`rig_core`, `rig::`), and
+//!   such a record exists;
+//! - the key did reach the server, so its absence from the logs means something;
+//! - the checks are proven able to see a leak by a planted leaky value (`the_capture_and_the_checks_can_see_a_leak`).
 //!
-//! One test, because `tracing` decides once per callsite whether it is enabled: a second test in this
-//! process could run first without a subscriber and silence the callsites for the capture.
+//! The main check is one test, because `tracing` decides once per callsite whether it is enabled: a second
+//! test that logged through the client could run first without a subscriber and silence the callsites.
 
 #![allow(clippy::expect_used)] // test helpers outside `#[test]` fns
 
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use llm_discovery_client::{
-    ApiKey, ChatClient, ChatRequest, ClientError, DiscoveredModel, EmbeddingRequest, ProviderId,
-    Url, chat_model, embedding_model,
+    ApiKey, ChatClient, ChatRequest, ClientError, ClientOptions, DiscoveredModel, EmbeddingRequest,
+    ModelInfo, ProviderId, Url, chat_model, chat_model_with, embedding_model, endpoint_client,
 };
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -101,6 +106,57 @@ fn key() -> ApiKey {
     ApiKey::new(KEY).expect("a usable key")
 }
 
+/// A record for a server at `base` (any scheme), on the OpenAI-compatible wire.
+fn record_at(base: &str) -> DiscoveredModel {
+    let mut record = DiscoveredModel::at(base, "tiny").expect("a record");
+    record.endpoint = record.endpoint.with_provider(ProviderId::VLLM);
+    record.endpoint.openai_base_url =
+        Some(Url::parse(&format!("{base}/v1")).expect("the OpenAI base URL"));
+    record
+}
+
+/// A value whose `Debug` prints the key: what a regression in a client type would look like.
+struct Leaky;
+
+impl fmt::Debug for Leaky {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Leaky({KEY})")
+    }
+}
+
+/// Whether `text` holds the key, or a piece of it long enough to identify it.
+fn holds_key(text: &str) -> bool {
+    text.contains(KEY) || text.contains(&KEY[..14]) || text.contains(&KEY[KEY.len() - 10..])
+}
+
+/// A rig record: the backend library's own target (its request and response bodies are logged at TRACE).
+fn is_rig(target: &str) -> bool {
+    target == "rig_core"
+        || target.starts_with("rig_core::")
+        || target == "rig"
+        || target.starts_with("rig::")
+}
+
+#[test]
+fn the_capture_and_the_checks_can_see_a_leak() {
+    // The checks below are only worth something if a leaking value is found by them. This runs against a
+    // local capture, so it needs no global subscriber and cannot disturb the main test.
+    let local = Capture::default();
+    tracing::subscriber::with_default(local.clone(), || {
+        tracing::info!(value = ?Leaky, "a leak");
+    });
+    let seen = local.all();
+    assert!(
+        seen.iter().any(|(_, _, text)| holds_key(text)),
+        "the capture did not record a Debug field holding the key: {seen:?}"
+    );
+    assert!(holds_key(&format!("{Leaky:?}")));
+    assert!(holds_key(&format!("{:#?}", [Leaky])));
+    // A prompt under another crate's target is not a rig record.
+    assert!(!is_rig("rigged_x") && !is_rig("llm_discovery_client::rig"));
+    assert!(is_rig("rig_core::providers::openai") && is_rig("rig::completions"));
+}
+
 #[tokio::test]
 async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
     let capture = Capture::default();
@@ -110,6 +166,14 @@ async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
     Mock::given(method("POST"))
         .and(path("/v1/embeddings"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(EMBED_OK, "application/json"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(r#"{"data":[{"id":"tiny"}]}"#, "application/json"),
+        )
         .mount(&server)
         .await;
     // The first chat call is unary, the second streamed, the third fails and echoes the key and the prompt.
@@ -150,19 +214,155 @@ async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
         .await
         .expect("vectors");
 
-    // Debug of the clients and of the error.
-    let mut shown = String::new();
-    write!(shown, "{chat:?} {embedder:?} {failure:?} {failure}").expect("write");
+    // Everything the other call kinds can show: every failure is kept and its text is checked below.
+    let mut errors: Vec<ClientError> = vec![failure];
+
+    // The endpoint client: listing, the core's probe, and a client for a record.
+    let endpoint =
+        endpoint_client(&record(&server).endpoint, Some(key())).expect("an endpoint client");
+    let listed = endpoint.list_models().await.expect("a listing");
+    assert_eq!(listed.len(), 1);
+    if let Err(error) = endpoint.probe_models().await {
+        errors.push(error);
+    }
+    let for_record = endpoint
+        .chat_model_for(&record(&server))
+        .expect("a client for a record on the same origin");
+
+    // A redirect: refused, never followed, and the key stays here.
+    let target = MockServer::start().await;
+    let redirecting = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header(
+            "location",
+            format!("{}/v1/chat/completions?k={KEY}", target.uri()),
+        ))
+        .mount(&redirecting)
+        .await;
+    let redirected = chat_model(&record(&redirecting), Some(key())).expect("a client");
+    errors.push(
+        redirected
+            .chat(ChatRequest::from(PROMPT))
+            .await
+            .expect_err("a redirect"),
+    );
     assert!(
-        !shown.contains(KEY),
+        target
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty(),
+        "the redirect target was contacted"
+    );
+
+    // A 401 that echoes the key back, unary and streamed.
+    let unauthorized = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_string(format!(
+            r#"{{"error":{{"message":"invalid key {KEY} for {PROMPT}"}}}}"#
+        )))
+        .mount(&unauthorized)
+        .await;
+    let denied = chat_model(&record(&unauthorized), Some(key())).expect("a client");
+    errors.push(
+        denied
+            .chat(ChatRequest::from(PROMPT))
+            .await
+            .expect_err("a 401"),
+    );
+    if let Some(Err(error)) = denied.stream(ChatRequest::from(PROMPT)).next().await {
+        errors.push(error);
+    }
+
+    // A TLS failure: an https URL on a server that speaks plain HTTP.
+    let plain = MockServer::start().await;
+    let tls = chat_model(
+        &record_at(&plain.uri().replacen("http://", "https://", 1)),
+        Some(key()),
+    )
+    .expect("a client");
+    errors.push(
+        tls.chat(ChatRequest::from(PROMPT))
+            .await
+            .expect_err("no TLS"),
+    );
+
+    // A stall (the first byte takes too long) and a body that cannot be decoded and echoes the key.
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(CHAT_OK, "application/json")
+                .set_delay(Duration::from_secs(3)),
+        )
+        .mount(&slow)
+        .await;
+    let quick = ClientOptions::builder()
+        .first_byte_timeout(Some(Duration::from_millis(300)))
+        .build()
+        .expect("options");
+    let stalled = chat_model_with(&record(&slow), Some(key()), &quick).expect("a client");
+    errors.push(
+        stalled
+            .chat(ChatRequest::from(PROMPT))
+            .await
+            .expect_err("a stall"),
+    );
+    let garbled = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(r#"{{"choices":"{KEY} {PROMPT}","object":7}}"#),
+            "application/json",
+        ))
+        .mount(&garbled)
+        .await;
+    let decoding = chat_model(&record(&garbled), Some(key())).expect("a client");
+    errors.push(
+        decoding
+            .chat(ChatRequest::from(PROMPT))
+            .await
+            .expect_err("an undecodable reply"),
+    );
+
+    // Debug and Display of the values that can hold or see a key. The record's origin carries the key in
+    // its userinfo and query, which `ModelInfo`'s Debug must not print.
+    let mut info = ModelInfo::new("tiny");
+    info.origin =
+        Some(Url::parse(&format!("http://user:{KEY}@127.0.0.1:9/p?k={KEY}")).expect("a URL"));
+    let options = ClientOptions::builder()
+        .user_agent("canary-agent")
+        .build()
+        .expect("options");
+    let mut shown = String::new();
+    write!(
+        shown,
+        "{:?} {:#?} {chat:?} {chat:#?} {embedder:?} {endpoint:?} {for_record:?} {info:?} {info:#?} {options:?} {options:#?}",
+        key(),
+        key()
+    )
+    .expect("write");
+    for error in &errors {
+        write!(shown, " {error} {error:?} {error:#?}").expect("write");
+    }
+    assert!(
+        !holds_key(&shown),
         "the key is in a Debug or Display: {shown}"
     );
     for backend in ["rig_core", "rig::", "Rig"] {
         assert!(
-            !format!("{chat:?} {embedder:?}").contains(backend),
+            !format!("{chat:?} {embedder:?} {endpoint:?}").contains(backend),
             "{backend} shows in a client's Debug"
         );
     }
+    // The key did reach the server, so its absence from the logs above means something.
+    let sent = server.received_requests().await.expect("recorded");
+    assert!(
+        sent.iter().any(
+            |r| r.headers.get("authorization").and_then(|v| v.to_str().ok())
+                == Some(&format!("Bearer {KEY}"))
+        ),
+        "the key never reached the server"
+    );
 
     // The records. wiremock's own server logs are the test harness, not the client under test.
     let records = capture.all();
@@ -179,14 +379,26 @@ async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
     );
     for (target, level, text) in &client_records {
         assert!(
-            !text.contains(KEY),
+            !holds_key(text),
             "the key is in a {level} record of {target}: {text}"
         );
-        if !target.starts_with("rig") {
+        if !is_rig(target) {
             assert!(
                 !text.contains(PROMPT),
                 "the prompt is in a {level} record of {target}: {text}"
             );
         }
     }
+    // The prompt is logged by the backend library at TRACE, which is what the docs tell users to filter
+    // out: prove that the record exists, so that advice is about something real.
+    assert!(
+        client_records
+            .iter()
+            .any(|(target, _, text)| is_rig(target) && text.contains(PROMPT)),
+        "no rig record holds the prompt; targets seen: {:?}",
+        client_records
+            .iter()
+            .map(|(target, _, _)| target.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+    );
 }
