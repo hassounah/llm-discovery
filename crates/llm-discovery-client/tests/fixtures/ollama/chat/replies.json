@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "shape": "Ollama native /api/chat (unary and NDJSON stream) and /api/embed",
+  "text": "Hello from Ollama.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"model": "llama3.2:latest", "created_at": "2026-12-05T00:00:00Z", "message": {"role": "assistant", "content": "Hello from Ollama."}, "done": true, "done_reason": "stop", "total_duration": 1234567, "load_duration": 1000, "prompt_eval_count": 9, "prompt_eval_duration": 2000, "eval_count": 5, "eval_duration": 3000},
+  "stream": [
+    {"model": "llama3.2:latest", "created_at": "2026-12-05T00:00:00Z", "message": {"role": "assistant", "content": "Hello"}, "done": false},
+    {"model": "llama3.2:latest", "created_at": "2026-12-05T00:00:00Z", "message": {"role": "assistant", "content": " there"}, "done": false},
+    {"model": "llama3.2:latest", "created_at": "2026-12-05T00:00:00Z", "message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "total_duration": 1234567, "prompt_eval_count": 9, "eval_count": 5}
+  ],
+  "tool_call_reply": {"model": "llama3.2:latest", "created_at": "2026-12-05T00:00:00Z", "message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Oslo"}}}]}, "done": true, "done_reason": "stop", "prompt_eval_count": 20, "eval_count": 12},
+  "tool_final": {"model": "llama3.2:latest", "created_at": "2026-12-05T00:00:00Z", "message": {"role": "assistant", "content": "It is cold in Oslo."}, "done": true, "done_reason": "stop", "prompt_eval_count": 30, "eval_count": 8},
+  "embed": {"model": "nomic-embed-text:latest", "embeddings": [[0.1, 0.2, 0.3]], "total_duration": 5000, "load_duration": 1000, "prompt_eval_count": 4}
+}

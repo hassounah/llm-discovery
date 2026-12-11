@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "shape": "SGLang OpenAI-compatible server: /v1/chat/completions and /v1/embeddings, with SGLang's extra fields",
+  "text": "Hello from SGLang.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"id": "c1", "object": "chat.completion", "created": 1733400000, "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello from SGLang.", "reasoning_content": null, "tool_calls": null}, "logprobs": null, "finish_reason": "stop", "matched_stop": 128009}], "usage": {"prompt_tokens": 9, "total_tokens": 14, "completion_tokens": 5, "prompt_tokens_details": null}},
+  "stream": [
+    {"id": "c2", "object": "chat.completion.chunk", "created": 1733400000, "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"index": 0, "delta": {"role": null, "content": "Hello", "reasoning_content": null, "tool_calls": null}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+    {"id": "c2", "object": "chat.completion.chunk", "created": 1733400000, "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"index": 0, "delta": {"role": null, "content": " there", "reasoning_content": null, "tool_calls": null}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": null},
+    {"id": "c2", "object": "chat.completion.chunk", "created": 1733400000, "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"index": 0, "delta": {"role": null, "content": null, "reasoning_content": null, "tool_calls": null}, "logprobs": null, "finish_reason": "stop", "matched_stop": 128009}], "usage": null}
+  ],
+  "tool_call_reply": {"id": "c3", "object": "chat.completion", "created": 1733400000, "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"index": 0, "message": {"role": "assistant", "content": null, "reasoning_content": null, "tool_calls": [{"id": "call_a1b2", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}, "index": 0}]}, "logprobs": null, "finish_reason": "tool_calls", "matched_stop": null}], "usage": {"prompt_tokens": 20, "total_tokens": 32, "completion_tokens": 12}},
+  "tool_final": {"id": "c4", "object": "chat.completion", "created": 1733400000, "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"index": 0, "message": {"role": "assistant", "content": "It is cold in Oslo."}, "finish_reason": "stop", "matched_stop": 128009}], "usage": {"prompt_tokens": 30, "total_tokens": 38, "completion_tokens": 8}},
+  "embed": {"id": "e1", "object": "list", "data": [{"index": 0, "object": "embedding", "embedding": [0.1, 0.2, 0.3]}], "model": "e5", "usage": {"prompt_tokens": 4, "total_tokens": 4, "completion_tokens": 0}}
+}
