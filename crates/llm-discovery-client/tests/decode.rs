@@ -631,7 +631,8 @@ async fn finish_reasons_map_and_unknown_ones_are_kept_as_text() {
     for (wire, expected) in [
         ("length", FinishReason::Length),
         ("content_filter", FinishReason::ContentFilter),
-        ("tool_calls", FinishReason::ToolCalls),
+        // A `tool_calls` finish with no call in the reply is a plain stop.
+        ("tool_calls", FinishReason::Stop),
         ("stop", FinishReason::Stop),
     ] {
         let server = MockServer::start().await;
