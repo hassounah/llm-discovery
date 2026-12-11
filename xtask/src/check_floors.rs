@@ -441,20 +441,25 @@ pub fn lock_diff_only_adds_or_touches(before: &str, after: &str, dep: &str) -> R
     }
 }
 
-/// Copies the workspace without `target/` and `.git/`.
+/// Copies the workspace without the root's `target/` and `.git/`. A source directory that happens to be
+/// called `target` further down (a module such as `src/target/`) is part of the workspace and is copied.
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir(src, dst, true)
+}
+
+fn copy_dir(src: &Path, dst: &Path, root: bool) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        if name == "target" || name == ".git" {
+        if root && (name == "target" || name == ".git") {
             continue;
         }
         let kind = entry.file_type().map_err(|e| e.to_string())?;
         let to = dst.join(&name);
         if kind.is_dir() {
-            copy_tree(&entry.path(), &to)?;
+            copy_dir(&entry.path(), &to, false)?;
         } else if kind.is_file() {
             fs::copy(entry.path(), &to)
                 .map_err(|e| format!("copy {}: {e}", entry.path().display()))?;
@@ -874,8 +879,12 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
             fs::write(src.join(dir).join("f.txt"), "x").unwrap();
         }
         fs::write(src.join("Cargo.toml"), "x").unwrap();
+        // A module directory called `target` below the root is source, not build output.
+        fs::create_dir_all(src.join("a/target")).unwrap();
+        fs::write(src.join("a/target/mod.rs"), "x").unwrap();
         copy_tree(&src, &dst).unwrap();
         assert!(dst.join("a/f.txt").exists() && dst.join("Cargo.toml").exists());
+        assert!(dst.join("a/target/mod.rs").exists());
         assert!(!dst.join("target").exists() && !dst.join(".git").exists());
         fs::remove_dir_all(&base).unwrap();
     }
