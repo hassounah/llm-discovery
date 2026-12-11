@@ -4,6 +4,8 @@ Discover self-hosted LLM providers (Ollama, vLLM, SGLang, llama.cpp, LM Studio, 
 or across a network range, and list the models they serve.
 
 - **Library**: the `llm-discovery` crate, for use in agent harnesses and other tools
+- **Client**: the `llm-discovery-client` crate, which chats with, streams from and embeds through the servers
+  the library finds; see its [README](crates/llm-discovery-client/README.md)
 - **Demo**: a terminal UI (`llm-discovery-tui`) that scans and shows the discovered models as cards you can copy
 
 ## Supported providers
@@ -36,7 +38,8 @@ are treated as behavioural changes and recorded in [CHANGELOG.md](CHANGELOG.md).
 ## Minimum supported Rust version
 
 - The library (`llm-discovery`) needs Rust 1.85.
-- The demo (`cargo install --locked llm-discovery-tui`) needs Rust 1.88.
+- The client (`llm-discovery-client`) needs Rust 1.97.1.
+- The TUI (`cargo install --locked llm-discovery-tui`) needs Rust 1.97.1.
 
 ## Contributing and releasing
 
