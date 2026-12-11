@@ -127,6 +127,35 @@ fn readme() -> String {
     std::fs::read_to_string(root().join("README.md")).expect("README.md")
 }
 
+/// The tracing target prefixes the backend library logs under (rig-core 0.47.2): explicit `rig::` targets
+/// (`rig::completions`, `rig::embedding`, ...) and, for events with no target, its module path `rig_core::`.
+/// The README's log-filter advice must silence every one.
+const BACKEND_LOG_TARGETS: [&str; 2] = ["rig", "rig_core"];
+
+#[test]
+fn the_log_filter_advice_names_every_backend_target() {
+    let readme = readme();
+    let text = normalised(&readme);
+    let all = BACKEND_LOG_TARGETS
+        .iter()
+        .map(|t| format!("{t}=off"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(
+        text.contains(&format!("`{all}`")),
+        "the README does not advise filtering with `{all}`"
+    );
+    assert!(
+        text.contains(&format!("EnvFilter::new(\"info,{all}\")")),
+        "the README's EnvFilter example does not use {all}"
+    );
+    // No place advises a filter that silences only some targets.
+    for target in BACKEND_LOG_TARGETS {
+        let lone = format!("EnvFilter::new(\"info,{target}=off\")");
+        assert!(!text.contains(&lone), "the README advises only {lone}");
+    }
+}
+
 fn normalised(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
