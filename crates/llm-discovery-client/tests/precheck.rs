@@ -171,6 +171,9 @@ async fn extra_body_cannot_replace_the_request_on_the_openai_wire() {
         "Model",
         "STREAM",
         "Tool_Choice",
+        "me\u{17F}\u{17F}ages",
+        "\u{17F}tream",
+        "TOOL\u{17F}",
     ] {
         let request = ChatRequest::new(vec![Message::human("hi")]).extra(key, json!("evil"));
         let error = refused(ProviderId::VLLM, true, request).await;

@@ -90,6 +90,23 @@ const RESERVED_KEYS: [&str; 9] = [
     "function_call",
 ];
 
+/// Whether `key` names a reserved request key to a server. Go's `encoding/json` matches keys with
+/// Unicode case folding, so `ſ` (U+017F) reads as `s` and `K` (U+212A) as `k`; both are folded before the
+/// ASCII case-insensitive comparison.
+fn is_reserved(key: &str) -> bool {
+    let folded: String = key
+        .chars()
+        .map(|c| match c {
+            '\u{17F}' => 's',
+            '\u{212A}' => 'k',
+            other => other,
+        })
+        .collect();
+    RESERVED_KEYS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(&folded))
+}
+
 /// Refuses what the wire format cannot express, before any I/O (D19). It never reads `card.features`
 /// (R8): it reflects only what the format can carry, and everything else (a model that cannot see images,
 /// a server that rejects audio) is sent as it is and answered by the server.
@@ -108,9 +125,7 @@ pub(crate) fn precheck(
     let native = protocol == Protocol::OllamaNative;
     if !native
         && let Some(extra) = &request.extra_body
-        && let Some(key) = extra
-            .keys()
-            .find(|k| RESERVED_KEYS.iter().any(|r| r.eq_ignore_ascii_case(k)))
+        && let Some(key) = extra.keys().find(|k| is_reserved(k))
     {
         return Err(ClientError::invalid_request(&format!(
             "`{key}` cannot be set through extra_body on the OpenAI-compatible wire; use the typed field"
