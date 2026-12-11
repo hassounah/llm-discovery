@@ -46,8 +46,10 @@ const LLAMA_CPP: Dialect = {
 /// LM Studio's `/v1` compatibility layer.
 const LM_STUDIO: Dialect = dialect("llm-discovery/lm_studio", base_quirks());
 
-/// KoboldCpp's OpenAI-compatible endpoint. Step 2.4 decides whether it needs
-/// `done_without_finish_reason`; until a fixture proves it, it has the generic quirks.
+/// KoboldCpp's OpenAI-compatible endpoint. Step 2.4 (`tests/providers.rs`) replays a synthetic fixture
+/// whose stream ends in a finish chunk and `[DONE]`; no recording or documentation page seen so far shows a
+/// KoboldCpp stream that ends in `[DONE]` alone, so `done_without_finish_reason` stays off and a bare
+/// `[DONE]` is `Truncated` (fail closed). Turn it on only when a real stream shows the need.
 const KOBOLDCPP: Dialect = dialect("llm-discovery/koboldcpp", base_quirks());
 
 /// TabbyAPI accepts a bearer key.
@@ -59,8 +61,10 @@ const LOCALAI: Dialect = dialect("llm-discovery/localai", base_quirks());
 /// Xinference's `/v1`.
 const XINFERENCE: Dialect = dialect("llm-discovery/xinference", base_quirks());
 
-/// Text Generation Inference's Messages API. Step 2.4 decides whether `response_format` must be refused;
-/// until a fixture proves it, it has the generic quirks.
+/// Text Generation Inference's Messages API. Step 2.4 did not confirm that `response_format` is unsupported
+/// (the documentation could not be read when this was written), so it is not refused here; a server that
+/// rejects it answers with its own error, which the client returns. Change it only with a fixture or a live
+/// run that shows the rejection.
 const TGI: Dialect = dialect("llm-discovery/tgi", base_quirks());
 
 /// LiteLLM, an OpenAI-format gateway.
