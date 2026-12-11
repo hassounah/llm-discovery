@@ -528,12 +528,9 @@ impl ToolCall {
             value => serde_json::from_value(value.clone()),
         };
         parsed.map_err(|e| {
-            ClientError::decode_with(
-                &format!("tool call '{}'", self.name),
-                None,
-                &e.to_string(),
-                clean,
-            )
+            // The name came from the server too: a key echoed into it is removed like the reason's.
+            let name = clean(&format!("tool call '{}'", self.name), 256);
+            ClientError::decode_with(&name, None, &e.to_string(), clean)
         })
     }
 }

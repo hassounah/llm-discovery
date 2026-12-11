@@ -530,7 +530,15 @@ impl fmt::Debug for ModelInfo {
 ///
 /// The methods take a concrete [`ChatRequest`] so the trait stays object-safe; use [`ChatModelExt`] (or
 /// the inherent methods of [`ChatClient`]) for `impl Into<ChatRequest>`. Methods added after 0.1.0 always
-/// have a default body (D4).
+/// have a default body.
+///
+/// # Wrapping a client
+///
+/// A wrapper that holds a [`ChatClient`] (a logging layer, say) must forward `scrub_server_text` and
+/// `describe` as well as the three calls. `scrub_server_text` is a hidden method: it is how errors raised
+/// from a reply (`structured`, `tool_arguments`) remove the client's API key from server text. A wrapper
+/// that keeps the default one loses that scrub, and a key a server echoed into a reply can then reach
+/// those errors.
 pub trait ChatModel: Send + Sync {
     /// The model id this client talks to.
     fn model_id(&self) -> &str;
