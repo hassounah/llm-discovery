@@ -1012,14 +1012,14 @@ mod tests {
         assert!(!help_rows(Mode::Normal).any(|b| b.keys == "Backspace, Delete, ←/→, Home/End"));
     }
 
-    /// The README's key table, read from the file next to Cargo.toml, matches the Normal rows.
-    #[test]
-    fn the_readme_key_table_matches_the_normal_mode_keymap() {
+    /// The README's key table under `heading`, read from the file next to Cargo.toml, matches the rows
+    /// of `mode`.
+    fn assert_readme_table_matches(heading: &str, mode: Mode) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
         let readme = fs::read_to_string(&path).expect("README.md");
         let table: Vec<(String, String)> = readme
             .lines()
-            .skip_while(|l| l.trim() != "### Normal mode")
+            .skip_while(|l| l.trim() != heading)
             .skip(1)
             .take_while(|l| !l.starts_with('#'))
             .filter(|l| l.starts_with('|'))
@@ -1034,10 +1034,23 @@ mod tests {
             .collect();
         let keymap: Vec<(String, String)> = BINDINGS
             .iter()
-            .filter(|b| b.mode == Mode::Normal)
+            .filter(|b| b.mode == mode)
             .map(|b| (b.keys.to_owned(), b.help.to_owned()))
             .collect();
-        assert!(!table.is_empty(), "no key table found in README.md");
+        assert!(
+            !table.is_empty(),
+            "no key table under {heading} in README.md"
+        );
         assert_eq!(table, keymap);
+    }
+
+    #[test]
+    fn the_readme_key_table_matches_the_normal_mode_keymap() {
+        assert_readme_table_matches("### Normal mode", Mode::Normal);
+    }
+
+    #[test]
+    fn the_readme_chat_table_matches_the_chat_keymap() {
+        assert_readme_table_matches("### Chat mode", Mode::Chat);
     }
 }

@@ -101,6 +101,21 @@ where
         .collect()
 }
 
+/// The hooks with the chat client behind them: `--insecure` and `--ca-file` reach it, nothing else does.
+#[cfg(feature = "chat")]
+fn with_chat_backend(hooks: Session<SystemClock>, cli: &Cli) -> Session<SystemClock> {
+    hooks.with_chat(Box::new(chat::client_backend::ClientBackend::new(
+        cli.insecure,
+        cli.ca_file.clone(),
+    )))
+}
+
+/// Without the `chat` feature the hooks keep their `DisabledBackend`.
+#[cfg(not(feature = "chat"))]
+fn with_chat_backend(hooks: Session<SystemClock>, _cli: &Cli) -> Session<SystemClock> {
+    hooks
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
@@ -145,7 +160,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     let mut starter: Box<Starter<'_>> =
         Box::new(|app, tx, generation| session::start_scan(app, &cli, tx, generation));
-    let mut hooks = Session::new(clock);
+    let mut hooks = with_chat_backend(Session::new(clock), &cli);
     let result = event_loop::run_with(
         guard.terminal(),
         &mut app,
