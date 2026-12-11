@@ -18,14 +18,16 @@ OpenAI-compatible wire. To make an Ollama record use its `/v1` endpoint, set
 This table says what the **server** is documented to take. The client sends a part as it is whenever the wire
 can carry it, so a model that cannot see images still gets the image and answers with its own error.
 
-- **Y**: documented and tested here against a synthetic fixture.
+- **Y**: documented as accepted. In a row not marked "(unverified)" the wire format is also tested here
+  against a synthetic fixture.
 - **M**: depends on the model or the server version; sent as it is.
 - **N (ours)**: refused by the client before any request, because the wire cannot express it (see the
-  second table).
-- **N (server)**: documented as unsupported; still sent, and the server's error comes back.
-- **(unverified)**: from the server's documentation only; the nightly live job runs against llama.cpp
-  alone. A wrong cell here cannot make the client refuse something the server takes, because only the
-  `N (ours)` cells are enforced.
+  second table). A test checks that these cells and the refusals in that table are the same set.
+- **N (server)**: the server's documentation says it is unsupported; the part is still sent, and the
+  server's error comes back. This is a documented fact about the server, not something this crate tests.
+- **(unverified)**: every cell in the row, `Y` and `N (server)` included, is from the server's
+  documentation only; the nightly live job runs against llama.cpp alone. A wrong cell here cannot make
+  the client refuse something the server takes, because only the `N (ours)` cells are enforced.
 
 | Server | Image (base64) | Image (URL) | Audio | Video | PDF | Text document |
 | --- | --- | --- | --- | --- | --- | --- |

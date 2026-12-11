@@ -200,6 +200,8 @@ fn errors_come_back_typed_and_never_carry_the_key() {
 struct Silent {
     port: u16,
     closed: mpsc::Receiver<()>,
+    /// Fires once the whole request has been read.
+    received: mpsc::Receiver<()>,
 }
 
 impl Silent {
@@ -207,6 +209,7 @@ impl Silent {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let (tx, closed) = mpsc::channel();
+        let (got, received) = mpsc::channel();
         std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept");
             socket
@@ -231,6 +234,7 @@ impl Silent {
                     }
                 }
             }
+            let _ = got.send(());
             if send_headers {
                 socket
                     .write_all(
@@ -247,7 +251,11 @@ impl Silent {
             }
             let _ = tx.send(());
         });
-        Self { port, closed }
+        Self {
+            port,
+            closed,
+            received,
+        }
     }
 
     fn base(&self) -> String {
@@ -274,8 +282,13 @@ fn dropping_the_iterator_while_the_server_is_silent_closes_the_socket() {
         let server = Silent::start(send_headers);
         let client = blocking::chat_model(&record(&server.base()), None).expect("client");
         let iter = client.stream("hi");
-        // Let the request reach the server and the forwarder park on the silent stream.
-        std::thread::sleep(Duration::from_millis(300));
+        // Wait for the request to reach the server (a cold start can take longer than any fixed sleep),
+        // then let the forwarder park on the silent stream.
+        server
+            .received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request reached the server");
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(blocking::alive_tasks(), 1, "headers sent: {send_headers}");
         let started = Instant::now();
         drop(iter);

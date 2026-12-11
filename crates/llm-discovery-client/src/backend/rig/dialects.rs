@@ -301,6 +301,100 @@ mod tests {
         out
     }
 
+    /// The hand-written acceptance table's rows (label without "(unverified)", cells), from the page.
+    fn hand_rows(page: &str) -> Vec<(String, Vec<String>)> {
+        let mut lines = page
+            .lines()
+            .skip_while(|l| !l.starts_with("| Server | Image (base64)"));
+        lines.next().expect("the acceptance table header");
+        lines.next().expect("the acceptance table rule");
+        lines
+            .take_while(|l| l.starts_with('|'))
+            .map(|l| {
+                let cells: Vec<String> = l
+                    .trim_matches('|')
+                    .split('|')
+                    .map(|c| c.trim().to_owned())
+                    .collect();
+                let label = cells[0].replace(" (unverified)", "");
+                (label, cells[1..].to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_hand_tables_agree_with_the_generated_refusals() {
+        let page = std::fs::read_to_string(page_path()).expect("docs/providers.md");
+        // Hand-table row label -> generated row label.
+        let names = [
+            ("Ollama (native)", "`ollama` (native)"),
+            ("Ollama via `/v1`", "`ollama` via `/v1`"),
+            ("vLLM", "`vllm`"),
+            ("SGLang", "`sglang`"),
+            ("llama.cpp", "`llama_cpp`"),
+            ("LM Studio", "`lm_studio`"),
+            ("KoboldCpp", "`koboldcpp`"),
+            ("TabbyAPI", "`tabby_api`"),
+            ("LocalAI", "`localai`"),
+            ("Xinference", "`xinference`"),
+            ("TGI", "`tgi`"),
+            ("LiteLLM", "`litellm`"),
+            ("Generic fallback", "`openai_compatible`"),
+            ("Generic fallback", "a custom id, or none"),
+        ];
+        let hand = hand_rows(&page);
+        let generated = refusal_table();
+        let generated_cells = |label: &str| -> Vec<bool> {
+            generated
+                .lines()
+                .find(|l| l.starts_with(&format!("| {label} |")))
+                .unwrap_or_else(|| panic!("no generated row {label}"))
+                .split('|')
+                .skip(2)
+                .map(|c| c.contains("refused"))
+                .collect()
+        };
+        // Every generated row has a hand row (a new built-in provider needs one), and the reverse.
+        assert_eq!(rows().len(), names.len(), "a provider has no hand row");
+        assert_eq!(hand.len(), names.len() - 1, "hand rows: {hand:?}");
+        for (hand_label, generated_label) in names {
+            let (_, cells) = hand
+                .iter()
+                .find(|(h, _)| h == hand_label)
+                .unwrap_or_else(|| panic!("no hand row {hand_label:?}"));
+            let label = hand_label;
+            let refused = generated_cells(generated_label);
+            // Hand columns: image b64, image URL, audio, video, PDF, text doc. Generated columns: image
+            // b64, image URL, audio b64, audio URL, video, PDF, text doc, ... (audio by URL is refused for
+            // every provider and is not a hand column).
+            let columns = [
+                ("image (base64)", refused[0]),
+                ("image (URL)", refused[1]),
+                ("audio", refused[2]),
+                ("video", refused[4]),
+                ("PDF", refused[5]),
+                ("text document", refused[6]),
+            ];
+            assert_eq!(cells.len(), columns.len(), "{label}: {cells:?}");
+            for (cell, (column, refuses)) in cells.iter().zip(columns) {
+                assert_eq!(
+                    cell.contains("N (ours)"),
+                    refuses,
+                    "{label}, {column}: the hand table says {cell:?}, the generated table {}",
+                    if refuses { "refuses" } else { "sends" }
+                );
+            }
+        }
+        // The id table names every built-in provider id.
+        for id in ProviderId::builtin_ids() {
+            assert!(
+                page.contains(&format!("`{}`", id.as_str())),
+                "the id table does not name {}",
+                id.as_str()
+            );
+        }
+    }
+
     fn page_path() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/providers.md")
     }
