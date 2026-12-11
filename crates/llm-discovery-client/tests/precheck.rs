@@ -166,6 +166,11 @@ async fn extra_body_cannot_replace_the_request_on_the_openai_wire() {
         "stream",
         "stream_options",
         "response_format",
+        "functions",
+        "function_call",
+        "Model",
+        "STREAM",
+        "Tool_Choice",
     ] {
         let request = ChatRequest::new(vec![Message::human("hi")]).extra(key, json!("evil"));
         let error = refused(ProviderId::VLLM, true, request).await;
@@ -234,13 +239,6 @@ async fn base64_media_rig_cannot_type_is_refused_not_replaced_by_a_placeholder()
             ProviderId::VLLM,
             true,
         ),
-        (
-            untyped_image,
-            PartKind::ImageBase64,
-            ProviderId::OLLAMA,
-            false,
-        ),
-        (odd_image, PartKind::ImageBase64, ProviderId::OLLAMA, false),
         (untyped_video, PartKind::Video, ProviderId::VLLM, true),
         (odd_video, PartKind::Video, ProviderId::VLLM, true),
         (odd_audio, PartKind::Audio, ProviderId::VLLM, true),
@@ -281,4 +279,83 @@ async fn a_streamed_request_is_prechecked_too_and_sends_nothing() {
             .expect("recorded")
             .is_empty()
     );
+}
+
+/// Serves one canned reply on every route and returns what arrived, as one JSON body.
+async fn sent_to(provider: ProviderId, openai: bool, reply: &str, request: ChatRequest) -> String {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(reply, "application/json"))
+        .mount(&server)
+        .await;
+    let client = chat_model(&record(&server.uri(), provider, openai), None).expect("client");
+    client.chat(request).await.expect("accepted");
+    let received = server.received_requests().await.expect("recorded");
+    String::from_utf8(received[0].body.clone()).expect("utf-8 body")
+}
+
+const OLLAMA_OK: &str = r#"{"model":"t","created_at":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"#;
+const OPENAI_OK: &str = r#"{"id":"c","object":"chat.completion","created":1,"model":"t","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+
+#[tokio::test]
+async fn ollama_native_sends_untyped_and_unknown_base64_images() {
+    for mime in [json!(null), json!("image/x-weird")] {
+        let image: ContentPart = serde_json::from_value(json!({
+            "type": "image", "source": {"kind": "base64", "data": "QUJDRA=="}, "mime_type": mime
+        }))
+        .expect("part");
+        let body = sent_to(
+            ProviderId::OLLAMA,
+            false,
+            OLLAMA_OK,
+            human(vec![ContentPart::text("x"), image]),
+        )
+        .await;
+        assert!(body.contains("QUJDRA=="), "the image is sent: {body}");
+        assert!(!body.contains("omitted"), "no placeholder: {body}");
+    }
+}
+
+#[tokio::test]
+async fn media_types_match_in_any_case() {
+    let image: ContentPart = serde_json::from_value(json!({
+        "type": "image", "source": {"kind": "base64", "data": "QUJDRA=="}, "mime_type": "Image/PNG"
+    }))
+    .expect("part");
+    let body = sent_to(
+        ProviderId::VLLM,
+        true,
+        OPENAI_OK,
+        human(vec![ContentPart::text("x"), image]),
+    )
+    .await;
+    assert!(body.contains("data:image/png;base64,QUJDRA=="), "{body}");
+}
+
+#[tokio::test]
+async fn every_base64_part_is_capped_at_8_mib_before_any_io() {
+    let big = "A".repeat(8 * 1024 * 1024 + 4);
+    let parts: Vec<(&str, serde_json::Value, PartKind)> = vec![
+        ("image", json!("image/png"), PartKind::ImageBase64),
+        ("audio", json!("audio/wav"), PartKind::Audio),
+        ("video", json!("video/mp4"), PartKind::Video),
+        (
+            "document",
+            json!("application/pdf"),
+            PartKind::DocumentOther,
+        ),
+        ("document", json!("text/plain"), PartKind::DocumentOther),
+    ];
+    for (provider, openai) in [(ProviderId::VLLM, true), (ProviderId::OLLAMA, false)] {
+        for (kind_name, mime, kind) in &parts {
+            let source = json!({"kind": "base64", "data": big});
+            let part_in: ContentPart = serde_json::from_value(
+                json!({"type": kind_name, "source": source, "mime_type": mime}),
+            )
+            .expect("part");
+            let error = refused(provider.clone(), openai, human(vec![part_in])).await;
+            // Ollama refuses audio and video for its own reason; the kind is the same either way.
+            assert_eq!(part(&error), (0, 0, *kind), "{kind_name} on {provider:?}");
+        }
+    }
 }
