@@ -320,7 +320,8 @@ impl ChatResponse {
         &self.message.text
     }
 
-    /// The tool calls in the reply.
+    /// The tool calls in the reply. The client never runs a tool: the caller runs tools. Run each call, add
+    /// a [`Message::tool`] with its output to the history, and call the model again.
     #[must_use]
     pub fn tool_calls(&self) -> &[ToolCall] {
         &self.message.tool_calls

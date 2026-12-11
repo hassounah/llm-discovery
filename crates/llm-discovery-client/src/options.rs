@@ -213,7 +213,7 @@ impl ClientOptionsBuilder {
         self
     }
 
-    /// The gap between two body chunks after the first. Default `Some(300 s)`. `None` disables it.
+    /// The gap between two body chunks after the first. Default `Some(300 s)`. `None` disables it, so a server that stops mid-reply can hold the connection forever.
     #[must_use]
     pub fn stream_idle_timeout(mut self, d: Option<Duration>) -> Self {
         self.stream_idle_timeout = Some(d);
