@@ -4,7 +4,7 @@
 //! never reads `card.features` (R8), never guesses a `/v1` path, and returns the origin every request goes
 //! to, which the key is bound to (D24).
 
-use llm_discovery::{Confidence, DiscoveredModel, ProviderId};
+use llm_discovery::{Confidence, DiscoveredEndpoint, DiscoveredModel, ProviderId};
 use url::{Origin, Url};
 
 use crate::error::{ClientError, NoEndpointReason};
@@ -34,12 +34,27 @@ pub(crate) struct Target {
 /// (D15, D16).
 pub(crate) fn resolve(record: &DiscoveredModel, protocol: Protocol) -> Result<Target, ClientError> {
     let model = record.id();
-    let reject = |reason| ClientError::no_usable_endpoint(model, reason);
-    let endpoint = &record.endpoint;
-
     if model.is_empty() {
-        return Err(reject(NoEndpointReason::EmptyModelId));
+        return Err(ClientError::no_usable_endpoint(
+            model,
+            NoEndpointReason::EmptyModelId,
+        ));
     }
+    resolve_endpoint(&record.endpoint, model, protocol)
+}
+
+/// Resolves an endpoint and a protocol choice to a target for `model` (empty for an endpoint client,
+/// which has no model yet). The same rules as [`resolve`], without the model-id check.
+///
+/// # Errors
+///
+/// As [`resolve`], except that an empty model id is not an error here.
+pub(crate) fn resolve_endpoint(
+    endpoint: &DiscoveredEndpoint,
+    model: &str,
+    protocol: Protocol,
+) -> Result<Target, ClientError> {
+    let reject = |reason| ClientError::no_usable_endpoint(model, reason);
     check_url(&endpoint.base_url).map_err(reject)?;
     if let Some(url) = &endpoint.openai_base_url {
         check_url(url).map_err(reject)?;
@@ -47,7 +62,7 @@ pub(crate) fn resolve(record: &DiscoveredModel, protocol: Protocol) -> Result<Ta
 
     let protocol = match protocol {
         Protocol::Auto => {
-            if endpoint.provider.as_ref() == Some(&ProviderId::OLLAMA) && trusted(record) {
+            if endpoint.provider.as_ref() == Some(&ProviderId::OLLAMA) && trusted(endpoint) {
                 Protocol::OllamaNative
             } else {
                 Protocol::OpenAiCompatible
@@ -72,8 +87,8 @@ pub(crate) fn resolve(record: &DiscoveredModel, protocol: Protocol) -> Result<Ta
 }
 
 /// Whether the identification of an Ollama record can be believed (D15).
-fn trusted(record: &DiscoveredModel) -> bool {
-    let id = &record.endpoint.identification;
+fn trusted(endpoint: &DiscoveredEndpoint) -> bool {
+    let id = &endpoint.identification;
     !id.ambiguous
         && matches!(
             id.confidence,

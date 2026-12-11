@@ -35,6 +35,15 @@ pub(crate) trait Backend: Send + Sync {
     /// One embedding call.
     fn embed(&self, request: EmbeddingRequest) -> BoxFuture<'_, Result<Embeddings, ClientError>>;
 
+    /// The model ids the server lists, as it wrote them (D6). A backend that cannot list refuses.
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<String>, ClientError>> {
+        Box::pin(async {
+            Err(ClientError::invalid_request(
+                "this backend cannot list models",
+            ))
+        })
+    }
+
     /// The same endpoint and transport, bound to another model id.
     fn with_model(&self, model_id: &str) -> Arc<dyn Backend>;
 }

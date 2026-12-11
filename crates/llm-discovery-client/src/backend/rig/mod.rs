@@ -11,6 +11,7 @@ mod convert;
 mod dialects;
 mod embed;
 mod http;
+mod list;
 mod ollama;
 mod openai;
 mod stream;
@@ -116,6 +117,10 @@ impl Backend for RigBackend {
             self.context(),
             request,
         ))
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<String>, ClientError>> {
+        Box::pin(list::list(&self.transport, &self.target, self.context()))
     }
 
     fn with_model(&self, model_id: &str) -> Arc<dyn Backend> {

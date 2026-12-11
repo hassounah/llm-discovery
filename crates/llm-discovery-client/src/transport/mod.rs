@@ -207,7 +207,6 @@ impl Transport {
     }
 
     /// The origin this transport is bound to.
-    #[allow(dead_code)] // read by the endpoint client (step 3.1a)
     pub(crate) fn origin(&self) -> &Origin {
         &self.inner.origin
     }
