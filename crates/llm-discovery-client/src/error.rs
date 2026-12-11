@@ -1256,36 +1256,40 @@ mod tests {
 
     const ERRORS_PAGE: &str = include_str!("../docs/errors.md");
 
-    /// Every kind, by an exhaustive match: a new `ErrorKind` fails to compile here until it is listed, and
-    /// then fails the page test until `docs/errors.md` has a row for it.
-    fn every_kind() -> Vec<ErrorKind> {
-        let kinds = [
-            ErrorKind::Config,
-            ErrorKind::Auth,
-            ErrorKind::Connect,
-            ErrorKind::Tls,
-            ErrorKind::Timeout,
-            ErrorKind::Server,
-            ErrorKind::Protocol,
-            ErrorKind::Unsupported,
-            ErrorKind::Limit,
-            ErrorKind::Output,
-        ];
-        for kind in kinds {
-            match kind {
-                ErrorKind::Config
-                | ErrorKind::Auth
-                | ErrorKind::Connect
-                | ErrorKind::Tls
-                | ErrorKind::Timeout
-                | ErrorKind::Server
-                | ErrorKind::Protocol
-                | ErrorKind::Unsupported
-                | ErrorKind::Limit
-                | ErrorKind::Output => {}
-            }
+    /// The kind after `kind` (`None` is the start). The match has no wildcard, so a new `ErrorKind` fails
+    /// to compile here until it is chained in; `every_kind` walks the chain, so there is no separate list
+    /// to forget, and the page test then needs a row for it.
+    fn next_kind(kind: Option<ErrorKind>) -> Option<ErrorKind> {
+        match kind {
+            None => Some(ErrorKind::Config),
+            Some(ErrorKind::Config) => Some(ErrorKind::Auth),
+            Some(ErrorKind::Auth) => Some(ErrorKind::Connect),
+            Some(ErrorKind::Connect) => Some(ErrorKind::Tls),
+            Some(ErrorKind::Tls) => Some(ErrorKind::Timeout),
+            Some(ErrorKind::Timeout) => Some(ErrorKind::Server),
+            Some(ErrorKind::Server) => Some(ErrorKind::Protocol),
+            Some(ErrorKind::Protocol) => Some(ErrorKind::Unsupported),
+            Some(ErrorKind::Unsupported) => Some(ErrorKind::Limit),
+            Some(ErrorKind::Limit) => Some(ErrorKind::Output),
+            Some(ErrorKind::Output) => None,
         }
-        kinds.to_vec()
+    }
+
+    fn every_kind() -> Vec<ErrorKind> {
+        std::iter::successors(next_kind(None), |k| next_kind(Some(*k))).collect()
+    }
+
+    /// The phase after `phase`, by the same scheme as `next_kind`.
+    fn next_phase(phase: Option<StallPhase>) -> Option<StallPhase> {
+        match phase {
+            None => Some(StallPhase::FirstByte),
+            Some(StallPhase::FirstByte) => Some(StallPhase::BetweenChunks),
+            Some(StallPhase::BetweenChunks) => None,
+        }
+    }
+
+    fn every_phase() -> Vec<StallPhase> {
+        std::iter::successors(next_phase(None), |p| next_phase(Some(*p))).collect()
     }
 
     #[test]
@@ -1301,7 +1305,7 @@ mod tests {
 
     #[test]
     fn the_errors_page_names_each_stall_phase_and_the_option_to_raise() {
-        for phase in [StallPhase::FirstByte, StallPhase::BetweenChunks] {
+        for phase in every_phase() {
             match phase {
                 StallPhase::FirstByte => {
                     assert!(ERRORS_PAGE.contains("StallPhase::FirstByte"));

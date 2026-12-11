@@ -263,8 +263,12 @@ async fn forward(
         let Some(mut item) = item else {
             return;
         };
+        // `Done` and an error end the stream: nothing is polled after them, so a panic there cannot append
+        // an item after the documented last one.
+        let terminal = matches!(item, Ok(ChatEvent::Done(_)) | Err(_));
         loop {
             match tx.try_send(item) {
+                Ok(()) if terminal => return,
                 Ok(()) => break,
                 Err(TrySendError::Disconnected(_)) => return,
                 Err(TrySendError::Full(back)) => {
@@ -553,6 +557,26 @@ mod tests {
             "expected Backend, got {error:?}"
         );
         assert!(error.to_string().contains("ended unexpectedly"), "{error}");
+    }
+
+    #[test]
+    fn nothing_is_polled_after_done_so_a_later_panic_adds_no_item() {
+        let mut polled = false;
+        let iter = start_stream(move || {
+            crate::ChatStream::from_stream(futures_util::stream::poll_fn(
+                move |_| -> Poll<Option<Result<ChatEvent, ClientError>>> {
+                    assert!(!polled, "polled again after the terminal item");
+                    polled = true;
+                    Poll::Ready(Some(Ok(ChatEvent::Done(crate::ChatResponse::new(
+                        crate::AiMessage::new("ok"),
+                        crate::FinishReason::Stop,
+                    )))))
+                },
+            ))
+        });
+        let items: Vec<_> = iter.collect();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(matches!(items[0], Ok(ChatEvent::Done(_))), "{items:?}");
     }
 
     #[test]

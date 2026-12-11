@@ -3,7 +3,8 @@
 Every call returns `ClientError`. Branch on `error.kind()` (an `ErrorKind`) when you only need the class, and
 on the variant when you need the detail. `error.is_transient()` says whether trying again may succeed (HTTP
 408, 425, 429 and 5xx, a failed connection, a stalled server); the client never retries by itself. Messages
-carry the request origin (`scheme://host:port`) and the model id, never the key, a query string or a body.
+carry the request origin (`scheme://host:port`) and the model id, never the key or a query string. Text the
+server sent back (the start of an error body, a structured reply's raw text) is scrubbed of the key and capped.
 
 ## Branching on `ErrorKind`
 
