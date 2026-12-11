@@ -1,0 +1,16 @@
+---
+source: crates/llm-discovery-client/tests/golden.rs
+expression: "thinking.expect(\"reply\")"
+---
+{
+  "message": {
+    "text": "42",
+    "reasoning": "let me think"
+  },
+  "finish_reason": "length",
+  "usage": {
+    "input_tokens": 2,
+    "output_tokens": 1,
+    "reasoning_tokens": null
+  }
+}

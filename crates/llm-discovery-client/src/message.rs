@@ -473,7 +473,8 @@ impl ToolSpec {
     }
 }
 
-/// A tool call the model made.
+/// A tool call the model made. A reply holds only calls the model finished: one the token cap cut off
+/// (see [`FinishReason::Length`](crate::FinishReason::Length)) is dropped, never returned half-built.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {

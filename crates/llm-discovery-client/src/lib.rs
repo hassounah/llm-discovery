@@ -177,3 +177,106 @@ fn bind(
     let backend = backend::RigBackend::new(target, transport, key.cloned());
     Ok((Arc::new(backend), info))
 }
+
+#[cfg(test)]
+mod confinement {
+    //! D18: rig and schemars stay behind their modules, so a rig release cannot leak into the public API.
+
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The rules a code line breaks, given the file it is in (a path under `src/`, with `/`).
+    fn broken_by(file: &str, line: &str) -> Vec<&'static str> {
+        let in_rig = file.starts_with("backend/rig/");
+        let rig =
+            line.contains("rig_core") || line.contains("rig_http") || line.contains("use rig_");
+        [
+            (rig && !in_rig, "rig outside backend/rig/"),
+            (line.contains("rig_reqwest"), "rig_reqwest"),
+            (
+                in_rig && line.contains("from_env"),
+                "from_env inside backend/rig/",
+            ),
+            (
+                line.contains("schemars::") && file != "schema.rs",
+                "schemars:: outside schema.rs",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(hit, what)| hit.then_some(what))
+        .collect()
+    }
+
+    #[test]
+    fn rig_and_schemars_stay_behind_their_modules() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        assert!(files.len() > 10, "the scan found {} files", files.len());
+        let mut violations = Vec::new();
+        for file in &files {
+            let rel = file
+                .strip_prefix(&root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = fs::read_to_string(file).expect("read");
+            // This test names what it forbids; it is the end of lib.rs, and only there is it not scanned.
+            let own = rel == "lib.rs";
+            let lines = text
+                .lines()
+                .take_while(|l| !(own && l.starts_with("mod confinement")))
+                .filter(|l| !l.trim_start().starts_with("//"));
+            for line in lines {
+                for what in broken_by(&rel, line) {
+                    violations.push(format!("{rel}: {what}: {}", line.trim()));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "D18 violations:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_rules_catch_each_leak() {
+        let rig = "use rig_core::completion::Message;";
+        assert_eq!(broken_by("chat.rs", rig), ["rig outside backend/rig/"]);
+        assert!(broken_by("backend/rig/convert.rs", rig).is_empty());
+        assert_eq!(
+            broken_by("lib.rs", "use rig_new::x;"),
+            ["rig outside backend/rig/"]
+        );
+        assert_eq!(
+            broken_by("lib.rs", "use rig_http::x;"),
+            ["rig outside backend/rig/"]
+        );
+        assert_eq!(
+            broken_by("backend/rig/http.rs", "use rig_reqwest::x;"),
+            ["rig_reqwest"]
+        );
+        assert_eq!(
+            broken_by("backend/rig/openai.rs", "Client::from_env()"),
+            ["from_env inside backend/rig/"]
+        );
+        assert!(broken_by("key.rs", "ApiKey::from_env(v)").is_empty());
+        assert_eq!(
+            broken_by("backend/rig/convert.rs", "schemars::schema_for!(T)"),
+            ["schemars:: outside schema.rs"]
+        );
+        assert!(broken_by("schema.rs", "schemars::schema_for!(T)").is_empty());
+    }
+}

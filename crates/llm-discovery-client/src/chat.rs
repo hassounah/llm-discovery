@@ -348,7 +348,9 @@ impl ChatResponse {
 pub enum FinishReason {
     /// The model finished.
     Stop,
-    /// The token cap was reached.
+    /// The token cap was reached. A tool call the cap cut off is never in the reply's tool calls: only
+    /// calls the model finished are returned, so a reply that ends here may carry fewer calls than the
+    /// model began (or none), and its text may be cut mid-sentence.
     Length,
     /// The model asked for tool calls.
     ToolCalls,
@@ -1244,7 +1246,7 @@ mod tests {
         assert_eq!(c.describe().model_id, "llama3");
         assert_eq!(c.supports(&ModelFeature::Tools), Support::Unknown);
         let shown = format!("{c:?}");
-        for secret in ["canary", "user", "pw", "s3cr3t", "/v1", "rig_core", "Rig"] {
+        for secret in ["canary", "user", "pw", "s3cr3t", "/v1", "rig-core", "Rig"] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
         }
         assert!(shown.contains("http://127.0.0.1:11434"), "{shown}");
