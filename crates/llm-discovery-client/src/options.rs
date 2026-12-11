@@ -228,6 +228,12 @@ impl ClientOptionsBuilder {
     }
 
     /// The cap on a unary reply body. Default 32 MiB.
+    ///
+    /// [`probe_models`](crate::EndpointClient::probe_models) hands this cap to the core's probe, which
+    /// needs at least 64 KiB per body and reads at most 4 MiB: a value outside that range is clamped for the
+    /// probe (the connect timeout, 50 ms to 30 s, and the request timeout, 100 ms to 120 s, are clamped to
+    /// the core's ranges the same way). Calls through the chat and embedding clients use the value as
+    /// given.
     #[must_use]
     pub fn max_response_bytes(mut self, n: usize) -> Self {
         self.max_response_bytes = Some(n);

@@ -10,7 +10,7 @@ documentation = "https://docs.rs/llm-discovery-client"
 readme = "README.md"
 keywords = ["llm", "ollama", "vllm", "chat", "client"]
 categories = ["api-bindings", "asynchronous"]
-include = ["src/**", "!src/**/snapshots/**", "examples/**", "docs/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "!src/**/snapshots/**", "examples/**", "docs/**", "/README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [package.metadata.docs.rs]
 features = ["blocking", "schemars"]
