@@ -4,8 +4,8 @@
 #![allow(clippy::expect_used)] // test helpers outside `#[test]` fns
 
 use llm_discovery_client::{
-    ChatModelExt, ChatRequest, DiscoveredModel, Message, ProviderId, ToolChoice, ToolOutput,
-    ToolSpec, Url, chat_model,
+    ChatEvent, ChatModelExt, ChatRequest, DiscoveredModel, FinishReason, Message, ProviderId,
+    ToolChoice, ToolOutput, ToolSpec, Url, chat_model,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -144,4 +144,52 @@ async fn ollama_round_trip_replays_the_call_and_its_result() {
             .expect("content")
             .contains("-3 C")
     );
+}
+
+fn sse_chunk(delta: &Value, finish: Option<&str>) -> String {
+    let body = json!({"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "tiny",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    format!("data: {body}\n\n")
+}
+
+/// A call the token cap cut off is never handed to the caller as if it were complete: the reply ends with
+/// `Length`, keeps the call that finished, and drops the one that did not.
+#[tokio::test]
+async fn a_streamed_call_cut_off_by_length_is_not_returned() {
+    let parts = [
+        sse_chunk(
+            &json!({"tool_calls": [{"index": 0, "id": "call_a", "type": "function",
+                "function": {"name": "weather", "arguments": "{\"city\":\"Oslo\"}"}}]}),
+            None,
+        ),
+        sse_chunk(
+            &json!({"tool_calls": [{"index": 1, "id": "call_b", "type": "function",
+                "function": {"name": "weather", "arguments": "{\"city\":\"Os"}}]}),
+            None,
+        ),
+        sse_chunk(&json!({}), Some("length")),
+    ];
+    let body = format!("{}data: [DONE]\n\n", parts.concat());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let client = chat_model(&record(&server.uri(), ProviderId::VLLM, true), None).expect("client");
+    let mut stream = client.stream(ChatRequest::new(vec![Message::human("hi")]));
+    let mut last = None;
+    while let Some(event) = stream.next().await {
+        last = Some(event.expect("no error"));
+    }
+    let Some(ChatEvent::Done(response)) = last else {
+        panic!("the stream did not end in Done: {last:?}");
+    };
+    assert_eq!(response.finish_reason, FinishReason::Length);
+    let ids: Vec<_> = response
+        .tool_calls()
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(ids, ["call_a"], "the cut-off call is dropped");
 }

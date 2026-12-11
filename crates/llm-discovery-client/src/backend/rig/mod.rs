@@ -102,6 +102,10 @@ impl Backend for RigBackend {
     }
 
     fn stream(&self, request: ChatRequest) -> ChatStream {
+        let features = dialects::features(self.target.protocol, self.target.provider.as_ref());
+        if let Err(error) = super::precheck(self.target.protocol, features, &request) {
+            return ChatStream::from_events([Err(error)]);
+        }
         stream::stream(&self.model, request, self.target.protocol, self.context())
     }
 

@@ -48,7 +48,36 @@ pub(crate) struct WireFeatures {
     pub(crate) tools: bool,
     /// Whether the server takes `video_url` parts.
     pub(crate) video: bool,
+    /// Whether the wire can type a base64 part of a class from its media type; an untyped part would be
+    /// replaced by a placeholder text (K2), so it is refused.
+    pub(crate) typed: fn(MediaClass, Option<&str>) -> bool,
 }
+
+/// The three kinds of base64 media a user message may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaClass {
+    /// An image.
+    Image,
+    /// Audio.
+    Audio,
+    /// Video.
+    Video,
+}
+
+/// The most base64 text of a document that is sent as text (8 MiB; about 6 MiB of text).
+const MAX_DOCUMENT_BASE64: usize = 8 * 1024 * 1024;
+
+/// The `extra_body` keys that are the request itself on the OpenAI-compatible wire: a caller may not
+/// replace them (the typed fields set what they carry).
+const RESERVED_KEYS: [&str; 7] = [
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "stream",
+    "stream_options",
+    "response_format",
+];
 
 /// Refuses what the wire format cannot express, before any I/O (D19). It never reads `card.features`
 /// (R8): it reflects only what the format can carry, and everything else (a model that cannot see images,
@@ -66,6 +95,14 @@ pub(crate) fn precheck(
     request: &ChatRequest,
 ) -> Result<(), ClientError> {
     let native = protocol == Protocol::OllamaNative;
+    if !native
+        && let Some(extra) = &request.extra_body
+        && let Some(key) = RESERVED_KEYS.iter().find(|k| extra.contains_key(**k))
+    {
+        return Err(ClientError::invalid_request(&format!(
+            "`{key}` cannot be set through extra_body on the OpenAI-compatible wire; use the typed field"
+        )));
+    }
     for (m, message) in request.messages.iter().enumerate() {
         match message {
             Message::System(system) => {
@@ -124,6 +161,10 @@ pub(crate) fn precheck(
     Ok(())
 }
 
+/// The advice for base64 media rig cannot type.
+const UNTYPED: &str =
+    "set a mime_type the wire knows (for example image/png, audio/wav, video/mp4)";
+
 /// The `N (ours)` cells for one user part.
 fn refused_part(
     native: bool,
@@ -132,14 +173,19 @@ fn refused_part(
 ) -> Option<(PartKind, &'static str)> {
     match part {
         ContentPart::Text { .. } => None,
-        ContentPart::Image { source, .. } => match source {
+        ContentPart::Image { source, mime_type } => match source {
             MediaSource::Url { .. } if native => Some((
                 PartKind::ImageUrl,
                 "download the image and send it as base64",
             )),
+            MediaSource::Base64 { .. }
+                if !(features.typed)(MediaClass::Image, mime_type.as_deref()) =>
+            {
+                Some((PartKind::ImageBase64, UNTYPED))
+            }
             _ => None,
         },
-        ContentPart::Audio { source, .. } => {
+        ContentPart::Audio { source, mime_type } => {
             if native {
                 Some((
                     PartKind::Audio,
@@ -147,11 +193,13 @@ fn refused_part(
                 ))
             } else if matches!(source, MediaSource::Url { .. }) {
                 Some((PartKind::AudioUrl, "send the audio as base64"))
+            } else if !(features.typed)(MediaClass::Audio, mime_type.as_deref()) {
+                Some((PartKind::Audio, UNTYPED))
             } else {
                 None
             }
         }
-        ContentPart::Video { .. } => {
+        ContentPart::Video { source, mime_type } => {
             if native {
                 Some((
                     PartKind::Video,
@@ -162,6 +210,10 @@ fn refused_part(
                     PartKind::Video,
                     "this server takes no video_url; send frames as images",
                 ))
+            } else if matches!(source, MediaSource::Base64 { .. })
+                && !(features.typed)(MediaClass::Video, mime_type.as_deref())
+            {
+                Some((PartKind::Video, UNTYPED))
             } else {
                 None
             }
@@ -178,6 +230,11 @@ fn refused_part(
                         PartKind::DocumentPdf,
                         "extract the text and send it as a text document",
                     ))
+                } else if data.len() > MAX_DOCUMENT_BASE64 {
+                    Some((
+                        PartKind::DocumentOther,
+                        "a document over 8 MiB cannot be sent; send the relevant text",
+                    ))
                 } else if utf8_from_base64(data).is_some() {
                     None
                 } else {
@@ -191,10 +248,10 @@ fn refused_part(
     }
 }
 
-/// Whether a base64 document is a PDF, by its media type or by its `%PDF-` magic.
+/// Whether a base64 document is a PDF, by its media type or by its `%PDF-` magic (`JVBERi0` in base64).
 pub(crate) fn is_pdf(data: &str, mime_type: Option<&str>) -> bool {
     mime_type.is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"))
-        || data.starts_with("JVBER")
+        || data.starts_with("JVBERi0")
 }
 
 /// The text of a base64 document, when its bytes are UTF-8.
@@ -213,10 +270,15 @@ mod tests {
     use super::*;
     use crate::message::{ToolChoice, ToolSpec};
 
+    fn typed(_: MediaClass, mime: Option<&str>) -> bool {
+        mime.is_some()
+    }
+
     const ALL: WireFeatures = WireFeatures {
         response_format: true,
         tools: true,
         video: true,
+        typed,
     };
 
     fn human(parts: Vec<ContentPart>) -> ChatRequest {
@@ -318,6 +380,25 @@ mod tests {
         assert!(precheck(Protocol::OllamaNative, ALL, &declared).is_err());
         let orphan = base.tool_choice(ToolChoice::Auto);
         assert!(precheck(Protocol::OpenAiCompatible, ALL, &orphan).is_err());
+    }
+
+    #[test]
+    fn the_exact_pdf_magic_and_a_size_cap_decide_a_document_form() {
+        assert!(is_pdf("JVBERi0xLjQ=", None));
+        assert!(!is_pdf("JVBERkdH", None), "JVBER alone is not %PDF-");
+        let huge = human(vec![ContentPart::Document {
+            source: DocumentSource::Base64 {
+                data: "A".repeat(MAX_DOCUMENT_BASE64 + 4),
+            },
+            mime_type: Some("text/plain".to_owned()),
+        }]);
+        assert!(matches!(
+            precheck(Protocol::OpenAiCompatible, ALL, &huge),
+            Err(ClientError::UnencodablePart {
+                kind: PartKind::DocumentOther,
+                ..
+            })
+        ));
     }
 
     #[test]

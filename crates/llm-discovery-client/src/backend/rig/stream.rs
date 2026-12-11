@@ -17,17 +17,16 @@ use std::collections::{HashMap, VecDeque};
 
 use futures_util::StreamExt;
 use rig_core::completion::CompletionResponse;
-use rig_core::completion::FinishReason as RigFinish;
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 use rig_core::streaming::{Item, PartKind, StreamEvent, Streamed};
 use serde_json::Value;
 
 use super::convert::{self, ErrorContext};
-use crate::chat::{ChatEvent, ChatRequest, ChatResponse, ChatStream, FinishReason, Usage};
-use crate::error::{ClientError, MAX_TEXT_BYTES, Scrubber};
+use crate::chat::{ChatEvent, ChatRequest, ChatResponse, ChatStream};
+use crate::error::{ClientError, Scrubber};
 use crate::key::ApiKey;
-use crate::message::{AiMessage, ToolCall};
+use crate::message::ToolCall;
 use crate::options::Protocol;
 
 /// Tool calls per reply (D27).
@@ -235,47 +234,14 @@ fn tool_call(call: &rig_core::completion::message::ToolCall) -> ToolCall {
     ToolCall::new(call.id.to_string(), call.function.name.as_str(), arguments)
 }
 
-fn finish_reason(
-    finish: Option<RigFinish>,
-    has_tool_calls: bool,
-    scrub: &Scrubber<'_>,
-) -> FinishReason {
-    match finish {
-        Some(RigFinish::Stop) | None if has_tool_calls => FinishReason::ToolCalls,
-        Some(RigFinish::Stop) | None => FinishReason::Stop,
-        Some(RigFinish::Length) => FinishReason::Length,
-        Some(RigFinish::ToolCalls) => FinishReason::ToolCalls,
-        Some(RigFinish::ContentFilter) => FinishReason::ContentFilter,
-        Some(RigFinish::Other(reason)) => FinishReason::Other(scrub.clean(&reason, MAX_TEXT_BYTES)),
-        Some(_) => FinishReason::Other("unknown".to_owned()),
-    }
-}
-
-/// The final response of a streamed reply.
+/// The final response of a streamed reply: the same mapping as the unary reply (finished calls only, the
+/// same finish reasons and counts).
 fn response_of(response: &CompletionResponse, owned: &Owned) -> Result<ChatResponse, ClientError> {
     if let Some(reason) = &response.error {
         return Err(ClientError::backend(&owned.origin, reason, owned.scrub()));
     }
-    let reasoning = response.reasoning();
-    let mut message = AiMessage::new(response.text());
-    message.reasoning = (!reasoning.is_empty()).then_some(reasoning);
-    message.tool_calls = response.tool_calls().map(tool_call).collect();
-    let finish = finish_reason(
-        response.finish_reason(),
-        !message.tool_calls.is_empty(),
-        &owned.scrub(),
-    );
-    let mut out = ChatResponse::new(message, finish);
-    let usage = &response.usage;
-    if usage.input_tokens.is_some()
-        || usage.output_tokens.is_some()
-        || usage.reasoning_tokens.is_some()
-    {
-        let mut counts = Usage::new(usage.input_tokens, usage.output_tokens);
-        counts.reasoning_tokens = usage.reasoning_tokens;
-        out = out.with_usage(counts);
-    }
-    Ok(out)
+    let calls = convert::finished_calls(response, &owned.context())?;
+    Ok(convert::chat_response(response, calls, &owned.scrub()))
 }
 
 /// Streams `request` through `model`. Errors arrive in-band. The request is mapped and the stream opened

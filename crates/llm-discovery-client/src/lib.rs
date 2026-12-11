@@ -232,10 +232,11 @@ mod confinement {
                 .to_string_lossy()
                 .replace('\\', "/");
             let text = fs::read_to_string(file).expect("read");
+            // This test names what it forbids; it is the end of lib.rs, and only there is it not scanned.
+            let own = rel == "lib.rs";
             let lines = text
                 .lines()
-                // This test names what it forbids; it is the end of lib.rs and is not scanned.
-                .take_while(|l| !l.starts_with("mod confinement"))
+                .take_while(|l| !(own && l.starts_with("mod confinement")))
                 .filter(|l| !l.trim_start().starts_with("//"));
             for line in lines {
                 for what in broken_by(&rel, line) {

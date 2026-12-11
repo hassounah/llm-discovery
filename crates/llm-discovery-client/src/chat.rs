@@ -348,7 +348,9 @@ impl ChatResponse {
 pub enum FinishReason {
     /// The model finished.
     Stop,
-    /// The token cap was reached.
+    /// The token cap was reached. A tool call the cap cut off is never in the reply's tool calls: only
+    /// calls the model finished are returned, so a reply that ends here may carry fewer calls than the
+    /// model began (or none), and its text may be cut mid-sentence.
     Length,
     /// The model asked for tool calls.
     ToolCalls,

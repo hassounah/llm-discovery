@@ -6,6 +6,7 @@
 //! (D20), so no catalog price or fact applies. A quirk changes only with a fixture or live test that
 //! proves it, and the documentation reference goes beside the const.
 
+use super::convert::media_type_known;
 use crate::backend::WireFeatures;
 use crate::options::Protocol;
 use llm_discovery::ProviderId;
@@ -93,6 +94,7 @@ pub(super) fn features(protocol: Protocol, provider: Option<&ProviderId>) -> Wir
             response_format: true,
             tools: true,
             video: false,
+            typed: media_type_known,
         };
     }
     let dialect = for_provider(provider);
@@ -101,6 +103,7 @@ pub(super) fn features(protocol: Protocol, provider: Option<&ProviderId>) -> Wir
         tools: dialect.quirks.supports_tools,
         // llama-server expects `input_video`, which rig does not send: refused rather than mis-sent.
         video: provider != Some(&ProviderId::LLAMA_CPP),
+        typed: media_type_known,
     }
 }
 

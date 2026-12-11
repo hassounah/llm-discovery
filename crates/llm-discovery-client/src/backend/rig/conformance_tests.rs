@@ -132,3 +132,46 @@ async fn tool_results_never_carry_a_placeholder_on_either_wire() {
         }
     }
 }
+
+/// Whatever `precheck` lets through for a base64 media type must leave no placeholder in the body; the
+/// types it refuses never reach the wire. A new rig that maps fewer types makes this fail, not a user.
+#[tokio::test]
+async fn every_media_type_is_either_refused_or_sent_without_a_placeholder() {
+    let features = super::dialects::features(
+        crate::options::Protocol::OpenAiCompatible,
+        Some(&ProviderId::VLLM),
+    );
+    let mut sent = 0;
+    let mut refused = 0;
+    for mime in [
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/heic",
+        "image/svg+xml",
+        "image/x-weird",
+        "",
+    ] {
+        let part: ContentPart = serde_json::from_value(serde_json::json!({
+            "type": "image", "source": {"kind": "base64", "data": "AAEC"},
+            "mime_type": (!mime.is_empty()).then_some(mime)
+        }))
+        .expect("part");
+        let request = human(vec![ContentPart::text("look"), part]);
+        if crate::backend::precheck(
+            crate::options::Protocol::OpenAiCompatible,
+            features,
+            &request,
+        )
+        .is_ok()
+        {
+            let body = captured(ProviderId::VLLM, true, request).await;
+            assert_clean(&body, mime);
+            sent += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert!(sent >= 4 && refused >= 2, "sent {sent}, refused {refused}");
+}

@@ -18,9 +18,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::super::chat;
 use super::super::http::to_http_error;
 use super::{ErrorContext, map_error, request};
-use crate::chat::{ChatRequest, ReasoningEffort, ResponseFormat};
+use crate::chat::{ChatRequest, FinishReason, ReasoningEffort, ResponseFormat};
 use crate::dispatch::Target;
-use crate::error::{ClientError, ErrorKind, StallPhase};
+use crate::error::{ClientError, ErrorKind, Scrubber, StallPhase};
 use crate::key::ApiKey;
 use crate::message::{
     AiMessage, ContentPart, Message, SystemMessage, ToolCall, ToolChoice, ToolMessage, ToolOutput,
@@ -596,4 +596,34 @@ fn no_mapped_error_names_rig() {
         !text.contains("rig_core") && !text.contains("Rig"),
         "{text}"
     );
+}
+
+#[test]
+fn a_finish_reason_the_server_wrote_is_scrubbed_and_the_known_names_map() {
+    let key = ApiKey::new("s3cr3t-canary-0123456789").expect("key");
+    let scrub = Scrubber::new(Some(&key));
+    let reason = super::finish_reason(
+        Some(rig_core::completion::FinishReason::Other(
+            "weird s3cr3t-canary-0123456789".to_owned(),
+        )),
+        false,
+        &scrub,
+    );
+    match reason {
+        FinishReason::Other(text) => assert!(!text.contains("s3cr3t"), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    for (name, expected) in [
+        ("stop", FinishReason::Stop),
+        ("length", FinishReason::Length),
+        ("tool_calls", FinishReason::ToolCalls),
+        ("content_filter", FinishReason::ContentFilter),
+    ] {
+        let got = super::finish_reason(
+            Some(rig_core::completion::FinishReason::Other(name.to_owned())),
+            false,
+            &scrub,
+        );
+        assert_eq!(got, expected, "{name}");
+    }
 }
