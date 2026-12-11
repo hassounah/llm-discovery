@@ -61,3 +61,7 @@ required-features = ["schemars"]
 
 [lints]
 workspace = true
+
+[[test]]
+name = "blocking"
+required-features = ["__test-support"]
