@@ -252,7 +252,9 @@ impl EndpointClient {
                 .identify_deadline(each.max(CORE_IDENTIFY_DEADLINE))
                 .enrich_deadline(each.max(CORE_ENRICH_DEADLINE));
         }
-        // The core's body cap can only go down: a probe never reads more than the client would.
+        // The probe reads no more than the client's cap and no more than the core's 4 MiB, except that the
+        // core needs at least 64 KiB per body to fingerprint a server (its identify cap may not exceed the
+        // body cap), so a smaller client cap is raised to that floor for `probe_models` only.
         let body_cap = self
             .options
             .max_response_bytes
@@ -373,5 +375,74 @@ mod tests {
     fn a_probe_url_is_shown_as_its_origin_only() {
         let url = Url::parse("http://user@host.test:8080/secret/path?q=1").expect("url");
         assert_eq!(origin_text(&url), "http://host.test:8080");
+    }
+
+    fn scan_with(options: &ClientOptions) -> ScanOptions {
+        let endpoint = DiscoveredEndpoint::new(&Url::parse("http://127.0.0.1:8080").expect("url"))
+            .expect("endpoint")
+            .with_provider(llm_discovery::ProviderId::OLLAMA);
+        let client = crate::endpoint_client_with(&endpoint, None, options).expect("a client");
+        client
+            .scan_options(&Url::parse("http://127.0.0.1:8080").expect("url"))
+            .expect("scan options")
+    }
+
+    #[test]
+    fn the_probe_gets_the_clients_settings() {
+        let options = ClientOptions::builder()
+            .user_agent("forwarded-agent/2")
+            .connect_timeout(Duration::from_secs(3))
+            .request_timeout(Some(Duration::from_secs(7)))
+            .max_response_bytes(256 * 1024)
+            .build()
+            .expect("options");
+        let scan = scan_with(&options);
+        assert_eq!(scan.user_agent(), "forwarded-agent/2");
+        assert_eq!(
+            scan.connect_timeout(),
+            ConnectTimeout::Fixed(Duration::from_secs(3))
+        );
+        assert_eq!(scan.identify_timeout(), Duration::from_secs(7));
+        assert_eq!(scan.enrich_timeout(), Duration::from_secs(7));
+        assert!(
+            format!("{:?}", scan.limits()).contains("max_response_bytes: 262144"),
+            "{:?}",
+            scan.limits()
+        );
+        assert!(!scan.send_credentials_over_unverified_tls());
+        assert!(!scan.accept_invalid_certs());
+    }
+
+    #[test]
+    fn the_unverified_tls_settings_are_forwarded() {
+        let options = ClientOptions::builder()
+            .accept_invalid_certs(true)
+            .send_key_over_unverified_tls(true)
+            .build()
+            .expect("options");
+        let scan = scan_with(&options);
+        assert!(scan.accept_invalid_certs());
+        assert!(scan.send_credentials_over_unverified_tls());
+    }
+
+    #[test]
+    fn settings_outside_the_cores_ranges_are_clamped_for_the_probe() {
+        let options = ClientOptions::builder()
+            .connect_timeout(Duration::from_millis(1))
+            .request_timeout(Some(Duration::from_millis(1)))
+            .max_response_bytes(1024)
+            .build()
+            .expect("options");
+        let scan = scan_with(&options);
+        assert_eq!(
+            scan.connect_timeout(),
+            ConnectTimeout::Fixed(CORE_CONNECT.0)
+        );
+        assert_eq!(scan.identify_timeout(), CORE_REQUEST.0);
+        assert!(
+            format!("{:?}", scan.limits()).contains("max_response_bytes: 65536"),
+            "{:?}",
+            scan.limits()
+        );
     }
 }
