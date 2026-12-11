@@ -47,7 +47,7 @@ listeners only; never point a test at a real network.
 | package | `cargo package -p llm-discovery -p llm-discovery-tui -p llm-discovery-client --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
 | api-scan | `cargo xtask api-scan` |
 | docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
-| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking`, and the same for `llm-discovery-client` with `--features blocking,schemars` once it is on crates.io |
+| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking`, and the same for `llm-discovery-client` with `--features blocking,schemars` (it needs a published version to compare against) |
 | pr-title | `bash .github/scripts/check-pr-title.sh "<title>"` (and `--self-test` for the script's own table) |
 
 Live tests (ignored by default) run the client against a real server: `LLM_DISCOVERY_CLIENT_LIVE=<base-url> LLM_DISCOVERY_CLIENT_LIVE_MODEL=<id> cargo test -p llm-discovery-client --test live -- --ignored`.
