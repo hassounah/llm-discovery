@@ -195,26 +195,7 @@ impl ChatClient {
     pub fn stream(&self, request: impl Into<ChatRequest>) -> ChatIter {
         let request = request.into();
         let client = self.inner.clone();
-        let (tx, rx) = mpsc::sync_channel(ITER_BUFFER);
-        let (cancel, cancelled) = oneshot::channel();
-        let iter = ChatIter {
-            events: rx,
-            cancel: Some(cancel),
-        };
-        match runtime() {
-            Ok(runtime) => {
-                let alive = Alive::new();
-                runtime.spawn(async move {
-                    let _alive = alive;
-                    let stream = client.stream(request);
-                    forward(stream, tx, cancelled).await;
-                });
-            }
-            Err(error) => {
-                let _ = tx.try_send(Err(error));
-            }
-        }
-        iter
+        start_stream(move || client.stream(request))
     }
 
     /// The model id this client talks to.
@@ -295,6 +276,53 @@ async fn forward(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Starts the forwarding task for the stream `make` builds (on the private runtime) and returns its iterator.
+fn start_stream(make: impl FnOnce() -> crate::ChatStream + Send + 'static) -> ChatIter {
+    let (tx, rx) = mpsc::sync_channel(ITER_BUFFER);
+    let (cancel, cancelled) = oneshot::channel();
+    let iter = ChatIter {
+        events: rx,
+        cancel: Some(cancel),
+    };
+    match runtime() {
+        Ok(runtime) => {
+            let alive = Alive::new();
+            runtime.spawn(async move {
+                let _alive = alive;
+                // If anything below panics, the guard's drop sends the iterator a last error.
+                let mut guard = Unfinished {
+                    tx: tx.clone(),
+                    finished: false,
+                };
+                forward(make(), tx, cancelled).await;
+                guard.finished = true;
+            });
+        }
+        Err(error) => {
+            let _ = tx.try_send(Err(error));
+        }
+    }
+    iter
+}
+
+/// Sends the iterator a final error when the forwarding task ends without finishing (a panic), so the
+/// caller sees the cause rather than a stream that "ended without a final event".
+struct Unfinished {
+    tx: SyncSender<Result<ChatEvent, ClientError>>,
+    finished: bool,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.finished {
+            // A full buffer (the caller has not drained it) leaves the iterator's own end-of-stream.
+            let _ = self
+                .tx
+                .try_send(Err(runtime_error("the stream task ended unexpectedly")));
         }
     }
 }
@@ -503,5 +531,36 @@ impl EndpointClient {
 impl fmt::Debug for EndpointClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "blocking::{:?}", self.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Poll;
+
+    use super::*;
+
+    #[test]
+    fn a_panic_in_the_forwarder_reaches_the_caller_as_a_backend_error() {
+        let iter = start_stream(|| {
+            crate::ChatStream::from_stream(futures_util::stream::poll_fn(
+                |_| -> Poll<Option<Result<ChatEvent, ClientError>>> { panic!("the stream broke") },
+            ))
+        });
+        let error = iter.collect_response().expect_err("an error, not a reply");
+        assert!(
+            matches!(error, ClientError::Backend { .. }),
+            "expected Backend, got {error:?}"
+        );
+        assert!(error.to_string().contains("ended unexpectedly"), "{error}");
+    }
+
+    #[test]
+    fn a_panic_while_building_the_stream_is_reported_the_same_way() {
+        let iter = start_stream(|| panic!("no stream"));
+        assert!(matches!(
+            iter.collect_response(),
+            Err(ClientError::Backend { .. })
+        ));
     }
 }

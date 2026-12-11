@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use llm_discovery_client::blocking;
@@ -30,6 +30,16 @@ const OLLAMA_STREAM: &str = concat!(
     r#"{"model":"tiny","created_at":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}"#,
     "\n",
 );
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Held by every test that starts a stream: `alive_tasks()` counts the whole process, so these tests run one
+/// at a time and the count they check means their own streams.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn record(base: &str) -> DiscoveredModel {
     let mut record = DiscoveredModel::at(base, "tiny").expect("record");
@@ -124,6 +134,7 @@ fn it_also_works_from_spawn_blocking_inside_a_runtime() {
 
 #[test]
 fn a_stream_collects_to_its_final_response_and_yields_the_deltas() {
+    let _serial = serial();
     let server = Server::start(vec![(
         "/api/chat",
         ResponseTemplate::new(200).set_body_raw(OLLAMA_STREAM, "application/x-ndjson"),
@@ -152,6 +163,7 @@ fn a_stream_collects_to_its_final_response_and_yields_the_deltas() {
 
 #[test]
 fn a_request_that_cannot_be_sent_is_the_first_item_of_the_iterator() {
+    let _serial = serial();
     let server = chat_server();
     let client = blocking::chat_model(&record(&server.uri()), None).expect("client");
     let mut iter = client.stream(ChatRequest::new(Vec::new()));
@@ -257,6 +269,7 @@ fn wait_for_no_tasks() {
 
 #[test]
 fn dropping_the_iterator_while_the_server_is_silent_closes_the_socket() {
+    let _serial = serial();
     for send_headers in [false, true] {
         let server = Silent::start(send_headers);
         let client = blocking::chat_model(&record(&server.base()), None).expect("client");
@@ -279,6 +292,7 @@ fn dropping_the_iterator_while_the_server_is_silent_closes_the_socket() {
 
 #[test]
 fn a_finished_or_abandoned_stream_leaves_no_task_behind() {
+    let _serial = serial();
     let server = Server::start(vec![(
         "/api/chat",
         ResponseTemplate::new(200).set_body_raw(OLLAMA_STREAM, "application/x-ndjson"),
@@ -522,6 +536,7 @@ fn the_blocking_types_are_send_sync_and_clone() {
 
 #[test]
 fn the_with_factories_accessors_and_debug_output_work() {
+    let _serial = serial();
     let server = chat_server();
     let model = record(&server.uri());
     let options = ClientOptions::builder()
@@ -562,6 +577,7 @@ fn the_with_factories_accessors_and_debug_output_work() {
 
 #[test]
 fn a_stream_that_ends_without_a_final_event_is_an_error() {
+    let _serial = serial();
     let server = Server::start(vec![(
         "/api/chat",
         ResponseTemplate::new(200).set_body_raw("{}\n", "application/x-ndjson"),
