@@ -23,6 +23,9 @@ pub const TOO_SMALL: &str = "terminal too small (need 80x24)";
 pub const IDLE_HINT: &str = "Press s to scan";
 /// The footer key hints.
 pub const FOOTER_HINT: &str = "s scan  x cancel  e targets  / filter  w warnings  ? help  q quit";
+/// The footer key hints while a model is selected: the same, with the key that opens its chat.
+pub const FOOTER_HINT_MODEL: &str =
+    "Enter chat  s scan  x cancel  e targets  / filter  w warnings  ? help  q quit";
 /// The title of the help modal.
 pub const HELP_TITLE: &str = "Help";
 /// The title of the warnings modal.
@@ -46,6 +49,19 @@ pub const SCAN_CANCELLED: &str = "cancelled";
 
 /// Status of a failed scan.
 pub const SCAN_FAILED: &str = "failed";
+/// Enter on a model of a cached, unconfirmed endpoint.
+pub const CHAT_CACHED: &str = "this endpoint came from the cache and this scan has not confirmed it: press s to rescan, then open the chat";
+/// Enter on a model that is no longer in the results.
+pub const CHAT_NO_MODEL: &str = "that model is no longer in the results";
+/// The chat help's line about the typed fallback (D58).
+pub const CHAT_HELP_TYPED: &str =
+    "If Alt does not reach the TUI, type /reasoning, /retry, /new or /help as the whole line.";
+/// The chat help's line about input and tools (D58, D59).
+pub const CHAT_HELP_ONE_LINE: &str =
+    "Input is one line. Tools the model requests are shown, never run.";
+/// The chat help's line about context (D59).
+pub const CHAT_HELP_CONTEXT: &str =
+    "Ollama truncates silently at its context size, so a long chat can forget its start.";
 /// The foldable-group marker of an expanded endpoint.
 pub const GROUP_OPEN: &str = "[-]";
 /// The foldable-group marker of a collapsed endpoint.

@@ -1,0 +1,27 @@
+---
+source: crates/llm-discovery-client/tests/golden.rs
+expression: "(reply.expect(\"reply\"), sent)"
+---
+[
+  {
+    "message": {
+      "text": "4",
+      "reasoning": "two plus two"
+    },
+    "finish_reason": "stop",
+    "usage": {
+      "input_tokens": 5,
+      "output_tokens": 6,
+      "reasoning_tokens": null
+    }
+  },
+  {
+    "messages": [
+      {
+        "content": "hi",
+        "role": "user"
+      }
+    ],
+    "model": "tiny"
+  }
+]

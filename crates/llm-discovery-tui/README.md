@@ -3,7 +3,7 @@
 A terminal UI demo for [`llm-discovery`](https://crates.io/crates/llm-discovery): scan localhost or a network range for
 self-hosted LLM providers and browse the models they serve.
 
-- MSRV: Rust 1.88 (`cargo install --locked llm-discovery-tui`). The library itself needs 1.85.
+- MSRV: Rust 1.97.1 (`cargo install --locked llm-discovery-tui`). The library `llm-discovery` itself needs 1.85.
 
 ## Install and run
 
@@ -19,6 +19,15 @@ you pass `--allow-public`; only scan networks you are allowed to scan. Run `llm-
 --help` for every option, and see the
 [troubleshooting guide](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery/docs/troubleshooting.md)
 when nothing shows up.
+
+## Features
+
+| Feature | Default | What it does |
+|---|---|---|
+| `chat` | yes | Press Enter on a model to chat with it, through [`llm-discovery-client`](https://crates.io/crates/llm-discovery-client). It adds an HTTP, TLS and JSON client stack to the binary, so the binary is noticeably larger. |
+
+Install without it for a scan-and-browse binary: `cargo install --locked llm-discovery-tui --no-default-features`.
+With the feature off, Enter on a model opens no pane and shows "chat is not built in; reinstall with `cargo install llm-discovery-tui`".
 
 ## Credentials
 
@@ -125,6 +134,29 @@ suppressed, Enter commits, and Esc cancels. Ctrl-C quits in every mode.
 
 In the warnings and help windows, Up/Down (or k/j), PgUp/PgDn and Home/End scroll, and Esc, q or
 Enter closes. End shows the last line, including how many warnings were not kept.
+
+### Chat mode
+
+Enter on a model opens a chat with it. Keys come from the environment (`LLM_DISCOVERY_TOKEN…`); there is
+no key prompt. A key is sent only to the server the scan sent it to, and never over a connection whose
+certificate was not verified (the pane says so; pass `--ca-file PATH` to trust that server, then reopen
+the chat). `--insecure` accepts an unverified certificate only for servers the scan could not verify, and
+never lets a key go with it.
+
+Plain keys are typed text; commands are Ctrl-D, Esc and exactly-Alt chords. Alt chords need the terminal to
+send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwise type `/help`.
+
+| Key | Action |
+|---|---|
+| Enter | Send the message |
+| Esc | Stop the reply (does nothing when idle) |
+| Ctrl-D | Close the chat on an empty input (the transcript is kept); otherwise delete a character |
+| Alt-S | Show or hide the reasoning |
+| Alt-A | Retry the last message |
+| Alt-X | New conversation (asks first) |
+| Alt-H | This help |
+| PgUp/PgDn, End | Scroll the transcript; End follows the newest text |
+| Backspace, Delete, ←/→, Home | Edit the message |
 
 ## Packaging
 

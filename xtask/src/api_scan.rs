@@ -1,8 +1,9 @@
 //! `cargo xtask api-scan`: fails when a public item exposes a foreign type outside the allow-list.
 //!
-//! It builds rustdoc JSON for `llm-discovery` on a pinned nightly, then walks every publicly
+//! It builds rustdoc JSON for a published crate on a pinned nightly, then walks every publicly
 //! reachable item and checks the crate of each type it mentions. The allow-list keeps third-party
-//! 0.x types out of the public API (TRD 3.3.2).
+//! 0.x types out of the public API (TRD 3.3.2). Each [`Scope`] (`llm-discovery`, and the client
+//! `llm-discovery-client`) has its own passes, canaries and allow-list (D36).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -19,14 +20,26 @@ pub const PINNED_NIGHTLY: &str = "nightly-2026-11-20";
 /// that the walk below still reads the new shape.
 const EXPECTED_FORMAT_VERSION: u64 = 61;
 
+/// Whether `run` scans the client crate. It was off until step 2.1c gave the client a public surface (B-M9).
+const SCAN_CLIENT: bool = true;
+
 /// Public items of `llm-discovery` that must appear in the rustdoc JSON. If none of the usual ones
 /// is seen the document was not read correctly, and an empty result would mean nothing.
-const CANARIES: &[&str] = &[
+const CORE_CANARIES: &[&str] = &[
     "Scanner",
     "ScanOptions",
     "Targets",
     "Credentials",
     "ScanEvent",
+];
+
+/// The same, for `llm-discovery-client`.
+const CLIENT_CANARIES: &[&str] = &[
+    "ChatClient",
+    "ChatRequest",
+    "ClientError",
+    "ApiKey",
+    "Message",
 ];
 
 /// Crates whose types are always allowed.
@@ -52,13 +65,91 @@ const ALLOWED_TYPES: &[(&str, &str)] = &[
 /// promise).
 const ALLOWED_WITH_DSL: &[(&str, &str)] = &[("serde_json", "Value")];
 
+/// Allowed in every client pass, on top of [`ALLOWED_TYPES`]. `DeserializeOwned` is the bound of the
+/// `structured` call.
+const CLIENT_ALLOWED_TYPES: &[(&str, &str)] = &[
+    ("serde_json", "Value"),
+    ("serde_json", "Map"),
+    ("serde", "DeserializeOwned"),
+    ("serde_core", "DeserializeOwned"),
+];
+
+/// Allowed only in the client's `schemars` pass: the bound, the crate re-export (path `["schemars"]`) and
+/// the `JsonSchema` derive macro that the re-exported crate carries.
+const CLIENT_ALLOWED_WITH_SCHEMARS: &[(&str, &str)] = &[
+    ("schemars", "JsonSchema"),
+    ("schemars", "schemars"),
+    ("schemars_derive", "JsonSchema"),
+];
+
+/// Whole crates the client may expose: its own core crate.
+const CLIENT_ALLOWED_CRATES: &[&str] = &["llm_discovery"];
+
+/// Which published crate a scan covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// `llm-discovery`.
+    Core,
+    /// `llm-discovery-client`.
+    Client,
+}
+
+impl Scope {
+    fn package(self) -> &'static str {
+        match self {
+            Self::Core => "llm-discovery",
+            Self::Client => "llm-discovery-client",
+        }
+    }
+
+    fn json_file(self) -> &'static str {
+        match self {
+            Self::Core => "target/doc/llm_discovery.json",
+            Self::Client => "target/doc/llm_discovery_client.json",
+        }
+    }
+
+    fn canaries(self) -> &'static [&'static str] {
+        match self {
+            Self::Core => CORE_CANARIES,
+            Self::Client => CLIENT_CANARIES,
+        }
+    }
+
+    fn passes(self) -> &'static [Pass] {
+        match self {
+            Self::Core => &[Pass::Default, Pass::AllFeatures],
+            Self::Client => &[Pass::Default, Pass::Blocking, Pass::Schemars],
+        }
+    }
+
+    /// Whether a type `(crate, name)` is allowed in `pass`.
+    fn allows(self, key: (&str, &str), pass: Pass) -> bool {
+        if ALLOWED_CRATES.contains(&key.0) || ALLOWED_TYPES.contains(&key) {
+            return true;
+        }
+        match self {
+            Self::Core => pass == Pass::AllFeatures && ALLOWED_WITH_DSL.contains(&key),
+            Self::Client => {
+                CLIENT_ALLOWED_CRATES.contains(&key.0)
+                    || CLIENT_ALLOWED_TYPES.contains(&key)
+                    || (pass == Pass::Schemars && CLIENT_ALLOWED_WITH_SCHEMARS.contains(&key))
+            }
+        }
+    }
+}
+
 /// Which feature set a pass of the scan covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
-    /// Default features: no foreign type beyond the allow-list, `serde_json::Value` included.
+    /// Default features: no foreign type beyond the allow-list.
     Default,
-    /// All features: `serde_json::Value` is additionally allowed.
+    /// All features (core): `serde_json::Value` is additionally allowed.
     AllFeatures,
+    /// The client with `--features blocking`.
+    Blocking,
+    /// The client with `--features schemars`: the `JsonSchema` bound is additionally allowed.
+    Schemars,
 }
 
 impl Pass {
@@ -66,6 +157,8 @@ impl Pass {
         match self {
             Self::Default => &[],
             Self::AllFeatures => &["--all-features"],
+            Self::Blocking => &["--features", "blocking"],
+            Self::Schemars => &["--features", "schemars"],
         }
     }
 }
@@ -91,18 +184,26 @@ impl fmt::Display for Violation {
 ///
 /// Returns a message when rustdoc fails or its output cannot be read.
 pub fn run(workspace_root: &Path) -> Result<Vec<Violation>, String> {
-    let mut all = run_pass(workspace_root, Pass::Default)?;
-    all.extend(run_pass(workspace_root, Pass::AllFeatures)?);
+    let mut scopes = vec![Scope::Core];
+    if SCAN_CLIENT {
+        scopes.push(Scope::Client);
+    }
+    let mut all = Vec::new();
+    for scope in scopes {
+        for &pass in scope.passes() {
+            all.extend(run_pass(workspace_root, scope, pass)?);
+        }
+    }
     all.sort();
     all.dedup();
     Ok(all)
 }
 
-fn run_pass(workspace_root: &Path, pass: Pass) -> Result<Vec<Violation>, String> {
+fn run_pass(workspace_root: &Path, scope: Scope, pass: Pass) -> Result<Vec<Violation>, String> {
     let status = Command::new("cargo")
         .current_dir(workspace_root)
         .arg(format!("+{PINNED_NIGHTLY}"))
-        .args(["rustdoc", "-p", "llm-discovery", "--locked"])
+        .args(["rustdoc", "-p", scope.package(), "--locked"])
         .args(pass.cargo_args())
         .arg("--")
         .args(["-Z", "unstable-options", "--output-format", "json"])
@@ -113,12 +214,12 @@ fn run_pass(workspace_root: &Path, pass: Pass) -> Result<Vec<Violation>, String>
             "cargo rustdoc failed on {PINNED_NIGHTLY}; install it with `rustup toolchain install {PINNED_NIGHTLY} --profile minimal`"
         ));
     }
-    let json_path = workspace_root.join("target/doc/llm_discovery.json");
+    let json_path = workspace_root.join(scope.json_file());
     let text = fs::read_to_string(&json_path)
         .map_err(|e| format!("failed to read {}: {e}", json_path.display()))?;
     let doc: Value =
         serde_json::from_str(&text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
-    check_doc(&doc, pass)
+    check_doc(&doc, scope, pass)
 }
 
 /// Checks that a parsed rustdoc JSON document looks like the one this scan understands, then scans
@@ -130,7 +231,7 @@ fn run_pass(workspace_root: &Path, pass: Pass) -> Result<Vec<Violation>, String>
 /// # Errors
 ///
 /// Returns a message saying what was missing.
-pub fn check_doc(doc: &Value, pass: Pass) -> Result<Vec<Violation>, String> {
+pub fn check_doc(doc: &Value, scope: Scope, pass: Pass) -> Result<Vec<Violation>, String> {
     let version = doc.get("format_version").and_then(Value::as_u64);
     if version != Some(EXPECTED_FORMAT_VERSION) {
         return Err(format!(
@@ -158,7 +259,8 @@ pub fn check_doc(doc: &Value, pass: Pass) -> Result<Vec<Violation>, String> {
     if public.is_empty() {
         return Err("rustdoc JSON lists no public item of the crate".to_owned());
     }
-    let missing: Vec<&str> = CANARIES
+    let missing: Vec<&str> = scope
+        .canaries()
         .iter()
         .copied()
         .filter(|name| !public.contains(name))
@@ -182,17 +284,17 @@ pub fn check_doc(doc: &Value, pass: Pass) -> Result<Vec<Violation>, String> {
             refs.len()
         ));
     }
-    Ok(scan_doc(doc, pass))
+    Ok(scan_doc(doc, scope, pass))
 }
 
 /// Scans a document that `check_doc` accepted.
-fn scan_doc(doc: &Value, pass: Pass) -> Vec<Violation> {
+fn scan_doc(doc: &Value, scope: Scope, pass: Pass) -> Vec<Violation> {
     let Some(index) = doc.get("index").and_then(Value::as_object) else {
         return Vec::new();
     };
     let mut violations = BTreeSet::new();
     for (item_name, ref_id) in surface_refs(index) {
-        if let Some(foreign) = foreign_path(doc, &ref_id, pass) {
+        if let Some(foreign) = foreign_path(doc, &ref_id, scope, pass) {
             violations.insert(Violation {
                 item: item_name,
                 foreign,
@@ -375,7 +477,7 @@ fn collect_refs(value: &Value, out: &mut Vec<String>) {
 }
 
 /// Returns the full path of the type behind `id` when it is foreign and not allowed.
-fn foreign_path(doc: &Value, id: &str, pass: Pass) -> Option<String> {
+fn foreign_path(doc: &Value, id: &str, scope: Scope, pass: Pass) -> Option<String> {
     let entry = doc.get("paths")?.get(id)?;
     let crate_id = entry.get("crate_id")?.as_u64()?;
     if crate_id == 0 {
@@ -394,10 +496,7 @@ fn foreign_path(doc: &Value, id: &str, pass: Pass) -> Option<String> {
         .collect();
     let type_name = segments.last().copied().unwrap_or_default();
     let key = (crate_name, type_name);
-    let allowed = ALLOWED_CRATES.contains(&crate_name)
-        || ALLOWED_TYPES.contains(&key)
-        || (pass == Pass::AllFeatures && ALLOWED_WITH_DSL.contains(&key));
-    if allowed {
+    if scope.allows(key, pass) {
         return None;
     }
     Some(segments.join("::"))
@@ -411,7 +510,7 @@ mod tests {
 
     /// Scans with default features, the strictest pass.
     fn scan_doc(doc: &Value) -> Vec<Violation> {
-        super::scan_doc(doc, Pass::Default)
+        super::scan_doc(doc, Scope::Core, Pass::Default)
     }
 
     fn doc(items: Value, paths: Value) -> Value {
@@ -436,7 +535,7 @@ mod tests {
             json!({"100": {"crate_id": 5, "path": ["serde_json", "value", "Value"]}}),
         );
         assert_eq!(scan_doc(&d).len(), 1);
-        assert_eq!(super::scan_doc(&d, Pass::AllFeatures), vec![]);
+        assert_eq!(super::scan_doc(&d, Scope::Core, Pass::AllFeatures), vec![]);
     }
 
     #[test]
@@ -652,7 +751,7 @@ mod tests {
     /// public function whose parameter resolves to `reqwest::Client` (so it has one violation).
     fn checkable_doc() -> Value {
         let mut index = serde_json::Map::new();
-        for (i, name) in CANARIES.iter().enumerate() {
+        for (i, name) in Scope::Core.canaries().iter().enumerate() {
             index.insert((i + 1).to_string(), public_struct(name));
         }
         index.insert("10".into(), public_fn("get", 100));
@@ -666,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_complete_document_is_checked_and_scanned() {
-        let found = check_doc(&checkable_doc(), Pass::Default).expect("accepted");
+        let found = check_doc(&checkable_doc(), Scope::Core, Pass::Default).expect("accepted");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].foreign, "reqwest::Client");
     }
@@ -676,9 +775,9 @@ mod tests {
     fn a_document_without_an_index_is_an_error() {
         let mut d = checkable_doc();
         d.as_object_mut().expect("object").remove("index");
-        let err = check_doc(&d, Pass::Default).expect_err("no index");
+        let err = check_doc(&d, Scope::Core, Pass::Default).expect_err("no index");
         assert!(err.contains("index"), "{err}");
-        let err = check_doc(&json!({}), Pass::Default).expect_err("empty document");
+        let err = check_doc(&json!({}), Scope::Core, Pass::Default).expect_err("empty document");
         assert!(err.contains("format_version"), "{err}");
     }
 
@@ -687,7 +786,7 @@ mod tests {
         for key in ["paths", "external_crates"] {
             let mut d = checkable_doc();
             d.as_object_mut().expect("object").remove(key);
-            let err = check_doc(&d, Pass::Default).expect_err(key);
+            let err = check_doc(&d, Scope::Core, Pass::Default).expect_err(key);
             assert!(err.contains(key), "{err}");
         }
     }
@@ -697,7 +796,7 @@ mod tests {
         for version in [json!(EXPECTED_FORMAT_VERSION + 1), json!("61"), Value::Null] {
             let mut d = checkable_doc();
             d["format_version"] = version;
-            let err = check_doc(&d, Pass::Default).expect_err("version");
+            let err = check_doc(&d, Scope::Core, Pass::Default).expect_err("version");
             assert!(err.contains("format_version"), "{err}");
         }
     }
@@ -706,7 +805,7 @@ mod tests {
     fn a_document_with_no_public_items_is_an_error() {
         let mut d = checkable_doc();
         d["index"] = json!({});
-        let err = check_doc(&d, Pass::Default).expect_err("nothing public");
+        let err = check_doc(&d, Scope::Core, Pass::Default).expect_err("nothing public");
         assert!(err.contains("no public item"), "{err}");
     }
 
@@ -714,7 +813,7 @@ mod tests {
     fn a_missing_canary_is_an_error() {
         let mut d = checkable_doc();
         d["index"].as_object_mut().expect("index").remove("1");
-        let err = check_doc(&d, Pass::Default).expect_err("canary");
+        let err = check_doc(&d, Scope::Core, Pass::Default).expect_err("canary");
         assert!(err.contains("Scanner"), "{err}");
     }
 
@@ -722,7 +821,117 @@ mod tests {
     fn references_that_do_not_resolve_are_an_error() {
         let mut d = checkable_doc();
         d["paths"] = json!({});
-        let err = check_doc(&d, Pass::Default).expect_err("unresolved");
+        let err = check_doc(&d, Scope::Core, Pass::Default).expect_err("unresolved");
         assert!(err.contains("resolves"), "{err}");
+    }
+
+    fn client_scan(items: Value, paths: Value, pass: Pass) -> Vec<Violation> {
+        let mut d = doc(items, paths);
+        d["external_crates"]["7"] = json!({"name": "rig_core"});
+        d["external_crates"]["8"] = json!({"name": "schemars"});
+        d["external_crates"]["9"] = json!({"name": "llm_discovery"});
+        d["external_crates"]["10"] = json!({"name": "serde"});
+        d["external_crates"]["11"] = json!({"name": "serde_core"});
+        super::scan_doc(&d, Scope::Client, pass)
+    }
+
+    fn public_reexport(id: u64) -> Value {
+        json!({
+            "crate_id": 0,
+            "name": "Reexported",
+            "visibility": "public",
+            "inner": {"use": {"source": "x", "name": "Reexported", "id": id, "is_glob": false}}
+        })
+    }
+
+    #[test]
+    fn client_flags_a_rig_path_in_a_signature_and_in_a_reexport() {
+        let paths = json!({"100": {"crate_id": 7, "path": ["rig_core", "agent", "Agent"]}});
+        for pass in Scope::Client.passes() {
+            let sig = client_scan(json!({"10": public_fn("go", 100)}), paths.clone(), *pass);
+            assert_eq!(sig.len(), 1, "{pass:?}");
+            assert_eq!(sig[0].foreign, "rig_core::agent::Agent");
+            let re = client_scan(json!({"10": public_reexport(100)}), paths.clone(), *pass);
+            assert_eq!(re.len(), 1, "{pass:?}");
+        }
+    }
+
+    #[test]
+    fn client_schemars_is_allowed_only_in_the_schemars_pass() {
+        let paths = json!({
+            "100": {"crate_id": 8, "path": ["schemars", "JsonSchema"]},
+            "101": {"crate_id": 8, "path": ["schemars"]}
+        });
+        for (item, id) in [(public_fn("a", 100), 100), (public_reexport(101), 101)] {
+            let items = json!({"10": item});
+            for pass in [Pass::Default, Pass::Blocking] {
+                assert_eq!(
+                    client_scan(items.clone(), paths.clone(), pass).len(),
+                    1,
+                    "{id} {pass:?}"
+                );
+            }
+            assert_eq!(
+                client_scan(items, paths.clone(), Pass::Schemars),
+                vec![],
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_allows_its_documented_foreign_types() {
+        let paths = json!({
+            "100": {"crate_id": 10, "path": ["serde", "de", "DeserializeOwned"]},
+            "101": {"crate_id": 11, "path": ["serde_core", "de", "DeserializeOwned"]},
+            "102": {"crate_id": 5, "path": ["serde_json", "value", "Value"]},
+            "103": {"crate_id": 5, "path": ["serde_json", "map", "Map"]},
+            "104": {"crate_id": 2, "path": ["url", "Url"]},
+            "105": {"crate_id": 9, "path": ["llm_discovery", "DiscoveredModel"]}
+        });
+        for id in 100..=105 {
+            let found = client_scan(
+                json!({"10": public_fn("f", id)}),
+                paths.clone(),
+                Pass::Default,
+            );
+            assert_eq!(found, vec![], "{id}");
+        }
+    }
+
+    #[test]
+    fn the_core_scope_does_not_get_the_client_allowances() {
+        let d = doc(
+            json!({"10": public_fn("f", 100)}),
+            json!({"100": {"crate_id": 5, "path": ["serde_json", "map", "Map"]}}),
+        );
+        assert_eq!(scan_doc(&d).len(), 1);
+    }
+
+    #[test]
+    fn each_scope_has_its_own_package_file_canaries_and_passes() {
+        assert_eq!(Scope::Client.package(), "llm-discovery-client");
+        assert!(
+            Scope::Client
+                .json_file()
+                .ends_with("llm_discovery_client.json")
+        );
+        assert!(Scope::Client.canaries().contains(&"ChatClient"));
+        assert_eq!(Scope::Core.passes(), &[Pass::Default, Pass::AllFeatures]);
+        assert_eq!(Scope::Client.passes().len(), 3);
+        assert_eq!(Pass::Blocking.cargo_args(), &["--features", "blocking"]);
+        assert_eq!(Pass::Schemars.cargo_args(), &["--features", "schemars"]);
+    }
+
+    #[test]
+    fn client_check_doc_requires_the_client_canaries() {
+        let mut d = checkable_doc();
+        let err = check_doc(&d, Scope::Client, Pass::Default).expect_err("core canaries only");
+        assert!(err.contains("ChatClient"), "{err}");
+        let index = d["index"].as_object_mut().unwrap();
+        for (i, name) in Scope::Client.canaries().iter().enumerate() {
+            index.insert((50 + i).to_string(), public_struct(name));
+        }
+        assert!(check_doc(&d, Scope::Client, Pass::Default).is_ok());
     }
 }

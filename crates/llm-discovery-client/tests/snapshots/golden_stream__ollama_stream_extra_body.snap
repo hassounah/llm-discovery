@@ -1,0 +1,22 @@
+---
+source: crates/llm-discovery-client/tests/golden_stream.rs
+expression: sent_body(&server).await
+---
+{
+  "keep_alive": "5m",
+  "messages": [
+    {
+      "content": "hi",
+      "role": "user"
+    }
+  ],
+  "model": "tiny",
+  "options": {
+    "num_ctx": 4096,
+    "num_predict": 64,
+    "seed": 7,
+    "temperature": 0.2
+  },
+  "stream": true,
+  "think": false
+}

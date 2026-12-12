@@ -1,0 +1,16 @@
+---
+source: crates/llm-discovery-client/tests/golden_stream.rs
+expression: sent_body(&server).await
+---
+{
+  "dimensions": 3,
+  "input": [
+    "text 0"
+  ],
+  "keep_alive": "1m",
+  "model": "tiny",
+  "options": {
+    "num_ctx": 512
+  },
+  "truncate": false
+}

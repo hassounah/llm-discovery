@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render_with_styles(app, &colour(), w, h)"
+---
+{Cyan+bold|llm-discovery}  {DarkGray|done}
+┌{Cyan+bold|llama3.2:latest · Ollama · http://192.168.1.20:11434}────────────────────────────────{Yellow+bold|- generating…}┐
+│{Cyan+bold|You:} hi                                                                                          │
+│                                                                                                 │
+│{Cyan+bold|AI:} ·[2Jclearrtl·bellzero                                                                        │
+│                                                                                                 │
+│{Cyan+bold|Tool:} model requested `get·[31m_weather({"city":"·]0;title·Oslo"})` · tools are not run in this  │
+│pane                                                                                             │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│┌{DarkGray|Message}────────────────────────────────────────────────────────────────────────────────────────┐│
+││{DarkGray|>}                                                                                              ││
+│└───────────────────────────────────────────────────────────────────────────────────────────────┘│
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+{DarkGray|Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit}

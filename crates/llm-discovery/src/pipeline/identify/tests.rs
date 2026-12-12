@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::*;
-use crate::credentials::Credentials;
+use crate::credentials::{CredentialTier, Credentials, HostMatcher};
 use crate::event::CredentialOutcome;
 use crate::options::Limits;
 use crate::pipeline::test_rig::{HOST, Rig, seen, target};
@@ -977,4 +977,175 @@ async fn a_transport_error_after_the_credential_went_out_is_reported_once_and_ne
         .map(|r| r.path)
         .collect();
     assert_eq!(authed, ["/models"], "{authed:?}");
+}
+
+// ---- The credential tier the scan used (D57) ----
+
+/// Builds the credentials for one tier from a credential.
+type TierCredentials = fn(Credential) -> Credentials;
+
+fn net(cidr: &str) -> HostMatcher {
+    HostMatcher::Net(cidr.parse().expect("cidr"))
+}
+
+#[tokio::test]
+async fn every_programmatic_tier_is_recorded_for_authenticated_and_rejected() {
+    let cases: [(CredentialTier, TierCredentials); 4] = [
+        (CredentialTier::Endpoint, |c| {
+            Credentials::new().for_host(
+                HostMatcher::Endpoint {
+                    host: HOST.to_owned(),
+                    port: 4000,
+                },
+                c,
+            )
+        }),
+        (CredentialTier::Host, |c| {
+            Credentials::new().for_host(HostMatcher::Host(HOST.to_owned()), c)
+        }),
+        (CredentialTier::Net, |c| {
+            Credentials::new().for_host(net("10.0.0.0/8"), c)
+        }),
+        (CredentialTier::Global, |c| Credentials::new().global(c)),
+    ];
+    for (tier, credentials) in cases {
+        for (offered, auth) in [
+            ("tok-test", AuthStatus::Authenticated),
+            ("wrong-tok", AuthStatus::Rejected),
+        ] {
+            let mut rig = Rig::new();
+            rig.options.credentials = credentials(Credential::bearer(offered));
+            gated_litellm(&rig, &Credential::bearer("tok-test"));
+            let report = identify(&rig, &target(4000)).await;
+            let ep = &found(&report).endpoint;
+            assert_eq!(ep.auth, auth, "{tier:?}");
+            assert_eq!(ep.credential_tier, Some(tier), "{tier:?} {auth:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_provider_tier_is_recorded_when_a_public_endpoint_gates_its_model_list() {
+    for (offered, auth) in [
+        ("tok-test", AuthStatus::Authenticated),
+        ("wrong-tok", AuthStatus::Rejected),
+    ] {
+        let secret = Credential::bearer("tok-test");
+        let mut rig = Rig::new();
+        rig.options.credentials =
+            Credentials::new().for_provider(ProviderId::OLLAMA, Credential::bearer(offered));
+        rig.get(11434, "/", Canned::text(200, "Ollama is running"));
+        rig.json(11434, "/api/version", json!({"version": "0.5.1"}));
+        rig.ft.route(
+            RouteBuilder::get(HOST, 11434, "/api/tags")
+                .requires(&secret)
+                .respond(Canned::json(200, json!({"models": [{"name": "m"}]}))),
+        );
+        let report = identify(&rig, &target(11434)).await;
+        let ep = &found(&report).endpoint;
+        assert_eq!(ep.auth, auth);
+        assert_eq!(
+            ep.credential_tier,
+            Some(CredentialTier::Provider),
+            "{auth:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_required_and_inconclusive_endpoints_record_no_tier() {
+    // NotRequired.
+    let rig = Rig::new();
+    rig.get(9999, "/", Canned::text(200, "ok"));
+    rig.get(
+        9999,
+        "/v1/models",
+        Canned::json(200, json!({"data": [{"id": "m"}]})),
+    );
+    let report = identify(&rig, &target(9999)).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.auth, AuthStatus::NotRequired);
+    assert_eq!(ep.credential_tier, None);
+    // Required: gated, and no credential to offer.
+    let rig = Rig::new();
+    gated_litellm(&rig, &Credential::bearer("tok-test"));
+    let report = identify(&rig, &target(4000)).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.auth, AuthStatus::Required);
+    assert_eq!(ep.credential_tier, None);
+}
+
+/// A gated LiteLLM on port 4000 scanned with a hint for `hinted`: the auth path guesses `hinted`, and the
+/// re-search with that provider's key settles on LiteLLM.
+async fn gated_litellm_with_provider_key(hinted: ProviderId) -> (IdentifyReport, Rig) {
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::new()
+        .for_provider(hinted.clone(), Credential::bearer("tok-test"))
+        .allow_provider_key_on_port_guess(hinted.clone());
+    gated_litellm(&rig, &secret);
+    let mut scan_target = target(4000);
+    scan_target.provider_hint = Some(hinted);
+    let report = identify(&rig, &scan_target).await;
+    (report, rig)
+}
+
+#[tokio::test]
+async fn a_provider_key_for_a_guess_that_settles_on_another_provider_records_no_tier() {
+    let (report, rig) = gated_litellm_with_provider_key(ProviderId::VLLM).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.provider, Some(ProviderId::LITELLM), "settled on LiteLLM");
+    assert_eq!(ep.auth, AuthStatus::Authenticated);
+    assert!(
+        rig.ft.requests().iter().any(|r| r.auth.is_some()),
+        "the guessed provider's key went out during the scan"
+    );
+    // The tier would name LiteLLM's variable for a key that was the vLLM one: a record must not say so.
+    assert_eq!(ep.credential_tier, None);
+}
+
+#[tokio::test]
+async fn a_provider_key_for_a_guess_that_settles_on_the_same_provider_keeps_the_tier() {
+    let (report, _rig) = gated_litellm_with_provider_key(ProviderId::LITELLM).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.provider, Some(ProviderId::LITELLM));
+    assert_eq!(ep.auth, AuthStatus::Authenticated);
+    assert_eq!(ep.credential_tier, Some(CredentialTier::Provider));
+}
+
+#[tokio::test]
+async fn a_global_key_keeps_its_tier_whichever_provider_the_guess_settles_on() {
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::new().global(Credential::bearer("tok-test"));
+    gated_litellm(&rig, &secret);
+    let mut scan_target = target(4000);
+    scan_target.provider_hint = Some(ProviderId::VLLM);
+    let report = identify(&rig, &scan_target).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.auth, AuthStatus::Authenticated);
+    assert_eq!(ep.credential_tier, Some(CredentialTier::Global));
+}
+
+#[tokio::test]
+async fn an_inconclusive_answer_to_an_offered_key_records_no_tier() {
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::bearer("tok-test");
+    rig.options.limits = Limits::default().retries(0);
+    rig.get(
+        8080,
+        "/health",
+        Canned::json(200, json!({"status": "ok"})).header("Server", "llama.cpp"),
+    );
+    rig.get(8080, "/", Canned::text(200, "ok"));
+    rig.ft.route(
+        RouteBuilder::get(HOST, 8080, "/models")
+            .requires(&secret)
+            .fail(Scripted::Protocol),
+    );
+    let report = identify(&rig, &target(8080)).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.auth, AuthStatus::Required);
+    assert_eq!(ep.credential_tier, None);
 }

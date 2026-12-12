@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "shape": "LiteLLM proxy (OpenAI format): service_tier, system_fingerprint, usage detail blocks",
+  "text": "Hello from LiteLLM.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"id": "chatcmpl-7d3e", "created": 1733400000, "model": "gpt-4o-mini", "object": "chat.completion", "system_fingerprint": "fp_1234", "choices": [{"finish_reason": "stop", "index": 0, "message": {"content": "Hello from LiteLLM.", "role": "assistant", "tool_calls": null, "function_call": null}}], "usage": {"completion_tokens": 5, "prompt_tokens": 9, "total_tokens": 14, "completion_tokens_details": null, "prompt_tokens_details": null}, "service_tier": null},
+  "stream": [
+    {"id": "chatcmpl-7d3f", "created": 1733400000, "model": "gpt-4o-mini", "object": "chat.completion.chunk", "system_fingerprint": "fp_1234", "choices": [{"finish_reason": null, "index": 0, "delta": {"content": "Hello", "role": "assistant", "function_call": null, "tool_calls": null}}], "service_tier": null},
+    {"id": "chatcmpl-7d3f", "created": 1733400000, "model": "gpt-4o-mini", "object": "chat.completion.chunk", "system_fingerprint": "fp_1234", "choices": [{"finish_reason": null, "index": 0, "delta": {"content": " there", "role": null, "function_call": null, "tool_calls": null}}], "service_tier": null},
+    {"id": "chatcmpl-7d3f", "created": 1733400000, "model": "gpt-4o-mini", "object": "chat.completion.chunk", "system_fingerprint": "fp_1234", "choices": [{"finish_reason": "stop", "index": 0, "delta": {"content": null, "role": null, "function_call": null, "tool_calls": null}}], "service_tier": null}
+  ],
+  "tool_call_reply": {"id": "chatcmpl-7d40", "created": 1733400000, "model": "gpt-4o-mini", "object": "chat.completion", "system_fingerprint": "fp_1234", "choices": [{"finish_reason": "tool_calls", "index": 0, "message": {"content": null, "role": "assistant", "tool_calls": [{"function": {"arguments": "{\"city\":\"Oslo\"}", "name": "get_weather"}, "id": "call_Zk3y", "type": "function"}], "function_call": null}}], "usage": {"completion_tokens": 12, "prompt_tokens": 20, "total_tokens": 32}, "service_tier": null},
+  "tool_final": {"id": "chatcmpl-7d41", "created": 1733400000, "model": "gpt-4o-mini", "object": "chat.completion", "system_fingerprint": "fp_1234", "choices": [{"finish_reason": "stop", "index": 0, "message": {"content": "It is cold in Oslo.", "role": "assistant", "tool_calls": null, "function_call": null}}], "usage": {"completion_tokens": 8, "prompt_tokens": 30, "total_tokens": 38}, "service_tier": null},
+  "embed": {"data": [{"embedding": [0.1, 0.2, 0.3], "index": 0, "object": "embedding"}], "model": "text-embedding-3-small", "object": "list", "usage": {"prompt_tokens": 4, "total_tokens": 4}}
+}
