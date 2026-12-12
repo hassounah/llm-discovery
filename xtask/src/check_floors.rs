@@ -108,12 +108,8 @@ pub struct Edge {
     pub local: Version,
 }
 
-/// Reads the edges to check from `cargo metadata --format-version 1` output.
-///
-/// # Errors
-///
-/// Returns a message when the document lacks the expected fields or a requirement cannot be read.
-pub fn edges(metadata: &Value) -> Result<Vec<Edge>, String> {
+/// The workspace member packages of a `cargo metadata --format-version 1` document.
+fn workspace_packages(metadata: &Value) -> Result<Vec<&Value>, String> {
     let members: BTreeSet<&str> = metadata
         .get("workspace_members")
         .and_then(Value::as_array)
@@ -136,6 +132,300 @@ pub fn edges(metadata: &Value) -> Result<Vec<Edge>, String> {
     if workspace.is_empty() {
         return Err("cargo metadata lists no workspace package".to_owned());
     }
+    Ok(workspace)
+}
+
+/// How a member depends on another package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepKind {
+    /// A `[dependencies]` entry (optional ones included).
+    Normal,
+    /// A `[dev-dependencies]` entry.
+    Dev,
+    /// A `[build-dependencies]` entry.
+    Build,
+}
+
+/// One dependency entry of a workspace member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dep {
+    /// The package name.
+    pub name: String,
+    /// The requirement as written.
+    pub req: String,
+    /// Normal, dev or build.
+    pub kind: DepKind,
+    /// Whether the entry has a `path`.
+    pub path: bool,
+}
+
+/// A workspace member, as read from `cargo metadata`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// The package name.
+    pub name: String,
+    /// Its version in this tree.
+    pub version: Version,
+    /// False for `publish = false`.
+    pub publishable: bool,
+    /// The path of its `Cargo.toml`, relative to the workspace root.
+    pub manifest: PathBuf,
+    /// Its dependency entries.
+    pub deps: Vec<Dep>,
+}
+
+impl Member {
+    /// The member's directory relative to the workspace root, with forward slashes (`.` for the root).
+    fn rel_dir(&self) -> String {
+        let parent = self.manifest.parent().unwrap_or_else(|| Path::new(""));
+        let parts: Vec<String> = parent
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.is_empty() {
+            ".".to_owned()
+        } else {
+            parts.join("/")
+        }
+    }
+}
+
+/// Reads the workspace members from `cargo metadata --format-version 1` output.
+///
+/// # Errors
+///
+/// Returns a message when the document lacks a field or a manifest is outside the workspace root.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn members(metadata: &Value) -> Result<Vec<Member>, String> {
+    let root = metadata
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .ok_or("cargo metadata has no `workspace_root`")?;
+    let mut out = Vec::new();
+    for pkg in workspace_packages(metadata)? {
+        let text = |key: &str| pkg.get(key).and_then(Value::as_str);
+        let name = text("name").ok_or("a workspace package has no name")?;
+        let version = text("version")
+            .and_then(Version::parse)
+            .ok_or_else(|| format!("{name}: cannot read the package version"))?;
+        let manifest_path = text("manifest_path")
+            .ok_or_else(|| format!("{name}: cargo metadata has no `manifest_path`"))?;
+        let manifest = Path::new(manifest_path)
+            .strip_prefix(root)
+            .map_err(|_| format!("{name}: `{manifest_path}` is outside the workspace `{root}`"))?
+            .to_owned();
+        let publishable = !pkg
+            .get("publish")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+        let mut deps = Vec::new();
+        for dep in pkg
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let dep_name = dep
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{name}: a dependency has no name"))?;
+            let kind = match dep.get("kind").and_then(Value::as_str) {
+                None => DepKind::Normal,
+                Some("dev") => DepKind::Dev,
+                Some("build") => DepKind::Build,
+                Some(other) => return Err(format!("{name} -> {dep_name}: unknown kind `{other}`")),
+            };
+            deps.push(Dep {
+                name: dep_name.to_owned(),
+                req: dep
+                    .get("req")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*")
+                    .to_owned(),
+                kind,
+                path: dep.get("path").is_some_and(Value::is_string),
+            });
+        }
+        out.push(Member {
+            name: name.to_owned(),
+            version,
+            publishable,
+            manifest,
+            deps,
+        });
+    }
+    Ok(out)
+}
+
+/// What the temporary workspace for an edge needs besides C's own rewrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// `(name, directory relative to the root)` of every publishable member except D, for `[patch.crates-io]`.
+    pub patches: Vec<(String, String)>,
+    /// Manifests (relative to the root) of the members that C reaches and that have a path entry for D.
+    pub unpath: Vec<PathBuf>,
+}
+
+/// Plans the temporary workspace for `edge`: see the module documentation.
+///
+/// # Errors
+///
+/// Returns a message when C or D is not a member, or for the upward conflict: a member C reaches requires D
+/// above C's floor, so the floor cannot be reached.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn plan(members: &[Member], edge: &Edge) -> Result<Plan, String> {
+    let find = |name: &str| {
+        members
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("`{name}` is not a workspace member"))
+    };
+    find(&edge.to)?;
+    let c = find(&edge.from)?;
+    let mut patches: Vec<(String, String)> = members
+        .iter()
+        .filter(|m| m.publishable && m.name != edge.to)
+        .map(|m| (m.name.clone(), m.rel_dir()))
+        .collect();
+    patches.sort();
+    // C's closure over path dependencies that are built (not dev); D is not traversed.
+    let mut seen = BTreeSet::from([c.name.as_str()]);
+    let mut stack = vec![c];
+    let mut reached: Vec<&Member> = Vec::new();
+    while let Some(m) = stack.pop() {
+        for dep in &m.deps {
+            if !dep.path || dep.kind == DepKind::Dev || dep.name == edge.to {
+                continue;
+            }
+            if let Some(next) = members.iter().find(|x| x.name == dep.name)
+                && seen.insert(next.name.as_str())
+            {
+                reached.push(next);
+                stack.push(next);
+            }
+        }
+    }
+    reached.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut unpath = Vec::new();
+    for s in reached {
+        if !s.deps.iter().any(|d| d.name == edge.to && d.path) {
+            continue;
+        }
+        for dep in s
+            .deps
+            .iter()
+            .filter(|d| d.name == edge.to && d.kind != DepKind::Dev)
+        {
+            let lower =
+                lower_bound(&dep.req).map_err(|e| format!("{} -> {}: {e}", s.name, edge.to))?;
+            if lower > edge.lower {
+                return Err(format!(
+                    "{} requires {} \"{}\", above {}'s floor {}; raise {}'s requirement on {} to {lower}",
+                    s.name, edge.to, dep.req, edge.from, edge.lower, edge.from, edge.to
+                ));
+            }
+        }
+        unpath.push(s.manifest.clone());
+    }
+    Ok(Plan { patches, unpath })
+}
+
+/// Appends a `[patch.crates-io]` section that maps each `(name, relative directory)` to its path.
+///
+/// # Errors
+///
+/// Fails closed when the manifest already has a `[patch.crates-io]` section.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn add_patch_section(
+    root_manifest: &str,
+    patches: &[(String, String)],
+) -> Result<String, String> {
+    let has_patch = root_manifest.lines().any(|l| {
+        let l = l.trim();
+        l.starts_with("[patch") && l.contains("crates-io")
+    });
+    if has_patch {
+        return Err("the root manifest already has a `[patch.crates-io]` section".to_owned());
+    }
+    let mut out = root_manifest.to_owned();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\n[patch.crates-io]\n");
+    for (name, dir) in patches {
+        out.push_str(&format!("{name} = {{ path = \"{dir}\" }}\n"));
+    }
+    Ok(out)
+}
+
+/// Checks the single-copy invariant on a resolved lock file: no `registry+` package may carry the name of a
+/// workspace member other than `dep`.
+///
+/// # Errors
+///
+/// Returns a message naming each such package.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn registry_copies(lock: &str, members: &[Member], dep: &str) -> Result<(), String> {
+    let copies: Vec<String> = lock_entries(lock)
+        .into_iter()
+        .filter(|(name, _, source)| {
+            source.starts_with("registry+")
+                && name != dep
+                && members.iter().any(|m| &m.name == name)
+        })
+        .map(|(name, version, _)| {
+            let local = members
+                .iter()
+                .find(|m| m.name == name)
+                .map_or_else(String::new, |m| format!(" (this tree has {})", m.version));
+            format!("{name} {version}{local}")
+        })
+        .collect();
+    if copies.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the resolved graph has a crates.io copy of a workspace crate besides {dep}: {}; the path patch \
+             was not used (version or features not satisfied), so the build would see two copies",
+            copies.join(", ")
+        ))
+    }
+}
+
+/// The requirement that the crates.io copy of `dep` in `metadata` has on `sibling`, as a sentence for the
+/// `registry_copies` failure. `None` when the document has no such package or dependency.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn registry_requirement(metadata: &Value, dep: &str, sibling: &str) -> Option<String> {
+    let packages = metadata.get("packages")?.as_array()?;
+    let registry = packages.iter().find(|p| {
+        p.get("name").and_then(Value::as_str) == Some(dep)
+            && p.get("source")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("registry+"))
+    })?;
+    let version = registry.get("version")?.as_str()?;
+    let req = registry
+        .get("dependencies")?
+        .as_array()?
+        .iter()
+        .find(|d| {
+            d.get("name").and_then(Value::as_str) == Some(sibling)
+                && d.get("kind").is_none_or(Value::is_null)
+        })?
+        .get("req")?
+        .as_str()?;
+    Some(format!(
+        "crates.io {dep} {version} requires {sibling} \"{req}\""
+    ))
+}
+
+/// Reads the edges to check from `cargo metadata --format-version 1` output.
+///
+/// # Errors
+///
+/// Returns a message when the document lacks the expected fields or a requirement cannot be read.
+pub fn edges(metadata: &Value) -> Result<Vec<Edge>, String> {
+    let workspace = workspace_packages(metadata)?;
     let local_version = |name: &str| -> Option<Version> {
         workspace
             .iter()
@@ -375,6 +665,30 @@ fn build_failure(edge: &Edge, output: &str) -> String {
 ///
 /// Fails closed when no entry is found or one has a form this does not understand.
 pub fn rewrite_manifest(manifest: &str, dep: &str, lower: Version) -> Result<String, String> {
+    rewrite_entries(manifest, dep, &Pin::Exact(lower))
+}
+
+/// Drops the `path` of the `dep` entries of a manifest and keeps their `version` and every other key, so
+/// the entry resolves from the registry under its own requirement.
+///
+/// # Errors
+///
+/// Fails closed in the same cases as [`rewrite_manifest`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn unpath_manifest(manifest: &str, dep: &str) -> Result<String, String> {
+    rewrite_entries(manifest, dep, &Pin::Keep)
+}
+
+/// What to do with the `version` of a rewritten dependency entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pin {
+    /// `version = "=lower"`.
+    Exact(Version),
+    /// Leave the requirement as written.
+    Keep,
+}
+
+fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<String, String> {
     let path_re = Regex::new(r#"\s*path\s*=\s*"[^"]*"\s*,?"#).map_err(|e| e.to_string())?;
     let version_re = Regex::new(r#"version\s*=\s*"[^"]*""#).map_err(|e| e.to_string())?;
     let entry =
@@ -392,8 +706,14 @@ pub fn rewrite_manifest(manifest: &str, dep: &str, lower: Version) -> Result<Str
                 return Err(format!("cannot rewrite the `{dep}` entry: {trimmed}"));
             }
             let no_path = path_re.replace(line, "");
-            let rewritten = version_re.replace(&no_path, format!(r#"version = "={lower}""#));
-            out.push_str(&rewritten);
+            match pin {
+                Pin::Exact(lower) => {
+                    let rewritten =
+                        version_re.replace(&no_path, format!(r#"version = "={lower}""#));
+                    out.push_str(&rewritten);
+                }
+                Pin::Keep => out.push_str(&no_path),
+            }
             changed += 1;
         } else {
             out.push_str(line);
@@ -415,10 +735,16 @@ fn lock_entries(lock: &str) -> BTreeSet<(String, String, String)> {
             out.insert((std::mem::take(n), std::mem::take(v), std::mem::take(s)));
         }
     };
+    // Fields count only inside a `[[package]]`: any other header (such as a trailing `[[patch.unused]]`)
+    // ends the package, and its own `name`/`version` lines are not packages.
+    let mut in_package = false;
     for line in lock.lines() {
         let line = line.trim();
-        if line == "[[package]]" {
+        if line.starts_with('[') {
             flush(&mut name, &mut version, &mut source);
+            in_package = line == "[[package]]";
+        } else if !in_package {
+            continue;
         } else if let Some(v) = line.strip_prefix("name = ") {
             name = v.trim_matches('"').to_owned();
         } else if let Some(v) = line.strip_prefix("version = ") {
@@ -821,19 +1147,24 @@ mod tests {
 
     fn metadata() -> Value {
         json!({
+            "workspace_root": "/w",
             "workspace_members": ["core 0.1.1", "client 0.1.0", "tui 0.1.1", "xtask 0.0.0"],
             "packages": [
-                {"id": "core 0.1.1", "name": "core", "version": "0.1.1", "publish": null, "dependencies": []},
-                {"id": "client 0.1.0", "name": "client", "version": "0.1.0", "publish": null, "dependencies": [
+                {"id": "core 0.1.1", "name": "core", "version": "0.1.1", "publish": null,
+                 "manifest_path": "/w/core/Cargo.toml", "dependencies": []},
+                {"id": "client 0.1.0", "name": "client", "version": "0.1.0", "publish": null,
+                 "manifest_path": "/w/client/Cargo.toml", "dependencies": [
                     {"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"},
                     {"name": "core", "req": "^0.1.1", "kind": "dev", "path": "/w/core"},
                     {"name": "serde", "req": "^1", "kind": null, "path": null}
                 ]},
-                {"id": "tui 0.1.1", "name": "tui", "version": "0.1.1", "publish": null, "dependencies": [
+                {"id": "tui 0.1.1", "name": "tui", "version": "0.1.1", "publish": null,
+                 "manifest_path": "/w/tui/Cargo.toml", "dependencies": [
                     {"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"},
                     {"name": "client", "req": "^0.1", "kind": null, "path": "/w/client"}
                 ]},
-                {"id": "xtask 0.0.0", "name": "xtask", "version": "0.0.0", "publish": [], "dependencies": [
+                {"id": "xtask 0.0.0", "name": "xtask", "version": "0.0.0", "publish": [],
+                 "manifest_path": "/w/xtask/Cargo.toml", "dependencies": [
                     {"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"}
                 ]},
                 {"id": "outsider 1.0.0", "name": "outsider", "version": "1.0.0", "dependencies": []}
@@ -910,6 +1241,271 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
         assert!(err.contains("a 1.0.0"), "{err}");
         let dropped = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n";
         assert!(lock_diff_only_adds_or_touches(before, dropped, "core").is_ok());
+    }
+
+    #[test]
+    fn a_trailing_patch_unused_block_does_not_alter_the_last_package() {
+        let lock = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"core\"\nversion = \"0.1.1\"\nsource = \"registry+x\"\ndependencies = [\n \"a\",\n]\n";
+        let with_unused = format!(
+            "{lock}\n[[patch.unused]]\nname = \"ghost\"\nversion = \"9.9.9\"\n\n[metadata]\nname = \"zzz\"\n"
+        );
+        assert_eq!(lock_entries(lock), lock_entries(&with_unused));
+        assert_eq!(lock_entries(lock).len(), 2);
+        assert!(lock_diff_only_adds_or_touches(lock, &with_unused, "core").is_ok());
+    }
+
+    fn meta_members() -> Vec<Member> {
+        members(&metadata()).unwrap()
+    }
+
+    fn find_edge(from: &str, to: &str) -> Edge {
+        edges(&metadata())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap()
+    }
+
+    #[test]
+    fn members_are_read_from_the_metadata() {
+        let all = meta_members();
+        let names: Vec<&str> = all.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["core", "client", "tui", "xtask"]);
+        assert_eq!(all[1].manifest, PathBuf::from("client/Cargo.toml"));
+        assert_eq!(all[1].rel_dir(), "client");
+        assert!(all[0].publishable && !all[3].publishable);
+        assert_eq!(all[1].version, v("0.1.0"));
+        let kinds: Vec<DepKind> = all[1].deps.iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, [DepKind::Normal, DepKind::Dev, DepKind::Normal]);
+        assert!(all[1].deps[0].path && !all[1].deps[2].path);
+        assert_eq!(all[1].deps[0].req, "^0.1.1");
+    }
+
+    #[test]
+    fn member_parsing_fails_closed() {
+        let mut no_root = metadata();
+        no_root.as_object_mut().unwrap().remove("workspace_root");
+        assert!(members(&no_root).is_err());
+        let mut outside = metadata();
+        outside["packages"][0]["manifest_path"] = json!("/elsewhere/Cargo.toml");
+        assert!(members(&outside).unwrap_err().contains("outside"));
+        let mut bad_kind = metadata();
+        bad_kind["packages"][1]["dependencies"][0]["kind"] = json!("weird");
+        assert!(members(&bad_kind).is_err());
+        let mut build = metadata();
+        build["packages"][1]["dependencies"][2]["kind"] = json!("build");
+        assert_eq!(members(&build).unwrap()[1].deps[2].kind, DepKind::Build);
+        let mut no_manifest = metadata();
+        no_manifest["packages"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_path");
+        assert!(members(&no_manifest).is_err());
+    }
+
+    #[test]
+    fn the_root_member_is_patched_as_a_dot() {
+        let mut root = meta_members();
+        root[0].manifest = PathBuf::from("Cargo.toml");
+        assert_eq!(root[0].rel_dir(), ".");
+    }
+
+    fn patch_names(plan: &Plan) -> Vec<&str> {
+        plan.patches.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn plan_for_tui_to_client_patches_core_and_tui() {
+        let plan = plan(&meta_members(), &find_edge("tui", "client")).unwrap();
+        assert_eq!(patch_names(&plan), ["core", "tui"]);
+        assert_eq!(plan.patches[0], ("core".to_owned(), "core".to_owned()));
+        assert!(plan.unpath.is_empty());
+    }
+
+    #[test]
+    fn plan_for_tui_to_core_unpaths_the_client() {
+        let plan = plan(&meta_members(), &find_edge("tui", "core")).unwrap();
+        assert_eq!(patch_names(&plan), ["client", "tui"]);
+        assert_eq!(plan.unpath, [PathBuf::from("client/Cargo.toml")]);
+    }
+
+    #[test]
+    fn plan_for_client_to_core_unpaths_nothing() {
+        let plan = plan(&meta_members(), &find_edge("client", "core")).unwrap();
+        assert_eq!(patch_names(&plan), ["client", "tui"]);
+        assert!(plan.unpath.is_empty());
+    }
+
+    #[test]
+    fn plan_ignores_dev_only_reach_and_unknown_members() {
+        // A dev dependency of C is not built by `cargo check -p C`, so it is not unpathed.
+        let mut m = meta_members();
+        let tui = m.iter_mut().find(|x| x.name == "tui").unwrap();
+        tui.deps.retain(|d| d.name != "client");
+        tui.deps.push(Dep {
+            name: "client".into(),
+            req: "^0.1".into(),
+            kind: DepKind::Dev,
+            path: true,
+        });
+        assert!(
+            plan(&m, &find_edge("tui", "core"))
+                .unwrap()
+                .unpath
+                .is_empty()
+        );
+        let ghost = Edge {
+            from: "ghost".into(),
+            ..find_edge("tui", "core")
+        };
+        assert!(plan(&m, &ghost).is_err());
+        let ghost_to = Edge {
+            to: "ghost".into(),
+            ..find_edge("tui", "core")
+        };
+        assert!(plan(&m, &ghost_to).is_err());
+    }
+
+    #[test]
+    fn plan_reports_the_upward_conflict_as_raise() {
+        for req in ["^0.1.3", "^0.2.0"] {
+            let mut m = metadata();
+            m["packages"][1]["dependencies"][0]["req"] = json!(req);
+            let found = members(&m).unwrap();
+            // tui -> core has floor 0.1.1; the client it reaches requires core above that.
+            let edge = edges(&m)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.from == "tui" && e.to == "core")
+                .unwrap();
+            let err = plan(&found, &edge).unwrap_err();
+            assert!(err.contains("raise"), "{err}");
+            assert!(err.contains("client requires core"), "{err}");
+        }
+        // A requirement at or below the floor is fine.
+        let mut m = metadata();
+        m["packages"][1]["dependencies"][0]["req"] = json!("^0.1.0");
+        let found = members(&m).unwrap();
+        assert!(plan(&found, &find_edge("tui", "core")).is_ok());
+        // An unreadable requirement is an error too.
+        m["packages"][1]["dependencies"][0]["req"] = json!("<0.3");
+        assert!(plan(&members(&m).unwrap(), &find_edge("tui", "core")).is_err());
+    }
+
+    #[test]
+    fn unpath_keeps_the_requirement_and_every_other_key() {
+        let out = unpath_manifest(CLIENT_MANIFEST, "llm-discovery").unwrap();
+        assert!(out.contains(r#"llm-discovery = { version = "0.1.1", default-features = false }"#));
+        assert!(out.contains(r#"llm-discovery = { version = "0.1.1", features = ["blocking"] }"#));
+        assert!(!out.contains("path ="));
+        assert!(!out.contains("=0.1.1"));
+        assert!(out.contains("serde = \"1\""));
+    }
+
+    #[test]
+    fn unpath_fails_closed() {
+        assert!(unpath_manifest(CLIENT_MANIFEST, "absent").is_err());
+        let ws = "[dependencies]\nllm-discovery = { workspace = true }\n";
+        assert!(unpath_manifest(ws, "llm-discovery").is_err());
+        let nov = "[dependencies]\nllm-discovery = { path = \"../x\" }\n";
+        assert!(unpath_manifest(nov, "llm-discovery").is_err());
+    }
+
+    #[test]
+    fn the_patch_section_is_appended_with_forward_slashes() {
+        let patches = vec![
+            ("core".to_owned(), "crates/core".to_owned()),
+            ("tui".to_owned(), "crates/tui".to_owned()),
+        ];
+        let out = add_patch_section("[workspace]\nmembers = [\"crates/*\"]", &patches).unwrap();
+        assert_eq!(
+            out,
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[patch.crates-io]\ncore = { path = \"crates/core\" }\ntui = { path = \"crates/tui\" }\n"
+        );
+        for existing in [
+            "[patch.crates-io]\nx = { path = \"x\" }\n",
+            "[patch.\"crates-io\"]\n",
+        ] {
+            let err = add_patch_section(existing, &patches).unwrap_err();
+            assert!(err.contains("[patch.crates-io]"), "{err}");
+        }
+        // A patch for another registry is not ours to refuse.
+        assert!(add_patch_section("[patch.\"https://example.com/idx\"]\n", &patches).is_ok());
+    }
+
+    const REG: &str = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+
+    fn lock_pkg(name: &str, version: &str, registry: bool) -> String {
+        let source = if registry {
+            format!("{REG}\n")
+        } else {
+            String::new()
+        };
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{source}\n")
+    }
+
+    fn real_members() -> Vec<Member> {
+        ["llm-discovery", "llm-discovery-client", "llm-discovery-tui"]
+            .into_iter()
+            .map(|name| Member {
+                name: name.to_owned(),
+                version: v("0.1.2"),
+                publishable: true,
+                manifest: PathBuf::from(format!("crates/{name}/Cargo.toml")),
+                deps: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_copies_of_a_sibling_fail_the_invariant() {
+        // The failing shape of run 49017630768: path core, plus the registry core that the registry client uses.
+        let lock = format!(
+            "{}{}{}{}",
+            lock_pkg("llm-discovery", "0.1.2", false),
+            lock_pkg("llm-discovery", "0.1.2", true),
+            lock_pkg("llm-discovery-client", "0.1.0", true),
+            lock_pkg("llm-discovery-tui", "0.1.2", false)
+        );
+        let err = registry_copies(&lock, &real_members(), "llm-discovery-client").unwrap_err();
+        assert!(err.contains("llm-discovery 0.1.2"), "{err}");
+        assert!(!err.contains("llm-discovery-tui"), "{err}");
+    }
+
+    #[test]
+    fn the_patched_shape_passes_the_invariant() {
+        let lock = format!(
+            "{}{}{}{}{}",
+            lock_pkg("llm-discovery", "0.1.2", false),
+            lock_pkg("llm-discovery-client", "0.1.0", true),
+            lock_pkg("llm-discovery-tui", "0.1.2", false),
+            lock_pkg("serde", "1.0.0", true),
+            "[[patch.unused]]\nname = \"llm-discovery\"\nversion = \"0.1.2\"\n"
+        );
+        assert!(registry_copies(&lock, &real_members(), "llm-discovery-client").is_ok());
+        // A registry entry for D itself is allowed.
+        let own = lock_pkg("llm-discovery", "0.1.2", true);
+        assert!(registry_copies(&own, &real_members(), "llm-discovery").is_ok());
+    }
+
+    #[test]
+    fn the_registry_requirement_is_read_from_the_metadata() {
+        let m = json!({"packages": [
+            {"name": "client", "version": "0.1.0", "source": "path+file:///w", "dependencies": []},
+            {"name": "client", "version": "0.1.0",
+             "source": "registry+https://github.com/rust-lang/crates.io-index",
+             "dependencies": [
+                {"name": "core", "req": "^0.1.2", "kind": "dev"},
+                {"name": "core", "req": "^0.1.2", "kind": null}
+             ]}
+        ]});
+        assert_eq!(
+            registry_requirement(&m, "client", "core").unwrap(),
+            "crates.io client 0.1.0 requires core \"^0.1.2\""
+        );
+        assert_eq!(registry_requirement(&m, "client", "other"), None);
+        assert_eq!(registry_requirement(&m, "absent", "core"), None);
+        assert_eq!(registry_requirement(&json!({}), "client", "core"), None);
     }
 
     #[test]
