@@ -1,4 +1,4 @@
-//! A blocking mirror of the async API, behind the `blocking` feature (D60).
+//! A blocking mirror of the async API, behind the `blocking` feature.
 //!
 //! The factories and the clients have the async names and accessors. Every call is *spawned* onto a private
 //! two-worker runtime (created on first use and kept for the life of the process) and the caller waits on a
@@ -191,7 +191,7 @@ impl ChatClient {
         run(async move { client.chat(request).await })
     }
 
-    /// One streamed call. Dropping the iterator cancels the request at once (D60).
+    /// One streamed call. Dropping the iterator cancels the request at once.
     pub fn stream(&self, request: impl Into<ChatRequest>) -> ChatIter {
         let request = request.into();
         let client = self.inner.clone();
@@ -473,7 +473,7 @@ impl fmt::Debug for EmbeddingClient {
     }
 }
 
-/// The blocking [`crate::EndpointClient`]: bound to one request origin (D6). Cloning is cheap.
+/// The blocking [`crate::EndpointClient`]: bound to one request origin. Cloning is cheap.
 #[derive(Clone)]
 pub struct EndpointClient {
     inner: crate::EndpointClient,

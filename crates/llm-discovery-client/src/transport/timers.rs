@@ -65,9 +65,9 @@ pub(super) fn body_error(e: reqwest::Error, request: Option<Duration>) -> Transp
             after: request.unwrap_or_default(),
         };
     }
-    TransportError::Request {
-        reason: super::describe(e),
-    }
+    // Any other failure while the body is read (reqwest reports a reset or an early close as a body or
+    // decode error; the client asks for no content encoding) is a truncated reply.
+    TransportError::BodyReset
 }
 
 /// Reads a response body chunk by chunk under the timers.

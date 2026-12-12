@@ -96,6 +96,9 @@ pub(crate) enum TransportError {
         /// Which limit.
         what: &'static str,
     },
+    /// The connection broke while the reply body was being read (a reset or an early close).
+    #[error("the connection closed while the reply was being read")]
+    BodyReset,
     /// Any other failure to send the request or read the response. The text never contains the URL.
     #[error("request failed: {reason}")]
     Request {

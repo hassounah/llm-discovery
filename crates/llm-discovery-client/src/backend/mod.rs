@@ -94,6 +94,12 @@ const RESERVED_KEYS: [&str; 9] = [
 /// Unicode case folding, so `ſ` (U+017F) reads as `s` and `K` (U+212A) as `k`; both are folded before the
 /// ASCII case-insensitive comparison.
 fn is_reserved(key: &str) -> bool {
+    is_one_of(key, &RESERVED_KEYS)
+}
+
+/// Whether `key` names one of `reserved` to a server, with the folding of [`is_reserved`]. Embedding
+/// requests use it with their own list.
+pub(crate) fn is_one_of(key: &str, reserved: &[&str]) -> bool {
     let folded: String = key
         .chars()
         .map(|c| match c {
@@ -102,7 +108,7 @@ fn is_reserved(key: &str) -> bool {
             other => other,
         })
         .collect();
-    RESERVED_KEYS
+    reserved
         .iter()
         .any(|reserved| reserved.eq_ignore_ascii_case(&folded))
 }

@@ -1,4 +1,4 @@
-//! Messages and content parts (TRD 4.3: D8, D9, D10, D45, D55).
+//! Messages and content parts.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -528,12 +528,9 @@ impl ToolCall {
             value => serde_json::from_value(value.clone()),
         };
         parsed.map_err(|e| {
-            ClientError::decode_with(
-                &format!("tool call '{}'", self.name),
-                None,
-                &e.to_string(),
-                clean,
-            )
+            // The name came from the server too: a key echoed into it is removed like the reason's.
+            let name = clean(&format!("tool call '{}'", self.name), 256);
+            ClientError::decode_with(&name, None, &e.to_string(), clean)
         })
     }
 }

@@ -1,4 +1,4 @@
-//! What a model is reported to support (D7, D51).
+//! What a model is reported to support.
 
 use llm_discovery::{ModelCard, ModelFeature};
 

@@ -1,4 +1,4 @@
-//! Embedding requests and results, the embedding traits and `EmbeddingClient` (TRD 4.4, 4.2, D53).
+//! Embedding requests and results, the embedding traits and `EmbeddingClient`.
 
 use std::fmt;
 use std::future::Future;
@@ -107,7 +107,7 @@ impl Embeddings {
 }
 
 /// An embedding model: the object-safe trait that [`EmbeddingClient`] and the [mock](crate::mock)
-/// implement. Methods added after 0.1.0 always have a default body (D4).
+/// implement. Methods added after 0.1.0 always have a default body.
 pub trait EmbeddingModel: Send + Sync {
     /// The model id this client talks to.
     fn model_id(&self) -> &str;

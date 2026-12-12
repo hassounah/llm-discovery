@@ -154,6 +154,137 @@ fn the_log_filter_advice_names_every_backend_target() {
         let lone = format!("EnvFilter::new(\"info,{target}=off\")");
         assert!(!text.contains(&lone), "the README advises only {lone}");
     }
+    // The library also logs server-supplied values at WARN, so the advice holds at every level.
+    assert!(
+        text.contains("`WARN`") && text.contains("at any level") && text.contains("at every level"),
+        "the README must say the library logs server values at WARN and that the filter is for every level"
+    );
+}
+
+#[test]
+fn the_hand_built_record_in_the_readme_is_the_one_the_crate_docs_run() {
+    // The README block is `text` (it is a fragment); the crate docs carry the same lines as a doctest.
+    let readme = readme();
+    let block: Vec<&str> = readme
+        .split("```text\n")
+        .filter_map(|part| part.split("```").next())
+        .find(|part| part.contains("DiscoveredModel::at"))
+        .expect("the README has the hand-built record block")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert!(block.len() >= 4, "{block:?}");
+    let lib = std::fs::read_to_string(root().join("src/lib.rs")).expect("src/lib.rs");
+    let doc: Vec<&str> = lib
+        .lines()
+        .filter_map(|l| l.strip_prefix("//! "))
+        .map(str::trim)
+        .collect();
+    for line in block {
+        // The doctest declares the record the same way, with `let mut` and the same calls.
+        assert!(
+            doc.contains(&line.trim()),
+            "the README line is not in the crate docs doctest: {line}"
+        );
+    }
+}
+
+// --- Review and decision IDs in the public docs (UX-M3) ----------------------------------------------
+
+/// The reason a doc line names a review or decision ID, the backend library or the TRD, if it does.
+fn internal_reference(line: &str) -> Option<String> {
+    let text = line
+        .trim_start()
+        .trim_start_matches('/')
+        .trim_start_matches('!');
+    if text.contains('§') {
+        return Some("a section sign".to_owned());
+    }
+    for word in text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if let Some(rest) = word.strip_prefix('D')
+            && digits(rest)
+        {
+            return Some(format!("decision ID {word}"));
+        }
+        if let Some((head, tail)) = word.split_once('-')
+            && !head.is_empty()
+            && head.bytes().all(|b| b.is_ascii_uppercase())
+            && head.len() <= 2
+            && let Some(num) = tail.strip_prefix(['M', 'L', 'H'])
+            && digits(num)
+        {
+            return Some(format!("review ID {word}"));
+        }
+        if word == "TRD" || word.eq_ignore_ascii_case("rig") || word == "rig_core" {
+            return Some(format!("the word {word}"));
+        }
+    }
+    None
+}
+
+/// The source files whose `///` and `//!` lines are public documentation: everything outside the private
+/// backend, transport and dispatch modules, up to each file's test module.
+fn public_doc_lines() -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    let src = root().join("src");
+    for entry in std::fs::read_dir(&src).expect("src/") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
+        if name == "dispatch.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("source");
+        for (n, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("#[cfg(test)]") {
+                break;
+            }
+            let t = line.trim_start();
+            if t.starts_with("///") || t.starts_with("//!") {
+                out.push((name.to_owned(), n + 1, line.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_lint_for_internal_references_sees_each_kind() {
+    for line in [
+        "/// Cleans text (the D13 pipeline).",
+        "//! See the TRD.",
+        "/// the rig's retry table",
+        "/// Fixed for S-M6.",
+        "/// as UX-M3 says",
+        "/// see §6.2",
+    ] {
+        assert!(internal_reference(line).is_some(), "{line}");
+    }
+    for line in [
+        "/// Cleans text, capped.",
+        "/// A rigid table; DNS and D-day are not IDs.",
+        "/// The `OK-M` form is not an ID.",
+    ] {
+        assert!(internal_reference(line).is_none(), "{line}");
+    }
+}
+
+#[test]
+fn public_docs_name_no_review_ids_decision_ids_or_the_backend_library() {
+    let mut found = Vec::new();
+    for (file, line, text) in public_doc_lines() {
+        if let Some(why) = internal_reference(&text) {
+            found.push(format!("src/{file}:{line}: {why}: {}", text.trim()));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "internal references in public docs:\n{}",
+        found.join("\n")
+    );
 }
 
 fn normalised(text: &str) -> String {

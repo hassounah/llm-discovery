@@ -339,6 +339,33 @@ fn first_byte_timeout_is_honoured() {
 }
 
 #[test]
+fn an_empty_model_id_is_refused_on_the_first_call() {
+    let _serial = serial();
+    let origin = llm_discovery_client::Url::parse("http://127.0.0.1:9").expect("url");
+    let endpoint = DiscoveredEndpoint::new(&origin)
+        .expect("endpoint")
+        .with_provider(ProviderId::OLLAMA);
+    let client = blocking::endpoint_client(&endpoint, None).expect("client");
+    let chat = client.chat_model("");
+    assert!(matches!(
+        chat.chat("hi"),
+        Err(ClientError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        chat.stream("hi").next(),
+        Some(Err(ClientError::InvalidRequest { .. }))
+    ));
+    assert!(matches!(
+        client.chat_model("tiny").with_model(" ").chat("hi"),
+        Err(ClientError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        client.embedding_model("").embed_texts(vec!["a".to_owned()]),
+        Err(ClientError::InvalidRequest { .. })
+    ));
+}
+
+#[test]
 fn the_endpoint_client_lists_and_hands_out_clients() {
     let runtime = Runtime::new().expect("runtime");
     let server = runtime.block_on(async {

@@ -506,12 +506,20 @@ fn each_transport_failure_maps_to_its_variant() {
             TransportError::Request { reason: "x".into() },
             ErrorKind::Protocol,
         ),
+        (TransportError::BodyReset, ErrorKind::Protocol),
     ];
     for (error, kind) in cases {
         let label = format!("{error:?}");
         let out = mapped(&transport(error));
         assert_eq!(out.kind(), kind, "{label} -> {out:?}");
     }
+}
+
+#[test]
+fn a_connection_reset_while_the_body_is_read_is_a_transient_truncation() {
+    let out = mapped(&transport(TransportError::BodyReset));
+    assert!(matches!(out, ClientError::Truncated { .. }), "{out:?}");
+    assert!(out.is_transient());
 }
 
 #[test]

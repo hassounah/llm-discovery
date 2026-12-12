@@ -67,6 +67,17 @@ impl RigBackend {
         }
     }
 
+    /// A client made with an empty model id (`EndpointClient::chat_model("")`, `with_model("")`) is
+    /// refused at its first call, as the factories refuse a record with no model id.
+    fn check_model(&self) -> Result<(), ClientError> {
+        if self.target.model.trim().is_empty() {
+            return Err(ClientError::invalid_request(
+                "the model id is empty; give the id the server lists",
+            ));
+        }
+        Ok(())
+    }
+
     fn context(&self) -> ErrorContext<'_> {
         ErrorContext {
             origin: &self.origin,
@@ -79,6 +90,7 @@ impl RigBackend {
 impl Backend for RigBackend {
     fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatResponse, ClientError>> {
         Box::pin(async move {
+            self.check_model()?;
             super::precheck(
                 self.target.protocol,
                 dialects::features(self.target.protocol, self.target.provider.as_ref()),
@@ -104,19 +116,20 @@ impl Backend for RigBackend {
 
     fn stream(&self, request: ChatRequest) -> ChatStream {
         let features = dialects::features(self.target.protocol, self.target.provider.as_ref());
-        if let Err(error) = super::precheck(self.target.protocol, features, &request) {
+        if let Err(error) = self
+            .check_model()
+            .and_then(|()| super::precheck(self.target.protocol, features, &request))
+        {
             return ChatStream::from_events([Err(error)]);
         }
         stream::stream(&self.model, request, self.target.protocol, self.context())
     }
 
     fn embed(&self, request: EmbeddingRequest) -> BoxFuture<'_, Result<Embeddings, ClientError>> {
-        Box::pin(embed::embed(
-            &self.transport,
-            &self.target,
-            self.context(),
-            request,
-        ))
+        Box::pin(async move {
+            self.check_model()?;
+            embed::embed(&self.transport, &self.target, self.context(), request).await
+        })
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<String>, ClientError>> {

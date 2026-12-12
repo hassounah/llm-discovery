@@ -305,6 +305,30 @@ async fn reserved_keys_and_empty_inputs_are_refused_before_any_io() {
 }
 
 #[tokio::test]
+async fn reserved_embedding_keys_match_in_any_case_like_the_chat_ones() {
+    let server = MockServer::start().await;
+    let client = embedder(&server, ProviderId::VLLM);
+    for key in ["Model", "MODEL", "Input", "iNPUT"] {
+        let mut request = EmbeddingRequest::new(inputs(1));
+        request.extra_body = Some(extra(&json!({ key: "smuggled" })));
+        assert!(
+            matches!(
+                client.embed(request).await,
+                Err(ClientError::InvalidRequest { .. })
+            ),
+            "{key} was not refused"
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn an_ollama_options_value_that_is_not_an_object_is_refused() {
     let server = MockServer::start().await;
     let client = embedder(&server, ProviderId::OLLAMA);

@@ -111,6 +111,7 @@ fn map_http(http: &HttpError, ctx: &ErrorContext<'_>) -> ClientError {
             },
         ),
         TransportError::Timeout { after } => ClientError::timeout(origin, model, *after),
+        TransportError::BodyReset => ClientError::truncated(origin, model),
         TransportError::TooLarge { limit, what } => {
             ClientError::too_large(origin, model, *limit, what)
         }

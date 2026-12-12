@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use llm_discovery_client::{
-    ApiKey, ChatClient, ChatRequest, ClientError, ClientOptions, DiscoveredModel, EmbeddingRequest,
-    ModelInfo, ProviderId, Url, chat_model, chat_model_with, embedding_model, endpoint_client,
+    ApiKey, ChatClient, ChatModelExt, ChatRequest, ClientError, ClientOptions, DiscoveredModel,
+    EmbeddingRequest, ModelInfo, ProviderId, Url, chat_model, chat_model_with, embedding_model,
+    endpoint_client,
 };
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -324,6 +325,70 @@ async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
             .expect_err("an undecodable reply"),
     );
 
+    // A server that echoes the key into `finish_reason`, unary and streamed: the backend library logs that
+    // field at WARN, so no record from any target may hold the key (the test below the records checks
+    // every target), and nothing the client builds may show it.
+    let echoing = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            CHAT_OK.replace(
+                r#""finish_reason":"stop""#,
+                &format!(r#""finish_reason":"{KEY}""#),
+            ),
+            "application/json",
+        ))
+        .up_to_n_times(1)
+        .mount(&echoing)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            sse("hi").replace(
+                r#""finish_reason":"stop""#,
+                &format!(r#""finish_reason":"{KEY}""#),
+            ),
+            "text/event-stream",
+        ))
+        .mount(&echoing)
+        .await;
+    let echo_chat = chat_model(&record(&echoing), Some(key())).expect("a client");
+    match echo_chat.chat(ChatRequest::from(PROMPT)).await {
+        // The finish reason is the caller's data; only logs and errors are checked.
+        Ok(_) => {}
+        Err(error) => errors.push(error),
+    }
+    match echo_chat
+        .stream(ChatRequest::from(PROMPT))
+        .collect_response()
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => errors.push(error),
+    }
+
+    // A tool call whose name is the key and whose arguments cannot be decoded: the Decode error names the
+    // call, and the name is server text too.
+    let tooling = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"id":"c","object":"chat.completion","created":1,"model":"tiny","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"{KEY}","arguments":"{{not json"}}}}]}},"finish_reason":"tool_calls"}}]}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&tooling)
+        .await;
+    let tool_chat = chat_model(&record(&tooling), Some(key())).expect("a client");
+    let called = tool_chat
+        .chat(ChatRequest::from(PROMPT))
+        .await
+        .expect("a reply with a tool call");
+    let call = called.tool_calls().first().expect("the call").clone();
+    errors.push(
+        tool_chat
+            .tool_arguments::<u32>(&call)
+            .expect_err("arguments that are not JSON"),
+    );
+
     // Debug and Display of the values that can hold or see a key. The record's origin carries the key in
     // its userinfo and query, which `ModelInfo`'s Debug must not print.
     let mut info = ModelInfo::new("tiny");
@@ -377,11 +442,35 @@ async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
             .any(|(target, _, _)| target.starts_with("llm_discovery_client")),
         "the client logged nothing, so this test would pass for any reason"
     );
-    for (target, level, text) in &client_records {
+    // The documented filter (`rig=off,rig_core=off`) removes every record of the backend library. With it
+    // applied, no record from any remaining target may hold the key.
+    let filtered = client_records
+        .iter()
+        .filter(|(target, _, _)| !is_rig(target))
+        .collect::<Vec<_>>();
+    for (target, level, text) in &filtered {
         assert!(
             !holds_key(text),
-            "the key is in a {level} record of {target}: {text}"
+            "the key is in a {level} record of {target}, which the documented filter does not remove: {text}"
         );
+    }
+    // The backend library logs what the server sent, at TRACE and also at WARN (an unknown finish reason),
+    // so a server that echoes the key reaches its records. This is why the docs advise the filter at every
+    // level: prove that such records exist at WARN, so the advice is about something real.
+    let warned = client_records
+        .iter()
+        .filter(|(target, level, text)| is_rig(target) && level == "WARN" && holds_key(text))
+        .count();
+    assert!(
+        warned > 0,
+        "no WARN record of the backend library holds the echoed key; levels seen with the key: {:?}",
+        client_records
+            .iter()
+            .filter(|(target, _, text)| is_rig(target) && holds_key(text))
+            .map(|(_, level, _)| level.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    for (target, level, text) in &client_records {
         if !is_rig(target) {
             assert!(
                 !text.contains(PROMPT),
