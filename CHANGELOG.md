@@ -10,6 +10,12 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/hassounah/llm-discovery/compare/v0.1.1...v0.1.2) - 2026-12-12
+
+### Added
+
+- Llm-discovery-client crate, TUI chat pane, and release tooling for a third crate ([#22](https://github.com/hassounah/llm-discovery/pull/22))
+
 ## [0.1.1] - 2026-12-09
 
 ### Fixed
