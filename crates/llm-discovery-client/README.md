@@ -178,13 +178,21 @@ and the server answers. The full table is the
   deadline. Setting `first_byte_timeout` or `stream_idle_timeout` to `None` lets a stalled server hold the
   connection forever.
 - Logging: this crate logs at `debug` only: the operation, the origin, the path (never the query), the status
-  and the latency, never a body or a key. The backend library logs full request and reply bodies at `TRACE`
-  under `rig::completions` and `rig::streaming` (and some records under `rig_core::`), which include your
-  prompts. It also logs values the server sent, such as an unknown finish reason, at `WARN`, with no
-  scrubbing and no length cap, so a server that echoes your API key can put it into your logs at any level,
-  including `info`. Filter both targets out at every level with `rig=off,rig_core=off` (for
-  `tracing-subscriber`: `EnvFilter::new("info,rig=off,rig_core=off")`); `rig=off` alone does not silence
-  `rig_core::` records.
+  and the latency, never a body or a key. The records of the backend library are **off by default**: they are
+  dropped before they reach your `tracing` subscriber, whatever your filter says.
+  - **Why.** That library writes what the server sent word for word, before this crate can scrub it: the
+    message of an error event in a stream, an unknown finish reason, the ids of tool calls, and the id and
+    model of a reply, at `WARN` and `INFO`. A server, or a gateway in front of one, can put your API key
+    in such text ("invalid key sk-..."), so it can reach your logs at any level, including `info`, and it can
+    carry control characters that a terminal acts on. The errors you get back are scrubbed; those records
+    are not. At `TRACE` the library also logs whole request and reply bodies, which include your prompts.
+  - **Turning them on.** `ClientOptions::builder().backend_logs(true)`, to debug a call against a server
+    you trust, in a log you keep private. They appear under the targets `rig` (for example `rig::completions`)
+    and `rig_core`; set both. `EnvFilter::new("info,rig=warn,rig_core=warn")` shows its warnings, and
+    `rig=trace,rig_core=trace` adds the bodies. Leave the option off in production.
+  - **A side effect.** While a reply body is being read, the records of the HTTP libraries underneath
+    (`hyper`, `reqwest`) are dropped too; this crate's own records, including its request records, still
+    appear. `backend_logs(true)` brings them back, for servers you trust only.
 
 ## Troubleshooting
 

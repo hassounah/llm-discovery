@@ -4,6 +4,9 @@
 //! A transport failure travels inside rig's boxed HTTP error (`Transient` or `Permanent`), and
 //! `map_error` recovers it with a downcast. A non-2xx reply becomes
 //! `InvalidStatusCodeWithDetails` carrying at most 64 KiB of body (D27), as rig's own client does.
+//!
+//! The transport's own log records are wanted even though rig polls these futures with its own records
+//! dropped (see `quiet`): each send runs under the caller's dispatcher.
 
 use std::future::Future;
 
@@ -13,6 +16,7 @@ use rig_core::http_client::{
     StreamingResponse,
 };
 
+use super::quiet::audible;
 use crate::transport::{Body, BodyStream, Transport, TransportError};
 
 /// Which transport failures a retry may fix: a failed connection, a stall, a connection that broke
@@ -59,7 +63,7 @@ impl HttpClientExt for Transport {
     ) -> impl Future<Output = Result<Response<LazyBody>, Error>> + Send + 'static {
         let transport = self.clone();
         async move {
-            let reply = Transport::send(&transport, req)
+            let reply = audible(Transport::send(&transport, req))
                 .await
                 .map_err(to_http_error)?;
             if !reply.status.is_success() {
@@ -90,7 +94,7 @@ impl HttpClientExt for Transport {
     ) -> impl Future<Output = Result<StreamingResponse, Error>> + Send {
         let transport = self.clone();
         async move {
-            let reply = Transport::send_streaming(&transport, req)
+            let reply = audible(Transport::send_streaming(&transport, req))
                 .await
                 .map_err(to_http_error)?;
             if !reply.status.is_success() {

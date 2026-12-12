@@ -46,6 +46,11 @@ server sent back (the start of an error body, a structured reply's raw text) is 
   calls in `ChatResponse::tool_calls()`; run them, add a `Message::tool(call, output)` for each, and call the
   model again.
 - **A big model times out on its first request.** Raise `first_byte_timeout`, or use `stream()`.
+- **The HTTP and model library behind the client shows nothing in my logs.** Its log records are off by
+  default, because it writes server text unscrubbed and a server can echo your API key into it. The client's
+  own `debug` records, including its request records, still appear, but the records of the HTTP libraries
+  underneath (hyper, reqwest) emitted while a reply body is read are dropped too. To see them all, build the options with `backend_logs(true)`, only
+  against a server you trust, and filter its targets as the README's Security section says.
 
 ### Ollama `num_ctx` recipe
 

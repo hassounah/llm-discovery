@@ -61,6 +61,7 @@ pub struct ClientOptions {
     pub(crate) max_response_bytes: usize,
     pub(crate) max_stream_bytes: usize,
     pub(crate) user_agent: String,
+    pub(crate) backend_logs: bool,
 }
 
 impl Default for ClientOptions {
@@ -77,6 +78,7 @@ impl Default for ClientOptions {
             max_response_bytes: DEFAULT_MAX_BYTES,
             max_stream_bytes: DEFAULT_MAX_BYTES,
             user_agent: default_user_agent(),
+            backend_logs: false,
         }
     }
 }
@@ -99,6 +101,7 @@ impl fmt::Debug for ClientOptions {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_stream_bytes", &self.max_stream_bytes)
             .field("user_agent", &self.user_agent)
+            .field("backend_logs", &self.backend_logs)
             .finish()
     }
 }
@@ -130,6 +133,7 @@ pub struct ClientOptionsBuilder {
     max_response_bytes: Option<usize>,
     max_stream_bytes: Option<usize>,
     user_agent: Option<String>,
+    backend_logs: bool,
 }
 
 impl fmt::Debug for ClientOptionsBuilder {
@@ -154,6 +158,7 @@ impl fmt::Debug for ClientOptionsBuilder {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_stream_bytes", &self.max_stream_bytes)
             .field("user_agent", &self.user_agent)
+            .field("backend_logs", &self.backend_logs)
             .finish()
     }
 }
@@ -263,6 +268,34 @@ impl ClientOptionsBuilder {
         self
     }
 
+    /// Lets the HTTP and model library behind the client write its own log records to your `tracing`
+    /// subscriber. Default `false`: they are dropped.
+    ///
+    /// **Why it is off.** That library logs what the server sent, word for word, before this crate can
+    /// scrub it: the message of an error the server sends in the middle of a stream, a finish reason it does
+    /// not know, the ids of tool calls, the id and model of a reply. A server, or a gateway in front of one,
+    /// can put your API key in such text (a message like "invalid key sk-..."), and can put control
+    /// characters in it that a terminal or a log viewer acts on. The errors you get back are scrubbed; those
+    /// records are not, and they are written at `WARN` and `INFO`, which most applications keep.
+    ///
+    /// **What you still get with it off.** This crate's own records: the operation, origin, model,
+    /// protocol, status and latency of each call, at `DEBUG`, including the transport's request records.
+    /// They hold no key, no body and no server text.
+    ///
+    /// **What else is dropped.** The library also reads the reply body, and the records of the HTTP
+    /// libraries underneath it (hyper, reqwest) that are emitted during that read are dropped with its own.
+    /// Turning the option on brings them back, with the same caveat: use it only against servers you trust.
+    ///
+    /// **When to turn it on.** To debug a call against a server you trust, in a log that you treat as
+    /// secret. The library's records carry whole request and reply bodies at `TRACE`, so filter its
+    /// targets to the level you need (the README's "Security" section names them and gives a filter), and
+    /// never leave this on in production against a server you do not run.
+    #[must_use]
+    pub fn backend_logs(mut self, yes: bool) -> Self {
+        self.backend_logs = yes;
+        self
+    }
+
     /// Checks every setting and reads the CA file.
     ///
     /// # Errors
@@ -313,6 +346,7 @@ impl ClientOptionsBuilder {
             max_response_bytes,
             max_stream_bytes,
             user_agent,
+            backend_logs: self.backend_logs,
         })
     }
 }
@@ -417,6 +451,23 @@ mod tests {
         assert!(!o.accept_invalid_certs && !o.send_key_over_unverified_tls);
         assert!(o.ca.is_empty());
         assert!(o.user_agent.starts_with("llm-discovery-client/"));
+        assert!(
+            !o.backend_logs,
+            "the backend library's records are off by default"
+        );
+    }
+
+    #[test]
+    fn backend_logs_is_off_until_asked_for_and_shows_in_debug() {
+        let on = ClientOptions::builder().backend_logs(true).build().unwrap();
+        assert!(on.backend_logs);
+        assert!(format!("{on:?}").contains("backend_logs: true"));
+        let builder = ClientOptions::builder().backend_logs(true);
+        assert!(format!("{builder:?}").contains("backend_logs: true"));
+        let off = ClientOptions::builder()
+            .backend_logs(true)
+            .backend_logs(false);
+        assert!(!off.build().unwrap().backend_logs);
     }
 
     #[test]
