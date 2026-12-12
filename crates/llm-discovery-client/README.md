@@ -7,10 +7,10 @@ third-party type appears in this crate's public API.
 
 - Semver: the crate is 0.x. Minor releases may contain breaking changes (see the
   [changelog](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery-client/CHANGELOG.md)).
-- Every example takes a base URL and a model id:
-  `cargo run -p llm-discovery-client --example chat -- <base-url> <model-id>`. The
-  [`mock` example](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery-client/examples/mock.rs)
-  needs no server.
+- Except the
+  [`mock` example](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery-client/examples/mock.rs),
+  which needs no server, every example takes a base URL and a model id:
+  `cargo run -p llm-discovery-client --example chat -- <base-url> <model-id>`.
 
 ## Install
 

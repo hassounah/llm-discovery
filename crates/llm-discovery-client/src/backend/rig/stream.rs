@@ -20,13 +20,11 @@ use rig_core::completion::CompletionResponse;
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 use rig_core::streaming::{Item, PartKind, StreamEvent, Streamed};
-use serde_json::Value;
 
 use super::convert::{self, ErrorContext};
 use crate::chat::{ChatEvent, ChatRequest, ChatResponse, ChatStream};
 use crate::error::{ClientError, Scrubber};
 use crate::key::ApiKey;
-use crate::message::ToolCall;
 use crate::options::Protocol;
 
 /// Tool calls per reply (D27).
@@ -86,9 +84,11 @@ struct State {
     owned: Owned,
     parts: HashMap<usize, Part>,
     tool_calls: usize,
-    /// Calls rig reported as ended. They are held until the reply concludes, because only then is it known
-    /// which ones finished: a call cut off by the token cap ends too, and is never surfaced.
-    ended: Vec<ToolCall>,
+    /// The ids of the calls rig reported as ended, in that order. They are held until the reply concludes,
+    /// because only then is it known which ones finished: a call cut off by the token cap ends too, and is
+    /// never surfaced. Only ids are kept: the arguments (parsed, much larger than their wire bytes) are
+    /// read from the final message, so no second copy of them lives through the stream.
+    ended: Vec<String>,
     ready: VecDeque<Result<ChatEvent, ClientError>>,
     finished: bool,
 }
@@ -146,16 +146,13 @@ impl State {
         };
         match outcome {
             Ok(done) => {
-                // Only the calls the final response keeps are announced as ended, in the order they ended.
+                // Only the calls the final response keeps are announced as ended, in the order they ended,
+                // each built from the final message.
                 let ended = std::mem::take(&mut self.ended);
-                for call in ended {
-                    if done
-                        .message
-                        .tool_calls
-                        .iter()
-                        .any(|kept| kept.id == call.id)
-                    {
-                        self.ready.push_back(Ok(ChatEvent::ToolCallEnd(call)));
+                for id in ended {
+                    if let Some(kept) = done.message.tool_calls.iter().find(|kept| kept.id == id) {
+                        self.ready
+                            .push_back(Ok(ChatEvent::ToolCallEnd(kept.clone())));
                     }
                 }
                 self.ready.push_back(Ok(ChatEvent::Done(done)));
@@ -186,7 +183,7 @@ impl State {
             StreamEvent::End { content, .. } => {
                 if let Some(call) = content.as_tool_call() {
                     // At most MAX_TOOL_CALLS: every call began with a `Start`, which is capped.
-                    self.ended.push(tool_call(call));
+                    self.ended.push(call.id.to_string());
                 }
             }
         }
@@ -243,16 +240,6 @@ impl State {
                 .push_back(Ok(ChatEvent::tool_call_delta(index, json)));
         }
     }
-}
-
-/// A tool call as the crate's own type. Arguments that were not a JSON object come through as the text
-/// the model sent, which `ToolCall::arguments_as` parses (and reports) like any other.
-fn tool_call(call: &rig_core::completion::message::ToolCall) -> ToolCall {
-    let arguments = match &call.function.invalid_arguments {
-        Some(text) => Value::String(text.clone()),
-        None => Value::Object(call.function.arguments.clone()),
-    };
-    ToolCall::new(call.id.to_string(), call.function.name.as_str(), arguments)
 }
 
 /// The final response of a streamed reply: the same mapping as the unary reply (finished calls only, the

@@ -7,7 +7,7 @@ mod support;
 use llm_discovery_client::endpoint_client;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), support::Failure> {
     let (base, model) = support::arguments("endpoint");
     let record = support::record(&base, &model)?;
     let endpoint = endpoint_client(&record.endpoint, support::key()?)?;

@@ -14,7 +14,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{App, CopyPayload, Effect};
 use crate::chat::task::{ChatEnvelope, forward as forward_chat};
-use crate::chat::{ChatBackend, ChatHandle, DisabledBackend, key_choice};
+use crate::chat::{ChatBackend, ChatHandle, DISABLED_MESSAGE, DisabledBackend, key_choice};
 use crate::clipboard::Toast;
 use crate::forwarder::TICK;
 use crate::msg::{CHANNEL_CAPACITY, Envelope};
@@ -187,6 +187,9 @@ where
                 Some(Err(e)) => return finish(handle, chat_run, Err(e)),
                 Some(Ok(Event::Key(key))) => match app.on_key(&key) {
                     Effect::Quit => break,
+                    Effect::OpenChat if !hooks.chat().available() => {
+                        app.chat_unavailable(DISABLED_MESSAGE);
+                    }
                     Effect::OpenChat => {
                         if let Some(model) = &app.chat_model {
                             let notice = key_choice::choose(model, |name| hooks.env(name)).notice;
@@ -808,6 +811,59 @@ mod chat_tests {
         );
         let lens = hooks.0.history_lens.lock().expect("lock").clone();
         assert_eq!(lens[0], lens[1], "the retry sends the same question again");
+    }
+
+    /// Hooks whose backend is the real `DisabledBackend`, as in a build without the `chat` feature.
+    struct NoChatHooks;
+
+    impl Hooks for NoChatHooks {
+        fn copy(&mut self, _: &App, _: &CopyPayload) -> Toast {
+            Toast {
+                text: String::new(),
+                sticky: false,
+            }
+        }
+
+        fn scan_ended(&mut self, _: &mut App) {}
+    }
+
+    #[tokio::test]
+    async fn enter_on_a_model_without_chat_built_in_says_so_and_opens_nothing() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        for k in [
+            plain(KeyCode::Down),
+            plain(KeyCode::Down),
+            plain(KeyCode::Enter),
+        ] {
+            tx.send(k).expect("send");
+        }
+        drop(tx);
+        let mut app = found(100, 30);
+        app.focus = crate::app::Focus::Results;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        let mut starter = |_: &App, _: mpsc::Sender<Envelope>, _: u64| {
+            Err(StartError {
+                code: "start".to_owned(),
+                message: "not wired".to_owned(),
+            })
+        };
+        run_with(
+            &mut terminal,
+            &mut app,
+            Styles::new(ColorMode::Plain),
+            Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|e| (Ok(e), rx))
+            })),
+            &mut starter,
+            &mut NoChatHooks,
+            false,
+        )
+        .await
+        .expect("run");
+        assert!(app.chat.is_none(), "no pane opened");
+        assert!(app.chat_model.is_none());
+        assert_eq!(app.mode, crate::app::InputMode::Normal);
+        assert_eq!(app.status.as_deref(), Some(DISABLED_MESSAGE));
     }
 
     #[tokio::test]

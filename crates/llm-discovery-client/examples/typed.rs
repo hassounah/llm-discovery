@@ -19,7 +19,7 @@ struct Weather {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), support::Failure> {
     let (base, model) = support::arguments("typed");
     let client = chat_model(&support::record(&base, &model)?, support::key()?)?;
     let weather: Weather = client

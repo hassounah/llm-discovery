@@ -184,7 +184,11 @@ fn done_carries_the_finish_reason_and_usage_when_both_counts_exist() {
 
 /// What a turn on `model` sends through the sanitising boundary.
 async fn run(model: MockChatModel) -> Vec<ChatEnvelope> {
-    let mut handle = spawn_turn(Arc::new(model), ChatRequest::from("hi"));
+    let mut handle = spawn_turn(
+        Arc::new(model),
+        ChatRequest::from("hi"),
+        model_with(TlsStatus::Verified),
+    );
     let (out, mut seen) = mpsc::channel(64);
     forward(1, handle.take_events(), out).await;
     let mut all = Vec::new();
@@ -284,7 +288,200 @@ async fn cancelling_the_handle_stops_the_task() {
     // A script that never ends its stream: the model yields one event and then the mock is exhausted, so
     // use a client against a closed port instead and just check cancel does not panic and closes the channel.
     let mock = MockChatModel::new("tiny").reply_stream(vec![ChatEvent::TextDelta("x".into())]);
-    let mut handle = spawn_turn(Arc::new(mock), ChatRequest::from("hi"));
+    let mut handle = spawn_turn(
+        Arc::new(mock),
+        ChatRequest::from("hi"),
+        model_with(TlsStatus::Verified),
+    );
     handle.cancel();
     assert!(handle.events.recv().await.is_none());
+}
+
+// ---- Error wording (UX-H1): real `ClientError`s from small raw servers ----
+
+const KEY_CANARY: &str = "sk-tui-wording-canary-5e2d91";
+
+/// A server that answers its first request with `reply` (when given) and then, if `hold`, keeps the
+/// connection open and silent for a few seconds. Returns the base URL.
+fn raw_server(reply: Option<&'static str>, hold: bool) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0_u8; 4096];
+        let _ = socket.read(&mut buf);
+        if let Some(reply) = reply {
+            let _ = socket.write_all(reply.as_bytes());
+            let _ = socket.flush();
+        }
+        if hold {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        }
+    });
+    format!("127.0.0.1:{port}")
+}
+
+/// A record for the server at `host_port`, on the OpenAI-compatible wire, with `scheme`.
+fn record_for(scheme: &str, host_port: &str) -> DiscoveredModel {
+    let base = format!("{scheme}://{host_port}");
+    let mut record = DiscoveredModel::at(&base, "tiny").expect("record");
+    record.endpoint = record.endpoint.with_provider(ProviderId::VLLM);
+    record.endpoint.openai_base_url =
+        Some(llm_discovery_client::Url::parse(&format!("{base}/v1")).expect("url"));
+    record
+}
+
+/// The error a chat on `record` returns, with `key` and `options`.
+async fn error_of(
+    record: &DiscoveredModel,
+    key: Option<&str>,
+    options: &ClientOptions,
+) -> ClientError {
+    let key = key.map(|k| ApiKey::new(k).expect("a key"));
+    let client = chat_model_with(record, key, options).expect("a client");
+    client
+        .chat(ChatRequest::from("hi"))
+        .await
+        .expect_err("the call fails")
+}
+
+const UNAUTHORIZED: &str =
+    "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn a_stall_before_the_first_byte_says_the_model_may_be_loading() {
+    let record = record_for("http", &raw_server(None, true));
+    let options = ClientOptions::builder()
+        .first_byte_timeout(Some(std::time::Duration::from_millis(300)))
+        .build()
+        .expect("options");
+    let error = error_of(&record, None, &options).await;
+    assert!(
+        matches!(
+            error,
+            ClientError::Stalled {
+                phase: llm_discovery_client::StallPhase::FirstByte,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let text = describe(&error, &record);
+    assert!(text.starts_with("no reply after "), "{text}");
+    assert!(
+        text.ends_with("the model may still be loading. Alt-A retries"),
+        "{text}"
+    );
+    for library_advice in ["first_byte_timeout", "stream()", "raise"] {
+        assert!(!text.contains(library_advice), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_stall_between_chunks_gets_the_same_wording() {
+    // The head and one SSE comment chunk, then silence: the idle timer runs from the first chunk.
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n6\r\n: hi\n\n\r\n";
+    let record = record_for("http", &raw_server(Some(head), true));
+    let options = ClientOptions::builder()
+        .stream_idle_timeout(Some(std::time::Duration::from_millis(300)))
+        .build()
+        .expect("options");
+    let client = chat_model_with(&record, None, &options).expect("a client");
+    let error = client
+        .stream(ChatRequest::from("hi"))
+        .collect_response()
+        .await
+        .expect_err("the stream stalls");
+    assert!(
+        matches!(
+            error,
+            ClientError::Stalled {
+                phase: llm_discovery_client::StallPhase::BetweenChunks,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let text = describe(&error, &record);
+    assert!(text.starts_with("no reply after "), "{text}");
+    assert!(text.contains("Alt-A retries"), "{text}");
+    assert!(!text.contains("stream_idle_timeout"), "{text}");
+}
+
+#[tokio::test]
+async fn a_401_without_a_key_names_the_variable_and_the_rescan() {
+    let record = record_for("http", &raw_server(Some(UNAUTHORIZED), false));
+    let error = error_of(&record, None, &ClientOptions::default()).await;
+    assert!(
+        matches!(
+            error,
+            ClientError::Unauthorized {
+                key_sent: false,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let text = describe(&error, &record);
+    assert_eq!(text, key_choice::required_notice(Some(&ProviderId::VLLM)));
+    assert!(text.contains("LLM_DISCOVERY_TOKEN_VLLM"), "{text}");
+    assert!(text.contains("press `s` to rescan"), "{text}");
+    assert!(!text.contains("pass one to the factory"), "{text}");
+}
+
+#[tokio::test]
+async fn a_401_with_a_key_names_the_variable_it_came_from_and_never_the_key() {
+    let mut record = record_for("http", &raw_server(Some(UNAUTHORIZED), false));
+    record.endpoint.credential_tier = Some(llm_discovery::CredentialTier::Provider);
+    let error = error_of(&record, Some(KEY_CANARY), &ClientOptions::default()).await;
+    assert!(
+        matches!(error, ClientError::Unauthorized { key_sent: true, .. }),
+        "{error:?}"
+    );
+    let text = describe(&error, &record);
+    assert_eq!(text, "the key from LLM_DISCOVERY_TOKEN_VLLM was refused");
+    assert!(!text.contains(KEY_CANARY));
+
+    // A key with no variable behind it (set in code) is refused without naming one.
+    let mut programmatic = record_for("http", &raw_server(Some(UNAUTHORIZED), false));
+    programmatic.endpoint.credential_tier = Some(llm_discovery::CredentialTier::Host);
+    let error = error_of(&programmatic, Some(KEY_CANARY), &ClientOptions::default()).await;
+    assert_eq!(describe(&error, &programmatic), "the key was refused");
+}
+
+#[tokio::test]
+async fn a_tls_failure_says_to_start_the_tui_with_ca_file() {
+    // An https URL on a server that speaks plain HTTP: the handshake cannot succeed.
+    let record = record_for("https", &raw_server(Some(UNAUTHORIZED), false));
+    let error = error_of(&record, Some(KEY_CANARY), &ClientOptions::default()).await;
+    assert!(matches!(error, ClientError::Tls { .. }), "{error:?}");
+    let text = describe(&error, &record);
+    assert!(text.contains("--ca-file <file>"), "{text}");
+    assert!(
+        !text.contains("pass the server's CA with ca_file"),
+        "{text}"
+    );
+    assert!(!text.contains(KEY_CANARY));
+}
+
+#[tokio::test]
+async fn every_other_error_keeps_the_library_text() {
+    let record = record_for(
+        "http",
+        &raw_server(
+            Some(
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ),
+            false,
+        ),
+    );
+    let error = error_of(&record, None, &ClientOptions::default()).await;
+    assert!(
+        matches!(error, ClientError::Status { status: 500, .. }),
+        "{error:?}"
+    );
+    assert_eq!(describe(&error, &record), error.to_string());
 }

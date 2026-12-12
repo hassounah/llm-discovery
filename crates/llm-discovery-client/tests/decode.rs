@@ -401,6 +401,101 @@ async fn a_stream_over_the_byte_limit_is_too_large_and_stops() {
     assert!(events.iter().all(|e| !matches!(e, Ok(ChatEvent::Done(_)))));
 }
 
+/// A stream with one text part, one reasoning part and `calls` tool calls: `calls + 2` parts in all.
+fn parts_stream(calls: u64) -> Vec<String> {
+    let mut parts = vec![
+        chunk(&json!({"reasoning_content": "r"}), None),
+        chunk(&json!({"content": "t"}), None),
+    ];
+    for i in 0..calls {
+        parts.push(chunk(
+            &json!({"tool_calls": [{"index": i, "id": format!("c{i}"), "type": "function",
+                "function": {"name": "f", "arguments": "{}"}}]}),
+            None,
+        ));
+    }
+    parts.push(chunk(&json!({}), Some("tool_calls")));
+    parts
+}
+
+#[tokio::test]
+async fn exactly_128_parts_in_a_reply_pass() {
+    let server = MockServer::start().await;
+    serve_sse(&server, sse(&parts_stream(126))).await;
+    let events = collect(&openai(&server, None)).await;
+    let response = done(&events);
+    assert_eq!(response.tool_calls().len(), 126);
+}
+
+#[tokio::test]
+async fn the_129th_part_in_a_reply_is_too_large() {
+    let server = MockServer::start().await;
+    // 127 calls (under the tool-call cap of 128) plus the text and reasoning parts make 129 parts.
+    serve_sse(&server, sse(&parts_stream(127))).await;
+    let events = collect(&openai(&server, None)).await;
+    match events.last() {
+        Some(Err(error @ ClientError::TooLarge { limit: 128, .. })) => {
+            assert!(error.to_string().contains("parts per reply"), "{error}");
+        }
+        other => panic!("expected TooLarge for parts per reply, got {other:?}"),
+    }
+    assert!(events.iter().all(|e| !matches!(e, Ok(ChatEvent::Done(_)))));
+}
+
+#[tokio::test]
+async fn reasoning_and_text_alternating_200_times_do_not_hit_the_parts_cap() {
+    let server = MockServer::start().await;
+    let mut parts = Vec::new();
+    for _ in 0..200 {
+        parts.push(chunk(&json!({"reasoning_content": "r"}), None));
+        parts.push(chunk(&json!({"content": "t"}), None));
+    }
+    parts.push(chunk(&json!({}), Some("stop")));
+    serve_sse(&server, sse(&parts)).await;
+    let events = collect(&openai(&server, None)).await;
+    let response = done(&events);
+    // Pinned: each switch is a delta on the same two parts, so a long interleaved reply is not capped, and
+    // the folded text and reasoning keep every piece in order.
+    assert_eq!(response.text(), "t".repeat(200));
+    assert_eq!(
+        response.message.reasoning.as_deref(),
+        Some("r".repeat(200).as_str())
+    );
+}
+
+#[tokio::test]
+async fn exactly_1_mib_of_arguments_for_one_call_passes() {
+    let server = MockServer::start().await;
+    let head = "{\"a\":\"";
+    let tail = "\"}";
+    let filler = (1 << 20) - head.len() - tail.len();
+    let mut parts = vec![chunk(
+        &json!({"tool_calls": [{"index": 0, "id": "c", "type": "function",
+            "function": {"name": "f", "arguments": head}}]}),
+        None,
+    )];
+    let mut left = filler;
+    while left > 0 {
+        let n = left.min(64 * 1024);
+        parts.push(chunk(
+            &json!({"tool_calls": [{"index": 0, "function": {"arguments": "x".repeat(n)}}]}),
+            None,
+        ));
+        left -= n;
+    }
+    parts.push(chunk(
+        &json!({"tool_calls": [{"index": 0, "function": {"arguments": tail}}]}),
+        None,
+    ));
+    parts.push(chunk(&json!({}), Some("tool_calls")));
+    serve_sse(&server, sse(&parts)).await;
+    let events = collect(&openai(&server, None)).await;
+    let response = done(&events);
+    assert_eq!(response.tool_calls().len(), 1);
+    let args = response.tool_calls()[0].arguments.clone();
+    assert_eq!(args["a"].as_str().map(str::len), Some(filler));
+}
+
 #[tokio::test]
 async fn fifty_thousand_small_fragments_finish_within_a_bound() {
     // K16: rig re-parses index-less fragments, which is quadratic; the caps keep it bounded. This pins the

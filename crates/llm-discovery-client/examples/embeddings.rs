@@ -7,7 +7,7 @@ mod support;
 use llm_discovery_client::{EmbeddingRequest, embedding_model};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), support::Failure> {
     let (base, model) = support::arguments("embeddings");
     let client = embedding_model(&support::record(&base, &model)?, support::key()?)?;
     let texts = vec!["the sky is blue".to_owned(), "grass is green".to_owned()];

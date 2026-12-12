@@ -7,7 +7,7 @@ mod support;
 use llm_discovery_client::{ChatRequest, Message, chat_model};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), support::Failure> {
     let (base, model) = support::arguments("chat");
     let client = chat_model(&support::record(&base, &model)?, support::key()?)?;
     let request = ChatRequest::new(vec![

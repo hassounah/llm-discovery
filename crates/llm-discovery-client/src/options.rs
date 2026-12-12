@@ -229,6 +229,11 @@ impl ClientOptionsBuilder {
 
     /// The cap on a unary reply body. Default 32 MiB.
     ///
+    /// The cap counts bytes on the wire. A tool call's arguments are held parsed, and parsed JSON takes
+    /// many times the memory of its text (a long array of small numbers is the worst case, around 16 times),
+    /// in more than one copy while the reply is built. Size this cap, and `max_stream_bytes`, for the memory
+    /// you can spare for a reply from a server you do not trust, not for the size of a normal reply.
+    ///
     /// [`probe_models`](crate::EndpointClient::probe_models) hands this cap to the core's probe, which
     /// needs at least 64 KiB per body and reads at most 4 MiB: a value outside that range is clamped for the
     /// probe (the connect timeout, 50 ms to 30 s, and the request timeout, 100 ms to 120 s, are clamped to
@@ -241,6 +246,10 @@ impl ClientOptionsBuilder {
     }
 
     /// The cap on a whole stream. Default 32 MiB.
+    ///
+    /// Like [`max_response_bytes`](Self::max_response_bytes) it counts wire bytes; the parsed tool-call
+    /// arguments of the final reply take many times that in memory (up to about 16 times), so lower it
+    /// when the server is not trusted.
     #[must_use]
     pub fn max_stream_bytes(mut self, n: usize) -> Self {
         self.max_stream_bytes = Some(n);
