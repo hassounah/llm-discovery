@@ -272,6 +272,21 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_but_no_tier_sends_no_key_even_if_the_provider_variable_is_set() {
+        // What the scan records when a guessed provider's key found another provider: the tier is
+        // withheld, and the TUI must not rebuild a variable from the final provider.
+        let m = model(
+            AuthStatus::Authenticated,
+            None,
+            TlsStatus::Verified,
+            Some("litellm"),
+        );
+        let c = choose(&m, |_| Some(CANARY.to_owned()));
+        assert_eq!(c.key, None);
+        assert_eq!(c.notice.as_deref(), Some(NOTICE_RESCAN));
+    }
+
+    #[test]
     fn required_names_both_variables_from_the_helper() {
         let m = model(
             AuthStatus::Required,

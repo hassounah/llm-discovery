@@ -106,9 +106,12 @@ pub struct DiscoveredEndpoint {
     pub tls: TlsStatus,
     /// How the endpoint reached the scan.
     pub source: Source,
-    /// The credential tier the scan used when it set `auth` to `Authenticated` or `Rejected`.
+    /// The credential tier of a key the scan sent for this record's provider, when it set `auth` to
+    /// `Authenticated` or `Rejected`.
     ///
-    /// `None` for every other `auth`, for records built by hand and for records from older caches.
+    /// `None` for every other `auth`, for records built by hand and for records from older caches. It is
+    /// also `None` when the scan sent a provider's key to a guessed provider and the endpoint then
+    /// turned out to be another one: the tier would name a variable whose key was never sent here.
     /// [`credential_env_var`](crate::credential_env_var) names the variable behind a tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_tier: Option<CredentialTier>,

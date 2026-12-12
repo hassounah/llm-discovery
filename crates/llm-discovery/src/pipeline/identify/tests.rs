@@ -1075,6 +1075,58 @@ async fn open_required_and_inconclusive_endpoints_record_no_tier() {
     assert_eq!(ep.credential_tier, None);
 }
 
+/// A gated LiteLLM on port 4000 scanned with a hint for `hinted`: the auth path guesses `hinted`, and the
+/// re-search with that provider's key settles on LiteLLM.
+async fn gated_litellm_with_provider_key(hinted: ProviderId) -> (IdentifyReport, Rig) {
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::new()
+        .for_provider(hinted.clone(), Credential::bearer("tok-test"))
+        .allow_provider_key_on_port_guess(hinted.clone());
+    gated_litellm(&rig, &secret);
+    let mut scan_target = target(4000);
+    scan_target.provider_hint = Some(hinted);
+    let report = identify(&rig, &scan_target).await;
+    (report, rig)
+}
+
+#[tokio::test]
+async fn a_provider_key_for_a_guess_that_settles_on_another_provider_records_no_tier() {
+    let (report, rig) = gated_litellm_with_provider_key(ProviderId::VLLM).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.provider, Some(ProviderId::LITELLM), "settled on LiteLLM");
+    assert_eq!(ep.auth, AuthStatus::Authenticated);
+    assert!(
+        rig.ft.requests().iter().any(|r| r.auth.is_some()),
+        "the guessed provider's key went out during the scan"
+    );
+    // The tier would name LiteLLM's variable for a key that was the vLLM one: a record must not say so.
+    assert_eq!(ep.credential_tier, None);
+}
+
+#[tokio::test]
+async fn a_provider_key_for_a_guess_that_settles_on_the_same_provider_keeps_the_tier() {
+    let (report, _rig) = gated_litellm_with_provider_key(ProviderId::LITELLM).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.provider, Some(ProviderId::LITELLM));
+    assert_eq!(ep.auth, AuthStatus::Authenticated);
+    assert_eq!(ep.credential_tier, Some(CredentialTier::Provider));
+}
+
+#[tokio::test]
+async fn a_global_key_keeps_its_tier_whichever_provider_the_guess_settles_on() {
+    let secret = Credential::bearer("tok-test");
+    let mut rig = Rig::new();
+    rig.options.credentials = Credentials::new().global(Credential::bearer("tok-test"));
+    gated_litellm(&rig, &secret);
+    let mut scan_target = target(4000);
+    scan_target.provider_hint = Some(ProviderId::VLLM);
+    let report = identify(&rig, &scan_target).await;
+    let ep = &found(&report).endpoint;
+    assert_eq!(ep.auth, AuthStatus::Authenticated);
+    assert_eq!(ep.credential_tier, Some(CredentialTier::Global));
+}
+
 #[tokio::test]
 async fn an_inconclusive_answer_to_an_offered_key_records_no_tier() {
     let secret = Credential::bearer("tok-test");
