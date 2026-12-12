@@ -1,0 +1,26 @@
+---
+source: crates/llm-discovery-client/tests/golden.rs
+expression: "(text.expect(\"reply\"), sent)"
+---
+[
+  {
+    "message": {
+      "text": "hello there"
+    },
+    "finish_reason": "stop",
+    "usage": {
+      "input_tokens": 7,
+      "output_tokens": 3,
+      "reasoning_tokens": null
+    }
+  },
+  {
+    "messages": [
+      {
+        "content": "hi",
+        "role": "user"
+      }
+    ],
+    "model": "tiny"
+  }
+]

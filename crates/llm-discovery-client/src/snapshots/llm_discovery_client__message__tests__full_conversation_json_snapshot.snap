@@ -1,0 +1,123 @@
+---
+source: crates/llm-discovery-client/src/message.rs
+expression: conversation()
+---
+[
+  {
+    "role": "system",
+    "content": [
+      {
+        "type": "text",
+        "text": "Be brief."
+      }
+    ]
+  },
+  {
+    "role": "human",
+    "content": [
+      {
+        "type": "text",
+        "text": "What is this?"
+      },
+      {
+        "type": "image",
+        "source": {
+          "kind": "url",
+          "url": "https://example.com/a.png"
+        }
+      },
+      {
+        "type": "image",
+        "source": {
+          "kind": "base64",
+          "data": "AQID"
+        },
+        "mime_type": "image/png"
+      },
+      {
+        "type": "audio",
+        "source": {
+          "kind": "base64",
+          "data": "YWJj"
+        },
+        "mime_type": "audio/wav"
+      },
+      {
+        "type": "video",
+        "source": {
+          "kind": "url",
+          "url": "https://example.com/v.mp4"
+        }
+      },
+      {
+        "type": "video",
+        "source": {
+          "kind": "base64",
+          "data": "dg=="
+        },
+        "mime_type": "video/mp4"
+      },
+      {
+        "type": "document",
+        "source": {
+          "kind": "base64",
+          "data": "JVBERg=="
+        },
+        "mime_type": "application/pdf"
+      },
+      {
+        "type": "document",
+        "source": {
+          "kind": "text",
+          "text": "notes"
+        }
+      },
+      {
+        "type": "document",
+        "source": {
+          "kind": "url",
+          "url": "https://example.com/d.pdf"
+        },
+        "mime_type": "application/pdf"
+      }
+    ]
+  },
+  {
+    "role": "ai",
+    "text": "Checking.",
+    "tool_calls": [
+      {
+        "id": "call_1",
+        "name": "weather",
+        "arguments": {
+          "city": "Oslo"
+        }
+      }
+    ],
+    "reasoning": "need weather"
+  },
+  {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "name": "weather",
+    "result": {
+      "type": "json",
+      "value": {
+        "temp": 3
+      }
+    }
+  },
+  {
+    "role": "tool",
+    "tool_call_id": "call_2",
+    "result": {
+      "type": "text",
+      "text": "boom"
+    },
+    "is_error": true
+  },
+  {
+    "role": "ai",
+    "text": "It is 3 degrees."
+  }
+]

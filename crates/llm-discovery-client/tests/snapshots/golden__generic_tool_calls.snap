@@ -1,0 +1,31 @@
+---
+source: crates/llm-discovery-client/tests/golden.rs
+expression: tool
+---
+{
+  "message": {
+    "text": "",
+    "tool_calls": [
+      {
+        "id": "call_1",
+        "name": "weather",
+        "arguments": {
+          "city": "Oslo"
+        }
+      },
+      {
+        "id": "call_2",
+        "name": "time",
+        "arguments": {
+          "zone": "CET"
+        }
+      }
+    ]
+  },
+  "finish_reason": "tool_calls",
+  "usage": {
+    "input_tokens": 9,
+    "output_tokens": 4,
+    "reasoning_tokens": null
+  }
+}

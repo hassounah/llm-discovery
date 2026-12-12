@@ -1,0 +1,20 @@
+{
+  "synthetic": true,
+  "shape": "llama.cpp llama-server /v1/chat/completions (with --jinja) and /v1/embeddings: system_fingerprint, timings, reasoning_content",
+  "text": "Hello from llama.cpp.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "reasoning": "The user greets me, so I greet back.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "Hello from llama.cpp.", "reasoning_content": "The user greets me, so I greet back."}}], "created": 1733400000, "model": "llama-3.2-1b-instruct-q8_0.gguf", "system_fingerprint": "b4321-aabbcc1", "object": "chat.completion", "usage": {"completion_tokens": 5, "prompt_tokens": 9, "total_tokens": 14}, "id": "chatcmpl-ab12", "timings": {"prompt_n": 9, "prompt_ms": 12.5, "predicted_n": 5, "predicted_ms": 40.1, "predicted_per_second": 124.7}},
+  "stream": [
+    {"choices": [{"finish_reason": null, "index": 0, "delta": {"role": "assistant", "content": null}}], "created": 1733400000, "id": "chatcmpl-ab13", "model": "llama-3.2-1b-instruct-q8_0.gguf", "system_fingerprint": "b4321-aabbcc1", "object": "chat.completion.chunk"},
+    {"choices": [{"finish_reason": null, "index": 0, "delta": {"content": "Hello"}}], "created": 1733400000, "id": "chatcmpl-ab13", "model": "llama-3.2-1b-instruct-q8_0.gguf", "system_fingerprint": "b4321-aabbcc1", "object": "chat.completion.chunk"},
+    {"choices": [{"finish_reason": null, "index": 0, "delta": {"content": " there"}}], "created": 1733400000, "id": "chatcmpl-ab13", "model": "llama-3.2-1b-instruct-q8_0.gguf", "system_fingerprint": "b4321-aabbcc1", "object": "chat.completion.chunk"},
+    {"choices": [{"finish_reason": "stop", "index": 0, "delta": {}}], "created": 1733400000, "id": "chatcmpl-ab13", "model": "llama-3.2-1b-instruct-q8_0.gguf", "system_fingerprint": "b4321-aabbcc1", "object": "chat.completion.chunk", "usage": {"completion_tokens": 5, "prompt_tokens": 9, "total_tokens": 14}, "timings": {"prompt_n": 9, "predicted_n": 5}}
+  ],
+  "tool_call_reply": {"choices": [{"finish_reason": "tool_calls", "index": 0, "message": {"role": "assistant", "content": null, "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}, "id": "xYz0aBcDeFgHiJkLmNoPqRsTuVwXyZ12"}]}}], "created": 1733400000, "model": "llama-3.2-1b-instruct-q8_0.gguf", "system_fingerprint": "b4321-aabbcc1", "object": "chat.completion", "usage": {"completion_tokens": 12, "prompt_tokens": 20, "total_tokens": 32}, "id": "chatcmpl-ab14", "timings": {"prompt_n": 20, "predicted_n": 12}},
+  "tool_final": {"choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "It is cold in Oslo."}}], "created": 1733400000, "model": "llama-3.2-1b-instruct-q8_0.gguf", "system_fingerprint": "b4321-aabbcc1", "object": "chat.completion", "usage": {"completion_tokens": 8, "prompt_tokens": 30, "total_tokens": 38}, "id": "chatcmpl-ab15"},
+  "embed": {"model": "nomic-embed-text-v1.5.f16.gguf", "object": "list", "usage": {"prompt_tokens": 4, "total_tokens": 4}, "data": [{"embedding": [0.1, 0.2, 0.3], "index": 0, "object": "embedding"}]}
+}

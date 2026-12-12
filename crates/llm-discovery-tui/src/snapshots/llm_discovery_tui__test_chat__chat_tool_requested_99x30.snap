@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌llama3.2:latest · Ollama · http://192.168.1.20:11434─────────────────────────────────────────────┐
+│You: weather in Oslo?                                                                            │
+│                                                                                                 │
+│Tool: model requested `get_weather({"city": "Oslo"})` · tools are not run in this pane           │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│                                                                                                 │
+│┌Message────────────────────────────────────────────────────────────────────────────────────────┐│
+││>                                                                                              ││
+│└───────────────────────────────────────────────────────────────────────────────────────────────┘│
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit

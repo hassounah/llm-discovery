@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "shape": "LM Studio /v1/chat/completions and /v1/embeddings: stats, model_info and runtime blocks",
+  "text": "Hello from LM Studio.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"id": "chatcmpl-lm1", "object": "chat.completion", "created": 1733400000, "model": "qwen2.5-7b-instruct", "choices": [{"index": 0, "logprobs": null, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hello from LM Studio."}}], "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14}, "stats": {"tokens_per_second": 51.2, "time_to_first_token": 0.2, "generation_time": 0.1, "stop_reason": "eosFound"}, "model_info": {"arch": "qwen2", "quant": "Q4_K_M", "format": "gguf", "context_length": 32768}, "runtime": {"name": "llama.cpp-mac-arm64-apple-metal-advsimd", "version": "1.0.0", "supported_formats": ["gguf"]}},
+  "stream": [
+    {"id": "chatcmpl-lm2", "object": "chat.completion.chunk", "created": 1733400000, "model": "qwen2.5-7b-instruct", "system_fingerprint": "qwen2.5-7b-instruct", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}, "logprobs": null, "finish_reason": null}]},
+    {"id": "chatcmpl-lm2", "object": "chat.completion.chunk", "created": 1733400000, "model": "qwen2.5-7b-instruct", "system_fingerprint": "qwen2.5-7b-instruct", "choices": [{"index": 0, "delta": {"content": " there"}, "logprobs": null, "finish_reason": null}]},
+    {"id": "chatcmpl-lm2", "object": "chat.completion.chunk", "created": 1733400000, "model": "qwen2.5-7b-instruct", "system_fingerprint": "qwen2.5-7b-instruct", "choices": [{"index": 0, "delta": {}, "logprobs": null, "finish_reason": "stop"}]}
+  ],
+  "tool_call_reply": {"id": "chatcmpl-lm3", "object": "chat.completion", "created": 1733400000, "model": "qwen2.5-7b-instruct", "choices": [{"index": 0, "logprobs": null, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "123456789", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}}]}}], "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32}, "stats": {}, "model_info": {"arch": "qwen2"}, "runtime": {"name": "llama.cpp"}},
+  "tool_final": {"id": "chatcmpl-lm4", "object": "chat.completion", "created": 1733400000, "model": "qwen2.5-7b-instruct", "choices": [{"index": 0, "logprobs": null, "finish_reason": "stop", "message": {"role": "assistant", "content": "It is cold in Oslo."}}], "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38}, "stats": {}},
+  "embed": {"object": "list", "data": [{"object": "embedding", "embedding": [0.1, 0.2, 0.3], "index": 0}], "model": "text-embedding-nomic-embed-text-v1.5", "usage": {"prompt_tokens": 4, "total_tokens": 4}}
+}

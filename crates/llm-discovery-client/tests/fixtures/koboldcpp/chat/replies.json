@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "shape": "KoboldCpp OpenAI-compatible /v1/chat/completions and /v1/embeddings; the streamed reply ends in a finish chunk and [DONE] (not confirmed against a real server: see providers.rs)",
+  "text": "Hello from KoboldCpp.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"id": "chatcmpl-1", "object": "chat.completion", "created": 1733400000, "model": "koboldcpp/mistral-7b", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hello from KoboldCpp."}, "logprobs": null}], "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14}},
+  "stream": [
+    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1733400000, "model": "koboldcpp/mistral-7b", "choices": [{"index": 0, "finish_reason": null, "delta": {"role": "assistant", "content": "Hello"}, "logprobs": null}]},
+    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1733400000, "model": "koboldcpp/mistral-7b", "choices": [{"index": 0, "finish_reason": null, "delta": {"content": " there"}, "logprobs": null}]},
+    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1733400000, "model": "koboldcpp/mistral-7b", "choices": [{"index": 0, "finish_reason": "stop", "delta": {}, "logprobs": null}]}
+  ],
+  "tool_call_reply": {"id": "chatcmpl-3", "object": "chat.completion", "created": 1733400000, "model": "koboldcpp/mistral-7b", "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}}]}, "logprobs": null}], "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32}},
+  "tool_final": {"id": "chatcmpl-4", "object": "chat.completion", "created": 1733400000, "model": "koboldcpp/mistral-7b", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "It is cold in Oslo."}, "logprobs": null}], "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38}},
+  "embed": {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}], "model": "koboldcpp/embedding", "usage": {"prompt_tokens": 4, "total_tokens": 4}}
+}

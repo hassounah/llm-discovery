@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "shape": "TabbyAPI OpenAI-compatible /v1/chat/completions and /v1/embeddings: usage arrives on the last stream chunk",
+  "text": "Hello from TabbyAPI.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"id": "chatcmpl-e1f2", "choices": [{"index": 0, "finish_reason": "stop", "stop_str": "", "message": {"role": "assistant", "content": "Hello from TabbyAPI.", "tool_calls": null}, "logprobs": null}], "created": 1733400000, "model": "Qwen2.5-7B-Instruct-exl2", "object": "chat.completion", "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14}},
+  "stream": [
+    {"id": "chatcmpl-e1f3", "choices": [{"index": 0, "finish_reason": null, "delta": {"role": "assistant", "content": "Hello"}, "logprobs": null}], "created": 1733400000, "model": "Qwen2.5-7B-Instruct-exl2", "object": "chat.completion.chunk", "usage": null},
+    {"id": "chatcmpl-e1f3", "choices": [{"index": 0, "finish_reason": null, "delta": {"role": "assistant", "content": " there"}, "logprobs": null}], "created": 1733400000, "model": "Qwen2.5-7B-Instruct-exl2", "object": "chat.completion.chunk", "usage": null},
+    {"id": "chatcmpl-e1f3", "choices": [{"index": 0, "finish_reason": "stop", "stop_str": "", "delta": {}, "logprobs": null}], "created": 1733400000, "model": "Qwen2.5-7B-Instruct-exl2", "object": "chat.completion.chunk", "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14}}
+  ],
+  "tool_call_reply": {"id": "chatcmpl-e1f4", "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1d2e3f4a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}}]}, "logprobs": null}], "created": 1733400000, "model": "Qwen2.5-7B-Instruct-exl2", "object": "chat.completion", "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32}},
+  "tool_final": {"id": "chatcmpl-e1f5", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "It is cold in Oslo."}, "logprobs": null}], "created": 1733400000, "model": "Qwen2.5-7B-Instruct-exl2", "object": "chat.completion", "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38}},
+  "embed": {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}], "model": "embed", "usage": {"prompt_tokens": 4, "total_tokens": 4}}
+}

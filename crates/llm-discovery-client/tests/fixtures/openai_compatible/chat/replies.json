@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "shape": "The plain OpenAI Chat Completions and Embeddings reply shape, for any server that calls itself OpenAI-compatible. The core has no scan fixture for this provider, so it is used for hand-built records only.",
+  "text": "Hello from a compatible server.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"id": "chatcmpl-1", "object": "chat.completion", "created": 1733400000, "model": "some-model", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello from a compatible server."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14}},
+  "stream": [
+    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1733400000, "model": "some-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}, "finish_reason": null}]},
+    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1733400000, "model": "some-model", "choices": [{"index": 0, "delta": {"content": " there"}, "finish_reason": null}]},
+    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1733400000, "model": "some-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+  ],
+  "tool_call_reply": {"id": "chatcmpl-3", "object": "chat.completion", "created": 1733400000, "model": "some-model", "choices": [{"index": 0, "message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32}},
+  "tool_final": {"id": "chatcmpl-4", "object": "chat.completion", "created": 1733400000, "model": "some-model", "choices": [{"index": 0, "message": {"role": "assistant", "content": "It is cold in Oslo."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38}},
+  "embed": {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}], "model": "some-embedder", "usage": {"prompt_tokens": 4, "total_tokens": 4}}
+}

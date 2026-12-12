@@ -2,11 +2,12 @@ use std::fs;
 use std::time::Instant;
 
 use clap::Parser;
-use llm_discovery::{Capabilities, Capability, ScanEvent};
+use llm_discovery::{Capabilities, Capability, DiscoveredModel, ScanEvent};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::app::SelectionKey;
+use crate::chat::{ChatBackend, ChatHandle, ChatTurn};
 use crate::clock::FixedClock;
 use crate::msg::{AppMsg, Envelope};
 
@@ -534,4 +535,30 @@ fn a_toast_with_control_characters_is_shown_safely() {
     );
     let shown = app.status.expect("status");
     assert!(!shown.contains('\u{1b}'), "{shown:?}");
+}
+
+#[test]
+fn a_session_refuses_chat_until_given_a_backend_and_then_uses_it() {
+    struct Refuses;
+
+    impl ChatBackend for Refuses {
+        fn start(
+            &self,
+            _: &DiscoveredModel,
+            _: Option<String>,
+            _: &[ChatTurn],
+        ) -> Result<ChatHandle, String> {
+            Err("custom backend".to_owned())
+        }
+    }
+
+    let model = DiscoveredModel::at("http://127.0.0.1:11434", "m").expect("model");
+    let session = Session::new(FixedClock(NOW));
+    let err = session.chat().start(&model, None, &[]).unwrap_err();
+    assert!(err.contains("not built in"), "{err}");
+    let session = session.with_chat(Box::new(Refuses));
+    assert_eq!(
+        session.chat().start(&model, None, &[]).unwrap_err(),
+        "custom backend"
+    );
 }

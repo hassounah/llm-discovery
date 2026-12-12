@@ -37,6 +37,7 @@ fn is_test_source(path: &str) -> bool {
 /// The published packages and the entry point each must contain.
 const PACKAGES: &[(&str, &str)] = &[
     ("llm-discovery", "src/lib.rs"),
+    ("llm-discovery-client", "src/lib.rs"),
     ("llm-discovery-tui", "src/main.rs"),
 ];
 
@@ -74,11 +75,11 @@ pub fn check_list(list: &str, entry: &str) -> Vec<String> {
     problems
 }
 
-/// Lists the files of both published packages and checks them, then builds both from their own
-/// tarballs.
+/// Lists the files of the three published packages and checks them, then builds all three from their
+/// own tarballs.
 ///
-/// The TUI depends on a library version that is not on crates.io before the first release, so the
-/// two are packaged together: cargo resolves the library from the other tarball.
+/// The client and the TUI depend on library versions that are not on crates.io before the first
+/// release, so the three are packaged together: cargo resolves each library from the other tarballs.
 ///
 /// # Errors
 ///
@@ -114,6 +115,8 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
             "package",
             "-p",
             "llm-discovery",
+            "-p",
+            "llm-discovery-client",
             "-p",
             "llm-discovery-tui",
             "--locked",

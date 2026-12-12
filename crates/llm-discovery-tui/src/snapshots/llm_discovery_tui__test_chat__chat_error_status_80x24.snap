@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌llama3.2:latest · Ollama · http://192.168.1.20:11434──────────────────────────┐
+│You: hi                                                                       │
+│                                                                              │
+│error: the server answered HTTP 500                                           │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│┌Message─────────────────────────────────────────────────────────────────────┐│
+││>                                                                           ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit

@@ -1,0 +1,24 @@
+---
+source: crates/llm-discovery-client/tests/golden.rs
+expression: shown
+---
+{
+  "finish_reason": "tool_calls",
+  "message": {
+    "text": "",
+    "tool_calls": [
+      {
+        "arguments": {
+          "city": "Oslo"
+        },
+        "id": "[id]",
+        "name": "weather"
+      }
+    ]
+  },
+  "usage": {
+    "input_tokens": 9,
+    "output_tokens": 4,
+    "reasoning_tokens": null
+  }
+}

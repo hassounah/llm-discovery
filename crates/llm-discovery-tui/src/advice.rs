@@ -4,9 +4,14 @@
 //! that every template appears verbatim in the library's troubleshooting guide, so the screen and
 //! the guide cannot drift apart.
 
-use llm_discovery::{AuthStatus, Confidence, DiscoveredEndpoint, TlsStatus};
+use llm_discovery::{
+    AuthStatus, Confidence, CredentialTier, DiscoveredEndpoint, TlsStatus, credential_env_var,
+};
 
 use crate::view::render_safe;
+
+/// The variable named in the templates below, which `credential_env_var` fills in.
+const ID_TEMPLATE: &str = "LLM_DISCOVERY_TOKEN_<ID>";
 
 /// An endpoint that wants a key and has none.
 pub const AUTH_REQUIRED: &str = "requires API key · set LLM_DISCOVERY_TOKEN_<ID> and press s";
@@ -124,17 +129,18 @@ pub fn zero_model_hint(endpoint: &DiscoveredEndpoint) -> String {
         return CREDENTIALS_REJECTED.to_owned();
     }
     if endpoint.auth == AuthStatus::Required {
-        let suffix = endpoint
-            .provider
-            .as_ref()
-            .map_or_else(|| "<ID>".to_owned(), llm_discovery::ProviderId::env_suffix);
+        // The variable the core reads for this provider; `<ID>` stays when there is no provider.
+        let var = credential_env_var(CredentialTier::Provider, endpoint.provider.as_ref())
+            .unwrap_or_else(|| ID_TEMPLATE.to_owned());
         if endpoint.identification.confidence == Confidence::PortGuess {
-            return PORT_GUESS.replace("<NAME>", &name).replace("<ID>", &suffix);
+            return PORT_GUESS
+                .replace("<NAME>", &name)
+                .replace(ID_TEMPLATE, &var);
         }
         return format!(
             "{name} at {} · {}",
             endpoint.base_url.as_str().trim_end_matches('/'),
-            AUTH_REQUIRED.replace("<ID>", &suffix)
+            AUTH_REQUIRED.replace(ID_TEMPLATE, &var)
         );
     }
     NO_MODELS.to_owned()

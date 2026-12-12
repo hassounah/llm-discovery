@@ -12,7 +12,7 @@ pub(crate) mod resolve;
 pub(crate) mod scope;
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
 use ipnet::IpNet;
@@ -222,6 +222,15 @@ impl HostRef {
     #[allow(dead_code)]
     pub(crate) fn from_ip(ip: IpAddr) -> Self {
         Self { ip, hostname: None }
+    }
+
+    /// The placeholder host for an endpoint built from a name that was never resolved: the
+    /// unspecified IPv4 address plus the name. Only `DiscoveredEndpoint::new` creates it.
+    pub(crate) fn unresolved(name: String) -> Self {
+        Self {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            hostname: Some(name),
+        }
     }
 }
 

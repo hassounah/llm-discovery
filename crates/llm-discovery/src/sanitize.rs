@@ -149,6 +149,19 @@ pub(crate) fn sanitize_warning(s: &str) -> Cow<'_, str> {
     sanitize_capped(s, MAX_WARNING_BYTES)
 }
 
+/// Strips `Cc`, `Cf`, `Zl` and `Zp` like [`sanitize_display`], but keeps `\n` and `\t` and applies no cap.
+///
+/// For multi-line server text, such as an error body, that the caller folds or truncates itself.
+#[must_use]
+pub fn sanitize_multiline(s: &str) -> Cow<'_, str> {
+    let hidden = |c: char| is_hidden(c) && c != '\n' && c != '\t';
+    if s.chars().any(hidden) {
+        Cow::Owned(s.chars().filter(|c| !hidden(*c)).collect())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 /// Validates a model id. Ids that are empty, longer than 512 bytes, or contain a `Cc`, `Cf`, `Zl` or
 /// `Zp` character, a Hangul filler or any other default-ignorable code point are rejected (`None`):
 /// they are dropped, never repaired, because a repaired id could collide with a different real one.
@@ -393,5 +406,21 @@ mod tests {
             let want = get_general_category(c) == GeneralCategory::Format;
             assert_eq!(is_cf(c), want, "U+{v:04X}");
         }
+    }
+
+    #[test]
+    fn multiline_keeps_newline_and_tab_and_borrows_when_clean() {
+        let clean = "a\n\tb";
+        assert!(matches!(sanitize_multiline(clean), Cow::Borrowed(_)));
+        assert_eq!(
+            sanitize_multiline("a\u{1b}[31m\nb\u{200b}\t\u{2028}c\r"),
+            "a[31m\nb\tc"
+        );
+    }
+
+    #[test]
+    fn multiline_has_no_cap() {
+        let long = "x\n".repeat(5000);
+        assert_eq!(sanitize_multiline(&long).len(), long.len());
     }
 }

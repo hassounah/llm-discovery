@@ -57,3 +57,76 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
       - run: cargo test -p llm-discovery --locked --test rss -- --ignored --nocapture
+
+  # The newest rig-core that the manifest's requirement allows. The client wraps rig behind its own
+  # types, so a rig release that changes behaviour shows up here before it reaches a user. No cache and
+  # no credential: the job reads the repository and the registry only. It also runs the live suite
+  # against the pinned llama-server, since a new rig is most likely to break on a real wire.
+  rig-latest:
+    name: rig-latest (client against the newest rig-core)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - run: cargo update -p rig-core
+      # The unit tests and every integration test (the golden suites and schemars_derive among them).
+      - run: cargo test -p llm-discovery-client --all-features --lib --tests
+      - name: Fetch and start the pinned llama-server
+        run: |
+          bash .github/scripts/live-llama.sh fetch "$RUNNER_TEMP/llama-cache"
+          bash .github/scripts/live-llama.sh start "$RUNNER_TEMP/llama-cache" "$RUNNER_TEMP/llama"
+      - name: The live suite
+        env:
+          LLM_DISCOVERY_CLIENT_LIVE: http://127.0.0.1:18081
+          LLM_DISCOVERY_CLIENT_LIVE_MODEL: stories260K
+          LLM_DISCOVERY_CLIENT_LIVE_EMBED_URL: http://127.0.0.1:18082
+          LLM_DISCOVERY_CLIENT_LIVE_EMBED_MODEL: stories260K
+        run: cargo test -p llm-discovery-client --all-features --test live -- --ignored
+      - name: Stop the server
+        if: always()
+        run: bash .github/scripts/live-llama.sh stop "$RUNNER_TEMP/llama"
+
+  # The live suite against a real llama-server. The binary and the tiny model are pinned by version and
+  # sha256 (.github/scripts/live-llama.sh); the cache holds only those two files and the script checks
+  # their hashes after every restore, so a poisoned cache entry cannot run. No credential and no secret:
+  # the job reads the repository and two public downloads.
+  live-llama:
+    name: live-llama (pinned llama-server, tiny model)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - name: Restore the pinned files
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/llama-cache
+          key: live-llama-${{ hashFiles('.github/scripts/live-llama.sh') }}
+      - name: Verify the pinned files (downloads what is missing or wrong)
+        run: bash .github/scripts/live-llama.sh fetch "$RUNNER_TEMP/llama-cache"
+      # Saved only after the verification above succeeded. An existing entry is never overwritten.
+      - name: Save the verified files
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/llama-cache
+          key: live-llama-${{ hashFiles('.github/scripts/live-llama.sh') }}
+      - name: Start the server
+        run: bash .github/scripts/live-llama.sh start "$RUNNER_TEMP/llama-cache" "$RUNNER_TEMP/llama"
+      - name: The live suite
+        env:
+          LLM_DISCOVERY_CLIENT_LIVE: http://127.0.0.1:18081
+          LLM_DISCOVERY_CLIENT_LIVE_MODEL: stories260K
+          LLM_DISCOVERY_CLIENT_LIVE_EMBED_URL: http://127.0.0.1:18082
+          LLM_DISCOVERY_CLIENT_LIVE_EMBED_MODEL: stories260K
+        run: cargo test -p llm-discovery-client --all-features --test live -- --ignored
+      - name: Stop the server
+        if: always()
+        run: bash .github/scripts/live-llama.sh stop "$RUNNER_TEMP/llama"

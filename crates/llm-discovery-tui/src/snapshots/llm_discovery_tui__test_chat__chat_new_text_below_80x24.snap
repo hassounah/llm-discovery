@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌llama3.2:latest · Ollama · http://192.168.1.20:11434─────────────* generating…┐
+│You: long please                                                              │
+│                                                                              │
+│AI: line 0 of a long answer                                                   │
+│line 1 of a long answer                                                       │
+│line 2 of a long answer                                                       │
+│line 3 of a long answer                                                       │
+│line 4 of a long answer                                                       │
+│line 5 of a long answer                                                       │
+│line 6 of a long answer                                                       │
+│line 7 of a long answer                                                       │
+│line 8 of a long answer                                                       │
+│line 9 of a long answer                                                       │
+│line 10 of a long answer                                                      │
+│line 11 of a long answer                                                      │
+│line 12 of a long answer                                                      │
+│line 13 of a long answer                                                      │
+│line 14 of a long answer                                                      │
+│┌Message─────────────────────────────────────────────────────────────────────┐│
+││>                                                                           ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+└new text below · End to jump──────────────────────────────────────────────────┘
+Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit

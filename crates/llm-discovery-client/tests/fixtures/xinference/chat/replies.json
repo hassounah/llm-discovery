@@ -1,0 +1,19 @@
+{
+  "synthetic": true,
+  "shape": "Xinference OpenAI-compatible /v1/chat/completions and /v1/embeddings",
+  "text": "Hello from Xinference.",
+  "stream_text": "Hello there",
+  "final_text": "It is cold in Oslo.",
+  "tool_call": {"name": "get_weather", "arguments": {"city": "Oslo"}},
+  "embed_width": 3,
+  "chat": {"id": "chat1e5a3b2c-1d0e-11f0-9a1b-0242ac130002", "model": "qwen2.5-instruct", "object": "chat.completion", "created": 1733400000, "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello from Xinference.", "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 9, "total_tokens": 14, "completion_tokens": 5}},
+  "stream": [
+    {"id": "chat1e5a3b2d-1d0e-11f0-9a1b-0242ac130002", "model": "qwen2.5-instruct", "object": "chat.completion.chunk", "created": 1733400000, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]},
+    {"id": "chat1e5a3b2d-1d0e-11f0-9a1b-0242ac130002", "model": "qwen2.5-instruct", "object": "chat.completion.chunk", "created": 1733400000, "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}]},
+    {"id": "chat1e5a3b2d-1d0e-11f0-9a1b-0242ac130002", "model": "qwen2.5-instruct", "object": "chat.completion.chunk", "created": 1733400000, "choices": [{"index": 0, "delta": {"content": " there"}, "finish_reason": null}]},
+    {"id": "chat1e5a3b2d-1d0e-11f0-9a1b-0242ac130002", "model": "qwen2.5-instruct", "object": "chat.completion.chunk", "created": 1733400000, "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 9, "total_tokens": 14, "completion_tokens": 5}}
+  ],
+  "tool_call_reply": {"id": "chat1e5a3b2e-1d0e-11f0-9a1b-0242ac130002", "model": "qwen2.5-instruct", "object": "chat.completion", "created": 1733400000, "choices": [{"index": 0, "message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1e5a3b2e", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 20, "total_tokens": 32, "completion_tokens": 12}},
+  "tool_final": {"id": "chat1e5a3b2f-1d0e-11f0-9a1b-0242ac130002", "model": "qwen2.5-instruct", "object": "chat.completion", "created": 1733400000, "choices": [{"index": 0, "message": {"role": "assistant", "content": "It is cold in Oslo."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 30, "total_tokens": 38, "completion_tokens": 8}},
+  "embed": {"object": "list", "model": "bge-small-en-v1.5-1-0", "data": [{"index": 0, "object": "embedding", "embedding": [0.1, 0.2, 0.3]}], "usage": {"prompt_tokens": 4, "total_tokens": 4}}
+}

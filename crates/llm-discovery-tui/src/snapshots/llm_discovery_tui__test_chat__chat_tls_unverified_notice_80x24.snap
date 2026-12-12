@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌llama3.2:latest · Ollama · http://192.168.1.20:11434──────────────────────────┐
+│key not sent: this server's certificate was not verified. Pass --ca-file      │
+│<file> to trust it, then reopen the chat.                                     │
+│Type a message and press Enter. Alt-H shows the keys.                         │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│┌Message─────────────────────────────────────────────────────────────────────┐│
+││>                                                                           ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit

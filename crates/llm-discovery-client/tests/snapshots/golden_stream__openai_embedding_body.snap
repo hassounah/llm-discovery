@@ -1,0 +1,14 @@
+---
+source: crates/llm-discovery-client/tests/golden_stream.rs
+expression: sent_body(&server).await
+---
+{
+  "dimensions": 2,
+  "encoding_format": "float",
+  "input": [
+    "text 0",
+    "text 1"
+  ],
+  "model": "tiny",
+  "truncate": true
+}

@@ -28,6 +28,15 @@ changelog_include = ["llm-discovery-tui"]
 name = "llm-discovery-tui"
 version_group = "llm-discovery"
 
+[[package]]
+name = "llm-discovery-client"
+git_tag_enable = true
+git_tag_name = "llm-discovery-client-v{{ version }}"
+git_release_enable = true
+git_release_name = "llm-discovery-client v{{ version }}"
+changelog_update = true
+changelog_path = "./crates/llm-discovery-client/CHANGELOG.md"
+
 [changelog]
 protect_breaking_commits = true
 sort_commits = "oldest"

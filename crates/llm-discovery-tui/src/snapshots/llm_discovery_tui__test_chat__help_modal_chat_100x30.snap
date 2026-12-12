@@ -1,0 +1,34 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌Providers───────────────────┐┌llama3.2:latest · Ollama · http://192.168.1.20:11434────────────────┐
+│  [x] TabbyAPI              ││Type a message and press Enter. Alt-H shows the keys.               │
+│  [x] Kob┌Help──────────────────────────────────────────────────────────────────────────┐         │
+│  [x] Loc│Ctrl-C                         Quit, in every mode                            │         │
+│  [x] Lit│Enter                          Send the message                               │         │
+│  [x] Xin│Esc                            Stop the reply (does nothing when idle)        │         │
+│  [x] SGL│Ctrl-D                         Close the chat on an empty input (the          │         │
+│  [x] Tex│transcript is kept); otherwise delete a character                             │         │
+│  [x] lla│Alt-S                          Show or hide the reasoning                     │         │
+│  [x] vLL│Alt-A                          Retry the last message                         │         │
+│  [x] LM │Alt-X                          New conversation (asks first)                  │         │
+│  [x] Oll│Alt-H                          This help                                      │         │
+│  [x] Ope│PgUp/PgDn, End                 Scroll the transcript; End follows the newest  │         │
+│         │text                                                                          │         │
+│         │Backspace, Delete, ←/→, Home   Edit the message                               │         │
+└─────────│If Alt does not reach the TUI, type /reasoning, /retry, /new or /help as the  │         │
+┌Targets──│whole line.                                                                   │         │
+│(local)  │Input is one line. Tools the model requests are shown, never run.             │         │
+│         │Ollama truncates silently at its context size, so a long chat can forget its  │         │
+└─────────│start.                                                                        │         │
+┌Mode─────│                                                                              │         │
+│Preset: S│                                                                              │         │
+│  [ ] Hin│                                                                              │         │
+│  [ ] Hos│                                                                              │         │
+│  [x] Por│                                                                              │────────┐│
+│  [x] Ide└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘        ││
+│  [x] Enrich                ││└──────────────────────────────────────────────────────────────────┘│
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+Enter send  Esc stop  Alt-S reasoning  Alt-A retry  Alt-X new  Alt-H help  Ctrl-D close  Ctrl-C quit

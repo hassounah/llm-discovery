@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+┌Help──────────────────────────────────────────────────────────────────────────┐
+│Ctrl-C                         Quit, in every mode                            │
+│Enter                          Send the message                               │
+│Esc                            Stop the reply (does nothing when idle)        │
+│Ctrl-D                         Close the chat on an empty input (the          │
+│transcript is kept); otherwise delete a character                             │
+│Alt-S                          Show or hide the reasoning                     │
+│Alt-A                          Retry the last message                         │
+│Alt-X                          New conversation (asks first)                  │
+│Alt-H                          This help                                      │
+│PgUp/PgDn, End                 Scroll the transcript; End follows the newest  │
+│text                                                                          │
+│Backspace, Delete, ←/→, Home   Edit the message                               │
+│If Alt does not reach the TUI, type /reasoning, /retry, /new or /help as the  │
+│whole line.                                                                   │
+│Input is one line. Tools the model requests are shown, never run.             │
+│Ollama truncates silently at its context size, so a long chat can forget its  │
+│start.                                                                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘
