@@ -9,7 +9,10 @@
 //! The library calls back into this crate's transport, whose own records are scrubbed and wanted. [`quiet`]
 //! therefore remembers the caller's dispatcher while it polls, and [`audible`] puts it back around the
 //! transport. The two always run on the same thread, one inside the other, so a thread-local carries it.
-//! No part of the library spawns a task, so nothing escapes the wrapper.
+//! No part of the library spawns a task (true of the version in use), so nothing escapes the wrapper; the
+//! canary's default phase fails on any backend record, so an upgrade that spawns would be caught. The
+//! thread-local also needs the transport call to run in the same poll: the canary's check for the client's
+//! own request record catches a change that moves it to another task.
 
 use std::cell::RefCell;
 use std::future::{self, Future};

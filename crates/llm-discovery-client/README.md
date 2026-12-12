@@ -190,6 +190,9 @@ and the server answers. The full table is the
     you trust, in a log you keep private. They appear under the targets `rig` (for example `rig::completions`)
     and `rig_core`; set both. `EnvFilter::new("info,rig=warn,rig_core=warn")` shows its warnings, and
     `rig=trace,rig_core=trace` adds the bodies. Leave the option off in production.
+  - **A side effect.** While a reply body is being read, the records of the HTTP libraries underneath
+    (`hyper`, `reqwest`) are dropped too; this crate's own records, including its request records, still
+    appear. `backend_logs(true)` brings them back, for servers you trust only.
 
 ## Troubleshooting
 

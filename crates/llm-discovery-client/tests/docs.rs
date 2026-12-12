@@ -169,6 +169,11 @@ fn the_log_filter_advice_names_every_backend_target() {
             && text.contains("before this crate can scrub it"),
         "the README must say why the records are off: server text, unscrubbed, at WARN"
     );
+    // The side effect on the HTTP libraries' records is told too, in the README and the option's docs.
+    assert!(
+        text.contains("**A side effect.**") && text.contains("`hyper`"),
+        "the README must name the dropped HTTP-library records"
+    );
     // The option's own rustdoc says the default and the reason.
     let options = std::fs::read_to_string(root().join("src/options.rs")).expect("options.rs");
     assert!(

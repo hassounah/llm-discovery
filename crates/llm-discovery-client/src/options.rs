@@ -279,7 +279,12 @@ impl ClientOptionsBuilder {
     /// records are not, and they are written at `WARN` and `INFO`, which most applications keep.
     ///
     /// **What you still get with it off.** This crate's own records: the operation, origin, model,
-    /// protocol, status and latency of each call, at `DEBUG`. They hold no key, no body and no server text.
+    /// protocol, status and latency of each call, at `DEBUG`, including the transport's request records.
+    /// They hold no key, no body and no server text.
+    ///
+    /// **What else is dropped.** The library also reads the reply body, and the records of the HTTP
+    /// libraries underneath it (hyper, reqwest) that are emitted during that read are dropped with its own.
+    /// Turning the option on brings them back, with the same caveat: use it only against servers you trust.
     ///
     /// **When to turn it on.** To debug a call against a server you trust, in a log that you treat as
     /// secret. The library's records carry whole request and reply bodies at `TRACE`, so filter its
