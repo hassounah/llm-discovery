@@ -124,7 +124,10 @@ fn every_manifest_example_has_a_file_and_every_example_that_takes_arguments_says
 // --- The README (UX-M4, UX-M6, UX-L1) -------------------------------------------------------------------
 
 fn readme() -> String {
-    std::fs::read_to_string(root().join("README.md")).expect("README.md")
+    // A checkout may turn line endings into CRLF; the checks below read LF text.
+    std::fs::read_to_string(root().join("README.md"))
+        .expect("README.md")
+        .replace("\r\n", "\n")
 }
 
 /// The tracing target prefixes the backend library logs under (rig-core 0.47.2): explicit `rig::` targets
