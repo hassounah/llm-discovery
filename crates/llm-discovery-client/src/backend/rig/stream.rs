@@ -22,6 +22,7 @@ use rig_core::operation::Completion;
 use rig_core::streaming::{Item, PartKind, StreamEvent, Streamed};
 
 use super::convert::{self, ErrorContext};
+use super::quiet::{quiet, silenced};
 use crate::chat::{ChatEvent, ChatRequest, ChatResponse, ChatStream};
 use crate::error::{ClientError, Scrubber};
 use crate::key::ApiKey;
@@ -82,6 +83,8 @@ enum Part {
 struct State {
     rig: Option<Streamed<Completion>>,
     owned: Owned,
+    /// Whether the library's own log records reach the caller's subscriber.
+    backend_logs: bool,
     parts: HashMap<usize, Part>,
     tool_calls: usize,
     /// The ids of the calls rig reported as ended, in that order. They are held until the reply concludes,
@@ -94,7 +97,11 @@ struct State {
 }
 
 impl State {
-    fn new(owned: Owned, opened: Result<Streamed<Completion>, ClientError>) -> Self {
+    fn new(
+        owned: Owned,
+        opened: Result<Streamed<Completion>, ClientError>,
+        backend_logs: bool,
+    ) -> Self {
         let (rig, ready, finished) = match opened {
             Ok(rig) => (Some(rig), VecDeque::new(), false),
             Err(error) => (None, VecDeque::from([Err(error)]), true),
@@ -102,6 +109,7 @@ impl State {
         Self {
             rig,
             owned,
+            backend_logs,
             parts: HashMap::new(),
             tool_calls: 0,
             ended: Vec::new(),
@@ -116,7 +124,7 @@ impl State {
             self.finished = true;
             return;
         };
-        match rig.next().await {
+        match quiet(self.backend_logs, rig.next()).await {
             Some(Ok(item)) => self.item(item),
             Some(Err(error)) => {
                 let error = convert::map_error(&error, &self.owned.context());
@@ -140,7 +148,7 @@ impl State {
             return;
         };
         self.finished = true;
-        let outcome = match rig.finish().await {
+        let outcome = match quiet(self.backend_logs, rig.finish()).await {
             Ok(response) => response_of(&response, &self.owned),
             Err(error) => Err(convert::map_error(&error, &self.owned.context())),
         };
@@ -259,6 +267,7 @@ pub(super) fn stream(
     request: ChatRequest,
     protocol: Protocol,
     ctx: ErrorContext<'_>,
+    backend_logs: bool,
 ) -> ChatStream {
     let owned = Owned {
         origin: ctx.origin.to_owned(),
@@ -266,9 +275,12 @@ pub(super) fn stream(
         key: ctx.key.cloned(),
     };
     let opened = convert::request(&request, protocol).and_then(|mapped| {
-        model
-            .stream(mapped)
-            .map_err(|error| convert::map_error(&error, &owned.context()))
+        let open = || {
+            model
+                .stream(mapped)
+                .map_err(|error| convert::map_error(&error, &owned.context()))
+        };
+        if backend_logs { open() } else { silenced(open) }
     });
     // D31: the operation, origin, model and protocol; never a body, a query or the key.
     tracing::debug!(
@@ -278,7 +290,7 @@ pub(super) fn stream(
         protocol = ?protocol,
         "sending"
     );
-    let state = State::new(owned, opened);
+    let state = State::new(owned, opened, backend_logs);
     ChatStream::from_stream(futures_util::stream::unfold(
         state,
         |mut state| async move {

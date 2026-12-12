@@ -257,7 +257,7 @@ fn bind(
     info.provider.clone_from(&target.provider);
     info.origin = ParsedUrl::parse(&origin).ok();
     info.protocol = Some(target.protocol);
-    let backend = backend::RigBackend::new(target, transport, key.cloned());
+    let backend = backend::RigBackend::new(target, transport, key.cloned(), options.backend_logs);
     Ok((Arc::new(backend), info))
 }
 

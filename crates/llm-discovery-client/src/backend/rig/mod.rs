@@ -14,6 +14,7 @@ mod http;
 mod list;
 mod ollama;
 mod openai;
+mod quiet;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -51,11 +52,20 @@ pub(crate) struct RigBackend {
     model: DynModel<Completion>,
     /// The request origin as text, for errors and logs.
     origin: String,
+    /// Whether the library's own log records reach the caller's subscriber (off by default, see
+    /// [`quiet`]).
+    backend_logs: bool,
 }
 
 impl RigBackend {
-    /// Builds the backend for a resolved target on a transport bound to its origin.
-    pub(crate) fn new(target: Target, transport: Transport, key: Option<ApiKey>) -> Self {
+    /// Builds the backend for a resolved target on a transport bound to its origin. With `backend_logs`
+    /// the library's own records reach the caller's subscriber; without it they are dropped.
+    pub(crate) fn new(
+        target: Target,
+        transport: Transport,
+        key: Option<ApiKey>,
+        backend_logs: bool,
+    ) -> Self {
         let model = chat(&target, transport.clone());
         let origin = target.origin.ascii_serialization();
         Self {
@@ -64,6 +74,7 @@ impl RigBackend {
             key,
             model,
             origin,
+            backend_logs,
         }
     }
 
@@ -105,9 +116,7 @@ impl Backend for RigBackend {
                 protocol = ?self.target.protocol,
                 "sending"
             );
-            let reply = self
-                .model
-                .call(mapped)
+            let reply = quiet::quiet(self.backend_logs, async { self.model.call(mapped).await })
                 .await
                 .map_err(|e| convert::map_error(&e, &self.context()))?;
             convert::response(&reply, &self.context())
@@ -122,7 +131,13 @@ impl Backend for RigBackend {
         {
             return ChatStream::from_events([Err(error)]);
         }
-        stream::stream(&self.model, request, self.target.protocol, self.context())
+        stream::stream(
+            &self.model,
+            request,
+            self.target.protocol,
+            self.context(),
+            self.backend_logs,
+        )
     }
 
     fn embed(&self, request: EmbeddingRequest) -> BoxFuture<'_, Result<Embeddings, ClientError>> {
@@ -139,6 +154,11 @@ impl Backend for RigBackend {
     fn with_model(&self, model_id: &str) -> Arc<dyn Backend> {
         let mut target = self.target.clone();
         model_id.clone_into(&mut target.model);
-        Arc::new(Self::new(target, self.transport.clone(), self.key.clone()))
+        Arc::new(Self::new(
+            target,
+            self.transport.clone(),
+            self.key.clone(),
+            self.backend_logs,
+        ))
     }
 }

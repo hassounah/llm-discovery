@@ -84,6 +84,7 @@ impl EndpointClient {
             target.clone(),
             transport.clone(),
             key.clone(),
+            options.backend_logs,
         ));
         Self {
             backend,
@@ -209,6 +210,7 @@ impl EndpointClient {
             target,
             self.transport.clone(),
             self.key.clone(),
+            self.options.backend_logs,
         ));
         Ok(ChatClient::from_parts(
             backend,

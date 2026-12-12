@@ -141,26 +141,39 @@ fn the_log_filter_advice_names_every_backend_target() {
     let text = normalised(&readme);
     let all = BACKEND_LOG_TARGETS
         .iter()
-        .map(|t| format!("{t}=off"))
+        .map(|t| format!("{t}=warn"))
         .collect::<Vec<_>>()
         .join(",");
+    // The library's records are off unless asked for, and the README says how and why.
     assert!(
-        text.contains(&format!("`{all}`")),
-        "the README does not advise filtering with `{all}`"
+        text.contains("off by default") && text.contains("backend_logs(true)"),
+        "the README must say the records are off by default and name `backend_logs(true)`"
     );
+    // With them on, the filter names every target.
     assert!(
         text.contains(&format!("EnvFilter::new(\"info,{all}\")")),
         "the README's EnvFilter example does not use {all}"
     );
-    // No place advises a filter that silences only some targets.
     for target in BACKEND_LOG_TARGETS {
-        let lone = format!("EnvFilter::new(\"info,{target}=off\")");
+        let lone = format!("EnvFilter::new(\"info,{target}=warn\")");
         assert!(!text.contains(&lone), "the README advises only {lone}");
+        assert!(
+            text.contains(&format!("{target}=trace")),
+            "no {target}=trace"
+        );
     }
-    // The library also logs server-supplied values at WARN, so the advice holds at every level.
+    // The reason it is off: server values are logged at WARN, unscrubbed, so a key can reach any level.
     assert!(
-        text.contains("`WARN`") && text.contains("at any level") && text.contains("at every level"),
-        "the README must say the library logs server values at WARN and that the filter is for every level"
+        text.contains("`WARN`")
+            && text.contains("at any level")
+            && text.contains("before this crate can scrub it"),
+        "the README must say why the records are off: server text, unscrubbed, at WARN"
+    );
+    // The option's own rustdoc says the default and the reason.
+    let options = std::fs::read_to_string(root().join("src/options.rs")).expect("options.rs");
+    assert!(
+        options.contains("Default `false`") && options.contains("**Why it is off.**"),
+        "the option's docs must give its default and the reason"
     );
 }
 

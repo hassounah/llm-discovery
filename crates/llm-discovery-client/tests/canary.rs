@@ -14,7 +14,9 @@
 
 #![allow(clippy::expect_used)] // test helpers outside `#[test]` fns
 
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -34,7 +36,12 @@ const PROMPT: &str = "PROMPT-canary-ZZ-7731";
 
 /// Every event and span the process emits: `(target, level, rendered fields)`.
 #[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<(String, String, String)>>>);
+struct Capture {
+    records: Arc<Mutex<Vec<(String, String, String)>>>,
+    /// The metadata of every span, by id, so a value recorded on the span later is filed under it.
+    spans: Arc<Mutex<HashMap<u64, &'static Metadata<'static>>>>,
+    next_span: Arc<AtomicU64>,
+}
 
 struct Fields(String);
 
@@ -46,15 +53,18 @@ impl Visit for Fields {
 
 impl Capture {
     fn push(&self, metadata: &Metadata<'_>, fields: String) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((
-            metadata.target().to_owned(),
-            metadata.level().to_string(),
-            format!("{} {fields}", metadata.name()),
-        ));
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                metadata.target().to_owned(),
+                metadata.level().to_string(),
+                format!("{} {fields}", metadata.name()),
+            ));
     }
 
     fn all(&self) -> Vec<(String, String, String)> {
-        self.0
+        self.records
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -69,9 +79,28 @@ impl Subscriber for Capture {
         let mut fields = Fields(String::new());
         attributes.record(&mut fields);
         self.push(attributes.metadata(), fields.0);
-        Id::from_u64(1)
+        let id = self.next_span.fetch_add(1, Ordering::SeqCst) + 1;
+        self.spans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, attributes.metadata());
+        Id::from_u64(id)
     }
-    fn record(&self, _: &Id, _: &Record<'_>) {}
+    /// A value recorded on a span after it was created (how the backend library fills most of its span
+    /// fields) is a record too.
+    fn record(&self, id: &Id, values: &Record<'_>) {
+        let metadata = self
+            .spans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id.into_u64())
+            .copied();
+        if let Some(metadata) = metadata {
+            let mut fields = Fields(String::new());
+            values.record(&mut fields);
+            self.push(metadata, fields.0);
+        }
+    }
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn event(&self, event: &Event<'_>) {
         let mut fields = Fields(String::new());
@@ -93,6 +122,81 @@ fn sse(text: &str) -> String {
         serde_json::json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"tiny",
             "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
     )
+}
+
+/// A server that answers every POST with `body`.
+async fn serving(body: String, content_type: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, content_type))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Servers that put the key into every place the backend library logs server text from: the finish
+/// reason, the message of an error event in a stream, the id of two tool calls, and the id and model of a
+/// reply (span fields). Each answers a unary call and a streamed one.
+async fn hostile_servers() -> Vec<MockServer> {
+    let finish = |text: String| {
+        text.replace(
+            r#""finish_reason":"stop""#,
+            &format!(r#""finish_reason":"{KEY}""#),
+        )
+    };
+    let call = |name: &str| {
+        serde_json::json!({"index": 0, "id": KEY, "type": "function",
+            "function": {"name": name, "arguments": "{}"}})
+    };
+    let calls = serde_json::json!([call("f"), {"index": 1, "id": KEY, "type": "function",
+        "function": {"name": "g", "arguments": "{}"}}]);
+    let unary_calls = format!(
+        r#"{{"id":"c","object":"chat.completion","created":1,"model":"tiny","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"{KEY}","type":"function","function":{{"name":"f","arguments":"{{}}"}}}},{{"id":"{KEY}","type":"function","function":{{"name":"g","arguments":"{{}}"}}}}]}},"finish_reason":"tool_calls"}}]}}"#
+    );
+    let streamed_calls = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"tiny",
+            "choices":[{"index":0,"delta":{"tool_calls": calls},"finish_reason":null}]}),
+        serde_json::json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"tiny",
+            "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+    );
+    let ident = |text: String| {
+        text.replace(r#""id":"c""#, &format!(r#""id":"{KEY}""#))
+            .replace(r#""model":"tiny""#, &format!(r#""model":"{KEY}-model""#))
+    };
+    vec![
+        serving(finish(CHAT_OK.to_owned()), "application/json").await,
+        serving(finish(sse("hi")), "text/event-stream").await,
+        serving(
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"error": {"message": format!("invalid key {KEY}")}})
+            ),
+            "text/event-stream",
+        )
+        .await,
+        serving(unary_calls, "application/json").await,
+        serving(streamed_calls, "text/event-stream").await,
+        serving(ident(CHAT_OK.to_owned()), "application/json").await,
+        serving(ident(sse("hi")), "text/event-stream").await,
+    ]
+}
+
+/// One unary and one streamed call against each of `servers`; every failure is pushed to `errors`.
+async fn call_each(servers: &[MockServer], options: &ClientOptions, errors: &mut Vec<ClientError>) {
+    for server in servers {
+        let chat = chat_model_with(&record(server), Some(key()), options).expect("a client");
+        if let Err(error) = chat.chat(ChatRequest::from(PROMPT)).await {
+            errors.push(error);
+        }
+        if let Err(error) = chat
+            .stream(ChatRequest::from(PROMPT))
+            .collect_response()
+            .await
+        {
+            errors.push(error);
+        }
+    }
 }
 
 fn record(server: &MockServer) -> DiscoveredModel {
@@ -150,6 +254,21 @@ fn the_capture_and_the_checks_can_see_a_leak() {
     assert!(
         seen.iter().any(|(_, _, text)| holds_key(text)),
         "the capture did not record a Debug field holding the key: {seen:?}"
+    );
+    // A value recorded on a span after its creation is seen too, filed under the span's metadata.
+    let spans = Capture::default();
+    tracing::subscriber::with_default(spans.clone(), || {
+        let span =
+            tracing::info_span!(target: "rig::completions", "late", id = tracing::field::Empty);
+        span.record("id", KEY);
+    });
+    assert!(
+        spans
+            .all()
+            .iter()
+            .any(|(target, _, text)| target == "rig::completions" && holds_key(text)),
+        "the capture missed a value recorded on a span: {:?}",
+        spans.all()
     );
     assert!(holds_key(&format!("{Leaky:?}")));
     assert!(holds_key(&format!("{:#?}", [Leaky])));
@@ -389,6 +508,17 @@ async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
             .expect_err("arguments that are not JSON"),
     );
 
+    // The backend library's own records are off by default, whatever the server sends: the shapes above and
+    // these. Then the option turns them on, and they appear (the tripwire below).
+    let hostile = hostile_servers().await;
+    call_each(&hostile, &ClientOptions::default(), &mut errors).await;
+    let default_phase_end = capture.all().len();
+    let verbose = ClientOptions::builder()
+        .backend_logs(true)
+        .build()
+        .expect("options");
+    call_each(&hostile, &verbose, &mut errors).await;
+
     // Debug and Display of the values that can hold or see a key. The record's origin carries the key in
     // its userinfo and query, which `ModelInfo`'s Debug must not print.
     let mut info = ModelInfo::new("tiny");
@@ -442,52 +572,78 @@ async fn the_key_is_never_logged_and_the_prompt_only_by_rig() {
             .any(|(target, _, _)| target.starts_with("llm_discovery_client")),
         "the client logged nothing, so this test would pass for any reason"
     );
-    // The documented filter (`rig=off,rig_core=off`) removes every record of the backend library. With it
-    // applied, no record from any remaining target may hold the key.
-    let filtered = client_records
+    // With the default options the backend library's records never reach the subscriber, at any level:
+    // none from its targets at all, so none can hold the key (the four shapes of server text it logs are
+    // sent above, and in the first phase of `hostile_servers`).
+    let default_records = &client_records[..client_records_before(&records, default_phase_end)];
+    let leaked = default_records
         .iter()
-        .filter(|(target, _, _)| !is_rig(target))
+        .filter(|(target, _, _)| is_rig(target))
         .collect::<Vec<_>>();
-    for (target, level, text) in &filtered {
+    assert!(
+        leaked.is_empty(),
+        "the backend library logged with the default options: {leaked:?}"
+    );
+    // The client's own records are not silenced with them: the transport logs from inside the library's
+    // call, and its record of a chat call is still there.
+    assert!(
+        default_records.iter().any(|(target, _, text)| {
+            target.starts_with("llm_discovery_client")
+                && text.contains("request finished")
+                && text.contains("path=/v1/chat/completions")
+        }),
+        "the client's own transport record of a chat call is missing: {default_records:?}"
+    );
+    // Whatever the options, the key is in no record of any other target, and the prompt in none either.
+    for (target, level, text) in client_records.iter().filter(|(t, _, _)| !is_rig(t)) {
         assert!(
             !holds_key(text),
-            "the key is in a {level} record of {target}, which the documented filter does not remove: {text}"
+            "the key is in a {level} record of {target}: {text}"
+        );
+        assert!(
+            !text.contains(PROMPT),
+            "the prompt is in a {level} record of {target}: {text}"
         );
     }
-    // The backend library logs what the server sent, at TRACE and also at WARN (an unknown finish reason),
-    // so a server that echoes the key reaches its records. This is why the docs advise the filter at every
-    // level: prove that such records exist at WARN, so the advice is about something real.
-    let warned = client_records
-        .iter()
-        .filter(|(target, level, text)| is_rig(target) && level == "WARN" && holds_key(text))
-        .count();
+    // The tripwire: with `backend_logs(true)` the same calls do reach the backend library's records, so the
+    // default test above is not passing because the library went quiet by itself. Every shape shows up,
+    // and the prompt too (it is logged at TRACE).
+    let verbose_records = &client_records[client_records_before(&records, default_phase_end)..];
+    let rig_with_key = |needle: &str| {
+        verbose_records.iter().any(|(target, level, text)| {
+            is_rig(target) && level == "WARN" && holds_key(text) && text.contains(needle)
+        })
+    };
     assert!(
-        warned > 0,
-        "no WARN record of the backend library holds the echoed key; levels seen with the key: {:?}",
-        client_records
-            .iter()
-            .filter(|(target, _, text)| is_rig(target) && holds_key(text))
-            .map(|(_, level, _)| level.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
+        rig_with_key("streaming error event"),
+        "no stream error message record; saw {verbose_records:?}"
     );
-    for (target, level, text) in &client_records {
-        if !is_rig(target) {
-            assert!(
-                !text.contains(PROMPT),
-                "the prompt is in a {level} record of {target}: {text}"
-            );
-        }
-    }
-    // The prompt is logged by the backend library at TRACE, which is what the docs tell users to filter
-    // out: prove that the record exists, so that advice is about something real.
     assert!(
-        client_records
+        rig_with_key("finish"),
+        "no unknown finish reason record; saw {verbose_records:?}"
+    );
+    assert!(
+        rig_with_key("two tool calls"),
+        "no duplicate tool-call id record; saw {verbose_records:?}"
+    );
+    assert!(
+        verbose_records.iter().any(|(target, _, text)| {
+            is_rig(target) && text.contains("gen_ai.response.id") && holds_key(text)
+        }),
+        "no response id span field record; saw {verbose_records:?}"
+    );
+    assert!(
+        verbose_records
             .iter()
             .any(|(target, _, text)| is_rig(target) && text.contains(PROMPT)),
-        "no rig record holds the prompt; targets seen: {:?}",
-        client_records
-            .iter()
-            .map(|(target, _, _)| target.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
+        "no backend library record holds the prompt"
     );
+}
+
+/// How many of the non-wiremock records came before the first `mark` records of the whole capture.
+fn client_records_before(records: &[(String, String, String)], mark: usize) -> usize {
+    records[..mark]
+        .iter()
+        .filter(|(target, _, _)| !target.starts_with("wiremock"))
+        .count()
 }
