@@ -758,6 +758,14 @@ async fn run<'a>(
                         Settle::Endpoint(mut s) => {
                             // A rule that matched only with credentials is not public.
                             s.public = false;
+                            // A provider key was picked for the guess. If the search settled on
+                            // another provider, the record's tier would name that provider's
+                            // variable, a key the scan never sent here, so no tier is recorded.
+                            if tier == CredentialTier::Provider
+                                && guess_id.as_ref() != Some(s.def.id())
+                            {
+                                recorded_tier = None;
+                            }
                             (s, AuthStatus::Authenticated)
                         }
                         Settle::Suppressed(id) => return Err(Ended::Suppressed(id)),
