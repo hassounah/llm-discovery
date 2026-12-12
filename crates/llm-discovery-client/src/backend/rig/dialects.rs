@@ -324,7 +324,9 @@ mod tests {
 
     #[test]
     fn the_hand_tables_agree_with_the_generated_refusals() {
-        let page = std::fs::read_to_string(page_path()).expect("docs/providers.md");
+        let page = std::fs::read_to_string(page_path())
+            .expect("docs/providers.md")
+            .replace("\r\n", "\n");
         // Hand-table row label -> generated row label.
         let names = [
             ("Ollama (native)", "`ollama` (native)"),
@@ -410,7 +412,10 @@ mod tests {
     #[test]
     fn providers_page_matches_the_precheck_table() {
         let path = page_path();
-        let page = std::fs::read_to_string(&path).expect("docs/providers.md");
+        // A checkout may turn line endings into CRLF; the page is compared as LF text and written as LF.
+        let page = std::fs::read_to_string(&path)
+            .expect("docs/providers.md")
+            .replace("\r\n", "\n");
         let want = page_with(&page, &refusal_table());
         if std::env::var_os(REGEN).is_some() {
             std::fs::write(&path, &want).expect("write docs/providers.md");

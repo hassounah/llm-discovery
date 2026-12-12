@@ -21,6 +21,14 @@ condition = "AND"
 paths = ['''^xtask/tests/''']
 regexes = ['''^(?:sk-ABCDEFGH12345678|tok-Zq81xYvPq7TnK2|rec-token-Q7xP2mVd91)$''']
 
+# The client crate's tests plant a canary key on purpose, to prove it is scrubbed from error text.
+# Only this exact literal, only under the client crate.
+[[allowlists]]
+description = "Client test canary"
+condition = "AND"
+paths = ['''^crates/llm-discovery-client/''']
+regexes = ['''^sk-canary-0123456789abcdef$''']
+
 # Step 0.3a value patterns: things the recorder's scrubber replaces, searched for again in committed
 # fixtures. The one allowed address is the synthetic LiteLLM `api_base` placeholder.
 

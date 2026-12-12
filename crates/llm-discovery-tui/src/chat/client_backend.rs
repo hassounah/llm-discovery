@@ -2,7 +2,7 @@
 //!
 //! It only maps [`ChatEvent`]s to [`RawEvent`]s: strings stay exactly as the server sent them, and
 //! [`forward`](super::task::forward) is the one place that makes them safe to draw (D59). The key arrives
-//! from [`key_choice`](super::key_choice) and is wrapped in an `ApiKey` here; it is never logged, and this
+//! from [`key_choice`] and is wrapped in an `ApiKey` here; it is never logged, and this
 //! module installs no tracing subscriber (D31).
 
 use std::path::PathBuf;
