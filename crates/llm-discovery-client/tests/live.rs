@@ -154,22 +154,36 @@ struct Person {
 #[tokio::test]
 #[ignore = "needs a live server: see the module docs"]
 async fn json_schema_gives_parseable_json() {
+    // The bounds make the server's grammar close the string and the number, so even a model that
+    // rambles fits well inside the token cap. Without them a tiny model can fill the cap inside `name`.
     let schema = json!({
         "type": "object",
-        "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+        "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 24},
+            "age": {"type": "integer", "minimum": 0, "maximum": 120}
+        },
         "required": ["name", "age"],
         "additionalProperties": false
     });
+    // Greedy and seeded, so a failure reproduces on the next run.
     let request = ChatRequest::from("Invent a person: a name and an age. Reply with JSON only.")
         .response_format(ResponseFormat::json_schema(schema))
+        .temperature(0.0)
+        .seed(7)
         .max_tokens(128);
     let reply = chat_client().chat(request).await.expect("a reply");
+    assert_ne!(
+        reply.finish_reason,
+        FinishReason::Length,
+        "the reply was cut off at max_tokens: {:?}",
+        reply.text()
+    );
     let person: Person = reply
         .parse_json()
         .expect("the reply is JSON for the schema");
     assert!(!person.name.is_empty());
-    // The model may invent any integer; the schema only promises the shape.
-    let _ = person.age;
+    // The model may invent any name and age; the schema promises the shape and the bounds.
+    assert!((0..=120).contains(&person.age), "age {}", person.age);
 }
 
 #[tokio::test]
