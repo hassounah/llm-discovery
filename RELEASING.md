@@ -107,6 +107,10 @@ changelog entry. Do not use `release-plz set-version`: with the inherited versio
 literal version into one crate's manifest and leaves the workspace version and the other crate
 behind.
 
+`dep-floors` builds each crate against the published lower bound of its dependency, with the other
+workspace crates taken from this tree. If it reports that a published crate needs a version of a
+sibling that this tree no longer satisfies, release that crate first.
+
 ## Semver checks
 
 cargo-semver-checks compares `llm-discovery` (default features plus `blocking`) and

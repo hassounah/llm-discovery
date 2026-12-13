@@ -4,14 +4,26 @@
 //! publishable C), let L be the requirement's lower bound:
 //!
 //! - if D's local version is not on crates.io and L equals it, the edge passes (D ships from this tree);
-//! - otherwise L must be on crates.io, and C must build against it: in a temporary copy of the
-//!   workspace C's line becomes `version = "=L"` with no `path`, and `cargo check -p C --locked` runs.
+//! - otherwise L must be on crates.io, and C must build against it, with every package built once. In a
+//!   temporary copy of the workspace:
+//!   1. C's D entries become `version = "=L"` with no `path`;
+//!   2. every other member that C reaches through path dependencies and that has a path entry for D loses
+//!      that `path` and keeps its own requirement, so cargo unifies on L;
+//!   3. the root manifest gets a `[patch.crates-io]` section that maps every other publishable member to its
+//!      path, so registry D uses this tree's siblings;
+//!   4. an unlocked `cargo metadata` resolves the graph, the lock may only gain packages, and no `registry+`
+//!      package may carry the name of a workspace member other than D (cargo skips a patch silently when its
+//!      version or features do not fit);
+//!   5. `cargo check -p C --locked` runs.
+//!
+//! A failure in steps 1-4 is a [`Failure::Setup`] and says nothing about releasing D; only step 5 is a
+//! [`Failure::Build`].
 //!
 //! The registry is queried through the sparse index and fails closed: anything but a 200 or a 404 is
 //! an error. Never run this in a job that holds a registry token.
 
 use std::collections::BTreeSet;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -195,7 +207,6 @@ impl Member {
 /// # Errors
 ///
 /// Returns a message when the document lacks a field or a manifest is outside the workspace root.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn members(metadata: &Value) -> Result<Vec<Member>, String> {
     let root = metadata
         .get("workspace_root")
@@ -272,7 +283,9 @@ pub struct Plan {
 ///
 /// Returns a message when C or D is not a member, or for the upward conflict: a member C reaches requires D
 /// above C's floor, so the floor cannot be reached.
-#[cfg_attr(not(test), allow(dead_code))]
+///
+/// The closure follows every non-dev path dependency, optional and target-specific ones included, whether or
+/// not they are enabled. That can only unpath more members than needed, which is harmless.
 pub fn plan(members: &[Member], edge: &Edge) -> Result<Plan, String> {
     let find = |name: &str| {
         members
@@ -308,7 +321,12 @@ pub fn plan(members: &[Member], edge: &Edge) -> Result<Plan, String> {
     reached.sort_by(|a, b| a.name.cmp(&b.name));
     let mut unpath = Vec::new();
     for s in reached {
-        if !s.deps.iter().any(|d| d.name == edge.to && d.path) {
+        // A dev-only path entry is not part of the graph that is built and is left alone.
+        if !s
+            .deps
+            .iter()
+            .any(|d| d.name == edge.to && d.path && d.kind != DepKind::Dev)
+        {
             continue;
         }
         for dep in s
@@ -334,18 +352,29 @@ pub fn plan(members: &[Member], edge: &Edge) -> Result<Plan, String> {
 ///
 /// # Errors
 ///
-/// Fails closed when the manifest already has a `[patch.crates-io]` section.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Fails closed when the manifest has any `patch` table other than one for a registry given by URL (which is not
+/// crates.io): a `[patch.crates-io]` section, a bare `[patch]` table, the crates.io index URL form, or a
+/// top-level `patch` key.
 pub fn add_patch_section(
     root_manifest: &str,
     patches: &[(String, String)],
 ) -> Result<String, String> {
-    let has_patch = root_manifest.lines().any(|l| {
-        let l = l.trim();
-        l.starts_with("[patch") && l.contains("crates-io")
+    let blocked = root_manifest.lines().any(|l| {
+        let compact: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(rest) = compact.strip_prefix("[patch") {
+            let other_registry = (rest.starts_with(".\"") || rest.starts_with(".'"))
+                && rest.contains("://")
+                && !rest.contains("crates.io");
+            !other_registry
+        } else {
+            compact.starts_with("patch.") || compact.starts_with("patch=")
+        }
     });
-    if has_patch {
-        return Err("the root manifest already has a `[patch.crates-io]` section".to_owned());
+    if blocked {
+        return Err(
+            "the root manifest already has a `[patch.crates-io]` (or other `patch`) table that may cover crates.io"
+                .to_owned(),
+        );
     }
     let mut out = root_manifest.to_owned();
     if !out.ends_with('\n') {
@@ -353,9 +382,45 @@ pub fn add_patch_section(
     }
     out.push_str("\n[patch.crates-io]\n");
     for (name, dir) in patches {
-        out.push_str(&format!("{name} = {{ path = \"{dir}\" }}\n"));
+        writeln!(
+            out,
+            "{} = {{ path = {} }}",
+            toml_key(name),
+            toml_string(dir)
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+/// A TOML key for `name`: bare when it is a plain crate name, quoted otherwise.
+fn toml_key(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        name.to_owned()
+    } else {
+        toml_string(name)
+    }
+}
+
+/// A TOML basic string for `text`.
+fn toml_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Checks the single-copy invariant on a resolved lock file: no `registry+` package may carry the name of a
@@ -363,24 +428,31 @@ pub fn add_patch_section(
 ///
 /// # Errors
 ///
-/// Returns a message naming each such package.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Returns a message naming each such package. Only publishable members count (a `publish = false` member is
+/// never requested from crates.io), and `dep` itself may appear from the registry in one version only.
 pub fn registry_copies(lock: &str, members: &[Member], dep: &str) -> Result<(), String> {
-    let copies: Vec<String> = lock_entries(lock)
+    let registry: Vec<(String, String)> = lock_entries(lock)
         .into_iter()
-        .filter(|(name, _, source)| {
-            source.starts_with("registry+")
-                && name != dep
-                && members.iter().any(|m| &m.name == name)
-        })
-        .map(|(name, version, _)| {
-            let local = members
-                .iter()
-                .find(|m| m.name == name)
-                .map_or_else(String::new, |m| format!(" (this tree has {})", m.version));
-            format!("{name} {version}{local}")
+        .filter(|(_, _, source)| source.starts_with("registry+"))
+        .map(|(name, version, _)| (name, version))
+        .collect();
+    let mut copies: Vec<String> = sibling_copies(&registry, members, dep)
+        .map(|(name, version, member)| {
+            format!("{name} {version} (this tree has {})", member.version)
         })
         .collect();
+    let dep_versions: Vec<&str> = registry
+        .iter()
+        .filter(|(name, _)| name == dep)
+        .map(|(_, version)| version.as_str())
+        .collect();
+    if dep_versions.len() > 1 {
+        copies.push(format!(
+            "{dep} appears from crates.io in {} versions ({})",
+            dep_versions.len(),
+            dep_versions.join(", ")
+        ));
+    }
     if copies.is_empty() {
         Ok(())
     } else {
@@ -392,9 +464,53 @@ pub fn registry_copies(lock: &str, members: &[Member], dep: &str) -> Result<(), 
     }
 }
 
+/// The crates.io packages (`(name, version)`) that carry the name of a publishable member other than `dep`,
+/// with that member.
+fn sibling_copies<'a>(
+    registry: &'a [(String, String)],
+    members: &'a [Member],
+    dep: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a Member)> {
+    registry
+        .iter()
+        .filter(move |(name, _)| name != dep)
+        .filter_map(|(name, version)| {
+            let member = members.iter().find(|m| &m.name == name && m.publishable)?;
+            Some((name.as_str(), version.as_str(), member))
+        })
+}
+
+/// The full message for a lock file that breaks the single-copy invariant, or `None` when it holds. Besides
+/// [`registry_copies`]'s message it quotes the requirement of crates.io `dep` on each sibling that was
+/// duplicated (and only those), read from the resolved `metadata`.
+pub fn registry_failure(
+    lock: &str,
+    members: &[Member],
+    dep: &str,
+    metadata: &Value,
+) -> Option<String> {
+    let why = registry_copies(lock, members, dep).err()?;
+    let registry: Vec<(String, String)> = lock_entries(lock)
+        .into_iter()
+        .filter(|(_, _, source)| source.starts_with("registry+"))
+        .map(|(name, version, _)| (name, version))
+        .collect();
+    let needs: Vec<String> = sibling_copies(&registry, members, dep)
+        .filter_map(|(name, _, _)| registry_requirement(metadata, dep, name))
+        .collect();
+    if needs.is_empty() {
+        Some(why)
+    } else {
+        Some(format!(
+            "{why}; {}, which this tree does not satisfy: release that crate built against this tree and \
+             raise the requirement",
+            needs.join("; ")
+        ))
+    }
+}
+
 /// The requirement that the crates.io copy of `dep` in `metadata` has on `sibling`, as a sentence for the
 /// `registry_copies` failure. `None` when the document has no such package or dependency.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn registry_requirement(metadata: &Value, dep: &str, sibling: &str) -> Option<String> {
     let packages = metadata.get("packages")?.as_array()?;
     let registry = packages.iter().find(|p| {
@@ -597,14 +713,30 @@ pub fn decide(edge: &Edge, published: Option<&[Published]>) -> Verdict {
     }
 }
 
+/// Why an edge check failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// C does not compile against D at L: the output of `cargo check`.
+    Build(String),
+    /// The temporary workspace could not be set up or resolved, or two copies of a workspace crate remain.
+    /// This says nothing about whether D should be released.
+    Setup(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Setup(message)
+    }
+}
+
 /// Builds C against D at L.
 pub trait Builder {
     /// Runs the build check for `edge`.
     ///
     /// # Errors
     ///
-    /// Returns the output that explains the failure.
-    fn check(&self, edge: &Edge) -> Result<(), String>;
+    /// Returns [`Failure::Build`] with the compiler output, or [`Failure::Setup`] with the setup problem.
+    fn check(&self, edge: &Edge) -> Result<(), Failure>;
 }
 
 /// Checks every edge. Returns one problem line per failing edge.
@@ -631,7 +763,10 @@ pub fn check_edges(
                     "check-floors: {} -> {} `{}`: ok (builds against {})",
                     edge.from, edge.to, edge.req, edge.lower
                 ),
-                Err(output) => problems.push(build_failure(edge, &output)),
+                Err(Failure::Build(output)) => problems.push(build_failure(edge, &output)),
+                Err(Failure::Setup(why)) => {
+                    problems.push(format!("{} -> {}: {why}", edge.from, edge.to));
+                }
             },
         }
     }
@@ -656,27 +791,34 @@ fn build_failure(edge: &Edge, output: &str) -> String {
     }
 }
 
-/// Rewrites the `dep` entries of a manifest to `version = "=lower"` with no `path`.
+/// Rewrites a member's manifest text in the temporary workspace and checks that every `path` entry for `dep`
+/// that cargo reported was rewritten, so no second copy of D survives an entry form this does not understand
+/// (a table-form or multi-line entry).
 ///
-/// Only inline-table entries in a dependencies section are rewritten (normal, dev and build alike, so
-/// the temporary workspace has no second copy of D).
-///
-/// # Errors
-///
-/// Fails closed when no entry is found or one has a form this does not understand.
-pub fn rewrite_manifest(manifest: &str, dep: &str, lower: Version) -> Result<String, String> {
-    rewrite_entries(manifest, dep, &Pin::Exact(lower))
-}
-
-/// Drops the `path` of the `dep` entries of a manifest and keeps their `version` and every other key, so
-/// the entry resolves from the registry under its own requirement.
+/// `Pin::Exact(L)` is for C: the `dep` entries become `version = "=L"` with no `path`, in every dependencies
+/// section. `Pin::Keep` is for the members C reaches: the `path` is dropped, the requirement and every other key
+/// stay. Both apply to every dependencies section, dev included, because cargo rejects a member whose entries
+/// for one package have different sources. A dev entry without a `version` therefore fails closed.
 ///
 /// # Errors
 ///
-/// Fails closed in the same cases as [`rewrite_manifest`].
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn unpath_manifest(manifest: &str, dep: &str) -> Result<String, String> {
-    rewrite_entries(manifest, dep, &Pin::Keep)
+/// Fails closed when no entry is found, one has a form this does not understand, or the number of paths removed
+/// differs from the number of path entries cargo reports.
+fn rewrite_member(manifest: &str, member: &Member, dep: &str, pin: &Pin) -> Result<String, String> {
+    let (text, removed) = rewrite_entries(manifest, dep, pin)?;
+    let expected = member
+        .deps
+        .iter()
+        .filter(|d| d.name == dep && d.path)
+        .count();
+    if removed != expected {
+        return Err(format!(
+            "{}: removed the path of {removed} `{dep}` entries but cargo reports {expected} path entries; an \
+             entry has a form this check does not understand",
+            member.name
+        ));
+    }
+    Ok(text)
 }
 
 /// What to do with the `version` of a rewritten dependency entry.
@@ -688,24 +830,46 @@ enum Pin {
     Keep,
 }
 
-fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<String, String> {
+/// Rewrites the inline `dep` entries (every dependencies section, dev included: cargo rejects a member whose
+/// entries for one package have different sources) and returns the new text with the number of entries
+/// whose `path` was removed (an inline entry without a path, such as a registry-only target entry, is still
+/// rewritten but not counted). Fails closed on a renamed entry (`package = "dep"`) and on the table form
+/// `[dependencies.dep]`.
+fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<(String, usize), String> {
     let path_re = Regex::new(r#"\s*path\s*=\s*"[^"]*"\s*,?"#).map_err(|e| e.to_string())?;
     let version_re = Regex::new(r#"version\s*=\s*"[^"]*""#).map_err(|e| e.to_string())?;
     let entry =
         Regex::new(&format!(r"^\s*{}\s*=\s*\{{", regex::escape(dep))).map_err(|e| e.to_string())?;
+    let renamed = Regex::new(&format!(r#"package\s*=\s*["']{}["']"#, regex::escape(dep)))
+        .map_err(|e| e.to_string())?;
+    let trailing_comma = Regex::new(r",\s*\}\s*$").map_err(|e| e.to_string())?;
     let mut in_deps = false;
-    let mut changed = 0;
+    let (mut matched, mut removed) = (0, 0);
     let mut out = String::with_capacity(manifest.len());
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             in_deps = trimmed.contains("dependencies");
+            let header: String = trimmed.chars().filter(|c| !" \t\"'".contains(*c)).collect();
+            if in_deps && header.trim_end_matches(']').ends_with(&format!(".{dep}")) {
+                return Err(format!(
+                    "cannot rewrite the table-form `{dep}` entry: {trimmed}"
+                ));
+            }
+        }
+        if in_deps && renamed.is_match(line) {
+            return Err(format!("cannot rewrite a renamed `{dep}` entry: {trimmed}"));
         }
         if in_deps && entry.is_match(line) {
             if line.contains("workspace") || !version_re.is_match(line) {
                 return Err(format!("cannot rewrite the `{dep}` entry: {trimmed}"));
             }
+            if path_re.is_match(line) {
+                removed += 1;
+            }
+            // `{ version = "0.1", path = ".." }` would leave a trailing comma, which TOML does not allow.
             let no_path = path_re.replace(line, "");
+            let no_path = trailing_comma.replace(&no_path, " }");
             match pin {
                 Pin::Exact(lower) => {
                     let rewritten =
@@ -714,16 +878,16 @@ fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<String, Strin
                 }
                 Pin::Keep => out.push_str(&no_path),
             }
-            changed += 1;
+            matched += 1;
         } else {
             out.push_str(line);
         }
         out.push('\n');
     }
-    if changed == 0 {
+    if matched == 0 {
         return Err(format!("found no `{dep}` dependency entry to rewrite"));
     }
-    Ok(out)
+    Ok((out, removed))
 }
 
 /// The `(name, version, source)` of every `[[package]]` in a `Cargo.lock`.
@@ -812,14 +976,32 @@ fn copy_dir(src: &Path, dst: &Path, root: bool) -> Result<(), String> {
 /// Builds C against D at L in a temporary copy of the workspace.
 pub struct CargoBuilder {
     root: PathBuf,
+    members: Vec<Member>,
 }
 
 impl CargoBuilder {
-    /// A builder for the workspace at `root`.
-    pub fn new(root: &Path) -> Self {
+    /// A builder for the workspace at `root` with the given members.
+    pub fn new(root: &Path, members: Vec<Member>) -> Self {
         Self {
             root: root.to_owned(),
+            members,
         }
+    }
+
+    fn member(&self, name: &str) -> Result<&Member, String> {
+        self.members
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("`{name}` is not a workspace member"))
+    }
+
+    /// Rewrites the manifest of `member` inside the temporary workspace `tmp`.
+    fn rewrite_in(tmp: &Path, member: &Member, dep: &str, pin: &Pin) -> Result<(), String> {
+        let path = tmp.join(&member.manifest);
+        let text =
+            fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let rewritten = rewrite_member(&text, member, dep, pin)?;
+        fs::write(&path, rewritten).map_err(|e| format!("write {}: {e}", path.display()))
     }
 
     fn cargo(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -833,45 +1015,66 @@ impl CargoBuilder {
             .map_err(|e| format!("failed to run cargo: {e}"))
     }
 
-    fn check_in(&self, tmp: &Path, edge: &Edge) -> Result<(), String> {
+    /// The steps in the order of TRD 0004 section 3.
+    fn check_in(&self, tmp: &Path, edge: &Edge) -> Result<(), Failure> {
         copy_tree(&self.root, tmp)?;
-        let pkg_dir = fs::read_dir(tmp.join("crates"))
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| {
-                fs::read_to_string(p.join("Cargo.toml"))
-                    .is_ok_and(|t| t.contains(&format!("name = \"{}\"", edge.from)))
-            })
-            .ok_or_else(|| format!("no crate directory for `{}`", edge.from))?;
-        let manifest_path = pkg_dir.join("Cargo.toml");
-        let manifest = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
-        let rewritten = rewrite_manifest(&manifest, &edge.to, edge.lower)?;
-        fs::write(&manifest_path, rewritten).map_err(|e| e.to_string())?;
+        let plan = plan(&self.members, edge)?;
+        // 1. C's entries for D become `=L` from the registry.
+        Self::rewrite_in(
+            tmp,
+            self.member(&edge.from)?,
+            &edge.to,
+            &Pin::Exact(edge.lower),
+        )?;
+        // 2. Every other member C reaches that has a path entry for D loses the path and keeps its requirement.
+        for manifest in &plan.unpath {
+            let member = self
+                .members
+                .iter()
+                .find(|m| &m.manifest == manifest)
+                .ok_or_else(|| format!("no member has the manifest {}", manifest.display()))?;
+            Self::rewrite_in(tmp, member, &edge.to, &Pin::Keep)?;
+        }
+        // 3. Every other publishable member, also inside registry D, comes from this tree.
+        let root_manifest = tmp.join("Cargo.toml");
+        let text = fs::read_to_string(&root_manifest)
+            .map_err(|e| format!("read the root manifest: {e}"))?;
+        fs::write(&root_manifest, add_patch_section(&text, &plan.patches)?)
+            .map_err(|e| format!("write the root manifest: {e}"))?;
         let lock_path = tmp.join("Cargo.lock");
         let before = fs::read_to_string(&lock_path).unwrap_or_default();
-        // An unlocked `cargo metadata` adds the registry copy of D to the lock file and leaves every
+        // 4. An unlocked `cargo metadata` adds the registry copy of D to the lock file and leaves every
         // other locked package where it is; `cargo update --precise` cannot, as D is not in the lock yet.
         let meta = Self::cargo(tmp, &["metadata", "--format-version", "1"])?;
         if !meta.status.success() {
-            return Err(format!(
-                "resolution failed (a third-party or registry problem, not necessarily a floor failure):\n{}",
+            return Err(Failure::Setup(format!(
+                "resolution failed (a third-party or registry problem, or a requirement no version satisfies; not \
+                 necessarily a floor failure):\n{}",
                 String::from_utf8_lossy(&meta.stderr)
-            ));
+            )));
         }
         let after = fs::read_to_string(&lock_path).map_err(|e| e.to_string())?;
+        // 5. Nothing but D (and what it needs) was added to the lock file.
         lock_diff_only_adds_or_touches(&before, &after, &edge.to)?;
+        // 6. Every workspace crate other than D is a single copy from this tree.
+        let resolved: Value = serde_json::from_slice(&meta.stdout).unwrap_or(Value::Null);
+        if let Some(why) = registry_failure(&after, &self.members, &edge.to, &resolved) {
+            return Err(Failure::Setup(why));
+        }
+        // 7. The build itself.
         let check = Self::cargo(tmp, &["check", "-p", &edge.from, "--locked"])?;
         if check.status.success() {
             Ok(())
         } else {
-            Err(String::from_utf8_lossy(&check.stderr).into_owned())
+            Err(Failure::Build(
+                String::from_utf8_lossy(&check.stderr).into_owned(),
+            ))
         }
     }
 }
 
 impl Builder for CargoBuilder {
-    fn check(&self, edge: &Edge) -> Result<(), String> {
+    fn check(&self, edge: &Edge) -> Result<(), Failure> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -893,6 +1096,11 @@ impl Builder for CargoBuilder {
 ///
 /// Returns a message when `cargo metadata` fails or its output cannot be read.
 pub fn workspace_edges(root: &Path) -> Result<Vec<Edge>, String> {
+    edges(&workspace_metadata(root)?)
+}
+
+/// Runs `cargo metadata --locked` in `root`.
+fn workspace_metadata(root: &Path) -> Result<Value, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .current_dir(root)
@@ -905,9 +1113,7 @@ pub fn workspace_edges(root: &Path) -> Result<Vec<Edge>, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let metadata: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid cargo metadata: {e}"))?;
-    edges(&metadata)
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("invalid cargo metadata: {e}"))
 }
 
 /// Runs the check over the workspace at `root`.
@@ -916,11 +1122,13 @@ pub fn workspace_edges(root: &Path) -> Result<Vec<Edge>, String> {
 ///
 /// Returns a message when `cargo metadata` or the registry cannot be read.
 pub fn run(root: &Path) -> Result<Vec<String>, String> {
-    let edges = workspace_edges(root)?;
+    let metadata = workspace_metadata(root)?;
+    let edges = edges(&metadata)?;
     if edges.is_empty() {
         return Err("found no workspace dependency edge with a path and a version".to_owned());
     }
-    check_edges(&edges, &CurlRegistry, &CargoBuilder::new(root))
+    let builder = CargoBuilder::new(root, members(&metadata)?);
+    check_edges(&edges, &CurlRegistry, &builder)
 }
 
 #[cfg(test)]
@@ -933,6 +1141,14 @@ mod tests {
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
+    }
+
+    fn rewrite_manifest(manifest: &str, dep: &str, lower: Version) -> Result<String, String> {
+        rewrite_entries(manifest, dep, &Pin::Exact(lower)).map(|(text, _)| text)
+    }
+
+    fn unpath_manifest(manifest: &str, dep: &str) -> Result<String, String> {
+        rewrite_entries(manifest, dep, &Pin::Keep).map(|(text, _)| text)
     }
 
     fn edge(req: &str, local: &str) -> Edge {
@@ -1057,12 +1273,12 @@ mod tests {
     }
 
     struct FakeBuilder {
-        result: Result<(), String>,
+        result: Result<(), Failure>,
         calls: RefCell<u32>,
     }
 
     impl FakeBuilder {
-        fn new(result: Result<(), String>) -> Self {
+        fn new(result: Result<(), Failure>) -> Self {
             Self {
                 result,
                 calls: RefCell::new(0),
@@ -1071,7 +1287,7 @@ mod tests {
     }
 
     impl Builder for FakeBuilder {
-        fn check(&self, _: &Edge) -> Result<(), String> {
+        fn check(&self, _: &Edge) -> Result<(), Failure> {
             *self.calls.borrow_mut() += 1;
             self.result.clone()
         }
@@ -1091,7 +1307,7 @@ mod tests {
     #[test]
     fn a_failing_build_is_reported_with_the_fix() {
         let registry = FakeRegistry(Ok(Some(published(&["0.1.1"]))));
-        let builder = FakeBuilder::new(Err("error[E0599]: no method".into()));
+        let builder = FakeBuilder::new(Err(Failure::Build("error[E0599]: no method".into())));
         let problems = check_edges(&[edge("0.1.1", "0.1.2")], &registry, &builder).unwrap();
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("client -> core"));
@@ -1100,11 +1316,27 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_failure_is_reported_as_is_and_never_as_a_release_hint() {
+        let registry = FakeRegistry(Ok(Some(published(&["0.1.1"]))));
+        for local in ["0.1.1", "0.1.2"] {
+            let builder = FakeBuilder::new(Err(Failure::Setup("two copies of x".into())));
+            let problems = check_edges(&[edge("0.1.1", local)], &registry, &builder).unwrap();
+            assert_eq!(problems, vec!["client -> core: two copies of x".to_owned()]);
+            assert!(!problems[0].contains("release core first"));
+            assert!(!problems[0].contains("raise the requirement to"));
+        }
+        assert_eq!(
+            Failure::from("x".to_owned()),
+            Failure::Setup("x".to_owned())
+        );
+    }
+
+    #[test]
     fn a_failing_build_at_the_local_version_says_to_release_the_dependency_first() {
         // The requirement already names this tree's version and that version is published, so raising the
         // requirement would change nothing: the published release lacks items the crate uses.
         let registry = FakeRegistry(Ok(Some(published(&["0.1.1"]))));
-        let builder = FakeBuilder::new(Err("error[E0599]: no method".into()));
+        let builder = FakeBuilder::new(Err(Failure::Build("error[E0599]: no method".into())));
         let problems = check_edges(&[edge("0.1.1", "0.1.1")], &registry, &builder).unwrap();
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("client -> core"), "{}", problems[0]);
@@ -1396,10 +1628,86 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
     fn unpath_keeps_the_requirement_and_every_other_key() {
         let out = unpath_manifest(CLIENT_MANIFEST, "llm-discovery").unwrap();
         assert!(out.contains(r#"llm-discovery = { version = "0.1.1", default-features = false }"#));
-        assert!(out.contains(r#"llm-discovery = { version = "0.1.1", features = ["blocking"] }"#));
-        assert!(!out.contains("path ="));
         assert!(!out.contains("=0.1.1"));
         assert!(out.contains("serde = \"1\""));
+        // Cargo rejects mixed sources for one package, so the dev entry is unpathed as well.
+        assert!(out.contains(r#"llm-discovery = { version = "0.1.1", features = ["blocking"] }"#));
+        assert!(!out.contains("path ="));
+    }
+
+    #[test]
+    fn a_dev_only_path_entry_is_not_unpathed_and_a_version_less_dev_entry_fails_closed() {
+        let manifest = "[dependencies]\ncore = { path = \"../core\", version = \"0.1\" }\n\n[dev-dependencies]\ncore = { path = \"../core\" }\n";
+        assert!(unpath_manifest(manifest, "core").is_err());
+        // A member whose only path entry is a dev entry is not unpathed.
+        let mut m = metadata();
+        m["packages"][1]["dependencies"][0]["kind"] = json!("dev");
+        let found = members(&m).unwrap();
+        let planned = plan(&found, &find_edge("tui", "core")).unwrap();
+        assert!(planned.unpath.is_empty(), "{:?}", planned.unpath);
+    }
+
+    #[test]
+    fn renamed_and_table_form_entries_fail_closed() {
+        let renamed = "[dependencies]\ncore = { path = \"../core\", version = \"0.1\" }\nother = { package = \"core\", path = \"../core\", version = \"0.1\" }\n";
+        for pin in [Pin::Keep, Pin::Exact(v("0.1.0"))] {
+            let err = rewrite_entries(renamed, "core", &pin).unwrap_err();
+            assert!(err.contains("renamed"), "{err}");
+        }
+        for header in [
+            "[dependencies.core]",
+            "[target.'cfg(unix)'.dependencies.core]",
+            "[build-dependencies.\"core\"]",
+        ] {
+            let table = format!(
+                "[dependencies]\ncore = {{ path = \"../core\", version = \"0.1\" }}\n\n{header}\npath = \"../core\"\n"
+            );
+            let err = rewrite_entries(&table, "core", &Pin::Keep).unwrap_err();
+            assert!(err.contains("table-form"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_cargo_reports_but_the_rewrite_missed_is_an_error() {
+        // Cargo reports two path entries for tui -> core (the fixture has one; a second is added here).
+        let mut m = metadata();
+        let extra = json!({"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"});
+        m["packages"][2]["dependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        let member = members(&m)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.name == "tui")
+            .unwrap();
+        let expected = member
+            .deps
+            .iter()
+            .filter(|d| d.name == "core" && d.path)
+            .count();
+        assert_eq!(expected, 2);
+        // The manifest has only one inline path entry (the other would be a dotted `core.path = ".."`).
+        let one = "[dependencies]\ncore = { path = \"../core\", version = \"0.1\" }\nmore = { path = \"../x\", version = \"1\" }\n";
+        let err = rewrite_member(one, &member, "core", &Pin::Keep).unwrap_err();
+        assert!(
+            err.contains("removed the path of 1 `core` entries but cargo reports 2"),
+            "{err}"
+        );
+        // A registry-only target entry is rewritten but must not hide the missed path entry.
+        let hidden =
+            format!("{one}[target.'cfg(unix)'.dependencies]\ncore = {{ version = \"0.1\" }}\n");
+        assert!(rewrite_member(&hidden, &member, "core", &Pin::Keep).is_err());
+        // Two path entries removed: equal to what cargo reports.
+        let two = format!(
+            "{one}[target.'cfg(unix)'.dependencies]\ncore = {{ path = \"../core\", version = \"0.1\" }}\n"
+        );
+        assert!(rewrite_member(&two, &member, "core", &Pin::Keep).is_ok());
+        // More path lines than cargo reports is a mismatch too.
+        let three = format!(
+            "{two}[target.'cfg(windows)'.dependencies]\ncore = {{ path = \"../core\", version = \"0.1\" }}\n"
+        );
+        assert!(rewrite_member(&three, &member, "core", &Pin::Keep).is_err());
     }
 
     #[test]
@@ -1425,12 +1733,31 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
         for existing in [
             "[patch.crates-io]\nx = { path = \"x\" }\n",
             "[patch.\"crates-io\"]\n",
+            "[ patch . crates-io ]\n",
+            "[patch]\ncrates-io = { x = { path = \"x\" } }\n",
+            "[patch.\"https://github.com/rust-lang/crates.io-index\"]\n",
+            "patch.crates-io.x = { path = \"x\" }\n[workspace]\n",
         ] {
             let err = add_patch_section(existing, &patches).unwrap_err();
             assert!(err.contains("[patch.crates-io]"), "{err}");
         }
         // A patch for another registry is not ours to refuse.
         assert!(add_patch_section("[patch.\"https://example.com/idx\"]\n", &patches).is_ok());
+    }
+
+    #[test]
+    fn patch_names_and_directories_are_escaped() {
+        let patches = vec![
+            ("odd name".to_owned(), "a\"b\\c".to_owned()),
+            ("plain_1-x".to_owned(), "d".to_owned()),
+        ];
+        let out = add_patch_section("", &patches).unwrap();
+        assert!(
+            out.contains("\"odd name\" = { path = \"a\\\"b\\\\c\" }"),
+            "{out}"
+        );
+        assert!(out.contains("plain_1-x = { path = \"d\" }"), "{out}");
+        assert_eq!(toml_string("a\nb\t\r"), "\"a\\nb\\t\\r\"");
     }
 
     const REG: &str = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
@@ -1489,6 +1816,28 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
     }
 
     #[test]
+    fn only_publishable_members_count_and_dependency_may_not_appear_twice() {
+        // A `publish = false` member of the same name as a registry crate is not a sibling copy.
+        let mut members = real_members();
+        members[1].publishable = false;
+        let lock = format!(
+            "{}{}",
+            lock_pkg("llm-discovery", "0.1.2", false),
+            lock_pkg("llm-discovery-client", "0.1.0", true)
+        );
+        assert!(registry_copies(&lock, &members, "llm-discovery").is_ok());
+        assert!(registry_copies(&lock, &real_members(), "llm-discovery").is_err());
+        // Two crates.io versions of D itself are two copies.
+        let twice = format!(
+            "{}{}",
+            lock_pkg("llm-discovery", "0.1.0", true),
+            lock_pkg("llm-discovery", "0.1.2", true)
+        );
+        let err = registry_copies(&twice, &real_members(), "llm-discovery").unwrap_err();
+        assert!(err.contains("2 versions (0.1.0, 0.1.2)"), "{err}");
+    }
+
+    #[test]
     fn the_registry_requirement_is_read_from_the_metadata() {
         let m = json!({"packages": [
             {"name": "client", "version": "0.1.0", "source": "path+file:///w", "dependencies": []},
@@ -1506,6 +1855,48 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
         assert_eq!(registry_requirement(&m, "client", "other"), None);
         assert_eq!(registry_requirement(&m, "absent", "core"), None);
         assert_eq!(registry_requirement(&json!({}), "client", "core"), None);
+    }
+
+    #[test]
+    fn the_failure_message_quotes_only_the_duplicated_siblings() {
+        // Registry client 0.1.0 needs core ^0.1.2 and tui ^0.1.0; only core is duplicated in the lock.
+        let metadata = json!({"packages": [
+            {"name": "llm-discovery-client", "version": "0.1.0",
+             "source": "registry+https://github.com/rust-lang/crates.io-index",
+             "dependencies": [
+                {"name": "llm-discovery", "req": "^0.1.2", "kind": null},
+                {"name": "llm-discovery-tui", "req": "^0.1.0", "kind": null}
+             ]}
+        ]});
+        let lock = format!(
+            "{}{}{}{}",
+            lock_pkg("llm-discovery", "0.1.2", false),
+            lock_pkg("llm-discovery", "0.1.2", true),
+            lock_pkg("llm-discovery-client", "0.1.0", true),
+            lock_pkg("llm-discovery-tui", "0.1.2", false)
+        );
+        let msg =
+            registry_failure(&lock, &real_members(), "llm-discovery-client", &metadata).unwrap();
+        assert!(msg.contains("requires llm-discovery \"^0.1.2\""), "{msg}");
+        assert!(!msg.contains("llm-discovery-tui \"^0.1.0\""), "{msg}");
+        // Without the metadata the base message stands alone; a clean lock gives no message.
+        let bare =
+            registry_failure(&lock, &real_members(), "llm-discovery-client", &Value::Null).unwrap();
+        assert!(!bare.contains("which this tree does not satisfy"), "{bare}");
+        let clean = lock_pkg("llm-discovery", "0.1.2", false);
+        assert_eq!(
+            registry_failure(&clean, &real_members(), "llm-discovery-client", &metadata),
+            None
+        );
+    }
+
+    #[test]
+    fn a_trailing_comma_after_dropping_the_path_is_removed() {
+        let manifest = "[dependencies]\ncore = { version = \"0.1\", path = \"../core\" }\n";
+        let out = unpath_manifest(manifest, "core").unwrap();
+        assert!(out.contains("core = { version = \"0.1\" }"), "{out}");
+        let exact = rewrite_manifest(manifest, "core", v("0.1.0")).unwrap();
+        assert!(exact.contains("core = { version = \"=0.1.0\" }"), "{exact}");
     }
 
     #[test]
