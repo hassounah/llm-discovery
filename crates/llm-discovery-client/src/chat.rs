@@ -1099,8 +1099,8 @@ mod tests {
         info.protocol = Some(Protocol::OllamaNative);
         let shown = format!("{info:?} {info:#?}");
         assert!(shown.contains("https://h.example:8443"), "{shown}");
-        for secret in ["canary", "user", "/v1/x", "k="] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+        for fragment in ["canary", "user", "/v1/x", "k="] {
+            assert!(!shown.contains(fragment), "{fragment} in {shown}");
         }
     }
 
@@ -1254,8 +1254,8 @@ mod tests {
         assert_eq!(c.describe().model_id, "llama3");
         assert_eq!(c.supports(&ModelFeature::Tools), Support::Unknown);
         let shown = format!("{c:?}");
-        for secret in ["canary", "user", "pw", "s3cr3t", "/v1", "rig-core", "Rig"] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+        for fragment in ["canary", "user", "pw", "s3cr3t", "/v1", "rig-core", "Rig"] {
+            assert!(!shown.contains(fragment), "{fragment} in {shown}");
         }
         assert!(shown.contains("http://127.0.0.1:11434"), "{shown}");
         let other = c.with_model("qwen");

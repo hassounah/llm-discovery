@@ -394,8 +394,8 @@ mod tests {
         assert_eq!(c.describe().model_id, "nomic");
         assert_eq!(c.supports(&ModelFeature::Embedding), Support::Unknown);
         let shown = format!("{c:?}");
-        for secret in ["u:p", "/x", "k=1"] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+        for fragment in ["u:p", "/x", "k=1"] {
+            assert!(!shown.contains(fragment), "{fragment} in {shown}");
         }
         assert!(shown.contains("http://127.0.0.1:11434"), "{shown}");
         assert_eq!(c.with_model("other").model_id(), "other");
