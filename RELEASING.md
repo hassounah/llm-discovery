@@ -99,15 +99,17 @@ matches, so change these together:
 
 Requirements between the crates are `major.minor` (for example `"0.2"`) unless a newer patch is
 needed. The `dep-floors` job builds every lower bound, so a requirement that is too low fails there
-(it blocks on a release PR). It builds each crate against the published lower bound, with the other
-workspace crates taken from this tree; if it reports that a published crate needs a version of a
-sibling this tree no longer satisfies, release that crate first. If `dep-floors` fails on a release PR, raise the requirement it names in
+(it blocks on a release PR). If `dep-floors` fails on a release PR, raise the requirement it names in
 the same PR.
 
 Or change only item 1 and run `release-plz update`, which rewrites items 2 and 3 and adds the
 changelog entry. Do not use `release-plz set-version`: with the inherited version it writes a
 literal version into one crate's manifest and leaves the workspace version and the other crate
 behind.
+
+`dep-floors` builds each crate against the published lower bound of its dependency, with the other
+workspace crates taken from this tree. If it reports that a published crate needs a version of a
+sibling that this tree no longer satisfies, release that crate first.
 
 ## Semver checks
 

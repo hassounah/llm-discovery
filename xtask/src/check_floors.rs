@@ -436,15 +436,9 @@ pub fn registry_copies(lock: &str, members: &[Member], dep: &str) -> Result<(), 
         .filter(|(_, _, source)| source.starts_with("registry+"))
         .map(|(name, version, _)| (name, version))
         .collect();
-    let mut copies: Vec<String> = registry
-        .iter()
-        .filter(|(name, _)| name != dep)
-        .filter_map(|(name, version)| {
-            let member = members.iter().find(|m| &m.name == name && m.publishable)?;
-            Some(format!(
-                "{name} {version} (this tree has {})",
-                member.version
-            ))
+    let mut copies: Vec<String> = sibling_copies(&registry, members, dep)
+        .map(|(name, version, member)| {
+            format!("{name} {version} (this tree has {})", member.version)
         })
         .collect();
     let dep_versions: Vec<&str> = registry
@@ -466,6 +460,51 @@ pub fn registry_copies(lock: &str, members: &[Member], dep: &str) -> Result<(), 
             "the resolved graph has a crates.io copy of a workspace crate besides {dep}: {}; the path patch \
              was not used (version or features not satisfied), so the build would see two copies",
             copies.join(", ")
+        ))
+    }
+}
+
+/// The crates.io packages (`(name, version)`) that carry the name of a publishable member other than `dep`,
+/// with that member.
+fn sibling_copies<'a>(
+    registry: &'a [(String, String)],
+    members: &'a [Member],
+    dep: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a Member)> {
+    registry
+        .iter()
+        .filter(move |(name, _)| name != dep)
+        .filter_map(|(name, version)| {
+            let member = members.iter().find(|m| &m.name == name && m.publishable)?;
+            Some((name.as_str(), version.as_str(), member))
+        })
+}
+
+/// The full message for a lock file that breaks the single-copy invariant, or `None` when it holds. Besides
+/// [`registry_copies`]'s message it quotes the requirement of crates.io `dep` on each sibling that was
+/// duplicated (and only those), read from the resolved `metadata`.
+pub fn registry_failure(
+    lock: &str,
+    members: &[Member],
+    dep: &str,
+    metadata: &Value,
+) -> Option<String> {
+    let why = registry_copies(lock, members, dep).err()?;
+    let registry: Vec<(String, String)> = lock_entries(lock)
+        .into_iter()
+        .filter(|(_, _, source)| source.starts_with("registry+"))
+        .map(|(name, version, _)| (name, version))
+        .collect();
+    let needs: Vec<String> = sibling_copies(&registry, members, dep)
+        .filter_map(|(name, _, _)| registry_requirement(metadata, dep, name))
+        .collect();
+    if needs.is_empty() {
+        Some(why)
+    } else {
+        Some(format!(
+            "{why}; {}, which this tree does not satisfy: release that crate built against this tree and \
+             raise the requirement",
+            needs.join("; ")
         ))
     }
 }
@@ -763,19 +802,19 @@ fn build_failure(edge: &Edge, output: &str) -> String {
 ///
 /// # Errors
 ///
-/// Fails closed when no entry is found, one has a form this does not understand, or cargo reports more path
-/// entries than were rewritten.
+/// Fails closed when no entry is found, one has a form this does not understand, or the number of paths removed
+/// differs from the number of path entries cargo reports.
 fn rewrite_member(manifest: &str, member: &Member, dep: &str, pin: &Pin) -> Result<String, String> {
-    let (text, changed) = rewrite_entries(manifest, dep, pin)?;
+    let (text, removed) = rewrite_entries(manifest, dep, pin)?;
     let expected = member
         .deps
         .iter()
         .filter(|d| d.name == dep && d.path)
         .count();
-    if changed < expected {
+    if removed != expected {
         return Err(format!(
-            "{}: rewrote {changed} of the {expected} `{dep}` path entries cargo reports; an entry has a form \
-             this check does not understand",
+            "{}: removed the path of {removed} `{dep}` entries but cargo reports {expected} path entries; an \
+             entry has a form this check does not understand",
             member.name
         ));
     }
@@ -793,7 +832,9 @@ enum Pin {
 
 /// Rewrites the inline `dep` entries (every dependencies section, dev included: cargo rejects a member whose
 /// entries for one package have different sources) and returns the new text with the number of entries
-/// rewritten. Fails closed on a renamed entry (`package = "dep"`) and on the table form `[dependencies.dep]`.
+/// whose `path` was removed (an inline entry without a path, such as a registry-only target entry, is still
+/// rewritten but not counted). Fails closed on a renamed entry (`package = "dep"`) and on the table form
+/// `[dependencies.dep]`.
 fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<(String, usize), String> {
     let path_re = Regex::new(r#"\s*path\s*=\s*"[^"]*"\s*,?"#).map_err(|e| e.to_string())?;
     let version_re = Regex::new(r#"version\s*=\s*"[^"]*""#).map_err(|e| e.to_string())?;
@@ -801,8 +842,9 @@ fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<(String, usiz
         Regex::new(&format!(r"^\s*{}\s*=\s*\{{", regex::escape(dep))).map_err(|e| e.to_string())?;
     let renamed = Regex::new(&format!(r#"package\s*=\s*["']{}["']"#, regex::escape(dep)))
         .map_err(|e| e.to_string())?;
+    let trailing_comma = Regex::new(r",\s*\}\s*$").map_err(|e| e.to_string())?;
     let mut in_deps = false;
-    let mut changed = 0;
+    let (mut matched, mut removed) = (0, 0);
     let mut out = String::with_capacity(manifest.len());
     for line in manifest.lines() {
         let trimmed = line.trim();
@@ -822,7 +864,12 @@ fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<(String, usiz
             if line.contains("workspace") || !version_re.is_match(line) {
                 return Err(format!("cannot rewrite the `{dep}` entry: {trimmed}"));
             }
+            if path_re.is_match(line) {
+                removed += 1;
+            }
+            // `{ version = "0.1", path = ".." }` would leave a trailing comma, which TOML does not allow.
             let no_path = path_re.replace(line, "");
+            let no_path = trailing_comma.replace(&no_path, " }");
             match pin {
                 Pin::Exact(lower) => {
                     let rewritten =
@@ -831,16 +878,16 @@ fn rewrite_entries(manifest: &str, dep: &str, pin: &Pin) -> Result<(String, usiz
                 }
                 Pin::Keep => out.push_str(&no_path),
             }
-            changed += 1;
+            matched += 1;
         } else {
             out.push_str(line);
         }
         out.push('\n');
     }
-    if changed == 0 {
+    if matched == 0 {
         return Err(format!("found no `{dep}` dependency entry to rewrite"));
     }
-    Ok((out, changed))
+    Ok((out, removed))
 }
 
 /// The `(name, version, source)` of every `[[package]]` in a `Cargo.lock`.
@@ -1010,23 +1057,9 @@ impl CargoBuilder {
         // 5. Nothing but D (and what it needs) was added to the lock file.
         lock_diff_only_adds_or_touches(&before, &after, &edge.to)?;
         // 6. Every workspace crate other than D is a single copy from this tree.
-        if let Err(why) = registry_copies(&after, &self.members, &edge.to) {
-            let resolved: Value = serde_json::from_slice(&meta.stdout).unwrap_or(Value::Null);
-            let needs: Vec<String> = self
-                .members
-                .iter()
-                .filter(|m| m.name != edge.to)
-                .filter_map(|m| registry_requirement(&resolved, &edge.to, &m.name))
-                .collect();
-            let detail = if needs.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; {}, which this tree does not satisfy: release that crate built against this tree and raise the requirement",
-                    needs.join("; ")
-                )
-            };
-            return Err(Failure::Setup(format!("{why}{detail}")));
+        let resolved: Value = serde_json::from_slice(&meta.stdout).unwrap_or(Value::Null);
+        if let Some(why) = registry_failure(&after, &self.members, &edge.to, &resolved) {
+            return Err(Failure::Setup(why));
         }
         // 7. The build itself.
         let check = Self::cargo(tmp, &["check", "-p", &edge.from, "--locked"])?;
@@ -1636,19 +1669,45 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
 
     #[test]
     fn an_entry_that_cargo_reports_but_the_rewrite_missed_is_an_error() {
-        // The dotted form `core.path = ".."` is not an inline table, so the matcher skips it.
-        let manifest = "[dependencies]\ncore = { path = \"../core\", version = \"0.1\" }\nmore = { path = \"../x\", version = \"1\" }\n";
+        // Cargo reports two path entries for tui -> core (the fixture has one; a second is added here).
         let mut m = metadata();
-        let tui = &mut m["packages"][2]["dependencies"];
         let extra = json!({"name": "core", "req": "^0.1.1", "kind": null, "path": "/w/core"});
-        tui.as_array_mut().unwrap().push(extra);
-        let member = members(&m).unwrap().remove(2);
-        let err = rewrite_member(manifest, &member, "core", &Pin::Keep).unwrap_err();
-        assert!(err.contains("rewrote 1 of the 2"), "{err}");
+        m["packages"][2]["dependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        let member = members(&m)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.name == "tui")
+            .unwrap();
+        let expected = member
+            .deps
+            .iter()
+            .filter(|d| d.name == "core" && d.path)
+            .count();
+        assert_eq!(expected, 2);
+        // The manifest has only one inline path entry (the other would be a dotted `core.path = ".."`).
+        let one = "[dependencies]\ncore = { path = \"../core\", version = \"0.1\" }\nmore = { path = \"../x\", version = \"1\" }\n";
+        let err = rewrite_member(one, &member, "core", &Pin::Keep).unwrap_err();
+        assert!(
+            err.contains("removed the path of 1 `core` entries but cargo reports 2"),
+            "{err}"
+        );
+        // A registry-only target entry is rewritten but must not hide the missed path entry.
+        let hidden =
+            format!("{one}[target.'cfg(unix)'.dependencies]\ncore = {{ version = \"0.1\" }}\n");
+        assert!(rewrite_member(&hidden, &member, "core", &Pin::Keep).is_err());
+        // Two path entries removed: equal to what cargo reports.
         let two = format!(
-            "{manifest}[target.'cfg(unix)'.dependencies]\ncore = {{ path = \"../core\", version = \"0.1\" }}\n"
+            "{one}[target.'cfg(unix)'.dependencies]\ncore = {{ path = \"../core\", version = \"0.1\" }}\n"
         );
         assert!(rewrite_member(&two, &member, "core", &Pin::Keep).is_ok());
+        // More path lines than cargo reports is a mismatch too.
+        let three = format!(
+            "{two}[target.'cfg(windows)'.dependencies]\ncore = {{ path = \"../core\", version = \"0.1\" }}\n"
+        );
+        assert!(rewrite_member(&three, &member, "core", &Pin::Keep).is_err());
     }
 
     #[test]
@@ -1796,6 +1855,48 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
         assert_eq!(registry_requirement(&m, "client", "other"), None);
         assert_eq!(registry_requirement(&m, "absent", "core"), None);
         assert_eq!(registry_requirement(&json!({}), "client", "core"), None);
+    }
+
+    #[test]
+    fn the_failure_message_quotes_only_the_duplicated_siblings() {
+        // Registry client 0.1.0 needs core ^0.1.2 and tui ^0.1.0; only core is duplicated in the lock.
+        let metadata = json!({"packages": [
+            {"name": "llm-discovery-client", "version": "0.1.0",
+             "source": "registry+https://github.com/rust-lang/crates.io-index",
+             "dependencies": [
+                {"name": "llm-discovery", "req": "^0.1.2", "kind": null},
+                {"name": "llm-discovery-tui", "req": "^0.1.0", "kind": null}
+             ]}
+        ]});
+        let lock = format!(
+            "{}{}{}{}",
+            lock_pkg("llm-discovery", "0.1.2", false),
+            lock_pkg("llm-discovery", "0.1.2", true),
+            lock_pkg("llm-discovery-client", "0.1.0", true),
+            lock_pkg("llm-discovery-tui", "0.1.2", false)
+        );
+        let msg =
+            registry_failure(&lock, &real_members(), "llm-discovery-client", &metadata).unwrap();
+        assert!(msg.contains("requires llm-discovery \"^0.1.2\""), "{msg}");
+        assert!(!msg.contains("llm-discovery-tui \"^0.1.0\""), "{msg}");
+        // Without the metadata the base message stands alone; a clean lock gives no message.
+        let bare =
+            registry_failure(&lock, &real_members(), "llm-discovery-client", &Value::Null).unwrap();
+        assert!(!bare.contains("which this tree does not satisfy"), "{bare}");
+        let clean = lock_pkg("llm-discovery", "0.1.2", false);
+        assert_eq!(
+            registry_failure(&clean, &real_members(), "llm-discovery-client", &metadata),
+            None
+        );
+    }
+
+    #[test]
+    fn a_trailing_comma_after_dropping_the_path_is_removed() {
+        let manifest = "[dependencies]\ncore = { version = \"0.1\", path = \"../core\" }\n";
+        let out = unpath_manifest(manifest, "core").unwrap();
+        assert!(out.contains("core = { version = \"0.1\" }"), "{out}");
+        let exact = rewrite_manifest(manifest, "core", v("0.1.0")).unwrap();
+        assert!(exact.contains("core = { version = \"=0.1.0\" }"), "{exact}");
     }
 
     #[test]
