@@ -48,9 +48,11 @@ fn base64(input: &[u8]) -> String {
     out
 }
 
-fn unique(tag: &str) -> String {
-    let r = RandomState::new().hash_one((Instant::now(), std::process::id(), tag));
-    format!("canary-{r:016x}-{tag}")
+/// A fresh value on every call. It takes no literal argument: CodeQL's hard-coded-credential rule
+/// traces a literal through `format!` into the credential.
+fn unique() -> String {
+    let r = RandomState::new().hash_one((Instant::now(), std::process::id()));
+    format!("canary-{r:016x}")
 }
 
 fn options(creds: Credentials) -> ScanOptions {
@@ -89,9 +91,9 @@ impl Output {
 #[tokio::test]
 async fn no_credential_reaches_a_log_a_result_an_error_or_a_debug_print() {
     let captured = capture_global();
-    let global = unique("g");
-    let provider = unique("p");
-    let password = unique("b");
+    let global = unique();
+    let provider = unique();
+    let password = unique();
     let user = "canary-user";
     let basic = base64(format!("{user}:{password}").as_bytes());
     let mut out = Output::default();

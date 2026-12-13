@@ -1,0 +1,3 @@
+# Check out every text file with LF line endings, on every platform. Tests compare file contents
+# byte for byte, and a Windows checkout with core.autocrlf would otherwise turn them into CRLF.
+* text=auto eol=lf
