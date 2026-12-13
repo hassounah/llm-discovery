@@ -22,7 +22,7 @@
 //! The registry is queried through the sparse index and fails closed: anything but a 200 or a 404 is
 //! an error. Never run this in a job that holds a registry token.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -372,7 +372,9 @@ pub fn add_patch_section(
     });
     if blocked {
         return Err(
-            "the root manifest already has a `[patch.crates-io]` (or other `patch`) table that may cover crates.io"
+            "the root Cargo.toml already has a `[patch.crates-io]` (or other `patch`) table that may cover \
+             crates.io, and check-floors cannot add its own next to it; extend `add_patch_section` in \
+             xtask/src/check_floors.rs to merge the two, or remove that table"
                 .to_owned(),
         );
     }
@@ -423,19 +425,36 @@ fn toml_string(text: &str) -> String {
     out
 }
 
-/// Checks the single-copy invariant on a resolved lock file: no `registry+` package may carry the name of a
-/// workspace member other than `dep`.
+/// The `(name, version)` of every locked package with a `source`: a registry, a git repository or anything else
+/// that is not a path in this tree (path packages have no `source` in a lock file).
+fn sourced_packages(lock: &str) -> Vec<(String, String)> {
+    lock_entries(lock)
+        .into_iter()
+        .filter(|(_, _, source)| !source.is_empty())
+        .map(|(name, version, _)| (name, version))
+        .collect()
+}
+
+/// The advice that ends every message about a second copy of a workspace crate. A floor can only move together
+/// with the crate it names, and `verify` accepts only tags on `main`, so there is no separate or side-branch release.
+fn same_release_fix(dep: &str, local: Option<Version>) -> String {
+    let version = local.map_or_else(String::new, |v| format!(" ({v})"));
+    format!(
+        "fix: in the same release PR, bump {dep} and raise each dependent's requirement on {dep} to this tree's \
+         version{version}; releasing {dep} separately or from a side branch cannot pass this check"
+    )
+}
+
+/// Checks the single-copy invariant on a resolved lock file: no package with a `source` (a registry, git, ...)
+/// may carry the name of a workspace member other than `dep`.
 ///
 /// # Errors
 ///
-/// Returns a message naming each such package. Only publishable members count (a `publish = false` member is
-/// never requested from crates.io), and `dep` itself may appear from the registry in one version only.
+/// Returns a message naming each such package, with a `fix:` line. Only publishable members count (a
+/// `publish = false` member is never requested from crates.io), and `dep` itself may appear with a source in
+/// one version only.
 pub fn registry_copies(lock: &str, members: &[Member], dep: &str) -> Result<(), String> {
-    let registry: Vec<(String, String)> = lock_entries(lock)
-        .into_iter()
-        .filter(|(_, _, source)| source.starts_with("registry+"))
-        .map(|(name, version, _)| (name, version))
-        .collect();
+    let registry = sourced_packages(lock);
     let mut copies: Vec<String> = sibling_copies(&registry, members, dep)
         .map(|(name, version, member)| {
             format!("{name} {version} (this tree has {})", member.version)
@@ -456,10 +475,12 @@ pub fn registry_copies(lock: &str, members: &[Member], dep: &str) -> Result<(), 
     if copies.is_empty() {
         Ok(())
     } else {
+        let local = members.iter().find(|m| m.name == dep).map(|m| m.version);
         Err(format!(
-            "the resolved graph has a crates.io copy of a workspace crate besides {dep}: {}; the path patch \
-             was not used (version or features not satisfied), so the build would see two copies",
-            copies.join(", ")
+            "the lock file has a copy of a workspace crate from outside this tree besides {dep}: {}; the path \
+             patch was not used (version or features not satisfied), so the build would see two copies\n  {}",
+            copies.join(", "),
+            same_release_fix(dep, local)
         ))
     }
 }
@@ -490,22 +511,156 @@ pub fn registry_failure(
     metadata: &Value,
 ) -> Option<String> {
     let why = registry_copies(lock, members, dep).err()?;
-    let registry: Vec<(String, String)> = lock_entries(lock)
-        .into_iter()
-        .filter(|(_, _, source)| source.starts_with("registry+"))
-        .map(|(name, version, _)| (name, version))
-        .collect();
+    let registry = sourced_packages(lock);
     let needs: Vec<String> = sibling_copies(&registry, members, dep)
         .filter_map(|(name, _, _)| registry_requirement(metadata, dep, name))
         .collect();
     if needs.is_empty() {
         Some(why)
     } else {
-        Some(format!(
-            "{why}; {}, which this tree does not satisfy: release that crate built against this tree and \
-             raise the requirement",
-            needs.join("; ")
-        ))
+        Some(format!("{why}\n  note: {}", needs.join("; ")))
+    }
+}
+
+/// Walks `resolve.nodes` of the temporary workspace's `cargo metadata` from C and checks the outcome the
+/// rewrite was meant to produce: D is reached only as the one crates.io copy at L, and every other publishable
+/// member is reached only from this tree. Dev-only edges are not followed.
+///
+/// The resolve is unified over the whole workspace, so the walk can reach an optional dependency that
+/// `cargo check -p C` does not build; that can only report a problem that is not there, never hide one.
+///
+/// # Errors
+///
+/// Returns one problem per offending package, each naming the parent node that pulled it (package, version and
+/// requirement) and ending with a `fix:` line; or a message when the metadata cannot be read.
+pub fn check_resolve(metadata: &Value, members: &[Member], edge: &Edge) -> Result<(), String> {
+    let list = |path: &str| {
+        metadata
+            .pointer(path)
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!("the temporary cargo metadata has no `{path}`: cannot check the resolve")
+            })
+    };
+    let packages: BTreeMap<&str, &Value> = list("/packages")?
+        .iter()
+        .filter_map(|p| Some((p.get("id")?.as_str()?, p)))
+        .collect();
+    let nodes: BTreeMap<&str, &Value> = list("/resolve/nodes")?
+        .iter()
+        .filter_map(|n| Some((n.get("id")?.as_str()?, n)))
+        .collect();
+    let text = |id: &str, key: &str| packages.get(id).and_then(|p| p.get(key)?.as_str());
+    let root = packages
+        .iter()
+        .find(|(_, p)| {
+            p.get("name").and_then(Value::as_str) == Some(edge.from.as_str())
+                && p.get("source").is_none_or(Value::is_null)
+        })
+        .map(|(id, _)| *id)
+        .ok_or_else(|| format!("`{}` is not in the temporary cargo metadata", edge.from))?;
+    // Breadth-first walk from C; `parent` remembers who pulled each package first.
+    let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut order = vec![root];
+    let mut next = 0;
+    while let Some(&id) = order.get(next) {
+        next += 1;
+        let deps = nodes
+            .get(id)
+            .and_then(|n| n.get("deps")?.as_array())
+            .into_iter()
+            .flatten();
+        for dep in deps {
+            let kinds = dep.get("dep_kinds").and_then(Value::as_array);
+            let dev_only = kinds.is_some_and(|k| {
+                !k.is_empty()
+                    && k.iter()
+                        .all(|x| x.get("kind").and_then(Value::as_str) == Some("dev"))
+            });
+            let Some(pkg) = dep.get("pkg").and_then(Value::as_str) else {
+                continue;
+            };
+            if !dev_only && pkg != root && !parent.contains_key(pkg) {
+                parent.insert(pkg, id);
+                order.push(pkg);
+            }
+        }
+    }
+    // "`client 0.1.0` requires `llm-discovery` "^0.1.2"" for the node that pulled `id`.
+    let pulled_by = |id: &str| -> String {
+        let Some(&by) = parent.get(id) else {
+            return "an unknown package".to_owned();
+        };
+        let (by_name, by_version) = (
+            text(by, "name").unwrap_or("?"),
+            text(by, "version").unwrap_or("?"),
+        );
+        let name = text(id, "name").unwrap_or("?");
+        let req = packages
+            .get(by)
+            .and_then(|p| p.get("dependencies")?.as_array())
+            .into_iter()
+            .flatten()
+            .find(|d| {
+                d.get("name").and_then(Value::as_str) == Some(name)
+                    && d.get("kind").and_then(Value::as_str) != Some("dev")
+            })
+            .and_then(|d| d.get("req")?.as_str());
+        req.map_or_else(
+            || format!("`{by_name} {by_version}`"),
+            |r| format!("`{by_name} {by_version}`, which requires `{name}` \"{r}\""),
+        )
+    };
+    let tree_has = |name: &str| members.iter().find(|m| m.name == name);
+    let (c, d) = (&edge.from, &edge.to);
+    let mut problems = Vec::new();
+    let mut d_seen = false;
+    for &id in order.iter().skip(1) {
+        let (Some(name), Some(version)) = (text(id, "name"), text(id, "version")) else {
+            continue;
+        };
+        let from_tree = packages
+            .get(id)
+            .is_some_and(|p| p.get("source").is_none_or(Value::is_null));
+        if name == d {
+            d_seen = true;
+            if from_tree {
+                problems.push(format!(
+                    "{d} is reached from this tree in the workspace resolve (pulled by {}), but {c} must see \
+                     only crates.io {d} {}\n  fix: give that dependency on {d} a `path` and a `version` in its \
+                     Cargo.toml so check-floors can switch it to crates.io",
+                    pulled_by(id),
+                    edge.lower
+                ));
+            } else if version != edge.lower.to_string() {
+                problems.push(format!(
+                    "crates.io {d} {version} is reached in the workspace resolve (pulled by {}), but {c}'s floor \
+                     is {d} {}\n  fix: raise {c}'s requirement on {d} to {version} in the same release PR as \
+                     any release of {d}",
+                    pulled_by(id),
+                    edge.lower
+                ));
+            }
+        } else if !from_tree && let Some(member) = tree_has(name).filter(|m| m.publishable) {
+            problems.push(format!(
+                "crates.io {name} {version} is reached in the workspace resolve, pulled by {}; this tree has \
+                 {name} {}, which that requirement does not accept (version or features)\n  {}",
+                pulled_by(id),
+                member.version,
+                same_release_fix(d, Some(edge.local))
+            ));
+        }
+    }
+    if !d_seen {
+        problems.push(format!(
+            "{d} is not reached from {c} in the workspace resolve\n  fix: this is a check-floors setup problem; \
+             check that {c} has a normal dependency on {d}"
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
     }
 }
 
@@ -654,7 +809,9 @@ pub struct CurlRegistry;
 impl Registry for CurlRegistry {
     fn versions(&self, name: &str) -> Result<Option<Vec<Published>>, String> {
         let url = format!("https://index.crates.io/{}", index_path(name));
+        // `-q` first: ignore any `~/.curlrc`.
         let output = Command::new("curl")
+            .arg("-q")
             .args(["--proto", "=https", "--max-time", "30", "--retry", "3"])
             .args(["--silent", "--show-error", "--user-agent", USER_AGENT])
             .args(["--write-out", "\n%{http_code}", &url])
@@ -764,9 +921,10 @@ pub fn check_edges(
                     edge.from, edge.to, edge.req, edge.lower
                 ),
                 Err(Failure::Build(output)) => problems.push(build_failure(edge, &output)),
-                Err(Failure::Setup(why)) => {
-                    problems.push(format!("{} -> {}: {why}", edge.from, edge.to));
-                }
+                Err(Failure::Setup(why)) => problems.push(format!(
+                    "{} -> {}: setup problem (not a floor failure): {why}",
+                    edge.from, edge.to
+                )),
             },
         }
     }
@@ -973,18 +1131,79 @@ fn copy_dir(src: &Path, dst: &Path, root: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// What a cargo run left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdOutput {
+    /// The exit code; `None` when the process was killed by a signal.
+    pub code: Option<i32>,
+    /// Standard output.
+    pub stdout: Vec<u8>,
+    /// Standard error.
+    pub stderr: String,
+}
+
+impl CmdOutput {
+    fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// Whether the run was cut short (the `timeout` wrapper's 124, a signal, or a shell-style 128+n) rather than
+    /// finished with a verdict.
+    fn interrupted(&self) -> bool {
+        self.code.is_none_or(|c| c == 124 || c >= 128)
+    }
+}
+
+/// Runs cargo in a directory. A seam, so the preparation of the temporary workspace is testable offline.
+pub trait Runner {
+    /// Runs `cargo args...` in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when cargo cannot be started.
+    fn run(&self, dir: &Path, args: &[&str]) -> Result<CmdOutput, String>;
+}
+
+/// Runs the real cargo under `timeout 1800`.
+pub struct CargoRunner;
+
+impl Runner for CargoRunner {
+    fn run(&self, dir: &Path, args: &[&str]) -> Result<CmdOutput, String> {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = Command::new("timeout")
+            .arg("1800")
+            .arg(cargo)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run cargo: {e}"))?;
+        Ok(CmdOutput {
+            code: output.status.code(),
+            stdout: output.stdout,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
 /// Builds C against D at L in a temporary copy of the workspace.
 pub struct CargoBuilder {
     root: PathBuf,
     members: Vec<Member>,
+    runner: Box<dyn Runner>,
 }
 
 impl CargoBuilder {
-    /// A builder for the workspace at `root` with the given members.
+    /// A builder for the workspace at `root` with the given members, running the real cargo.
     pub fn new(root: &Path, members: Vec<Member>) -> Self {
+        Self::with_runner(root, members, Box::new(CargoRunner))
+    }
+
+    /// A builder that runs cargo through `runner`.
+    pub fn with_runner(root: &Path, members: Vec<Member>, runner: Box<dyn Runner>) -> Self {
         Self {
             root: root.to_owned(),
             members,
+            runner,
         }
     }
 
@@ -995,29 +1214,20 @@ impl CargoBuilder {
             .ok_or_else(|| format!("`{name}` is not a workspace member"))
     }
 
-    /// Rewrites the manifest of `member` inside the temporary workspace `tmp`.
+    /// Rewrites the manifest of `member` inside the temporary workspace `tmp`. Errors are prefixed with the
+    /// manifest's path relative to the workspace root.
     fn rewrite_in(tmp: &Path, member: &Member, dep: &str, pin: &Pin) -> Result<(), String> {
+        let rel = member.manifest.display();
         let path = tmp.join(&member.manifest);
-        let text =
-            fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let rewritten = rewrite_member(&text, member, dep, pin)?;
-        fs::write(&path, rewritten).map_err(|e| format!("write {}: {e}", path.display()))
+        let text = fs::read_to_string(&path).map_err(|e| format!("{rel}: read: {e}"))?;
+        let rewritten =
+            rewrite_member(&text, member, dep, pin).map_err(|e| format!("{rel}: {e}"))?;
+        fs::write(&path, rewritten).map_err(|e| format!("{rel}: write: {e}"))
     }
 
-    fn cargo(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        Command::new("timeout")
-            .arg("1800")
-            .arg(cargo)
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run cargo: {e}"))
-    }
-
-    /// The steps in the order of TRD 0004 section 3.
-    fn check_in(&self, tmp: &Path, edge: &Edge) -> Result<(), Failure> {
-        copy_tree(&self.root, tmp)?;
+    /// Rewrites the copied workspace in `tmp` for `edge`: C's entries for D, the reached members' entries, and
+    /// the root `[patch.crates-io]` section.
+    fn prepare(&self, tmp: &Path, edge: &Edge) -> Result<(), Failure> {
         let plan = plan(&self.members, edge)?;
         // 1. C's entries for D become `=L` from the registry.
         Self::rewrite_in(
@@ -1037,38 +1247,61 @@ impl CargoBuilder {
         }
         // 3. Every other publishable member, also inside registry D, comes from this tree.
         let root_manifest = tmp.join("Cargo.toml");
-        let text = fs::read_to_string(&root_manifest)
-            .map_err(|e| format!("read the root manifest: {e}"))?;
-        fs::write(&root_manifest, add_patch_section(&text, &plan.patches)?)
-            .map_err(|e| format!("write the root manifest: {e}"))?;
+        let text =
+            fs::read_to_string(&root_manifest).map_err(|e| format!("Cargo.toml: read: {e}"))?;
+        let patched =
+            add_patch_section(&text, &plan.patches).map_err(|e| format!("Cargo.toml: {e}"))?;
+        fs::write(&root_manifest, patched).map_err(|e| format!("Cargo.toml: write: {e}"))?;
+        Ok(())
+    }
+
+    /// The steps of one edge check: copy, prepare, resolve, verify the outcome, build.
+    fn check_in(&self, tmp: &Path, edge: &Edge) -> Result<(), Failure> {
+        copy_tree(&self.root, tmp)?;
+        self.prepare(tmp, edge)?;
         let lock_path = tmp.join("Cargo.lock");
-        let before = fs::read_to_string(&lock_path).unwrap_or_default();
+        let before = fs::read_to_string(&lock_path).map_err(|e| {
+            format!("the temporary workspace has no readable Cargo.lock ({e}); check-floors needs the committed lock file")
+        })?;
         // 4. An unlocked `cargo metadata` adds the registry copy of D to the lock file and leaves every
         // other locked package where it is; `cargo update --precise` cannot, as D is not in the lock yet.
-        let meta = Self::cargo(tmp, &["metadata", "--format-version", "1"])?;
-        if !meta.status.success() {
+        let meta = self
+            .runner
+            .run(tmp, &["metadata", "--format-version", "1"])?;
+        if !meta.success() {
             return Err(Failure::Setup(format!(
-                "resolution failed (a third-party or registry problem, or a requirement no version satisfies; not \
-                 necessarily a floor failure):\n{}",
-                String::from_utf8_lossy(&meta.stderr)
+                "resolution failed (a third-party or registry problem, or a requirement no version satisfies):\n{}",
+                meta.stderr
             )));
         }
         let after = fs::read_to_string(&lock_path).map_err(|e| e.to_string())?;
         // 5. Nothing but D (and what it needs) was added to the lock file.
         lock_diff_only_adds_or_touches(&before, &after, &edge.to)?;
-        // 6. Every workspace crate other than D is a single copy from this tree.
-        let resolved: Value = serde_json::from_slice(&meta.stdout).unwrap_or(Value::Null);
+        // 6. The resolve reaches D only as crates.io at L, and every other publishable member only from this
+        // tree; the lock file is a second line of defence.
+        let resolved: Value = serde_json::from_slice(&meta.stdout)
+            .map_err(|e| format!("the temporary cargo metadata is not readable: {e}"))?;
+        check_resolve(&resolved, &self.members, edge)?;
         if let Some(why) = registry_failure(&after, &self.members, &edge.to, &resolved) {
             return Err(Failure::Setup(why));
         }
         // 7. The build itself.
-        let check = Self::cargo(tmp, &["check", "-p", &edge.from, "--locked"])?;
-        if check.status.success() {
+        let check = self
+            .runner
+            .run(tmp, &["check", "-p", &edge.from, "--locked"])?;
+        if check.success() {
             Ok(())
+        } else if check.interrupted() {
+            Err(Failure::Setup(format!(
+                "`cargo check -p {}` was cut short (exit {}: timed out after 1800 s or killed)\n{}",
+                edge.from,
+                check
+                    .code
+                    .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+                check.stderr
+            )))
         } else {
-            Err(Failure::Build(
-                String::from_utf8_lossy(&check.stderr).into_owned(),
-            ))
+            Err(Failure::Build(check.stderr))
         }
     }
 }
@@ -1134,6 +1367,7 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::rc::Rc;
 
     use serde_json::json;
 
@@ -1321,7 +1555,13 @@ mod tests {
         for local in ["0.1.1", "0.1.2"] {
             let builder = FakeBuilder::new(Err(Failure::Setup("two copies of x".into())));
             let problems = check_edges(&[edge("0.1.1", local)], &registry, &builder).unwrap();
-            assert_eq!(problems, vec!["client -> core: two copies of x".to_owned()]);
+            assert_eq!(
+                problems,
+                vec![
+                    "client -> core: setup problem (not a floor failure): two copies of x"
+                        .to_owned()
+                ]
+            );
             assert!(!problems[0].contains("release core first"));
             assert!(!problems[0].contains("raise the requirement to"));
         }
@@ -1882,12 +2122,452 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
         // Without the metadata the base message stands alone; a clean lock gives no message.
         let bare =
             registry_failure(&lock, &real_members(), "llm-discovery-client", &Value::Null).unwrap();
-        assert!(!bare.contains("which this tree does not satisfy"), "{bare}");
+        assert!(!bare.contains("note:"), "{bare}");
+        assert!(bare.contains("fix: in the same release PR"), "{bare}");
         let clean = lock_pkg("llm-discovery", "0.1.2", false);
         assert_eq!(
             registry_failure(&clean, &real_members(), "llm-discovery-client", &metadata),
             None
         );
+    }
+
+    const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+    /// A package of a `cargo metadata` document; `deps` are `(name, requirement)`.
+    fn rpkg(id: &str, name: &str, version: &str, registry: bool, deps: &[(&str, &str)]) -> Value {
+        let source = if registry {
+            json!(REGISTRY)
+        } else {
+            Value::Null
+        };
+        let deps: Vec<Value> = deps
+            .iter()
+            .map(|(n, r)| json!({"name": n, "req": r, "kind": null}))
+            .collect();
+        json!({"id": id, "name": name, "version": version, "source": source, "dependencies": deps})
+    }
+
+    /// A resolve node; `deps` are `(package id, kind)` with kind `""` for normal.
+    fn rnode(id: &str, deps: &[(&str, &str)]) -> Value {
+        let deps: Vec<Value> = deps
+            .iter()
+            .map(|(pkg, kind)| {
+                let kind = if kind.is_empty() {
+                    Value::Null
+                } else {
+                    json!(kind)
+                };
+                json!({"pkg": pkg, "dep_kinds": [{"kind": kind}]})
+            })
+            .collect();
+        json!({"id": id, "deps": deps})
+    }
+
+    fn resolve_doc(packages: &[Value], nodes: &[Value]) -> Value {
+        json!({"packages": packages, "resolve": {"nodes": nodes}})
+    }
+
+    fn tui_to_client() -> Edge {
+        Edge {
+            from: "llm-discovery-tui".into(),
+            to: "llm-discovery-client".into(),
+            req: "0.1".into(),
+            lower: v("0.1.0"),
+            local: v("0.1.2"),
+        }
+    }
+
+    #[test]
+    fn the_resolve_walk_accepts_one_registry_d_over_this_trees_siblings() {
+        let doc = resolve_doc(
+            &[
+                rpkg("tui", "llm-discovery-tui", "0.1.2", false, &[]),
+                rpkg("core", "llm-discovery", "0.1.2", false, &[]),
+                rpkg(
+                    "client-reg",
+                    "llm-discovery-client",
+                    "0.1.0",
+                    true,
+                    &[("llm-discovery", "^0.1.2")],
+                ),
+            ],
+            &[
+                rnode("tui", &[("client-reg", ""), ("core", "")]),
+                rnode("client-reg", &[("core", "")]),
+                rnode("core", &[]),
+            ],
+        );
+        assert_eq!(
+            check_resolve(&doc, &real_members(), &tui_to_client()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_resolve_walk_names_the_parent_that_pulled_a_sibling_copy() {
+        let doc = resolve_doc(
+            &[
+                rpkg("tui", "llm-discovery-tui", "0.1.2", false, &[]),
+                rpkg(
+                    "client-reg",
+                    "llm-discovery-client",
+                    "0.1.0",
+                    true,
+                    &[("llm-discovery", "^0.1.2")],
+                ),
+                rpkg("core-reg", "llm-discovery", "0.1.2", true, &[]),
+                rpkg("core", "llm-discovery", "0.1.2", false, &[]),
+            ],
+            &[
+                rnode("tui", &[("client-reg", ""), ("core", "")]),
+                rnode("client-reg", &[("core-reg", "")]),
+            ],
+        );
+        let err = check_resolve(&doc, &real_members(), &tui_to_client()).unwrap_err();
+        assert!(
+            err.contains("crates.io llm-discovery 0.1.2 is reached in the workspace resolve"),
+            "{err}"
+        );
+        assert!(
+            err.contains("`llm-discovery-client 0.1.0`, which requires `llm-discovery` \"^0.1.2\""),
+            "{err}"
+        );
+        assert!(
+            err.contains("\n  fix: in the same release PR, bump llm-discovery-client"),
+            "{err}"
+        );
+        assert!(err.contains("or from a side branch"), "{err}");
+    }
+
+    #[test]
+    fn the_resolve_walk_rejects_a_path_d_a_wrong_version_and_a_missing_d() {
+        let members = real_members();
+        let edge = tui_to_client();
+        // D reached from this tree.
+        let doc = resolve_doc(
+            &[
+                rpkg("tui", "llm-discovery-tui", "0.1.2", false, &[]),
+                rpkg("client", "llm-discovery-client", "0.1.2", false, &[]),
+            ],
+            &[rnode("tui", &[("client", "")])],
+        );
+        let err = check_resolve(&doc, &members, &edge).unwrap_err();
+        assert!(err.contains("reached from this tree"), "{err}");
+        assert!(err.contains("fix: give that dependency"), "{err}");
+        // D reached at another version.
+        let doc = resolve_doc(
+            &[
+                rpkg(
+                    "tui",
+                    "llm-discovery-tui",
+                    "0.1.2",
+                    false,
+                    &[("llm-discovery-client", "0.1.1")],
+                ),
+                rpkg("client-reg", "llm-discovery-client", "0.1.1", true, &[]),
+            ],
+            &[rnode("tui", &[("client-reg", "")])],
+        );
+        let err = check_resolve(&doc, &members, &edge).unwrap_err();
+        assert!(
+            err.contains("crates.io llm-discovery-client 0.1.1 is reached"),
+            "{err}"
+        );
+        assert!(
+            err.contains("requires `llm-discovery-client` \"0.1.1\""),
+            "{err}"
+        );
+        assert!(
+            err.contains("fix: raise llm-discovery-tui's requirement"),
+            "{err}"
+        );
+        // D not reached; a dev-only edge does not count.
+        let doc = resolve_doc(
+            &[
+                rpkg("tui", "llm-discovery-tui", "0.1.2", false, &[]),
+                rpkg("client-reg", "llm-discovery-client", "0.1.0", true, &[]),
+            ],
+            &[rnode("tui", &[("client-reg", "dev")])],
+        );
+        let err = check_resolve(&doc, &members, &edge).unwrap_err();
+        assert!(
+            err.contains("is not reached from llm-discovery-tui"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unreadable_resolve_metadata_is_a_hard_error() {
+        let err = check_resolve(&json!({}), &real_members(), &tui_to_client()).unwrap_err();
+        assert!(err.contains("cannot check the resolve"), "{err}");
+        let no_resolve = json!({"packages": []});
+        assert!(check_resolve(&no_resolve, &real_members(), &tui_to_client()).is_err());
+        // The root must be there too.
+        let no_root = resolve_doc(&[], &[]);
+        assert!(check_resolve(&no_root, &real_members(), &tui_to_client()).is_err());
+    }
+
+    #[test]
+    fn a_git_source_counts_as_a_copy_in_the_lock() {
+        let git = "[[package]]\nname = \"llm-discovery\"\nversion = \"0.1.2\"\nsource = \"git+https://example.com/x\"\n";
+        let err = registry_copies(git, &real_members(), "llm-discovery-client").unwrap_err();
+        assert!(err.contains("llm-discovery 0.1.2"), "{err}");
+        assert!(err.contains("fix: in the same release PR"), "{err}");
+    }
+
+    /// Scripted cargo: records the subcommands, writes the lock file on `metadata`.
+    struct FakeRunner {
+        calls: Rc<RefCell<Vec<String>>>,
+        metadata_stdout: String,
+        write_lock: bool,
+        check_code: Option<i32>,
+    }
+
+    impl Runner for FakeRunner {
+        fn run(&self, dir: &Path, args: &[&str]) -> Result<CmdOutput, String> {
+            self.calls.borrow_mut().push(args[0].to_owned());
+            let done = |code, stdout: &str| CmdOutput {
+                code,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: "stderr text".to_owned(),
+            };
+            if args[0] == "metadata" {
+                if self.write_lock {
+                    let lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+                    let added = lock_pkg("llm-discovery", "0.1.0", true);
+                    fs::write(dir.join("Cargo.lock"), format!("{lock}{added}")).unwrap();
+                }
+                Ok(done(Some(0), &self.metadata_stdout))
+            } else {
+                Ok(done(self.check_code, ""))
+            }
+        }
+    }
+
+    fn member(name: &str, deps: &[(&str, &str)]) -> Member {
+        Member {
+            name: name.to_owned(),
+            version: v("0.1.2"),
+            publishable: true,
+            manifest: PathBuf::from(format!("crates/{name}/Cargo.toml")),
+            deps: deps
+                .iter()
+                .map(|(n, r)| Dep {
+                    name: (*n).to_owned(),
+                    req: (*r).to_owned(),
+                    kind: DepKind::Normal,
+                    path: true,
+                })
+                .collect(),
+        }
+    }
+
+    /// The workspace on disk for `check_in`: tui -> client -> core and tui -> core, all by path.
+    fn write_fixture(root: &Path) {
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            (
+                "Cargo.lock",
+                "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n",
+            ),
+            (
+                "crates/llm-discovery/Cargo.toml",
+                "[package]\nname = \"llm-discovery\"\n",
+            ),
+            (
+                "crates/llm-discovery-client/Cargo.toml",
+                "[dependencies]\nllm-discovery = { path = \"../llm-discovery\", version = \"0.1.0\" }\n",
+            ),
+            (
+                "crates/llm-discovery-tui/Cargo.toml",
+                "[dependencies]\nllm-discovery = { path = \"../llm-discovery\", version = \"0.1.0\" }\nllm-discovery-client = { path = \"../llm-discovery-client\", version = \"0.1\" }\n",
+            ),
+        ];
+        for (name, text) in files {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    fn fixture_members() -> Vec<Member> {
+        vec![
+            member("llm-discovery", &[]),
+            member("llm-discovery-client", &[("llm-discovery", "^0.1.0")]),
+            member(
+                "llm-discovery-tui",
+                &[("llm-discovery", "^0.1.0"), ("llm-discovery-client", "0.1")],
+            ),
+        ]
+    }
+
+    fn tui_to_core() -> Edge {
+        Edge {
+            from: "llm-discovery-tui".into(),
+            to: "llm-discovery".into(),
+            req: "^0.1.0".into(),
+            lower: v("0.1.0"),
+            local: v("0.1.2"),
+        }
+    }
+
+    fn good_metadata() -> String {
+        resolve_doc(
+            &[
+                rpkg("tui", "llm-discovery-tui", "0.1.2", false, &[]),
+                rpkg("client", "llm-discovery-client", "0.1.2", false, &[]),
+                rpkg("core-reg", "llm-discovery", "0.1.0", true, &[]),
+            ],
+            &[
+                rnode("tui", &[("client", ""), ("core-reg", "")]),
+                rnode("client", &[("core-reg", "")]),
+            ],
+        )
+        .to_string()
+    }
+
+    /// Runs `check_in` on the fixture with a scripted cargo; returns the result, the subcommands and the
+    /// temporary workspace (the caller removes it).
+    fn run_check_in(
+        runner: impl FnOnce(Rc<RefCell<Vec<String>>>) -> FakeRunner,
+        tag: &str,
+    ) -> (Result<(), Failure>, Vec<String>, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("check-floors-in-{}-{tag}", std::process::id()));
+        let (root, tmp) = (base.join("root"), base.join("tmp"));
+        write_fixture(&root);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let builder =
+            CargoBuilder::with_runner(&root, fixture_members(), Box::new(runner(calls.clone())));
+        let result = builder.check_in(&tmp, &tui_to_core());
+        let seen = calls.borrow().clone();
+        (result, seen, base)
+    }
+
+    fn fake(calls: Rc<RefCell<Vec<String>>>) -> FakeRunner {
+        FakeRunner {
+            calls,
+            metadata_stdout: good_metadata(),
+            write_lock: true,
+            check_code: Some(0),
+        }
+    }
+
+    #[test]
+    fn check_in_prepares_the_workspace_before_cargo_runs() {
+        let (result, calls, base) = run_check_in(fake, "ok");
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, ["metadata", "check"]);
+        let tmp = base.join("tmp");
+        let read = |p: &str| fs::read_to_string(tmp.join(p)).unwrap();
+        // 1. C's entry for D is pinned to the floor, with no path.
+        let tui = read("crates/llm-discovery-tui/Cargo.toml");
+        assert!(
+            tui.contains("llm-discovery = { version = \"=0.1.0\" }"),
+            "{tui}"
+        );
+        assert!(tui.contains("llm-discovery-client = { path = "), "{tui}");
+        // 2. The reached client loses its path for D and keeps its requirement.
+        let client = read("crates/llm-discovery-client/Cargo.toml");
+        assert!(
+            client.contains("llm-discovery = { version = \"0.1.0\" }"),
+            "{client}"
+        );
+        // 3. The root maps every other publishable member to this tree.
+        let root = read("Cargo.toml");
+        assert!(root.contains("[patch.crates-io]"), "{root}");
+        assert!(
+            root.contains("llm-discovery-client = { path = \"crates/llm-discovery-client\" }"),
+            "{root}"
+        );
+        assert!(
+            root.contains("llm-discovery-tui = { path = \"crates/llm-discovery-tui\" }"),
+            "{root}"
+        );
+        assert!(!root.contains("\nllm-discovery = "), "{root}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn check_in_classifies_interrupted_builds_and_unreadable_state_as_setup() {
+        // A timeout (124), a signal and 128+n are setup problems; a compiler failure is a build failure.
+        for (code, setup) in [
+            (Some(124), true),
+            (None, true),
+            (Some(137), true),
+            (Some(101), false),
+        ] {
+            let (result, _, base) = run_check_in(
+                |calls| FakeRunner {
+                    check_code: code,
+                    ..fake(calls)
+                },
+                &format!("code-{}", code.unwrap_or(-1)),
+            );
+            match (result, setup) {
+                (Err(Failure::Setup(why)), true) => assert!(why.contains("cut short"), "{why}"),
+                (Err(Failure::Build(out)), false) => assert_eq!(out, "stderr text"),
+                (other, _) => panic!("exit {code:?}: {other:?}"),
+            }
+            fs::remove_dir_all(base).unwrap();
+        }
+        // Metadata that is not JSON is a Setup error and cargo check never runs.
+        let (result, calls, base) = run_check_in(
+            |calls| FakeRunner {
+                metadata_stdout: "not json".into(),
+                ..fake(calls)
+            },
+            "garbage",
+        );
+        assert!(
+            matches!(&result, Err(Failure::Setup(w)) if w.contains("not readable")),
+            "{result:?}"
+        );
+        assert_eq!(calls, ["metadata"]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_missing_lock_file_in_the_copy_is_a_setup_error() {
+        let base =
+            std::env::temp_dir().join(format!("check-floors-in-{}-nolock", std::process::id()));
+        let (root, tmp) = (base.join("root"), base.join("tmp"));
+        write_fixture(&root);
+        fs::remove_file(root.join("Cargo.lock")).unwrap();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let builder =
+            CargoBuilder::with_runner(&root, fixture_members(), Box::new(fake(calls.clone())));
+        let result = builder.check_in(&tmp, &tui_to_core());
+        assert!(
+            matches!(&result, Err(Failure::Setup(w)) if w.contains("no readable Cargo.lock")),
+            "{result:?}"
+        );
+        assert!(calls.borrow().is_empty());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn rewrite_errors_name_the_manifest() {
+        let base =
+            std::env::temp_dir().join(format!("check-floors-in-{}-named", std::process::id()));
+        let (root, tmp) = (base.join("root"), base.join("tmp"));
+        write_fixture(&root);
+        fs::write(
+            root.join("crates/llm-discovery-tui/Cargo.toml"),
+            "[dependencies]\nllm-discovery = { workspace = true }\n",
+        )
+        .unwrap();
+        let builder = CargoBuilder::with_runner(
+            &root,
+            fixture_members(),
+            Box::new(fake(Rc::new(RefCell::new(Vec::new())))),
+        );
+        let result = builder.check_in(&tmp, &tui_to_core());
+        assert!(
+            matches!(&result, Err(Failure::Setup(w)) if w.starts_with("crates/llm-discovery-tui/Cargo.toml: ")),
+            "{result:?}"
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
