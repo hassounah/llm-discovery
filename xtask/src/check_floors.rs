@@ -518,7 +518,14 @@ pub fn registry_failure(
     if needs.is_empty() {
         Some(why)
     } else {
-        Some(format!("{why}\n  note: {}", needs.join("; ")))
+        // The `fix:` line stays last.
+        let (head, fix) = why.split_once("\n  fix:").unwrap_or((&why, ""));
+        let fix = if fix.is_empty() {
+            String::new()
+        } else {
+            format!("\n  fix:{fix}")
+        };
+        Some(format!("{head}\n  note: {}{fix}", needs.join("; ")))
     }
 }
 
@@ -933,13 +940,15 @@ pub fn check_edges(
 
 /// The problem line for an edge whose crate does not build against its lower bound. When the requirement is
 /// already the version in this tree, raising it changes nothing: the published release lacks items that this
-/// crate uses, so the dependency has to be released first.
+/// crate uses, so the fix is to bump the dependency in the same release PR and raise this crate's requirement on
+/// it to the new version there (never a separate release of the dependency).
 fn build_failure(edge: &Edge, output: &str) -> String {
     if edge.lower == edge.local {
         format!(
-            "{} -> {}: does not build against the published {} {}, which lacks items {} uses; release {} \
-             first (release-plz bumps it), the requirement already names this tree's version\n{output}",
-            edge.from, edge.to, edge.to, edge.lower, edge.from, edge.to
+            "{} -> {}: does not build against the published {} {}, which lacks items {} uses; the requirement \
+             already names this tree's version\n  fix: in the same release PR, bump {} and raise {}'s \
+             requirement on {} to the new version\n{output}",
+            edge.from, edge.to, edge.to, edge.lower, edge.from, edge.to, edge.from, edge.to
         )
     } else {
         format!(
@@ -1572,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_build_at_the_local_version_says_to_release_the_dependency_first() {
+    fn a_failing_build_at_the_local_version_says_to_bump_it_in_the_same_release_pr() {
         // The requirement already names this tree's version and that version is published, so raising the
         // requirement would change nothing: the published release lacks items the crate uses.
         let registry = FakeRegistry(Ok(Some(published(&["0.1.1"]))));
@@ -1586,12 +1595,15 @@ mod tests {
             problems[0]
         );
         assert!(
-            problems[0].contains("release core first"),
+            problems[0].contains(
+                "fix: in the same release PR, bump core and raise client's requirement on core"
+            ),
             "{}",
             problems[0]
         );
         assert!(
-            !problems[0].contains("raise the requirement"),
+            !problems[0].contains("release core first")
+                && !problems[0].contains("raise the requirement"),
             "{}",
             problems[0]
         );
@@ -2119,6 +2131,12 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
             registry_failure(&lock, &real_members(), "llm-discovery-client", &metadata).unwrap();
         assert!(msg.contains("requires llm-discovery \"^0.1.2\""), "{msg}");
         assert!(!msg.contains("llm-discovery-tui \"^0.1.0\""), "{msg}");
+        // `fix:` ends the message, after the note.
+        assert!(
+            msg.find("note:").unwrap() < msg.find("fix:").unwrap(),
+            "{msg}"
+        );
+        assert!(!msg.split("fix:").last().unwrap().contains('\n'), "{msg}");
         // Without the metadata the base message stands alone; a clean lock gives no message.
         let bare =
             registry_failure(&lock, &real_members(), "llm-discovery-client", &Value::Null).unwrap();
@@ -2315,28 +2333,30 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
         assert!(err.contains("fix: in the same release PR"), "{err}");
     }
 
-    /// Scripted cargo: records the subcommands, writes the lock file on `metadata`.
+    /// Scripted cargo: records every invocation, and on `metadata` adds registry D to the lock file (and,
+    /// with `bump_lock`, moves a locked third-party package).
     struct FakeRunner {
         calls: Rc<RefCell<Vec<String>>>,
         metadata_stdout: String,
-        write_lock: bool,
+        bump_lock: bool,
         check_code: Option<i32>,
     }
 
     impl Runner for FakeRunner {
         fn run(&self, dir: &Path, args: &[&str]) -> Result<CmdOutput, String> {
-            self.calls.borrow_mut().push(args[0].to_owned());
+            self.calls.borrow_mut().push(args.join(" "));
             let done = |code, stdout: &str| CmdOutput {
                 code,
                 stdout: stdout.as_bytes().to_vec(),
                 stderr: "stderr text".to_owned(),
             };
             if args[0] == "metadata" {
-                if self.write_lock {
-                    let lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
-                    let added = lock_pkg("llm-discovery", "0.1.0", true);
-                    fs::write(dir.join("Cargo.lock"), format!("{lock}{added}")).unwrap();
+                let mut lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+                if self.bump_lock {
+                    lock = lock.replace("1.0.0", "1.0.1");
                 }
+                let added = lock_pkg("llm-discovery", "0.1.0", true);
+                fs::write(dir.join("Cargo.lock"), format!("{lock}{added}")).unwrap();
                 Ok(done(Some(0), &self.metadata_stdout))
             } else {
                 Ok(done(self.check_code, ""))
@@ -2448,7 +2468,7 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
         FakeRunner {
             calls,
             metadata_stdout: good_metadata(),
-            write_lock: true,
+            bump_lock: false,
             check_code: Some(0),
         }
     }
@@ -2457,7 +2477,14 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
     fn check_in_prepares_the_workspace_before_cargo_runs() {
         let (result, calls, base) = run_check_in(fake, "ok");
         assert_eq!(result, Ok(()));
-        assert_eq!(calls, ["metadata", "check"]);
+        // The build runs once, after the resolve, and only against the lock file that resolve wrote.
+        assert_eq!(
+            calls,
+            [
+                "metadata --format-version 1",
+                "check -p llm-discovery-tui --locked"
+            ]
+        );
         let tmp = base.join("tmp");
         let read = |p: &str| fs::read_to_string(tmp.join(p)).unwrap();
         // 1. C's entry for D is pinned to the floor, with no path.
@@ -2523,8 +2550,73 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
             matches!(&result, Err(Failure::Setup(w)) if w.contains("not readable")),
             "{result:?}"
         );
-        assert_eq!(calls, ["metadata"]);
+        assert_eq!(calls, ["metadata --format-version 1"]);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    /// `check_in` with a scripted resolve; the result must be a Setup error that contains `needle`, and cargo
+    /// check must not have run.
+    fn assert_setup_before_the_build(
+        tag: &str,
+        metadata_stdout: String,
+        bump_lock: bool,
+        needle: &str,
+    ) {
+        let (result, calls, base) = run_check_in(
+            |calls| FakeRunner {
+                metadata_stdout,
+                bump_lock,
+                ..fake(calls)
+            },
+            tag,
+        );
+        assert!(
+            matches!(&result, Err(Failure::Setup(w)) if w.contains(needle)),
+            "{result:?}"
+        );
+        assert_eq!(calls, ["metadata --format-version 1"], "cargo check ran");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn check_in_stops_before_the_build_when_the_outcome_is_wrong() {
+        // A path copy of D survives next to the registry copy: two copies of D.
+        let path_copy = resolve_doc(
+            &[
+                rpkg("tui", "llm-discovery-tui", "0.1.2", false, &[]),
+                rpkg("core", "llm-discovery", "0.1.2", false, &[]),
+                rpkg("core-reg", "llm-discovery", "0.1.0", true, &[]),
+            ],
+            &[rnode("tui", &[("core", ""), ("core-reg", "")])],
+        );
+        assert_setup_before_the_build(
+            "path-d",
+            path_copy.to_string(),
+            false,
+            "reached from this tree",
+        );
+        // A sibling comes from crates.io instead of this tree.
+        let sibling_copy = resolve_doc(
+            &[
+                rpkg("tui", "llm-discovery-tui", "0.1.2", false, &[]),
+                rpkg("core-reg", "llm-discovery", "0.1.0", true, &[]),
+                rpkg("client-reg", "llm-discovery-client", "0.1.2", true, &[]),
+            ],
+            &[rnode("tui", &[("core-reg", ""), ("client-reg", "")])],
+        );
+        assert_setup_before_the_build(
+            "sibling-copy",
+            sibling_copy.to_string(),
+            false,
+            "crates.io llm-discovery-client 0.1.2 is reached",
+        );
+        // The resolve moved a locked third-party package.
+        assert_setup_before_the_build(
+            "lock-moved",
+            good_metadata(),
+            true,
+            "changed packages other than",
+        );
     }
 
     #[test]
