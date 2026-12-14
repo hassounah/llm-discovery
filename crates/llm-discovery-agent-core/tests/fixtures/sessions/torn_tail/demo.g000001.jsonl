@@ -1,0 +1,5 @@
+{"format":"llm-discovery-agent/session","version":1,"session":"demo","generation":1,"cause":"create","prev_last_seq":0,"created_ms":1765612800000}
+{"crc32":"dffc8d00","rec":{"type":"message","seq":1,"at_ms":1765612801000,"turn":"t_1","message":{"role":"human","content":[{"type":"text","text":"Weather in Oslo?"}]},"provenance":{"type":"user"}}}
+{"crc32":"75a1bb5d","rec":{"type":"message","seq":2,"at_ms":1765612802000,"turn":"t_1","message":{"role":"ai","text":"Rainy, 7 degrees."},"provenance":{"type":"user"}}}
+{"crc32":"0375a1be","rec":{"type":"turn_end","seq":3,"at_ms":1765612803000,"turn":"t_1","stop":{"type":"completed"},"usage":{"input_tokens":0,"output_tokens":0,"reasoning_tokens":0,"estimated_input_tokens":0,"model_calls":0,"tool_calls":0,"complete":true}}}
+{"crc32":"06c9d761","rec":{"type":"messa

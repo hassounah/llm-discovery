@@ -129,4 +129,17 @@ mod schemars_paths {
 }
 
 #[cfg(feature = "file-store")]
-mod file_store_paths {}
+mod file_store_paths {
+    use llm_discovery_agent::session::file::{
+        Durability, FileStore, FileStoreBuilder, Recovery, Retention,
+    };
+
+    #[test]
+    fn file_store_paths_resolve() {
+        let _: Option<FileStore> = None;
+        let _: Option<FileStoreBuilder> = None;
+        let _ = (Durability::Fsync, Recovery::Tolerant, Retention::All);
+        let _: Option<llm_discovery_agent::FileStore> = None;
+        let _: Option<llm_discovery_agent::FileStoreBuilder> = None;
+    }
+}

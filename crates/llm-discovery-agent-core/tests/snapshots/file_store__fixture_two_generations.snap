@@ -1,0 +1,50 @@
+---
+source: crates/llm-discovery-agent-core/tests/file_store.rs
+expression: "serde_json::json!({ \"state\": state, \"report\": report })"
+---
+{
+  "report": {
+    "closed_open_turn": true,
+    "skipped": [],
+    "torn_tail": false
+  },
+  "state": {
+    "generation": 2,
+    "id": "demo",
+    "last_seq": 5,
+    "records": [
+      {
+        "at_ms": 1765612804000,
+        "seq": 4,
+        "type": "reset"
+      },
+      {
+        "at_ms": 1765612805000,
+        "message": {
+          "content": [
+            {
+              "text": "after the reset",
+              "type": "text"
+            }
+          ],
+          "role": "human"
+        },
+        "provenance": {
+          "type": "user"
+        },
+        "seq": 5,
+        "turn": "t_1",
+        "type": "message"
+      }
+    ],
+    "usage": {
+      "complete": true,
+      "estimated_input_tokens": 0,
+      "input_tokens": 0,
+      "model_calls": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "tool_calls": 0
+    }
+  }
+}

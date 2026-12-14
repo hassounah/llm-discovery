@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::redact::{HOLD_CAP, MASK, Redactor, is_break};
+use crate::redact::{HOLD_CAP, MASK, Redactor};
 
 /// One stream's pending tail.
 #[derive(Debug, Default)]
@@ -12,6 +12,18 @@ pub(crate) struct DeltaScrubber {
     pending: String,
     /// Set after a hold passed `HOLD_CAP`: the rest of that word is dropped up to the next break (H3).
     skipping: bool,
+    /// While skipping: the last `longest literal - 1` bytes of what was masked and skipped, so that a literal
+    /// that began before the cut (and may contain a break) is still matched (2.2-R1). Never sent.
+    context: String,
+}
+
+/// The last `keep` bytes of `text`, moved forward to a char boundary.
+fn suffix_of(text: &str, keep: usize) -> &str {
+    let mut at = text.len().saturating_sub(keep);
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    &text[at..]
 }
 
 impl DeltaScrubber {
@@ -20,21 +32,28 @@ impl DeltaScrubber {
     /// A hold longer than `HOLD_CAP` is not kept: the mask is sent once for it and the rest of the word is
     /// skipped, so memory stays bounded and a stream that never breaks cannot starve the consumer.
     pub(crate) fn feed(&mut self, redactor: &Redactor, text: &str) -> String {
-        let mut text = text;
+        let keep = redactor.longest_literal().saturating_sub(1);
         if self.skipping {
-            match text.find(is_break) {
+            let combined = format!("{}{text}", self.context);
+            match redactor.skip_end(&combined, self.context.len()) {
                 Some(at) => {
                     self.skipping = false;
-                    text = &text[at..];
+                    self.context.clear();
+                    self.pending.push_str(&combined[at..]);
                 }
-                None => return String::new(),
+                None => {
+                    self.context = suffix_of(&combined, keep).to_owned();
+                    return String::new();
+                }
             }
+        } else {
+            self.pending.push_str(text);
         }
-        self.pending.push_str(text);
         let hold = redactor.hold_from(&self.pending);
         if self.pending.len() - hold > HOLD_CAP {
             let mut out = redactor.scrub(&self.pending[..hold]).into_owned();
             out.push_str(MASK);
+            self.context = suffix_of(&self.pending, keep).to_owned();
             self.pending.clear();
             self.skipping = true;
             return out;
@@ -411,5 +430,59 @@ mod literal_with_breaks {
         assert_eq!(s.feed(&r, "go one two"), "go ");
         assert_eq!(s.feed(&r, " three now"), "[redacted] ");
         assert_eq!(s.finish(&r), "now");
+    }
+
+    const SPACED: &str = "SECRETAA SECRETBB-tail";
+
+    fn spaced() -> Redactor {
+        Redactor::new().with_secret(SPACED).unwrap()
+    }
+
+    #[test]
+    fn a_literal_with_a_break_that_crosses_the_hold_cap_is_masked_whole() {
+        // 2.2-R1: the probe from the re-review
+        let r = spaced();
+        let run_of_a = "a".repeat(crate::redact::HOLD_CAP + 2);
+        let out = run(&r, &[&run_of_a, "SECRETAA", " SECRETBB-tail and more"]);
+        assert!(
+            !out.contains("SECRETBB") && !out.contains("SECRETAA"),
+            "{out:?}"
+        );
+        assert!(out.ends_with(" and more"), "{out:?}");
+    }
+
+    #[test]
+    fn a_literal_starting_just_before_the_cap_is_masked_in_one_delta_and_in_two() {
+        let r = spaced();
+        let run_of_a = "a".repeat(5 * 1024);
+        let one = format!("{run_of_a}{SPACED} end");
+        let out = run(&r, &[&one]);
+        assert!(
+            !out.contains("SECRETBB") && out.ends_with(" end"),
+            "{out:?}"
+        );
+        let first = format!("{run_of_a}SECRETAA");
+        let out = run(&r, &[&first, " SECRETBB-tail end"]);
+        assert!(
+            !out.contains("SECRETBB") && out.ends_with(" end"),
+            "{out:?}"
+        );
+        // a literal that begins 10 bytes before the end of the held run
+        let near = format!("{}{SPACED}", "a".repeat(crate::redact::HOLD_CAP - 10));
+        for cut in [10, 14, 20] {
+            let (a, b) = near.split_at(near.len() - SPACED.len() + cut.min(SPACED.len()));
+            let out = run(&r, &[a, b, " tail"]);
+            assert!(
+                !out.contains("SECRETBB") && !out.contains("SECRETAA"),
+                "cut {cut}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_the_cap_the_same_literal_is_masked_too() {
+        let r = spaced();
+        let out = run(&r, &["x SECRETAA", " SECRETBB-tail y"]);
+        assert_eq!(out, "x [redacted] y");
     }
 }
