@@ -16,6 +16,7 @@ use llm_discovery::sanitize_display;
 use llm_discovery_client::{ErrorKind, ModelInfo, ToolCall, Url};
 
 use crate::context::CatalogueTrim;
+use crate::error::echo;
 use crate::event::SkillHiddenReason;
 use crate::ids::{SessionId, TurnId};
 use crate::outcome::{Seam, StopReason, UsageTotals};
@@ -58,8 +59,9 @@ pub(crate) enum Recount {
     AfterPermit,
 }
 
+/// The model id as a log field: control characters removed and capped at 64 bytes, like every echoed name.
 fn model_label(info: &ModelInfo) -> String {
-    sanitize_display(&info.model_id).into_owned()
+    echo(&info.model_id)
 }
 
 fn origin_label(info: &ModelInfo) -> String {
@@ -115,6 +117,7 @@ fn seam_code(seam: Seam) -> &'static str {
     match seam {
         Seam::PromptSource => "prompt_source",
         Seam::ContextManager => "context_manager",
+        _ => "other",
     }
 }
 
@@ -175,6 +178,7 @@ fn stop_code(stop: &StopReason) -> &'static str {
         StopReason::InputRejected { .. } => "input_rejected",
         StopReason::Hook { .. } => "hook",
         StopReason::ReplyTooLarge { .. } => "reply_too_large",
+        StopReason::SeamPanicked { .. } => "seam_panicked",
         _ => "other",
     }
 }
@@ -387,6 +391,12 @@ pub(crate) mod tests {
         impl Visit for Fields {
             fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
                 let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+
+            // Raw, not `Debug`: a quoted string would hide a control character as `\n`, and the tests that
+            // check for control characters would pass whatever the code does.
+            fn record_str(&mut self, field: &Field, value: &str) {
+                let _ = write!(self.0, "{}={} ", field.name(), value);
             }
         }
 

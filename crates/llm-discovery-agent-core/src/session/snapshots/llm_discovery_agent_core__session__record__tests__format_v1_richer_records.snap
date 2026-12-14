@@ -1,0 +1,122 @@
+---
+source: crates/llm-discovery-agent-core/src/session/record.rs
+expression: richer_records()
+---
+[
+  {
+    "type": "message",
+    "seq": 1,
+    "at_ms": 1700000000000,
+    "turn": "t_1_1",
+    "message": {
+      "role": "ai",
+      "text": "checking",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "name": "weather",
+          "arguments": {
+            "city": "Oslo"
+          }
+        }
+      ],
+      "reasoning": "the user wants the weather"
+    },
+    "provenance": {
+      "type": "user"
+    }
+  },
+  {
+    "type": "message",
+    "seq": 2,
+    "at_ms": 1700000000000,
+    "turn": "t_1_1",
+    "message": {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "name": "weather",
+      "result": {
+        "type": "json",
+        "value": {
+          "temp": 3
+        }
+      }
+    },
+    "provenance": {
+      "type": "user"
+    }
+  },
+  {
+    "type": "turn_end",
+    "seq": 3,
+    "at_ms": 1700000000000,
+    "turn": "t_1_1",
+    "stop": {
+      "type": "model_failed",
+      "failure": {
+        "kind": "server",
+        "status": 503,
+        "transient": true,
+        "retry_after_ms": 1500,
+        "message": "the server answered 503",
+        "model": {
+          "model_id": "llama3",
+          "provider": null,
+          "origin": "http://127.0.0.1:11434",
+          "protocol": "openai_compatible"
+        }
+      }
+    },
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "estimated_input_tokens": 0,
+      "model_calls": 0,
+      "tool_calls": 0,
+      "complete": true
+    }
+  },
+  {
+    "type": "turn_end",
+    "seq": 4,
+    "at_ms": 1700000000000,
+    "turn": "t_1_1",
+    "stop": {
+      "type": "context_overflow",
+      "tokens": 9000,
+      "limit": 8192,
+      "exact": false,
+      "window_source": "assumed"
+    },
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "estimated_input_tokens": 0,
+      "model_calls": 0,
+      "tool_calls": 0,
+      "complete": true
+    }
+  },
+  {
+    "type": "turn_end",
+    "seq": 5,
+    "at_ms": 1700000000000,
+    "turn": "t_1_1",
+    "stop": {
+      "type": "hook",
+      "code": "revoked",
+      "message": "access was revoked"
+    },
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "estimated_input_tokens": 0,
+      "model_calls": 0,
+      "tool_calls": 0,
+      "complete": true
+    }
+  }
+]

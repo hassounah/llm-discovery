@@ -21,6 +21,9 @@ pub enum Seam {
     PromptSource,
     /// A `ContextManager`.
     ContextManager,
+    /// A seam this version does not know, read from a record a newer version wrote.
+    #[serde(other)]
+    Unknown,
 }
 
 impl fmt::Display for Seam {
@@ -28,6 +31,7 @@ impl fmt::Display for Seam {
         f.write_str(match self {
             Self::PromptSource => "prompt source",
             Self::ContextManager => "context manager",
+            Self::Unknown => "seam",
         })
     }
 }
@@ -59,6 +63,9 @@ pub enum CancelReason {
         /// A human-readable reason.
         reason: String,
     },
+    /// A reason this version does not know, read from a record a newer version wrote.
+    #[serde(other)]
+    Unknown,
 }
 
 impl CancelReason {
@@ -83,6 +90,9 @@ impl fmt::Display for CancelReason {
             Self::Interrupted => f.write_str("the turn was found open and was closed"),
             Self::ConsumerStalled => f.write_str("the consumer stopped reading events"),
             Self::Other { code, reason } => write!(f, "{} ({})", echo(reason), echo(code)),
+            Self::Unknown => {
+                f.write_str("the turn was cancelled for a reason this version does not know")
+            }
         }
     }
 }
@@ -102,11 +112,15 @@ pub enum BudgetKind {
     ToolCalls,
     /// `deadline`.
     Deadline,
+    /// A budget this version does not know, read from a record a newer version wrote.
+    #[serde(other)]
+    Unknown,
 }
 
 impl fmt::Display for BudgetKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Unknown => "unknown",
             Self::ModelCalls => "model-call",
             Self::InputTokens => "input-token",
             Self::OutputTokens => "output-token",
@@ -141,6 +155,9 @@ pub enum InputRejection {
         /// The missing record.
         seq: Seq,
     },
+    /// A rejection this version does not know, read from a record a newer version wrote.
+    #[serde(other)]
+    Unknown,
 }
 
 impl fmt::Display for InputRejection {
@@ -160,6 +177,9 @@ impl fmt::Display for InputRejection {
                 )
             }
             Self::NoSuchRecord { seq } => write!(f, "there is no record {} to retry", seq.0),
+            Self::Unknown => {
+                f.write_str("the input was refused for a reason this version does not know")
+            }
         }
     }
 }
@@ -302,6 +322,10 @@ pub enum StopReason {
         /// Which seam.
         seam: Seam,
     },
+    /// A reason this version does not know, read from a record a newer version wrote. Never produced by this
+    /// version; a stored `TurnEnd` with it still closes its turn.
+    #[serde(other)]
+    Unknown,
 }
 
 impl StopReason {
@@ -373,6 +397,9 @@ impl fmt::Display for StopReason {
                     "the {seam} panicked, so the turn was stopped; fix the panic in your code"
                 )
             }
+            Self::Unknown => f.write_str(
+                "the turn ended for a reason this version does not know; upgrade the library to read it",
+            ),
         }
     }
 }

@@ -45,6 +45,10 @@ pub enum Provenance {
         /// The producer.
         producer: String,
     },
+    /// A producer this version does not know, read from a record a newer version wrote. It is fenced as
+    /// external data, never trusted as a `User` (D56).
+    #[serde(other)]
+    Unknown,
 }
 
 impl Provenance {
