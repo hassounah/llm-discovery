@@ -49,7 +49,8 @@ pub(super) fn parse_gen_name(id: &SessionId, name: &str) -> Option<u32> {
     }
     // Only the exact name `gen_name` writes counts: `g0000001` is not a generation file.
     let number: u32 = digits.parse().ok()?;
-    (gen_name(id, number) == name).then_some(number)
+    // Generations start at 1: `g000000` is not one (a head never names generation 0).
+    (number > 0 && gen_name(id, number) == name).then_some(number)
 }
 
 /// The session id in a head file name.

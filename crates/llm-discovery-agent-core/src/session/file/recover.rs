@@ -219,6 +219,9 @@ pub(super) fn finish_removal(root: &Root, id: &SessionId) -> Result<(), StoreErr
     for generation in list_generations(root, id)? {
         root.remove(&gen_name(id, generation))?;
     }
+    // The deletions are durable before the head goes: a crash cannot leave a session with no head over
+    // generation files that came back (L-2).
+    root.sync_dir()?;
     root.remove(&head_tmp_name(id))?;
     root.remove(&head_name(id))?;
     root.sync_dir()
@@ -288,7 +291,12 @@ pub(super) fn recover(
                     .filter(|n| *n > generation)
                     .collect();
                 remove_orphans(root, id, &orphans, &mut report)?;
-                if retention == Retention::Current {
+                // Nothing below the head is deleted unless the head's own generation can be opened (L-1): a
+                // missing or unreadable current generation must not cost the older ones.
+                let head_openable = root
+                    .open_file(&gen_name(id, generation), OpenHow::Read)
+                    .is_ok();
+                if retention == Retention::Current && head_openable {
                     let mut removed = false;
                     for old in generations.iter().filter(|n| **n < generation) {
                         match root.remove(&gen_name(id, *old)) {

@@ -1131,6 +1131,12 @@ async fn m2_a_load_while_another_store_holds_the_lock_repairs_nothing() {
     orphan.push('\n');
     write_private(&gen_path(&d.root, "busy", 2), orphan.as_bytes());
     write_private(&d.root.join("busy.head.tmp"), b"half a head");
+    // a torn tail: the repair that ends the line must not run either (L-6)
+    let current = gen_path(&d.root, "busy", 1);
+    let mut torn = fs::read(&current).unwrap();
+    torn.extend_from_slice(b"{\"crc32\":\"00");
+    write_private(&current, &torn);
+    let head_before = fs::read(d.root.join("busy.head")).unwrap();
     let holder = store_in(&d.root);
     let guard = holder.lock(&s).await.unwrap();
 
@@ -1140,6 +1146,12 @@ async fn m2_a_load_while_another_store_holds_the_lock_repairs_nothing() {
     assert!(report.orphans.is_empty(), "no deletion without the lock");
     assert!(gen_path(&d.root, "busy", 2).exists());
     assert!(d.root.join("busy.head.tmp").exists());
+    assert_eq!(
+        fs::read(&current).unwrap(),
+        torn,
+        "the torn line is left as it was"
+    );
+    assert_eq!(fs::read(d.root.join("busy.head")).unwrap(), head_before);
     let error = reader.append(&s, human("no")).await.unwrap_err();
     assert_eq!(error.kind(), StoreErrorKind::Locked);
 
@@ -1244,26 +1256,60 @@ async fn l5_a_session_can_be_used_again_after_remove() {
     assert_eq!((state.generation, seqs(&state)), (1, vec![1]));
 }
 
+/// L-5: appends racing a `remove` on one store share the session's slot, so whatever order they take, the
+/// directory ends consistent and the sequence numbers stay consecutive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l5_appends_racing_a_remove_leave_a_consistent_session() {
+    let d = dir();
+    let store = three_messages(&d.root, "race").await;
+    let s = id("race");
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let (store, s) = (store.clone(), s.clone());
+        tasks.push(tokio::spawn(async move {
+            let _ = store.append(&s, human(&format!("racer {i}"))).await;
+        }));
+    }
+    let remover = {
+        let (store, s) = (store.clone(), s.clone());
+        tokio::spawn(async move {
+            let _ = store.remove(&s).await;
+        })
+    };
+    for task in tasks {
+        task.await.unwrap();
+    }
+    remover.await.unwrap();
+    let (state, report) = load(&store_in(&d.root), "race").await;
+    assert!(undamaged(&report), "{report:?}");
+    let all = seqs(&state);
+    let expected: Vec<u64> = (all.first().copied().unwrap_or(1)..)
+        .take(all.len())
+        .collect();
+    assert_eq!(all, expected, "consecutive");
+}
+
 #[cfg(feature = "__test-support")]
 #[tokio::test]
 async fn l7_a_panic_inside_an_append_leaves_the_store_usable() {
     let d = dir();
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // The hook panics on the second append, while the cached writer is open (not Unopened): the slot's mutex is
+    // poisoned with a live writer in it, and the next use must reset it and recover (L-5).
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let store = FileStore::builder(&d.root)
         .before_write(move || {
-            assert!(
-                !armed.swap(false, std::sync::atomic::Ordering::SeqCst),
-                "hook panics once"
-            );
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(n != 1, "hook panics on the second call");
         })
         .build()
         .unwrap();
     let s = id("poison");
+    assert_eq!(put(&store, &s, "first").await.seq(), Seq(1));
     assert!(store.append(&s, human("lost")).await.is_err());
-    assert_eq!(put(&store, &s, "kept").await.seq(), Seq(1));
+    assert_eq!(put(&store, &s, "kept").await.seq(), Seq(2));
     let (state, report) = load(&store, "poison").await;
     assert!(undamaged(&report));
-    assert_eq!(seqs(&state), vec![1]);
+    assert_eq!(seqs(&state), vec![1, 2]);
 }
 
 #[tokio::test]
@@ -1280,6 +1326,119 @@ async fn l9_only_canonical_generation_names_count() {
     assert!(undamaged(&report));
     assert_eq!(state.generation, 1);
     assert!(odd.exists());
+}
+
+#[tokio::test]
+async fn l9_generation_zero_is_not_a_generation_file() {
+    let d = dir();
+    let store = three_messages(&d.root, "zero").await;
+    drop(store);
+    let mut stray = header("zero", 1, "create", 0);
+    stray.push('\n');
+    let zero = d.root.join("zero.g000000.jsonl");
+    write_private(&zero, stray.as_bytes());
+    let (state, report) = load(&store_in(&d.root), "zero").await;
+    assert!(undamaged(&report));
+    assert_eq!(state.generation, 1);
+    assert!(
+        zero.exists(),
+        "not a generation, so not an orphan to delete"
+    );
+}
+
+/// M1: two stores on one root, each with a cached writer, appending in turn. Each append must see the other's.
+#[tokio::test]
+async fn m1_two_stores_alternating_appends_never_lose_a_record() {
+    let d = dir();
+    let (a, b) = (store_in(&d.root), store_in(&d.root));
+    let s = id("shared");
+    assert_eq!(put(&a, &s, "a1").await.seq(), Seq(1));
+    assert_eq!(put(&b, &s, "b2").await.seq(), Seq(2));
+    assert_eq!(put(&a, &s, "a3").await.seq(), Seq(3));
+    assert_eq!(put(&b, &s, "b4").await.seq(), Seq(4));
+    let (state, report) = load(&store_in(&d.root), "shared").await;
+    assert!(undamaged(&report));
+    assert_eq!(seqs(&state), vec![1, 2, 3, 4]);
+}
+
+/// M2: a session removed by another store and created again must not be written through the old, unlinked file.
+#[tokio::test]
+async fn m2_a_removed_and_recreated_session_is_not_written_through_a_stale_writer() {
+    let d = dir();
+    let (a, b) = (store_in(&d.root), store_in(&d.root));
+    let s = id("again2");
+    put(&a, &s, "old1").await;
+    put(&a, &s, "old2").await;
+    b.remove(&s).await.unwrap();
+    assert_eq!(put(&b, &s, "new1").await.seq(), Seq(1));
+    // a still caches the writer of the first incarnation
+    assert_eq!(put(&a, &s, "new2").await.seq(), Seq(2));
+    let (state, report) = load(&store_in(&d.root), "again2").await;
+    assert!(undamaged(&report));
+    assert_eq!(seqs(&state), vec![1, 2]);
+}
+
+/// M3: `remove` and `HistoryStore::lock` ride out a lock that is gone a moment later, and a dropped lock can be
+/// taken again at once.
+#[tokio::test]
+async fn m3_a_dropped_session_lock_can_be_taken_again_at_once() {
+    let d = dir();
+    let store = store_in(&d.root);
+    let s = id("relock");
+    for _ in 0..50 {
+        let lock = store.lock(&s).await.unwrap();
+        drop(lock);
+    }
+    put(&store, &s, "x").await;
+    store.remove(&s).await.unwrap();
+}
+
+/// L-3: the store's scrub keeps numbers as numbers and still scrubs strings and keys.
+#[tokio::test]
+async fn l3_the_scrub_keeps_numbers_and_scrubs_strings() {
+    let d = dir();
+    let redactor = Arc::new(Redactor::new().with_secret("12345678").unwrap());
+    let store = FileStore::builder(&d.root)
+        .redactor(redactor)
+        .build()
+        .unwrap();
+    let s = id("scrub");
+    let call = ToolCall::new(
+        "c1",
+        "t",
+        serde_json::json!({"n": 12345678, "k": "key 12345678"}),
+    );
+    let mut message = llm_discovery_agent_core::AiMessage::new("says 12345678");
+    message.tool_calls = vec![call];
+    store
+        .append(&s, NewRecord::message(turn(), Message::Ai(message)))
+        .await
+        .unwrap();
+    let text = fs::read_to_string(d.root.join("scrub.g000001.jsonl")).unwrap();
+    assert!(text.contains("\"n\":12345678"), "{text}");
+    assert!(
+        !text.contains("says 12345678") && !text.contains("key 12345678"),
+        "{text}"
+    );
+    let (state, report) = load(&store, "scrub").await;
+    assert!(undamaged(&report));
+    assert_eq!(seqs(&state), vec![1]);
+}
+
+/// L-4: no sequence number past the trusted bound is ever written.
+#[tokio::test]
+async fn l4_a_session_at_the_sequence_bound_refuses_the_next_append() {
+    let d = dir();
+    let s = id("bound");
+    drop(three_messages(&d.root, "bound").await);
+    let top = format!(
+        "{}\n{}\n",
+        header("bound", 1, "create", 0),
+        line(1 << 53, "last")
+    );
+    write_private(&d.root.join("bound.g000001.jsonl"), top.as_bytes());
+    let store = store_in(&d.root);
+    assert!(store.append(&s, human("one too many")).await.is_err());
 }
 
 #[tokio::test]

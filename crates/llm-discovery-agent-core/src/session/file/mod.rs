@@ -13,7 +13,7 @@ mod unix;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{File, TryLockError};
+use std::fs::{File, Metadata, TryLockError};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,7 +29,7 @@ use self::generation::{
     Cause, GenerationHeader, Head, create_generation, gen_name, list_generations, lock_name,
     parse_head_name, read_head, write_head,
 };
-use self::recover::{Found, finish_removal, recover, scan_generation, window_of};
+use self::recover::{Found, MAX_TRUSTED_SEQ, finish_removal, recover, scan_generation, window_of};
 use super::project::open_turn;
 use super::record::{LoadReport, NewRecord, Record, SessionState};
 use super::store::{HistoryStore, StoreLock};
@@ -38,7 +38,41 @@ use crate::ids::{BoxFuture, Seq, SessionId, Timestamp};
 use crate::obs;
 use crate::redact::Redactor;
 use crate::session::SkipReason;
-use crate::step::scrub_value;
+
+/// Whether two stats name one file. Without inode numbers (not unix) every pair counts as the same file and
+/// only the size is compared.
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// A copy of `value` with every string leaf and object key scrubbed. Numbers, booleans and nulls are kept, so a
+/// record keeps its shape: a number that is a secret is the caller's to keep out of a record (see the session
+/// format's "Limits").
+fn scrub_strings(redactor: &Redactor, value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(redactor.scrub(text).into_owned())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|v| scrub_strings(redactor, v)).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (redactor.scrub(k).into_owned(), scrub_strings(redactor, v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
 
 /// How a file is opened under the root.
 #[derive(Debug, Clone, Copy)]
@@ -206,6 +240,9 @@ struct Writer {
     generation: u32,
     file: File,
     last_seq: u64,
+    /// The size of the file after our last write. Another store appending to the same file makes the real size
+    /// larger, which is how a stale writer is found (`Inner::revalidate`).
+    len: u64,
 }
 
 /// A session's slot: the state behind a mutex. Every operation on a session runs inside a blocking closure that
@@ -229,13 +266,15 @@ struct Inner {
 
 /// The file lock; dropping it releases the lock.
 struct HeldLock {
-    _file: File,
+    file: Option<File>,
     id: SessionId,
     locked: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
+        // Unlock first: a caller that sees the set entry gone can take the file lock at once.
+        drop(self.file.take());
         held(&self.locked).remove(&self.id);
     }
 }
@@ -377,10 +416,10 @@ impl HistoryStore for FileStore {
             if held(&inner.locked).contains(&id) {
                 return Err(StoreError::locked(id));
             }
-            let file = inner.try_lock(&id)?;
+            let file = inner.try_lock_briefly(&id)?;
             held(&inner.locked).insert(id.clone());
             Ok(StoreLock::new(HeldLock {
-                _file: file,
+                file: Some(file),
                 id,
                 locked: Arc::clone(&inner.locked),
             }))
@@ -439,7 +478,7 @@ impl Inner {
             // can hold a secret as well as a message can.
             for (key, field) in fields.iter_mut() {
                 if !matches!(key.as_str(), "type" | "seq" | "at_ms") {
-                    *field = scrub_value(redactor, field);
+                    *field = scrub_strings(redactor, field);
                 }
             }
         }
@@ -503,11 +542,18 @@ impl Inner {
         }
         state.records = records;
         let state_after = match file {
-            Some(file) => State::Open(Writer {
-                generation,
-                file,
-                last_seq: scanned.max_seq,
-            }),
+            Some(file) => {
+                let len = file
+                    .metadata()
+                    .map_err(|e| StoreError::io("inspect", self.root.file_path(&name), e))?
+                    .len();
+                State::Open(Writer {
+                    generation,
+                    file,
+                    last_seq: scanned.max_seq,
+                    len,
+                })
+            }
             None => State::Unopened,
         };
         Ok((state_after, state, report))
@@ -571,15 +617,17 @@ impl Inner {
         result
     }
 
-    /// Forgets a cached writer that another process or store may have outdated: the head must still name the
-    /// generation the writer holds. A session with no files is looked at again too.
+    /// Forgets a cached writer that another process or store may have outdated. Under the lock, the head must
+    /// still name the writer's generation, the path must still be the file the writer holds (a removed and
+    /// recreated session is a different inode), and the file must still have the size our last write left (a
+    /// second store that appended to it made it larger). A session with no files is looked at again too.
     fn revalidate(&self, id: &SessionId, state: &mut State) -> Result<(), StoreError> {
         let current = match state {
             State::Open(writer) => {
                 matches!(
                     read_head(&self.root, id)?,
                     Head::Valid { generation, removed: false } if generation == writer.generation
-                )
+                ) && self.writer_is_current(id, writer)
             }
             State::Absent | State::Unopened => false,
         };
@@ -587,6 +635,15 @@ impl Inner {
             *state = State::Unopened;
         }
         Ok(())
+    }
+
+    /// Whether the path still names the file `writer` holds, at the size our last write left.
+    fn writer_is_current(&self, id: &SessionId, writer: &Writer) -> bool {
+        let path = self.root.file_path(&gen_name(id, writer.generation));
+        match (writer.file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(held), Ok(named)) => same_file(&held, &named) && held.len() == writer.len,
+            _ => false,
+        }
     }
 
     fn append_locked(
@@ -603,6 +660,7 @@ impl Inner {
             _ => 0,
         }
         .checked_add(1)
+        .filter(|next| *next <= MAX_TRUSTED_SEQ)
         .ok_or_else(|| StoreError::backend("the session ran out of sequence numbers"))?;
         let record = self.scrub(new.clone().into_record(Seq(next_seq), Timestamp::now()))?;
         match (&new, &mut *state) {
@@ -627,6 +685,7 @@ impl Inner {
                         .map_err(|e| StoreError::io("sync", &path, e))?;
                 }
                 writer.last_seq = next_seq;
+                writer.len += line.len() as u64;
             }
             _ => self.switch_to_first(id, state, record.clone())?,
         }
@@ -703,10 +762,15 @@ impl Inner {
             GenerationHeader::new(id, next, cause, prev_last_seq, Timestamp::now().as_millis());
         let file = create_generation(&self.root, id, next, &header, &lines)?;
         write_head(&self.root, id, next, false)?;
+        let len = file
+            .metadata()
+            .map_err(|e| StoreError::io("inspect", self.root.file_path(&gen_name(id, next)), e))?
+            .len();
         *state = State::Open(Writer {
             generation: next,
             file,
             last_seq,
+            len,
         });
         if self.retention == Retention::Current {
             // The switch is committed: a failed cleanup is a warning, and the next open finishes it.
@@ -732,7 +796,7 @@ impl Inner {
         if held(&self.locked).contains(id) {
             return Err(StoreError::locked(id.clone()));
         }
-        let _lock = self.try_lock(id)?;
+        let _lock = self.try_lock_briefly(id)?;
         // The slot stays in the map, so that a task queued on it and a later caller share one mutex.
         let slot = self.slot(id);
         let mut guard = lock_state(&slot);

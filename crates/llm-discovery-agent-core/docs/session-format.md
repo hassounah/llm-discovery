@@ -124,9 +124,13 @@ second holder, in this process or another, gets `StoreError::Locked` at once; th
 advisory on unix and mandatory on Windows. It is unsupported on Solaris and unreliable on network filesystems, so do
 not share a session directory over one.
 
-Two `FileStore` values on one directory are safe only when each writer holds the session lock (a `Session` does).
-Without it they take the lock for the length of each append, so a second writer gets `StoreError::Locked` rather than
-interleaving.
+Two `FileStore` values on one directory, in one process or two, are safe because every append runs under the session
+lock (a `Session` holds it; otherwise the append takes it for its own length, and a second writer gets
+`StoreError::Locked` rather than interleaving). A store keeps its writer open between appends, and under the lock it
+checks before each append that the head still names the writer's generation, that the path is still the file the
+writer holds, and that the file has the size its own last write left. If another store appended, switched generation,
+or removed and recreated the session, the writer is dropped and the session is read again, so no record is written
+to a stale view and none is lost.
 
 `FileStore::remove` takes the lock, writes the tombstone head, deletes every generation file and the head temp file,
 deletes the head, and `fsync`s the directory. It never deletes the lock file. A removal that was interrupted is
@@ -148,7 +152,9 @@ finished by the next open.
   the store the agent's redactor (`FileStore::builder(dir).redactor(agent.redactor())`), to keep secrets out of
   them. The store scrubs every string of a record except `type`, `seq` and `at_ms` (the message, summary and
   provenance, and also the stop text of a `TurnEnd` and an origin's user info) before it serializes it, so JSON
-  escaping cannot hide a secret. A store built without a redactor writes the text as it is.
+  escaping cannot hide a secret. Only string values and object keys are scrubbed; a number is never changed, so a
+  secret that is a bare number of 8 or more digits is not caught (keep such values out of records). A store built
+  without a redactor writes the text as it is.
 - The file names and the lock reveal the session ids.
 
 ## Limits
@@ -160,5 +166,8 @@ These are known and not handled in this version:
   sessions costs time that grows with the square of their number.
 - The in-memory slot of a session and its `.lock` file are never removed, so a program that opens an unbounded number
   of different session ids grows both without bound.
+- A compaction copies only the records it can read and understand into the new generation (`kept_from` and later).
+  A damaged line, or a record type this version does not know, in the part being kept is not carried over; the
+  old generation is the only place it was, and `Retention::Current` deletes that.
 - On a case-insensitive filesystem `Demo` and `demo` name the same files but get separate slots. The header check is
   case-sensitive, so the second one most likely fails with `StoreError::Corrupt` rather than reading the first.
