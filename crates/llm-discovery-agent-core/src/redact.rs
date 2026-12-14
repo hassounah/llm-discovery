@@ -135,6 +135,24 @@ impl Redactor {
             }
             hold = hold.min(start);
         }
+        // The hold point must not fall inside a literal: move it back to the start of any occurrence it
+        // cuts, until no occurrence is cut (a literal may contain a break character).
+        loop {
+            let moved = self
+                .literals
+                .iter()
+                .flat_map(|literal| {
+                    pending
+                        .match_indices(literal.as_str())
+                        .filter(|(at, _)| *at < hold && at + literal.len() > hold)
+                        .map(|(at, _)| at)
+                })
+                .min();
+            match moved {
+                Some(at) => hold = at,
+                None => break,
+            }
+        }
         hold
     }
 

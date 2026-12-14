@@ -203,3 +203,66 @@ mod tests {
         assert_eq!(scrubs.finish_reasoning(&r), "SEC");
     }
 }
+
+#[cfg(test)]
+mod literal_with_breaks {
+    use super::*;
+
+    fn run(redactor: &Redactor, chunks: &[&str]) -> String {
+        let mut scrubber = DeltaScrubber::default();
+        let mut out: String = chunks.iter().map(|c| scrubber.feed(redactor, c)).collect();
+        out.push_str(&scrubber.finish(redactor));
+        out
+    }
+
+    #[test]
+    fn literals_with_a_space_comma_or_quote_split_at_the_break_are_scrubbed() {
+        for secret in [
+            "hunter two pass",
+            "alpha,beta-gamma",
+            "it's-a-secret!",
+            "a&b&c&d&e&f",
+        ] {
+            let r = Redactor::new().with_secret(secret).unwrap();
+            let at = secret.find([' ', ',', '\'', '&']).unwrap();
+            for cut in [at, at + 1] {
+                let (a, b) = secret.split_at(cut);
+                let text = format!("x {a}");
+                let out = run(&r, &[&text, &format!("{b} y")]);
+                assert_eq!(out, "x [redacted] y", "{secret:?} cut at {cut}");
+                let mut s = DeltaScrubber::default();
+                let first = s.feed(&r, &text);
+                assert!(!first.contains(a) || a.is_empty(), "{first:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_secret_in_json_escaped_argument_deltas_is_scrubbed() {
+        let secret = "say \"hi\" there";
+        let r = Redactor::new().with_secret(secret).unwrap();
+        let escaped = serde_json::to_string(secret).unwrap();
+        let escaped = escaped.trim_matches('"');
+        let args = format!("{{\"q\":\"{escaped}\"}}");
+        for cut in 1..args.len() {
+            if !args.is_char_boundary(cut) {
+                continue;
+            }
+            let (a, b) = args.split_at(cut);
+            let mut scrubs = Scrubs::new(true);
+            let mut out = scrubs.arguments(&r, 0, a);
+            out.push_str(&scrubs.arguments(&r, 0, b));
+            out.push_str(&scrubs.finish_call(&r, 0));
+            assert_eq!(out, "{\"q\":\"[redacted]\"}", "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn a_partial_literal_before_the_word_start_is_held_too() {
+        let r = Redactor::new().with_secret("one two three").unwrap();
+        let mut s = DeltaScrubber::default();
+        assert_eq!(s.feed(&r, "go one two"), "go ");
+        assert_eq!(s.feed(&r, " three now"), "[redacted] ");
+        assert_eq!(s.finish(&r), "now");
+    }
+}
