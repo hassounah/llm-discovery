@@ -7,7 +7,11 @@ use std::fmt;
 use crate::error::ConfigError;
 
 /// What a scrubbed span becomes.
-const MASK: &str = "[redacted]";
+pub(crate) const MASK: &str = "[redacted]";
+/// The most a stream holds back for a built-in pattern, in bytes; past it the held text is masked (H3).
+pub(crate) const HOLD_CAP: usize = 4096;
+/// The shortest partial literal that a failed stream drops instead of showing, in bytes.
+const MIN_TAIL_BYTES: usize = 4;
 /// The shortest literal secret, in bytes (D104).
 const MIN_SECRET_BYTES: usize = 8;
 /// The fewest key characters after `sk-`.
@@ -68,13 +72,19 @@ impl Redactor {
                 ),
             ));
         }
-        let escaped = serde_json::to_string(&secret)
-            .ok()
-            .map(|json| json.trim_matches('"').to_owned())
-            .filter(|escaped| *escaped != secret);
+        let mut forms: Vec<String> = Vec::new();
+        if let Ok(json) = serde_json::to_string(&secret) {
+            forms.push(json.trim_matches('"').to_owned());
+        }
+        // other JSON writers escape `/` and every non-ASCII character, in either hex case
+        for upper in [false, true] {
+            forms.push(json_escape(&secret, upper));
+        }
         self.literals.push(secret);
-        if let Some(escaped) = escaped {
-            self.literals.push(escaped);
+        for form in forms {
+            if !self.literals.contains(&form) {
+                self.literals.push(form);
+            }
         }
         Ok(self)
     }
@@ -102,7 +112,9 @@ impl Redactor {
     /// [`Redactor::scrub`] makes of it. Text from the index on must wait for more input (or the end).
     ///
     /// Held back: the longest suffix that is a prefix of a registered literal, and, with the built-in
-    /// patterns on, the last word (a key, `sk-` key or `name=value` may still grow) with a `Bearer` before it.
+    /// patterns on, only text that can still become a match: an unfinished `Bearer` token, an `sk-` key that
+    /// has not ended, a word that may turn into `name=` and a `name=value` whose value has not ended. Anything
+    /// else (base64, hex, URLs, CJK text) is released at once. The caller caps the held length at [`HOLD_CAP`].
     pub(crate) fn hold_from(&self, pending: &str) -> usize {
         let mut hold = pending.len();
         for literal in &self.literals {
@@ -119,21 +131,7 @@ impl Redactor {
             }
         }
         if self.patterns {
-            let is_break = |c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';');
-            let word_start = pending
-                .char_indices()
-                .rev()
-                .find(|(_, c)| is_break(*c))
-                .map_or(0, |(at, c)| at + c.len_utf8());
-            let mut start = word_start;
-            let before = pending[..word_start].trim_end_matches([' ', '\t']);
-            if before.len() < word_start {
-                let previous = before.rsplit(is_break).next().unwrap_or_default();
-                if previous.eq_ignore_ascii_case("bearer") {
-                    start = before.len() - previous.len();
-                }
-            }
-            hold = hold.min(start);
+            hold = hold.min(pattern_hold(pending));
         }
         // The hold point must not fall inside a literal: move it back to the start of any occurrence it
         // cuts, until no occurrence is cut (a literal may contain a break character).
@@ -156,6 +154,23 @@ impl Redactor {
         hold
     }
 
+    /// The length of the longest suffix of `pending` that is a prefix of a registered literal and has 4 bytes
+    /// or more; 0 when there is none. A stream that dies drops such a tail instead of showing a partial secret.
+    pub(crate) fn literal_tail(&self, pending: &str) -> usize {
+        self.literals
+            .iter()
+            .filter_map(|literal| {
+                literal
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .filter(|at| *at >= MIN_TAIL_BYTES)
+                    .rev()
+                    .find(|end| pending.ends_with(&literal[..*end]))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether the redactor changes nothing: no literals and no patterns.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -176,6 +191,149 @@ impl fmt::Debug for Redactor {
             .field("patterns", &self.patterns)
             .finish()
     }
+}
+
+/// The form of `text` inside a JSON string written with `\/` and `\uXXXX` escapes (a non-BMP character as a
+/// surrogate pair), with the hex digits in the given case.
+fn json_escape(text: &str, upper: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(text.len());
+    let mut units = [0_u16; 2];
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '/' => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            c => {
+                for unit in c.encode_utf16(&mut units) {
+                    let _ = if upper {
+                        write!(out, "\\u{unit:04X}")
+                    } else {
+                        write!(out, "\\u{unit:04x}")
+                    };
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `c` ends a value of the key scanner and a word of a stream.
+pub(crate) fn is_break(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';')
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
+}
+
+fn ends_with_ignore_case(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// The start of the earliest text in `text` that a later delta could still turn into a built-in match, or
+/// `text.len()` when there is none.
+fn pattern_hold(text: &str) -> usize {
+    [bearer_hold(text), sk_hold(text), key_value_hold(text)]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(text.len())
+}
+
+/// A `Bearer` that may still gain its blanks or token: the word, a prefix of it at the end, blanks at the end,
+/// or a token that reaches the end. The word needs a non-word character (or the start) before it.
+fn bearer_hold(text: &str) -> Option<usize> {
+    const WORD: &str = "bearer";
+    let mut prev_word = false;
+    for (i, c) in text.char_indices() {
+        let word = is_word(c);
+        if !prev_word && matches!(c, 'b' | 'B') {
+            let rest = &text[i..];
+            if rest.len() < WORD.len() {
+                if WORD.as_bytes()[..rest.len()].eq_ignore_ascii_case(rest.as_bytes()) {
+                    return Some(i);
+                }
+            } else if starts_with_ignore_case(rest, WORD) {
+                let after = &rest[WORD.len()..];
+                let token = after.trim_start_matches([' ', '\t']);
+                let blanks = after.len() - token.len();
+                if after.is_empty() || (blanks > 0 && token.is_empty()) {
+                    return Some(i);
+                }
+                if blanks > 0 && token.chars().all(is_token_char) {
+                    return Some(i);
+                }
+            }
+        }
+        prev_word = word;
+    }
+    None
+}
+
+/// An `sk-` that is at the end, or whose key characters reach the end (the key may still grow).
+fn sk_hold(text: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find("sk-") {
+        let i = from + at;
+        if !prev_char(text, i).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            let key = &text[i + 3..];
+            if key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Some(i);
+            }
+        }
+        from = i + 1;
+    }
+    for len in [2, 1] {
+        if text.len() >= len && text.is_char_boundary(text.len() - len) {
+            let i = text.len() - len;
+            if "sk-".starts_with(&text[i..])
+                && !prev_char(text, i).is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// A run of word characters that reaches the end (it may still become `<word>token=`), or one that ends in a
+/// key name, is followed by `=` and whose value has not met a break yet.
+fn key_value_hold(text: &str) -> Option<usize> {
+    let mut i = 0;
+    let mut prev_word = false;
+    while let Some(c) = text[i..].chars().next() {
+        if is_word(c) && !prev_word {
+            let rest = &text[i..];
+            let end = i + rest.find(|c: char| !is_word(c)).unwrap_or(rest.len());
+            if end == text.len() {
+                return Some(i);
+            }
+            if text[end..].starts_with('=')
+                && KEY_NAMES
+                    .iter()
+                    .any(|name| ends_with_ignore_case(&text[i..end], name))
+                && !text[end + 1..].contains(is_break)
+            {
+                return Some(i);
+            }
+            i = end;
+            prev_word = true;
+            continue;
+        }
+        prev_word = is_word(c);
+        i += c.len_utf8();
+    }
+    None
 }
 
 /// Replaces each span the matcher finds. `matcher(text, i)` returns the end of a match that starts at `i`.
@@ -353,6 +511,40 @@ mod tests {
         assert_eq!(r.scrub("Bearer abc password=x"), "Bearer abc password=x");
         assert!(r.is_empty());
         assert!(!Redactor::new().is_empty());
+    }
+
+    #[test]
+    fn slash_and_non_ascii_secrets_are_scrubbed_in_their_json_escaped_forms() {
+        let secret = "caf\u{e9}/token-\u{1f600}-end";
+        let r = Redactor::without_patterns().with_secret(secret).unwrap();
+        let bs = '\\';
+        for escaped in [
+            format!("caf{bs}u00e9{bs}/token-{bs}ud83d{bs}ude00-end"),
+            format!("caf{bs}u00E9{bs}/token-{bs}uD83D{bs}uDE00-end"),
+        ] {
+            assert_eq!(r.scrub(&format!("x {escaped} y")), "x [redacted] y");
+        }
+        assert_eq!(r.scrub(&format!("x {secret} y")), "x [redacted] y");
+        assert_eq!(r.scrub("plain"), "plain");
+    }
+
+    #[test]
+    fn bearer_and_key_prefixes_are_held_whatever_precedes_them() {
+        let r = Redactor::new();
+        for text in [
+            "a:Bearer ",
+            "(Bearer",
+            "k=Bearer\t",
+            "x-bear",
+            "[B",
+            "a sk",
+            "a sk-abc",
+        ] {
+            assert!(r.hold_from(text) < text.len(), "{text:?}");
+        }
+        for text in ["plain words ", "xBearer ", "http://a.b/c ", "Bearer \nz "] {
+            assert_eq!(r.hold_from(text), text.len(), "{text:?}");
+        }
     }
 
     #[test]

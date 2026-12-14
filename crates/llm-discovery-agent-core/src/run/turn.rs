@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use llm_discovery::ModelFeature;
 use llm_discovery_client::{
-    AiMessage, ChatRequest, ContentPart, FinishReason, Message, ModelInfo, ToolCall, ToolSpec,
+    AiMessage, ChatRequest, ContentPart, FinishReason, Message, ModelInfo, ToolSpec,
 };
 use tokio::time::Instant;
 
@@ -34,7 +34,7 @@ use crate::step::merge::{merge_system, needs_notice};
 use crate::step::repair::IdRepair;
 use crate::step::{
     CallEnv, Collected, Cut, HookStop, ModelResult, Recheck, StreamCheckpoint, call_model, guarded,
-    scrub_event, scrub_exchange, scrub_value,
+    scrub_call, scrub_event, scrub_exchange, until,
 };
 use crate::supervisor::AdmissionError;
 use crate::tool::{ToolError, ToolExchange, ToolResult};
@@ -301,10 +301,14 @@ impl<C: Send + Sync + 'static> Turn<C> {
         };
         let deadline = window.map(|d| Instant::now() + d);
         let reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
-        let limit = agent
-            .context
-            .as_ref()
-            .map(|_| Limit::new(slot.clone(), agent.counter.clone()));
+        let limit = agent.context.as_ref().map(|manager| {
+            let limit = Limit::new(slot.clone(), agent.counter.clone());
+            #[cfg(feature = "context")]
+            let limit = limit.with_config(manager.fit_config().cloned().unwrap_or_default());
+            #[cfg(not(feature = "context"))]
+            let _ = manager;
+            limit
+        });
         Ok(Self {
             agent,
             emitter,
@@ -422,15 +426,38 @@ impl<C: Send + Sync + 'static> Turn<C> {
         out.tool_calls = message
             .tool_calls
             .iter()
-            .map(|call| {
-                ToolCall::new(
-                    call.id.clone(),
-                    call.name.clone(),
-                    scrub_value(&self.agent.redactor, &call.arguments),
-                )
-            })
+            .map(|call| scrub_call(&self.agent.redactor, call))
             .collect();
         out
+    }
+
+    /// The serialized size of `ai` as it would be stored (scrubbed when content is scrubbed).
+    fn stored_size(&self, ai: &AiMessage) -> usize {
+        let json_len =
+            |message: &AiMessage| serde_json::to_vec(message).map_or(0, |bytes| bytes.len());
+        if self.agent.redact_content {
+            json_len(&self.clean_ai(ai))
+        } else {
+            json_len(ai)
+        }
+    }
+
+    /// Cuts the text of `ai` until the whole record fits `RECORD_CAP`, then drops a tail that could still become
+    /// a secret.
+    fn cut_to_cap(&self, ai: &mut AiMessage) {
+        let mut limit = RECORD_CAP;
+        loop {
+            cut_at_boundary(&mut ai.text, limit);
+            if self.agent.redact_content {
+                let hold = self.agent.redactor.hold_from(&ai.text);
+                ai.text.truncate(hold);
+            }
+            let size = serde_json::to_vec(&*ai).map_or(0, |bytes| bytes.len());
+            if size <= RECORD_CAP || ai.text.is_empty() {
+                return;
+            }
+            limit = ai.text.len().saturating_sub(size - RECORD_CAP);
+        }
     }
 
     fn clean_step(&self, step: &Step) -> Step {
@@ -468,7 +495,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     fn hook_stop(&self, stop: HookStop) -> Ending {
         Ending::Stop(StopReason::Hook {
-            code: stop.code,
+            code: self.agent.redactor.scrub(&stop.code).into_owned(),
             message: self.agent.redactor.scrub(&stop.message).into_owned(),
         })
     }
@@ -805,7 +832,22 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let messages = merge_system(messages, as_notice);
         let mut request = self.request_with(messages, offered.specs.clone());
         for hook in &self.agent.hooks {
-            match guarded(|| hook.before_model(&mut request, &cx)).await {
+            // app code: raced against cancel and the deadline (D28)
+            let ran = tokio::select! {
+                biased;
+                () = self.stop.token().cancelled() => {
+                    return Some(Ending::Stop(StopReason::Cancelled {
+                        reason: self.cancel_reason(),
+                    }));
+                }
+                () = until(self.deadline) => {
+                    return Some(Ending::Stop(StopReason::Budget {
+                        kind: BudgetKind::Deadline,
+                    }));
+                }
+                ran = guarded(|| hook.before_model(&mut request, &cx)) => ran,
+            };
+            match ran {
                 Some(HookAction::Stop { code, message }) => {
                     return Some(self.hook_stop(HookStop { code, message }));
                 }
@@ -889,8 +931,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 )
                 .await
             }
-            ModelResult::Failed { failure } => {
+            ModelResult::Failed { failure, collected } => {
                 self.usage.add_usage(None);
+                if let Some(ending) = self.keep_partial(index, collected, 1).await {
+                    return Some(ending);
+                }
                 Some(Ending::Stop(StopReason::ModelFailed { failure }))
             }
             ModelResult::Overflow(overflow) => {
@@ -912,31 +957,37 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
     }
 
+    /// Keeps what the consumer saw of a step that did not finish (cut, or failed after output) as an interrupted
+    /// step, so every `StepStarted` that showed text has its `StepFinished`. `Some` is a store failure.
+    async fn keep_partial(&mut self, index: u32, got: Collected, attempts: u32) -> Option<Ending> {
+        if got.text.is_empty() && got.reasoning.is_empty() {
+            return None;
+        }
+        let mut message = AiMessage::new(got.text);
+        if !got.reasoning.is_empty() {
+            message.reasoning = Some(got.reasoning);
+        }
+        if let Some(ending) = self
+            .persist_step(&message, &[], Some(RecordFinish::Interrupted))
+            .await
+        {
+            return Some(ending);
+        }
+        let step = Step::new(index, self.info.clone(), message, FinishReason::Stop)
+            .with_attempts(attempts)
+            .with_interrupted();
+        self.emitter
+            .emit(AgentEvent::StepFinished(self.clean_step(&step)))
+            .await;
+        self.steps.push(step);
+        None
+    }
+
     /// The step was cut: keep what was shown as a partial step, then stop (D84, D93).
     async fn on_cut(&mut self, index: u32, cut: Cut, got: Collected, attempts: u32) -> Ending {
         self.usage.add_usage(None);
-        if !got.text.is_empty() || !got.reasoning.is_empty() {
-            let mut message = AiMessage::new(got.text);
-            if !got.reasoning.is_empty() {
-                message.reasoning = Some(got.reasoning);
-            }
-            if let Some(ending) = self
-                .persist_step(&message, &[], Some(RecordFinish::Interrupted))
-                .await
-            {
-                return ending;
-            }
-            let step = Step::new(
-                index,
-                self.info.clone(),
-                message,
-                FinishReason::Other("interrupted".to_owned()),
-            )
-            .with_attempts(attempts);
-            self.emitter
-                .emit(AgentEvent::StepFinished(self.clean_step(&step)))
-                .await;
-            self.steps.push(step);
+        if let Some(ending) = self.keep_partial(index, got, attempts).await {
+            return ending;
         }
         match cut {
             Cut::Cancelled => Ending::Stop(StopReason::Cancelled {
@@ -992,12 +1043,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
             step
         };
 
-        // D85: the record cap
-        let size = serde_json::to_vec(&ai).map_or(0, |bytes| bytes.len());
+        // D85: the record cap. What is stored is scrubbed, so the size is that of the scrubbed reply, and the
+        // cut is made on scrubbed text: a secret that straddles the cut is gone before the cut, and the tail
+        // that could still be the start of one is dropped.
+        let size = self.stored_size(&ai);
         if size > RECORD_CAP {
-            cut_at_boundary(&mut ai.text, RECORD_CAP);
+            ai = self.clean_ai(&ai);
             ai.tool_calls.clear();
             ai.reasoning = None;
+            self.cut_to_cap(&mut ai);
             self.warn(Warning::reply_truncated(size as u64, RECORD_CAP as u64))
                 .await;
             if let Some(ending) = self

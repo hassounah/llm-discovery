@@ -47,6 +47,10 @@ impl ContextManager for PassThrough {
         let (view, report) = self.fit_now(view, &input);
         Box::pin(std::future::ready(Ok((view, Some(report)))))
     }
+
+    fn fit_config(&self) -> Option<&ContextConfig> {
+        Some(&self.config)
+    }
 }
 
 #[cfg(test)]

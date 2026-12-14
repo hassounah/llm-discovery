@@ -5,8 +5,7 @@
 //! that logged first without a subscriber could silence the callsites.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// The scenario needs the re-count (D89), which exists with the `context` feature only.
-#![cfg(feature = "context")]
+// Only the re-count part of the scenario needs the `context` feature (D89); the canary checks run without it.
 
 mod common;
 
@@ -32,8 +31,10 @@ impl Hook for PanicWithCanary {
     }
 }
 
+#[cfg(feature = "context")]
 struct Grow;
 
+#[cfg(feature = "context")]
 impl Hook for Grow {
     fn before_model<'a>(
         &'a self,
@@ -94,14 +95,17 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
     );
 
     // the re-count names the phase
-    let (model, b) = builder(MockChatModel::new("m").reply(said("x")));
-    let events = drain(b.hook(Grow).build().unwrap().ask("go")).await;
-    assert!(matches!(
-        &outcome(&events).stop,
-        StopReason::ContextOverflow { .. }
-    ));
-    assert!(model.requests().is_empty());
-    assert!(!capture.warns("after_hook").is_empty());
+    #[cfg(feature = "context")]
+    {
+        let (model, b) = builder(MockChatModel::new("m").reply(said("x")));
+        let events = drain(b.hook(Grow).build().unwrap().ask("go")).await;
+        assert!(matches!(
+            &outcome(&events).stop,
+            StopReason::ContextOverflow { .. }
+        ));
+        assert!(model.requests().is_empty());
+        assert!(!capture.warns("after_hook").is_empty());
+    }
 
     // a None timeout is logged by field name
     let (_, b) = builder(MockChatModel::new("m"));

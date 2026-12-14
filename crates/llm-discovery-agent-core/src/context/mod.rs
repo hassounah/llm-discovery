@@ -501,6 +501,13 @@ pub trait ContextManager: Send + Sync {
         view: View,
         input: FitInput<'a>,
     ) -> BoxFuture<'a, Result<(View, Option<FitReport>), ContextOverflowStop>>;
+
+    /// The options the manager fits with, when it has any. The re-count of D89 derives its limit from them, so a
+    /// raised `window_override` or a set `reply_reserve` applies there too; `None` means the defaults.
+    #[cfg(feature = "context")]
+    fn fit_config(&self) -> Option<&ContextConfig> {
+        None
+    }
 }
 
 impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
@@ -510,6 +517,11 @@ impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
         input: FitInput<'a>,
     ) -> BoxFuture<'a, Result<(View, Option<FitReport>), ContextOverflowStop>> {
         (**self).fit(view, input)
+    }
+
+    #[cfg(feature = "context")]
+    fn fit_config(&self) -> Option<&ContextConfig> {
+        (**self).fit_config()
     }
 }
 
