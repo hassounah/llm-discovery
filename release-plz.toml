@@ -37,6 +37,27 @@ git_release_name = "llm-discovery-client v{{ version }}"
 changelog_update = true
 changelog_path = "./crates/llm-discovery-client/CHANGELOG.md"
 
+# The two agent crates release together (D113): one version group, and one tag and one GitHub release,
+# both on the facade. `llm-discovery-agent-core` gets its changelog entry but no tag of its own.
+# There is no group shared with the core or the client (D57).
+[[package]]
+name = "llm-discovery-agent-core"
+version_group = "agent"
+git_tag_enable = false
+git_release_enable = false
+changelog_update = true
+changelog_path = "./crates/llm-discovery-agent-core/CHANGELOG.md"
+
+[[package]]
+name = "llm-discovery-agent"
+version_group = "agent"
+git_tag_enable = true
+git_tag_name = "llm-discovery-agent-v{{ version }}"
+git_release_enable = true
+git_release_name = "llm-discovery-agent v{{ version }}"
+changelog_update = true
+changelog_path = "./crates/llm-discovery-agent/CHANGELOG.md"
+
 [changelog]
 protect_breaking_commits = true
 sort_commits = "oldest"
