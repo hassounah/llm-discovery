@@ -1,8 +1,8 @@
-//! Sessions and stores (TRD 4.12). Step 2.1 declares the vocabulary; `Session`'s constructors and methods, the
-//! projection and `MemoryStore`'s behaviour are step 3.1.
+//! Sessions and stores (TRD 4.12): `Session` (the writer lock, the append mutex, the cached state and the stale
+//! flag), the in-memory store and the projection of records into the model's view.
 
 mod memory;
-mod project;
+pub(crate) mod project;
 mod record;
 mod store;
 
@@ -11,7 +11,12 @@ mod store;
 pub mod file;
 
 use std::fmt;
-use std::sync::Arc;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use llm_discovery_client::Message;
 
 pub use memory::MemoryStore;
 pub use record::{
@@ -20,41 +25,285 @@ pub use record::{
 };
 pub use store::{HistoryStore, StoreLock};
 
-use crate::ids::SessionId;
+use crate::config::Notices;
+use crate::error::StoreError;
+use crate::ids::{Seq, SessionId, TurnId};
+use crate::outcome::{StopReason, UsageTotals};
 
-/// A conversation: an id, a store and the single-writer state (D43). Cheap to clone.
+/// The cached state and whether it may be behind the store (D46).
+struct Cache {
+    state: SessionState,
+    stale: bool,
+}
+
+struct Inner {
+    id: SessionId,
+    store: Arc<dyn HistoryStore>,
+    /// The writer lock, held for the life of the session. `None` for a transient session.
+    _lock: Option<StoreLock>,
+    /// The append mutex (D85). Owned guards, so a store can move one into a blocking closure. It never appears
+    /// in a public signature.
+    append: Arc<tokio::sync::Mutex<()>>,
+    cache: Mutex<Cache>,
+    /// Whether a turn runs in this session (a second one is refused at once).
+    busy: AtomicBool,
+}
+
+/// A conversation: an id, a store and the single-writer state (D43). Cheap to clone; the writer lock is held
+/// until the last clone is dropped.
 ///
 /// Open one with `Session::open`, `Session::open_or_create`, `Session::seed` or `Session::transient`.
 #[derive(Clone)]
 pub struct Session {
-    id: SessionId,
-    store: Arc<dyn HistoryStore>,
+    inner: Arc<Inner>,
+}
+
+/// Marks a session busy while a turn runs; dropping it frees the session.
+pub(crate) struct Busy {
+    inner: Arc<Inner>,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.inner.busy.store(false, Ordering::Release);
+    }
+}
+
+/// A session that was never written has no records, no sequence numbers and no generation.
+fn is_missing(state: &SessionState) -> bool {
+    state.records.is_empty() && state.last_seq == Seq(0) && state.generation == 0
+}
+
+fn not_found(id: &SessionId) -> StoreError {
+    StoreError::Io {
+        op: "open",
+        path: PathBuf::from(id.as_str()),
+        source: Arc::new(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such session; use open_or_create to start one",
+        )),
+    }
 }
 
 impl Session {
-    /// A session over `store`. The step that adds the constructors (3.1) takes the lock and loads the state first.
-    #[cfg_attr(not(test), allow(dead_code))] // used by the constructors of step 3.1
+    fn build(
+        id: SessionId,
+        store: Arc<dyn HistoryStore>,
+        lock: Option<StoreLock>,
+        mut state: SessionState,
+    ) -> Self {
+        state.id = Some(id.clone());
+        Self {
+            inner: Arc::new(Inner {
+                id,
+                store,
+                _lock: lock,
+                append: Arc::new(tokio::sync::Mutex::new(())),
+                cache: Mutex::new(Cache {
+                    state,
+                    stale: false,
+                }),
+                busy: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// A session over `store` without a writer lock (a transient session, and tests).
     pub(crate) fn from_parts(id: SessionId, store: Arc<dyn HistoryStore>) -> Self {
-        Self { id, store }
+        let state = SessionState::new(id.clone());
+        Self::build(id, store, None, state)
+    }
+
+    async fn open_with(
+        store: Arc<dyn HistoryStore>,
+        id: SessionId,
+        create: bool,
+    ) -> Result<Opened, StoreError> {
+        let lock = store.lock(&id).await?;
+        let (state, report) = store.load(&id).await?;
+        if !create && is_missing(&state) {
+            return Err(not_found(&id));
+        }
+        let session = Self::build(id, store, Some(lock), state);
+        Ok(Opened::new(session, report))
+    }
+
+    /// Opens an existing session: takes the writer lock and loads the records. A second open of the same id
+    /// while the first is alive gives `StoreError::Locked` at once. A session that was never written gives
+    /// `StoreError::Io` with `io::ErrorKind::NotFound`.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::Locked` when another `Session` holds the id, `StoreError::Io` when it does not exist, and
+    /// whatever the store reports.
+    pub async fn open(store: Arc<dyn HistoryStore>, id: SessionId) -> Result<Opened, StoreError> {
+        Self::open_with(store, id, false).await
+    }
+
+    /// Opens a session, creating it when it is missing.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::Locked` when another `Session` holds the id, and whatever the store reports.
+    pub async fn open_or_create(
+        store: Arc<dyn HistoryStore>,
+        id: SessionId,
+    ) -> Result<Opened, StoreError> {
+        Self::open_with(store, id, true).await
+    }
+
+    /// Imports `history` into a session that has no records yet. Each human message starts a turn, and every
+    /// turn is closed with a `Completed` end.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::Locked`, a store failure, or `StoreError::Backend` when the session already has records.
+    pub async fn seed(
+        store: Arc<dyn HistoryStore>,
+        id: SessionId,
+        history: Vec<Message>,
+    ) -> Result<Session, StoreError> {
+        let opened = Self::open_with(store, id, true).await?;
+        let session = opened.session;
+        if !is_missing(&session.cached()) {
+            return Err(StoreError::backend(
+                "the session already has records; seed imports into a new session",
+            ));
+        }
+        let mut turn: Option<TurnId> = None;
+        for message in history {
+            if matches!(message, Message::Human(_)) || turn.is_none() {
+                if let Some(done) = turn.take() {
+                    session.close_turn(done).await?;
+                }
+                turn = Some(TurnId::generate());
+            }
+            if let Some(current) = &turn {
+                session
+                    .append(NewRecord::message(current.clone(), message))
+                    .await?;
+            }
+        }
+        if let Some(done) = turn {
+            session.close_turn(done).await?;
+        }
+        Ok(session)
+    }
+
+    async fn close_turn(&self, turn: TurnId) -> Result<(), StoreError> {
+        self.append(NewRecord::turn_end(
+            turn,
+            StopReason::Completed,
+            UsageTotals::new(),
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    /// A multi-turn session over a fresh `MemoryStore`, with a generated id.
+    #[must_use]
+    pub fn transient() -> Session {
+        Self::from_parts(SessionId::generate(), Arc::new(MemoryStore::new()))
     }
 
     /// The session's id.
     #[must_use]
     pub fn id(&self) -> &SessionId {
-        &self.id
+        &self.inner.id
     }
 
-    /// The store behind the session.
-    #[cfg_attr(not(test), allow(dead_code))] // used by the loop in step 3.1
-    pub(crate) fn store(&self) -> &Arc<dyn HistoryStore> {
-        &self.store
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cached(&self) -> SessionState {
+        self.cache().state.clone()
+    }
+
+    fn is_stale(&self) -> bool {
+        self.cache().stale
+    }
+
+    /// Reloads from the store when the cache may be behind it (D46). The append mutex is held, so a write in
+    /// flight finishes first.
+    pub(crate) async fn refresh(&self) -> Result<SessionState, StoreError> {
+        if self.is_stale() {
+            let _writing = self.inner.append.lock().await;
+            let (state, _report) = self.inner.store.load(&self.inner.id).await?;
+            let mut cache = self.cache();
+            cache.state = state;
+            cache.state.id = Some(self.inner.id.clone());
+            cache.stale = false;
+        }
+        Ok(self.cached())
+    }
+
+    /// The live window, reloaded first when it may be stale. A failed reload gives the cached window.
+    pub async fn state(&self) -> SessionState {
+        match self.refresh().await {
+            Ok(state) => state,
+            Err(_) => self.cached(),
+        }
+    }
+
+    /// The projected live window: what the model would see next, built with the default `Notices`.
+    pub async fn history(&self) -> Vec<Message> {
+        let state = self.state().await;
+        project::project(&state, &Notices::new(), None, None)
+    }
+
+    /// Hides the history from the model (a new generation, D87). Only `FileStore::remove` deletes it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports.
+    pub async fn reset(&self) -> Result<Seq, StoreError> {
+        let record = self.append(NewRecord::Reset).await?;
+        Ok(record.seq())
+    }
+
+    /// Appends under the append mutex. The cache is marked stale first, and fresh only when the append
+    /// returns: a dropped or failed append leaves it stale, so the next turn reloads (D46).
+    pub(crate) async fn append(&self, record: NewRecord) -> Result<Record, StoreError> {
+        let _writing = Arc::clone(&self.inner.append).lock_owned().await;
+        let was_stale = std::mem::replace(&mut self.cache().stale, true);
+        let replaces = matches!(record, NewRecord::Reset | NewRecord::Compaction { .. });
+        let stored = self.inner.store.append(&self.inner.id, record).await?;
+        if !was_stale && !replaces {
+            let mut cache = self.cache();
+            cache.state.last_seq = stored.seq();
+            if let Record::TurnEnd { usage, .. } = &stored {
+                cache.state.usage.add(usage);
+            }
+            cache.state.records.push(stored.clone());
+            cache.stale = false;
+        } else {
+            self.cache().stale = true;
+        }
+        Ok(stored)
+    }
+
+    /// Takes the session for one turn; `None` when a turn already runs.
+    pub(crate) fn begin(&self) -> Option<Busy> {
+        self.inner
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Busy {
+                inner: Arc::clone(&self.inner),
+            })
     }
 }
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let generation = self.cache().state.generation;
         f.debug_struct("Session")
-            .field("id", &self.id)
+            .field("id", &self.inner.id)
+            .field("generation", &generation)
             .finish_non_exhaustive()
     }
 }
@@ -101,7 +350,6 @@ impl Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::StoreError;
     use crate::ids::BoxFuture;
 
     struct Null;
@@ -123,13 +371,17 @@ mod tests {
         }
     }
 
+    fn memory(id: &str) -> (Arc<dyn HistoryStore>, SessionId) {
+        (Arc::new(MemoryStore::new()), SessionId::new(id).unwrap())
+    }
+
     #[test]
-    fn session_exposes_its_id_and_hides_the_store_in_debug() {
+    fn session_exposes_its_id_and_hides_the_records_in_debug() {
         let session = Session::from_parts(SessionId::new("demo").unwrap(), Arc::new(Null));
         assert_eq!(session.id().as_str(), "demo");
         assert_eq!(session.clone().id(), session.id());
-        assert!(format!("{session:?}").contains("demo"));
-        assert!(Arc::ptr_eq(session.store(), session.clone().store()));
+        let shown = format!("{session:?}");
+        assert!(shown.contains("demo") && shown.contains("generation"));
     }
 
     #[test]
@@ -145,5 +397,149 @@ mod tests {
             },
         );
         assert_eq!(dirty.into_session().id().as_str(), "s");
+    }
+
+    #[tokio::test]
+    async fn open_on_a_missing_session_is_not_found_and_open_or_create_creates() {
+        let (store, id) = memory("s");
+        let error = Session::open(Arc::clone(&store), id.clone())
+            .await
+            .unwrap_err();
+        match &error {
+            StoreError::Io { source, .. } => assert_eq!(source.kind(), io::ErrorKind::NotFound),
+            other => panic!("{other:?}"),
+        }
+        let opened = Session::open_or_create(Arc::clone(&store), id)
+            .await
+            .unwrap();
+        assert!(opened.report.is_clean());
+        assert!(opened.session.state().await.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_open_is_locked_at_once_and_free_after_the_first_drops() {
+        let (store, id) = memory("s");
+        let first = Session::open_or_create(Arc::clone(&store), id.clone())
+            .await
+            .unwrap();
+        let again = Session::open_or_create(Arc::clone(&store), id.clone()).await;
+        assert!(matches!(again, Err(StoreError::Locked { .. })));
+        drop(first);
+        assert!(
+            Session::open_or_create(store, id).await.is_ok(),
+            "the lock is released with the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clone_keeps_the_lock_alive() {
+        let (store, id) = memory("s");
+        let first = Session::open_or_create(Arc::clone(&store), id.clone())
+            .await
+            .unwrap()
+            .session;
+        let clone = first.clone();
+        drop(first);
+        assert!(
+            Session::open_or_create(Arc::clone(&store), id.clone())
+                .await
+                .is_err()
+        );
+        drop(clone);
+        assert!(Session::open_or_create(store, id).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn seed_imports_the_history_and_a_later_open_loads_it() {
+        let (store, id) = memory("s");
+        let history = vec![
+            Message::human("one"),
+            Message::ai("a"),
+            Message::human("two"),
+            Message::ai("b"),
+        ];
+        let session = Session::seed(Arc::clone(&store), id.clone(), history)
+            .await
+            .unwrap();
+        assert_eq!(session.history().await.len(), 4);
+        drop(session);
+        let reopened = Session::open(Arc::clone(&store), id.clone()).await.unwrap();
+        assert!(reopened.report.is_clean());
+        let state = reopened.session.state().await;
+        let ends = state
+            .records
+            .iter()
+            .filter(|r| matches!(r, Record::TurnEnd { .. }))
+            .count();
+        assert_eq!(ends, 2);
+        assert_eq!(reopened.session.history().await.len(), 4);
+        drop(reopened);
+        let again = Session::seed(store, id, vec![Message::human("x")]).await;
+        assert!(matches!(again, Err(StoreError::Backend { .. })));
+    }
+
+    #[tokio::test]
+    async fn seed_without_a_leading_human_message_still_forms_a_turn() {
+        let (store, id) = memory("s");
+        let session = Session::seed(store, id, vec![Message::ai("hello")])
+            .await
+            .unwrap();
+        assert_eq!(session.history().await.len(), 1);
+        let empty = Session::seed(
+            Arc::new(MemoryStore::new()),
+            SessionId::generate(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(empty.history().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transient_keeps_history_across_appends_and_reset_hides_it() {
+        let session = Session::transient();
+        let turn = TurnId::generate();
+        session
+            .append(NewRecord::message(turn.clone(), Message::human("hi")))
+            .await
+            .unwrap();
+        session.close_turn(turn).await.unwrap();
+        assert_eq!(session.history().await.len(), 2);
+        let seq = session.reset().await.unwrap();
+        assert_eq!(seq, Seq(3));
+        assert!(session.history().await.is_empty());
+        assert_eq!(session.state().await.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_append_marks_the_session_stale_and_refresh_reloads() {
+        let session = Session::from_parts(SessionId::new("n").unwrap(), Arc::new(Null));
+        let turn = TurnId::generate();
+        assert!(
+            session
+                .append(NewRecord::message(turn, Message::human("x")))
+                .await
+                .is_err()
+        );
+        assert!(session.is_stale());
+        session.refresh().await.unwrap();
+        assert!(!session.is_stale());
+    }
+
+    #[tokio::test]
+    async fn begin_refuses_a_second_turn_until_the_first_is_dropped() {
+        let session = Session::transient();
+        let busy = session.begin().unwrap();
+        assert!(session.begin().is_none());
+        drop(busy);
+        assert!(session.begin().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_append_guard_is_owned_and_send() {
+        fn assert_send_static<T: Send + 'static>(_: &T) {}
+        let session = Session::transient();
+        let guard = Arc::clone(&session.inner.append).lock_owned().await;
+        assert_send_static(&guard);
     }
 }

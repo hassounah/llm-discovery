@@ -376,6 +376,16 @@ impl<C: Send + Sync + 'static> Agent<C> {
     ///
     /// The run needs a tokio runtime to be polled. Nothing happens until the first poll.
     pub fn run(&self, history: Vec<Message>, input: TurnInput, cx: RunContext<C>) -> AgentRun {
+        self.start(history, input, cx, None)
+    }
+
+    fn start(
+        &self,
+        history: Vec<Message>,
+        input: TurnInput,
+        cx: RunContext<C>,
+        session: Option<Session>,
+    ) -> AgentRun {
         let turn_id = TurnId::generate();
         let stop = StopHandle::with_token(cx.cancel.clone());
         let priority = cx.priority.unwrap_or(self.inner.config.priority);
@@ -387,18 +397,17 @@ impl<C: Send + Sync + 'static> Agent<C> {
             turn_id: turn_id.clone(),
             stop: stop.clone(),
             priority,
+            session,
         };
         AgentRun::start(turn_id, stop, move |emitter| turn::run(setup, emitter))
     }
 
     /// One turn in a session: lock, load, close an open turn (D84), run, append as it goes.
+    ///
+    /// A second concurrent `run_in` on the same session gives `AdmissionError::SessionBusy` at once, as the
+    /// first and only event.
     pub fn run_in(&self, session: &Session, input: TurnInput, cx: RunContext<C>) -> AgentRun {
-        let _ = (session, input, cx);
-        // Sessions arrive with step 3.1; until then a session run fails at once.
-        AgentRun::failed(
-            TurnId::generate(),
-            AgentError::internal("session turns are not implemented yet"),
-        )
+        self.start(Vec::new(), input, cx, Some(session.clone()))
     }
 
     /// The configuration.
@@ -1036,11 +1045,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_run_fails_at_once_until_sessions_exist() {
-        let agent = builder().build().unwrap();
+    async fn a_chat_on_a_session_that_cannot_append_ends_in_one_store_failure() {
+        let agent = Agent::builder(crate::ModelPool::single(MockChatModel::new("m").reply(
+            llm_discovery_client::ChatResponse::new(
+                llm_discovery_client::AiMessage::new("hello"),
+                llm_discovery_client::FinishReason::Stop,
+            ),
+        )))
+        .build()
+        .unwrap();
         let session = crate::testing::session();
         let error = agent.chat(&session, "hi").outcome().await.unwrap_err();
-        assert!(error.to_string().contains("not implemented"));
+        assert!(matches!(error, AgentError::Store(_)), "{error:?}");
     }
 
     #[tokio::test]

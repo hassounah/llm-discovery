@@ -310,6 +310,7 @@ pub(crate) fn hook_panicked(at: HookPoint) {
 }
 
 /// The request was over the model's limit after a re-count and was not sent (WARN).
+#[cfg(feature = "context")]
 pub(crate) fn request_over_limit(phase: Recount) {
     let name = match phase {
         Recount::AfterHook => "after_hook",
@@ -319,6 +320,7 @@ pub(crate) fn request_over_limit(phase: Recount) {
 }
 
 /// A token counter panicked and the heuristic was used for that call (WARN).
+#[cfg(feature = "context")]
 pub(crate) fn counter_panicked() {
     tracing::warn!(target: "llm_discovery_agent::context", "token counter panicked");
 }

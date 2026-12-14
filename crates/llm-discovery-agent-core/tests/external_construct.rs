@@ -157,3 +157,20 @@ fn event_outcome_and_record_types_construct() {
         WindowSource::Served,
     );
 }
+
+#[tokio::test]
+async fn sessions_and_the_memory_store_construct_and_destructure() {
+    use llm_discovery_agent_core::{HistoryStore, MemoryStore, Opened, Session};
+    use std::sync::Arc;
+
+    let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+    let opened = Session::open_or_create(store, SessionId::new("ext").unwrap())
+        .await
+        .unwrap();
+    let Opened {
+        session, report, ..
+    } = opened;
+    assert!(report.is_clean());
+    assert_eq!(session.id().as_str(), "ext");
+    assert!(Session::transient().state().await.records.is_empty());
+}

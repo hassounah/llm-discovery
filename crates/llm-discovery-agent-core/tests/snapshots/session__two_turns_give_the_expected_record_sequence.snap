@@ -1,0 +1,12 @@
+---
+source: crates/llm-discovery-agent-core/tests/session.rs
+expression: labels
+---
+[
+    "human: one",
+    "ai: first calls=",
+    "turn_end: the turn completed",
+    "human: two",
+    "ai: second calls=",
+    "turn_end: the turn completed",
+]

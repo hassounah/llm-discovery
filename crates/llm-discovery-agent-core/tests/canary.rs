@@ -5,6 +5,8 @@
 //! that logged first without a subscriber could silence the callsites.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// The scenario needs the re-count (D89), which exists with the `context` feature only.
+#![cfg(feature = "context")]
 
 mod common;
 

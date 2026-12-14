@@ -86,6 +86,7 @@ impl Hook for OnCheckpoint {
 
 // ------------------------------------------------------------------------------------- 2.2-A1, A18
 
+#[cfg(feature = "context")] // the pinned sequence includes the context events
 #[tokio::test]
 async fn a_turn_completes_without_tools_and_the_sequence_is_pinned() {
     let (model, events) = run_once(MockChatModel::new("m").reply(said("hello")), "hi").await;
@@ -324,6 +325,7 @@ async fn a_deadline_cuts_a_hanging_stream() {
     ));
 }
 
+#[cfg(feature = "context")] // the estimate comes from the context manager
 #[tokio::test]
 async fn missing_usage_makes_the_totals_incomplete_and_keeps_the_estimate() {
     let (_, events) = run_once(MockChatModel::new("m").reply(said("hello")), "hi there").await;
@@ -600,6 +602,7 @@ async fn a_reply_over_one_mib_is_cut_on_a_char_boundary_and_stops_the_turn() {
 
 // -------------------------------------------------------------------------------------------- 2.2-A12
 
+#[cfg(feature = "context")] // the re-count exists with the context feature only (D89)
 #[tokio::test]
 async fn a_hook_that_grows_the_request_over_the_limit_sends_nothing() {
     let (model, builder) = builder(MockChatModel::new("m").reply(said("x")));
@@ -637,6 +640,7 @@ impl TokenCounter for FlakyCounter {
     }
 }
 
+#[cfg(feature = "context")] // the re-count exists with the context feature only (D89)
 #[tokio::test]
 async fn the_recount_after_the_permit_also_stops_an_oversized_request() {
     let (model, builder) = builder(MockChatModel::new("m").reply(said("x")));
