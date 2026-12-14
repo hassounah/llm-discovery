@@ -1,0 +1,45 @@
+[package]
+name = "llm-discovery-agent"
+version = "0.1.0"
+description = "A typed agent loop for self-hosted LLMs found by llm-discovery: tools, skills, approvals, budgets, context fitting and durable sessions"
+edition.workspace = true
+rust-version = "1.97.1"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/llm-discovery-agent"
+readme = "README.md"
+keywords = ["llm", "agent", "ollama", "tools", "local"]
+categories = ["asynchronous", "api-bindings"]
+include = ["src/**", "examples/**", "/README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+features = ["blocking", "schemars", "context", "file-store"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["context", "file-store"]
+context = ["llm-discovery-agent-core/context"]
+file-store = ["llm-discovery-agent-core/file-store"]
+blocking = ["llm-discovery-agent-core/blocking"]
+schemars = ["llm-discovery-agent-core/schemars"]
+
+[dependencies]
+llm-discovery-agent-core = { path = "../llm-discovery-agent-core", version = "=0.1.0", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+llm-discovery = { path = "../llm-discovery", version = "0.1.2" }
+
+[[example]]
+name = "blocking"
+required-features = ["blocking"]
+
+[[example]]
+name = "typed"
+required-features = ["schemars"]
+
+[lints]
+workspace = true
