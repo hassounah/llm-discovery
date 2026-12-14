@@ -9,18 +9,17 @@ use llm_discovery_client::{
 };
 use tokio::time::Instant;
 
-use super::{Emitter, InputMessage, Provenance, StopHandle, TurnInput};
+use super::{Emitter, InputMessage, StopHandle, TurnInput};
 use crate::agent::{AgentInner, BudgetRemaining, TurnContext};
 use crate::config::Priority;
 use crate::context::{
     FitInput, FitReport, Origin, PromptSection, SectionBody, SummaryOutcome, View, ViewItem,
     WindowSource,
 };
-use crate::dispatch::{ActiveSkills, EventSink, Offered, Prepared};
+use crate::dispatch::{ActiveSkills, Dispatched, EventSink, Offered, Prepared, TurnState};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, Warning};
-use crate::fence::fence;
-use crate::ids::{BoxFuture, ToolName, TurnId};
+use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
 use crate::obs::{self, HookPoint, Recount};
 use crate::outcome::{
     BudgetKind, CancelReason, InputRejection, RunOutcome, Seam, Step, StopReason, UsageTotals,
@@ -28,6 +27,8 @@ use crate::outcome::{
 use crate::policy::{Checkpoint, DenyReason, Hook, HookAction};
 use crate::pool::ModelSlot;
 use crate::pool::iface::SlotRef;
+use crate::session::project::{self, fenced_content};
+use crate::session::{Busy, NewRecord, RecordFinish, Session, SessionState};
 use crate::step::limit::{AfterPermit, Limit, NoRecheck};
 use crate::step::merge::{merge_system, needs_notice};
 use crate::step::repair::IdRepair;
@@ -35,6 +36,7 @@ use crate::step::{
     CallEnv, Collected, Cut, HookStop, ModelResult, Recheck, StreamCheckpoint, call_model, guarded,
     scrub_event, scrub_exchange, scrub_value,
 };
+use crate::supervisor::AdmissionError;
 use crate::tool::{ToolError, ToolExchange, ToolResult};
 
 /// The record cap (D48, D85): 1 MiB.
@@ -49,6 +51,50 @@ pub(crate) struct TurnSetup<C> {
     pub(crate) turn_id: TurnId,
     pub(crate) stop: StopHandle,
     pub(crate) priority: Priority,
+    /// The session of a `run_in` turn.
+    pub(crate) session: Option<Session>,
+    /// The session's busy mark when the supervisor took it at admission (D49).
+    pub(crate) busy: Option<Busy>,
+}
+
+/// A session turn after admission: the session is busy until the turn is dropped, and `state` is the window the
+/// turn started from.
+struct Binding {
+    session: Session,
+    _busy: Busy,
+    state: SessionState,
+    /// Whether the turn wrote a record (a turn that wrote none needs no `TurnEnd`).
+    wrote: bool,
+}
+
+/// Admission (TRD 3.7, D43, D46, D84): take the session, reload it when stale and close an open turn.
+async fn admit(session: Session, taken: Option<Busy>) -> Result<Binding, AgentError> {
+    let busy = match taken {
+        Some(busy) => busy,
+        None => session.begin().ok_or(AdmissionError::SessionBusy)?,
+    };
+    let mut state = session.refresh().await?;
+    if let Some(open) = project::open_turn(&state.records) {
+        obs::recovered_open_turn(&open);
+        let mut usage = UsageTotals::new();
+        usage.complete = false;
+        let end = NewRecord::turn_end(
+            open,
+            StopReason::Cancelled {
+                reason: CancelReason::Interrupted,
+            },
+            usage,
+        )
+        .with_recovered(true);
+        session.append(end).await?;
+        state = session.refresh().await?;
+    }
+    Ok(Binding {
+        session,
+        _busy: busy,
+        state,
+        wrote: false,
+    })
 }
 
 /// How a turn ends.
@@ -122,25 +168,45 @@ fn cut_at_boundary(text: &mut String, limit: usize) {
 }
 
 /// Runs one turn to its single terminal event.
-pub(crate) async fn run<C: Send + Sync + 'static>(setup: TurnSetup<C>, emitter: Emitter) {
+pub(crate) async fn run<C: Send + Sync + 'static>(mut setup: TurnSetup<C>, emitter: Emitter) {
     let started = Instant::now();
     let turn_id = setup.turn_id.clone();
-    let mut turn = match Turn::new(setup, emitter.clone()) {
+    let binding = match setup.session.take() {
+        Some(session) => match admit(session, setup.busy.take()).await {
+            Ok(binding) => Some(binding),
+            Err(error) => {
+                emitter.emit(AgentEvent::Failed(error)).await;
+                return;
+            }
+        },
+        None => None,
+    };
+    let session_id = binding.as_ref().map(|b| b.session.id().clone());
+    let mut turn = match Turn::new(setup, emitter.clone(), binding) {
         Ok(turn) => turn,
         Err(error) => {
             emitter.emit(AgentEvent::Failed(error)).await;
             return;
         }
     };
-    obs::turn_started(&turn_id, None, &turn.info);
+    obs::turn_started(&turn_id, session_id.as_ref(), &turn.info);
     emitter
         .emit(AgentEvent::TurnStarted {
             turn_id: turn_id.clone(),
-            session: None,
+            session: session_id,
             model: turn.info.clone(),
         })
         .await;
-    let ending = turn.drive().await;
+    let mut ending = turn.drive().await;
+    if let Ending::Stop(stop) = &ending
+        && turn.wrote()
+    {
+        // D29: every turn that wrote a record is closed
+        let end = NewRecord::turn_end(turn_id.clone(), stop.clone(), turn.usage);
+        if let Err(error) = turn.write(end).await {
+            ending = Ending::Fail(error);
+        }
+    }
     match ending {
         Ending::Fail(error) => emitter.emit(AgentEvent::Failed(error)).await,
         Ending::Stop(stop) => {
@@ -174,7 +240,9 @@ struct Turn<C> {
     reasoning_model: bool,
     limit: Option<Limit>,
     sections: Vec<PromptSection>,
-    prepared: Prepared,
+    prepared: Prepared<C>,
+    /// What lives as long as the turn and is shared by its tool calls (D79, D107).
+    tool_state: Arc<TurnState>,
     // progress
     view: Vec<ViewItem>,
     steps: Vec<Step>,
@@ -185,10 +253,17 @@ struct Turn<C> {
     window_warned: bool,
     pending_cut_off: bool,
     estimate: u64,
+    // persistence (step 3.1)
+    binding: Option<Binding>,
+    persist_steps: bool,
 }
 
 impl<C: Send + Sync + 'static> Turn<C> {
-    fn new(setup: TurnSetup<C>, emitter: Emitter) -> Result<Self, AgentError> {
+    fn new(
+        setup: TurnSetup<C>,
+        emitter: Emitter,
+        binding: Option<Binding>,
+    ) -> Result<Self, AgentError> {
         let TurnSetup {
             agent,
             app,
@@ -197,6 +272,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
             turn_id,
             stop,
             priority,
+            session: _,
+            busy: _,
         } = setup;
         let refs = agent.pool.source().select(&agent.requirements);
         let Some(slot_ref) = refs.first().copied() else {
@@ -209,7 +286,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
         };
         let info = slot.info();
         let cx = TurnContext::new(app, turn_id.clone(), info.clone(), stop.token().clone())
-            .with_priority(priority);
+            .with_priority(priority)
+            .with_session(binding.as_ref().map(|b| b.session.id().clone()));
+        let persist_steps = input.overrides.persist_steps.unwrap_or(true);
         let budget = &agent.config.budget;
         let max_steps = input
             .overrides
@@ -244,6 +323,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             limit,
             sections: Vec::new(),
             prepared: Prepared::default(),
+            tool_state: Arc::new(TurnState::new()),
             view: Vec::new(),
             steps: Vec::new(),
             usage: UsageTotals::new(),
@@ -253,7 +333,73 @@ impl<C: Send + Sync + 'static> Turn<C> {
             window_warned: false,
             pending_cut_off: false,
             estimate: 0,
+            binding,
+            persist_steps,
         })
+    }
+
+    // ---------------------------------------------------------------- persistence
+
+    fn wrote(&self) -> bool {
+        self.binding.as_ref().is_some_and(|b| b.wrote)
+    }
+
+    /// Appends a record of this turn. A turn without a session writes nothing.
+    async fn write(&mut self, record: NewRecord) -> Result<(), AgentError> {
+        let Some(binding) = &mut self.binding else {
+            return Ok(());
+        };
+        binding.wrote = true;
+        binding.session.append(record).await?;
+        Ok(())
+    }
+
+    /// The origin of a step's messages in the view: transient when the steps are not written (D5).
+    fn step_origin(&self) -> Origin {
+        if self.binding.is_some() && !self.persist_steps {
+            Origin::Transient
+        } else {
+            Origin::Synthetic
+        }
+    }
+
+    /// Writes a step: the reply, then each tool result in call order. Nothing is written without a session or
+    /// with `persist_steps: false`. An `Ending` is returned when the store failed (TRD 3.7, D46).
+    async fn persist_step(
+        &mut self,
+        ai: &AiMessage,
+        exchanges: &[ToolExchange],
+        finish: Option<RecordFinish>,
+    ) -> Option<Ending> {
+        if self.binding.is_none() || !self.persist_steps {
+            return None;
+        }
+        let mut stored = self.clean_ai(ai);
+        if !self.agent.config.reasoning.persist {
+            stored.reasoning = None;
+        }
+        let mut record = NewRecord::message(self.turn_id.clone(), Message::Ai(stored));
+        if let Some(finish) = finish {
+            record = record.with_finish(finish);
+        }
+        if let Err(error) = self.write(record).await {
+            return Some(Ending::Fail(error));
+        }
+        for exchange in exchanges {
+            let shown = if self.agent.redact_content {
+                scrub_exchange(&self.agent.redactor, exchange)
+            } else {
+                exchange.clone()
+            };
+            let message = shown
+                .result
+                .to_message(&shown.call, &self.agent.config.notices);
+            let record = NewRecord::message(self.turn_id.clone(), Message::Tool(message));
+            if let Err(error) = self.write(record).await {
+                return Some(Ending::Fail(error));
+            }
+        }
+        None
     }
 
     // ---------------------------------------------------------------- scrubbing
@@ -392,12 +538,35 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 "the input was taken twice",
             )));
         };
+        let mut provenance = input.provenance.clone();
+        let mut retry_of: Option<Seq> = None;
         let human = match input.message {
-            InputMessage::New { message } => message,
+            InputMessage::New { message } => {
+                let seen = self
+                    .binding
+                    .as_ref()
+                    .zip(input.idempotency_key.as_ref())
+                    .and_then(|(binding, key)| project::find_key(&binding.state.records, key));
+                if let Some(seq) = seen {
+                    return Err(Ending::Stop(StopReason::InputRejected {
+                        reason: InputRejection::Duplicate { seq },
+                    }));
+                }
+                message
+            }
             InputMessage::Retry { of } => {
-                return Err(Ending::Stop(StopReason::InputRejected {
-                    reason: InputRejection::NoSuchRecord { seq: of },
-                }));
+                let found = self
+                    .binding
+                    .as_ref()
+                    .and_then(|binding| project::find_human(&binding.state.records, of));
+                let Some((message, stored)) = found else {
+                    return Err(Ending::Stop(StopReason::InputRejected {
+                        reason: InputRejection::NoSuchRecord { seq: of },
+                    }));
+                };
+                provenance = stored;
+                retry_of = Some(of);
+                message
             }
         };
         let bytes =
@@ -410,20 +579,38 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 },
             }));
         }
+        if self.binding.is_some() && retry_of.is_none() {
+            // the human message is stored as it came, with its provenance; projection fences it (D56)
+            let stored = if self.agent.redact_content {
+                let content = human
+                    .content
+                    .iter()
+                    .map(|part| match part {
+                        ContentPart::Text { text, .. } => ContentPart::text(self.clean(text)),
+                        other => other.clone(),
+                    })
+                    .collect();
+                Message::human_parts(content)
+            } else {
+                Message::Human(human.clone())
+            };
+            let mut record = NewRecord::message(self.turn_id.clone(), stored)
+                .with_provenance(provenance.clone());
+            if let Some(key) = &input.idempotency_key {
+                record = record.with_idempotency_key(key.clone());
+            }
+            self.write(record).await.map_err(Ending::Fail)?;
+        }
         let notices = &self.agent.config.notices;
-        let content = if input.provenance == Provenance::User {
-            human.content
-        } else {
-            human
-                .content
-                .into_iter()
-                .map(|part| match &part {
-                    ContentPart::Text { text, .. } => {
-                        ContentPart::text(fence(&notices.fence_external, &notices.fences(), text))
-                    }
-                    _ => part,
-                })
-                .collect()
+        let content = fenced_content(human.content, &provenance, notices);
+        let history = match &self.binding {
+            Some(binding) => project::project(
+                &binding.state,
+                notices,
+                input.overrides.history_turns,
+                retry_of,
+            ),
+            None => std::mem::take(&mut self.history),
         };
 
         let mut sections: Vec<PromptSection> = Vec::new();
@@ -454,7 +641,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 Origin::Prompt,
             ));
         }
-        for message in std::mem::take(&mut self.history) {
+        for message in history {
             view.push(ViewItem::new(message, Origin::Synthetic));
         }
         view.push(ViewItem::new(
@@ -473,6 +660,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
             return ending;
         }
         self.prepared = self.agent.dispatcher.prepare(&self.cx).await;
+        for warning in std::mem::take(&mut self.prepared.warnings) {
+            self.warn(warning).await;
+        }
         for index in 0..self.max_steps {
             if let Some(ending) = self.step(index).await {
                 return ending;
@@ -730,6 +920,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
             if !got.reasoning.is_empty() {
                 message.reasoning = Some(got.reasoning);
             }
+            if let Some(ending) = self
+                .persist_step(&message, &[], Some(RecordFinish::Interrupted))
+                .await
+            {
+                return ending;
+            }
             let step = Step::new(
                 index,
                 self.info.clone(),
@@ -766,7 +962,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         reasoning: Option<String>,
         attempts: u32,
         request: &ChatRequest,
-        offered: &Offered,
+        offered: &Offered<C>,
         cx: &TurnContext<C>,
         tools_off: bool,
     ) -> Option<Ending> {
@@ -785,8 +981,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
         ai.tool_calls = calls;
         ai.reasoning = reasoning;
 
+        let info = self.info.clone();
         let make_step = |ai: &AiMessage, tools: Vec<ToolExchange>| {
-            let mut step = Step::new(index, self.info.clone(), ai.clone(), finish.clone())
+            let mut step = Step::new(index, info.clone(), ai.clone(), finish.clone())
                 .with_tools(tools)
                 .with_attempts(attempts);
             if let Some(usage) = usage {
@@ -803,6 +1000,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
             ai.reasoning = None;
             self.warn(Warning::reply_truncated(size as u64, RECORD_CAP as u64))
                 .await;
+            if let Some(ending) = self
+                .persist_step(&ai, &[], Some(RecordFinish::Truncated))
+                .await
+            {
+                return Some(ending);
+            }
             let step = make_step(&ai, Vec::new());
             self.emitter
                 .emit(AgentEvent::StepFinished(self.clean_step(&step)))
@@ -835,6 +1038,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 self.warn(Warning::reply_truncated(ai.text.len() as u64, limit))
                     .await;
             }
+            if let Some(ending) = self
+                .persist_step(&ai, &[], Some(RecordFinish::LengthLimit))
+                .await
+            {
+                return Some(ending);
+            }
             let step = make_step(&ai, Vec::new());
             self.emitter
                 .emit(AgentEvent::StepFinished(self.clean_step(&step)))
@@ -849,14 +1058,18 @@ impl<C: Send + Sync + 'static> Turn<C> {
             if tools_off {
                 return Some(Ending::Stop(StopReason::StepLimit { steps: steps_taken }));
             }
-            self.view
-                .push(ViewItem::new(Message::Ai(kept), Origin::Synthetic));
+            let origin = self.step_origin();
+            self.view.push(ViewItem::new(Message::Ai(kept), origin));
             self.pending_cut_off = true;
             return None;
         }
 
         // no calls: the turn is done
         if n_calls == 0 {
+            let finish = end_of_steps(false).map(|_| RecordFinish::StepLimit);
+            if let Some(ending) = self.persist_step(&ai, &[], finish).await {
+                return Some(ending);
+            }
             let step = make_step(&ai, Vec::new());
             self.emitter
                 .emit(AgentEvent::StepFinished(self.clean_step(&step)))
@@ -872,6 +1085,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if tools_off {
             self.warn(Warning::tool_calls_dropped(n_calls)).await;
             ai.tool_calls.clear();
+            if let Some(ending) = self
+                .persist_step(&ai, &[], Some(RecordFinish::StepLimit))
+                .await
+            {
+                return Some(ending);
+            }
             let step = make_step(&ai, Vec::new());
             self.emitter
                 .emit(AgentEvent::StepFinished(self.clean_step(&step)))
@@ -898,12 +1117,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 emitter.push(event);
             })
         };
-        let mut exchanges = if run_calls.is_empty() {
-            Vec::new()
+        let Dispatched {
+            mut exchanges,
+            stop: hook_stop,
+        } = if run_calls.is_empty() {
+            Dispatched::default()
         } else {
             self.agent
                 .dispatcher
-                .dispatch(run_calls.to_vec(), offered, cx, &sink)
+                .dispatch(run_calls.to_vec(), offered, cx, &sink, &self.tool_state)
                 .await
         };
         for call in extra {
@@ -931,14 +1153,18 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .usage
             .tool_calls
             .saturating_add(u32::try_from(exchanges.len()).unwrap_or(u32::MAX));
+        let origin = self.step_origin();
         self.view
-            .push(ViewItem::new(Message::Ai(kept), Origin::Synthetic));
+            .push(ViewItem::new(Message::Ai(kept), origin.clone()));
         for exchange in &exchanges {
             let message = exchange
                 .result
                 .to_message(&exchange.call, &self.agent.config.notices);
             self.view
-                .push(ViewItem::new(Message::Tool(message), Origin::Synthetic));
+                .push(ViewItem::new(Message::Tool(message), origin.clone()));
+        }
+        if let Some(ending) = self.persist_step(&ai, &exchanges, None).await {
+            return Some(ending);
         }
         let step = make_step(&ai, exchanges);
         self.emitter
@@ -946,6 +1172,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .await;
         self.steps.push(step);
         self.reply = Some(ai);
-        None
+        // a hook stopped the turn while the tools ran: the step is complete, the turn ends here
+        hook_stop.map(|(code, message)| self.hook_stop(HookStop { code, message }))
     }
 }

@@ -109,7 +109,7 @@ fn is_word(c: char) -> bool {
 
 /// The end (exclusive) of the tag that starts at `start` (a `<`), when it is one of `tags` (D81): `<`, optional
 /// whitespace, an optional `/` or `\`, optional whitespace, the tag name (ASCII case-insensitive), a non-word
-/// character, then everything up to the next `>`.
+/// character or the end of the text, then everything up to the next `>` (or nothing more, when there is none).
 fn match_tag_at(text: &str, start: usize, tags: &[&str]) -> Option<TagMatch> {
     let mut rest = text[start + 1..].trim_start_matches(char::is_whitespace);
     let mut closing = false;
@@ -123,17 +123,20 @@ fn match_tag_at(text: &str, start: usize, tags: &[&str]) -> Option<TagMatch> {
             return None;
         }
         let after = &rest[tag.len()..];
-        // A non-word character must follow (so `<summaryx>` is not the `summary` tag).
-        after
-            .chars()
-            .next()
-            .filter(|c| !is_word(*c))
-            .map(|_| tag.len())
+        // A non-word character or the end of the text must follow (so `<summaryx>` is not the `summary` tag,
+        // and an unclosed `</summary` at the end is one).
+        match after.chars().next() {
+            Some(c) if is_word(c) => None,
+            _ => Some(tag.len()),
+        }
     })?;
     let after_name = &rest[name_end..];
-    let close = after_name.find('>')?;
-    let consumed_from_rest_start = (rest.len() - after_name.len()) + close + 1;
     let rest_offset = text.len() - rest.len();
+    // Up to the next `>`; an unclosed tag ends after its name, so a missing `>` does not save it.
+    let consumed_from_rest_start = match after_name.find('>') {
+        Some(close) => name_end + close + 1,
+        None => name_end,
+    };
     let end = rest_offset + consumed_from_rest_start;
     Some(TagMatch {
         start,
@@ -300,11 +303,22 @@ mod tests {
     }
 
     #[test]
-    fn similar_names_and_unclosed_tags_are_kept() {
+    fn similar_names_are_kept_and_unclosed_tags_are_stripped() {
+        // a longer name is another tag
         assert_eq!(
-            body(&run("<summaryx> and <summary")),
-            "<summaryx> and <summary"
+            body(&run("<summaryx> and </summaryx")),
+            "<summaryx> and </summaryx"
         );
+        // an unclosed tag at the end of the text, or followed by a space or a newline, is stripped
+        assert_eq!(body(&run("a <summary")), "a ");
+        assert_eq!(body(&run("a </summary")), "a ");
+        assert_eq!(body(&run("a </summary b")), "a  b");
+        assert_eq!(body(&run("a </summary\nb")), "a \nb");
+        assert_eq!(body(&run("a < / SUMMARY")), "a ");
+        // a tag split by another tag is stripped again once the halves join
+        assert_eq!(body(&run("<sum</summary>mary>")), "");
+        // an unclosed tag takes everything up to the next '>' with it
+        assert_eq!(body(&run("<sum</summary mary>")), "<sum");
     }
 
     #[test]
@@ -348,6 +362,10 @@ mod tests {
         assert!(err("<d>{text}").reason.contains("after"));
         assert!(err("<d> {text} </d> <d>").reason.contains("no other"));
         assert!(err("<D>{text}</d><d>x</d>").reason.contains("no other"));
+        // an unclosed extra tag in the header or at the end counts as a tag (D82)
+        assert!(err("<d>{text}</d> </d").reason.contains("no other"));
+        assert!(err("<d> {text} </d> <d").reason.contains("no other"));
+        assert!(Fence::new("d", "<d>{text}</d> <dx").is_ok());
         assert_eq!(err("<d>{text}").option, "notices.fence");
         assert!(Fence::new("d", "head <d>{text}</d>").is_ok());
         assert!(Fence::new("d", "head <D>\n{text}\n</D>").is_ok());

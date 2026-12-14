@@ -22,7 +22,7 @@ use crate::pool::{ModelPool, ModelRequirements};
 use crate::redact::Redactor;
 use crate::run::turn::{self, TurnSetup};
 use crate::run::{AgentRun, StopHandle, TurnInput};
-use crate::session::Session;
+use crate::session::{Busy, Session};
 use crate::skill::{
     SelectAll, SkillName, SkillSelector, SkillSet, SkillSource, SkillTrust, ToolGating,
 };
@@ -376,6 +376,17 @@ impl<C: Send + Sync + 'static> Agent<C> {
     ///
     /// The run needs a tokio runtime to be polled. Nothing happens until the first poll.
     pub fn run(&self, history: Vec<Message>, input: TurnInput, cx: RunContext<C>) -> AgentRun {
+        self.start(history, input, cx, None, None)
+    }
+
+    fn start(
+        &self,
+        history: Vec<Message>,
+        input: TurnInput,
+        cx: RunContext<C>,
+        session: Option<Session>,
+        busy: Option<Busy>,
+    ) -> AgentRun {
         let turn_id = TurnId::generate();
         let stop = StopHandle::with_token(cx.cancel.clone());
         let priority = cx.priority.unwrap_or(self.inner.config.priority);
@@ -387,18 +398,29 @@ impl<C: Send + Sync + 'static> Agent<C> {
             turn_id: turn_id.clone(),
             stop: stop.clone(),
             priority,
+            session,
+            busy,
         };
         AgentRun::start(turn_id, stop, move |emitter| turn::run(setup, emitter))
     }
 
     /// One turn in a session: lock, load, close an open turn (D84), run, append as it goes.
+    ///
+    /// A second concurrent `run_in` on the same session gives `AdmissionError::SessionBusy` at once, as the
+    /// first and only event.
     pub fn run_in(&self, session: &Session, input: TurnInput, cx: RunContext<C>) -> AgentRun {
-        let _ = (session, input, cx);
-        // Sessions arrive with step 3.1; until then a session run fails at once.
-        AgentRun::failed(
-            TurnId::generate(),
-            AgentError::internal("session turns are not implemented yet"),
-        )
+        self.start(Vec::new(), input, cx, Some(session.clone()), None)
+    }
+
+    /// A `run_in` whose session the supervisor already took: `busy` is the mark it holds (D49).
+    pub(crate) fn run_admitted(
+        &self,
+        session: &Session,
+        busy: Busy,
+        input: TurnInput,
+        cx: RunContext<C>,
+    ) -> AgentRun {
+        self.start(Vec::new(), input, cx, Some(session.clone()), Some(busy))
     }
 
     /// The configuration.
@@ -771,11 +793,11 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         }
         let mut prefixes: HashSet<&str> = HashSet::new();
         for entry in &self.tools.sources {
-            if ToolName::new(entry.prefix.as_str()).is_err() || entry.prefix.contains("__") {
+            if !valid_source_prefix(&entry.prefix) {
                 return Err(ConfigError::new(
                     "tool_source_prefix",
                     format!(
-                        "the source prefix '{}' is not a valid name part; use 1-64 letters, digits, '_' or '-', without '__'",
+                        "the source prefix '{}' is not valid; use 1-16 ASCII letters, digits or '-' (no '_', which starts the '__' separator)",
                         crate::error::echo(&entry.prefix)
                     ),
                 ));
@@ -792,6 +814,15 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         }
         Ok(())
     }
+}
+
+/// A tool source's prefix (D80): 1 to 16 characters from `[A-Za-z0-9-]`. No `_`, so `prefix__tool` splits at the
+/// first `__` and a prefix can never contain the separator.
+fn valid_source_prefix(prefix: &str) -> bool {
+    (1..=16).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// The context manager the agent runs with: the app's, else the default staged manager, else none (D89: without
@@ -902,6 +933,7 @@ mod tests {
     use llm_discovery_client::mock::MockChatModel;
 
     use super::*;
+    use crate::event::AgentEvent;
     use crate::ids::BoxFuture;
     use crate::testing::{mock_pool, tool_named};
     use crate::tool::{SourceTrust, ToolSource};
@@ -922,12 +954,110 @@ mod tests {
         }
     }
 
+    /// A dispatcher that warns at setup and asks the loop to stop after the first step's tools.
+    struct Stopping {
+        seen_state: std::sync::Mutex<Vec<Arc<crate::dispatch::TurnState>>>,
+    }
+
+    impl crate::dispatch::Dispatcher<()> for Stopping {
+        fn prepare<'a>(
+            &'a self,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, crate::dispatch::Prepared<()>> {
+            let mut prepared = crate::dispatch::Prepared::default();
+            prepared
+                .warnings
+                .push(crate::event::Warning::source_failed("srv"));
+            Box::pin(std::future::ready(prepared))
+        }
+
+        fn offer(
+            &self,
+            _prepared: &crate::dispatch::Prepared<()>,
+            _active: &crate::dispatch::ActiveSkills,
+            _cx: &TurnContext<()>,
+        ) -> crate::dispatch::Offered<()> {
+            crate::dispatch::Offered::default()
+        }
+
+        fn dispatch<'a>(
+            &'a self,
+            calls: Vec<llm_discovery_client::ToolCall>,
+            offered: &'a crate::dispatch::Offered<()>,
+            cx: &'a TurnContext<()>,
+            sink: &'a crate::dispatch::EventSink,
+            state: &'a Arc<crate::dispatch::TurnState>,
+        ) -> BoxFuture<'a, crate::dispatch::Dispatched> {
+            self.seen_state.lock().unwrap().push(Arc::clone(state));
+            let inner = crate::dispatch::StubDispatcher;
+            Box::pin(async move {
+                let mut done = crate::dispatch::Dispatcher::<()>::dispatch(
+                    &inner, calls, offered, cx, sink, state,
+                )
+                .await;
+                done.stop = Some(("revoked".to_owned(), "access was revoked".to_owned()));
+                done
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_loop_emits_setup_warnings_and_ends_with_hook_when_dispatch_asks() {
+        use llm_discovery_client::{AiMessage, ChatResponse, FinishReason, ToolCall};
+        let mut reply = AiMessage::new("");
+        reply.tool_calls = vec![ToolCall::new("c1", "ghost", serde_json::json!({}))];
+        let model = MockChatModel::new("m")
+            .reply(ChatResponse::new(reply, FinishReason::ToolCalls))
+            .reply(ChatResponse::new(
+                AiMessage::new("never"),
+                FinishReason::Stop,
+            ));
+        let mut agent = Agent::builder(crate::ModelPool::single(model))
+            .build()
+            .unwrap();
+        let dispatcher = Arc::new(Stopping {
+            seen_state: std::sync::Mutex::default(),
+        });
+        Arc::get_mut(&mut agent.inner).unwrap().dispatcher = dispatcher.clone();
+        let mut run = agent.ask("go");
+        let mut events = Vec::new();
+        while let Some(event) = run.next().await {
+            events.push(event);
+        }
+        let warned = events.iter().position(|e| {
+            matches!(
+                e,
+                AgentEvent::Warning(crate::event::Warning::SourceFailed { .. })
+            )
+        });
+        let started = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::StepStarted { .. }));
+        assert!(warned.is_some() && warned < started, "{events:?}");
+        let Some(AgentEvent::Finished(outcome)) = events.last() else {
+            panic!("finished: {events:?}");
+        };
+        assert!(
+            matches!(&outcome.stop, crate::outcome::StopReason::Hook { code, .. } if code == "revoked")
+        );
+        assert_eq!(
+            outcome.steps.len(),
+            1,
+            "the step with the tools is complete"
+        );
+        assert_eq!(outcome.steps[0].tools.len(), 1);
+        assert_eq!(dispatcher.seen_state.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_default_agent_builds_with_the_documented_defaults() {
         let agent = builder().build().unwrap();
         assert_eq!(agent.config().budget.max_steps.get(), 20);
         assert_eq!(agent.pool().slots().len(), 1);
-        assert!(agent.redactor().is_empty() || !agent.redactor().is_empty());
+        assert!(
+            !agent.redactor().is_empty(),
+            "a default agent redacts with the built-in patterns"
+        );
         let clone = agent.clone();
         assert_eq!(clone.config(), agent.config());
         assert!(agent.requirements().prefer_loaded);
@@ -995,6 +1125,23 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(double.to_string().contains("__"));
+        // D80: 1-16 characters from [A-Za-z0-9-]; no '_' at all
+        for bad in ["a_b", "a b", "a.b", "ü", &"x".repeat(17)] {
+            let err = builder()
+                .tools(ToolSet::new().with_source(bad, Source, SourceTrust::Untrusted))
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains("1-16"), "{bad:?}: {err}");
+        }
+        for good in ["a", "mcp", "Web-Search", &"x".repeat(16)] {
+            assert!(
+                builder()
+                    .tools(ToolSet::new().with_source(good, Source, SourceTrust::Untrusted))
+                    .build()
+                    .is_ok(),
+                "{good:?}"
+            );
+        }
         let twice = builder()
             .tools(
                 ToolSet::new()
@@ -1036,11 +1183,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_run_fails_at_once_until_sessions_exist() {
-        let agent = builder().build().unwrap();
+    async fn a_chat_on_a_session_that_cannot_append_ends_in_one_store_failure() {
+        let agent = Agent::builder(crate::ModelPool::single(MockChatModel::new("m").reply(
+            llm_discovery_client::ChatResponse::new(
+                llm_discovery_client::AiMessage::new("hello"),
+                llm_discovery_client::FinishReason::Stop,
+            ),
+        )))
+        .build()
+        .unwrap();
         let session = crate::testing::session();
         let error = agent.chat(&session, "hi").outcome().await.unwrap_err();
-        assert!(error.to_string().contains("not implemented"));
+        assert!(matches!(error, AgentError::Store(_)), "{error:?}");
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::WindowSource;
 use crate::config::ms;
+use crate::error::ConfigError;
 use crate::pool::{ModelRequirements, ModelSlot};
 
 /// The smallest reply reserve of the derived default, in tokens.
@@ -245,6 +246,45 @@ impl ContextConfig {
         self.summarize = Some(summary);
         self
     }
+
+    /// Checks the values: a zero window, a fraction outside its range, or a padding below 1 would make every fit
+    /// wrong or impossible, so each is refused with the option named.
+    ///
+    /// # Errors
+    ///
+    /// A `ConfigError` naming the first bad option.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |option: &'static str, reason: &str| Err(ConfigError::new(option, reason));
+        if self.assumed_window == 0 || self.window_override == Some(0) {
+            return bad(
+                "context.assumed_window",
+                "a window of 0 tokens leaves no room; set 1 or more",
+            );
+        }
+        if !(self.safety_fraction.is_finite() && (0.0..1.0).contains(&self.safety_fraction)) {
+            return bad(
+                "context.safety_fraction",
+                "must be at least 0 and below 1; the default is 0.05",
+            );
+        }
+        let fractions = [
+            ("context.keep_fraction", self.keep_fraction),
+            ("context.turn_start_fraction", self.turn_start_fraction),
+            ("context.prompt_fraction", self.prompt_fraction),
+        ];
+        for (option, value) in fractions {
+            if !(value.is_finite() && value > 0.0 && value <= 1.0) {
+                return bad(option, "must be above 0 and at most 1");
+            }
+        }
+        if !(self.heuristic_padding.is_finite() && self.heuristic_padding >= 1.0) {
+            return bad(
+                "context.heuristic_padding",
+                "must be 1 or more, since a count below the estimate under-counts",
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Default for ContextConfig {
@@ -450,6 +490,56 @@ mod tests {
         let mut request = ChatRequest::new(Vec::new());
         request.max_tokens = max_tokens;
         ContextBudget::derive(slot, &request, FixedCost::new(100, 50, 10), config)
+    }
+
+    #[test]
+    fn validate_names_the_first_bad_option() {
+        assert!(ContextConfig::default().validate().is_ok());
+        let cases = [
+            (
+                ContextConfig::default().with_assumed_window(0),
+                "context.assumed_window",
+            ),
+            (
+                ContextConfig::default().with_window_override(0),
+                "context.assumed_window",
+            ),
+            (
+                ContextConfig::default().with_safety_fraction(1.0),
+                "context.safety_fraction",
+            ),
+            (
+                ContextConfig::default().with_safety_fraction(f64::NAN),
+                "context.safety_fraction",
+            ),
+            (
+                ContextConfig::default().with_keep_fraction(0.0),
+                "context.keep_fraction",
+            ),
+            (
+                ContextConfig::default().with_turn_start_fraction(1.5),
+                "context.turn_start_fraction",
+            ),
+            (
+                ContextConfig::default().with_prompt_fraction(-1.0),
+                "context.prompt_fraction",
+            ),
+            (
+                ContextConfig::default().with_heuristic_padding(0.9),
+                "context.heuristic_padding",
+            ),
+        ];
+        for (config, option) in cases {
+            assert_eq!(config.validate().unwrap_err().option, option);
+            assert!(crate::context::StagedContext::try_new(config).is_err());
+        }
+        assert!(
+            ContextConfig::default()
+                .with_safety_fraction(0.0)
+                .with_keep_fraction(1.0)
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

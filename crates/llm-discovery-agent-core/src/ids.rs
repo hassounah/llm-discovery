@@ -97,6 +97,19 @@ const SESSION_RULE: &str = "use 1 to 64 characters from A-Z, a-z, 0-9, '_' and '
 const TOOL_RULE: &str = "use 1 to 64 characters from A-Z, a-z, 0-9, '_' and '-'";
 const KEY_RULE: &str = "use 1 to 128 visible ASCII characters (no spaces or control characters)";
 
+const DEVICE_RULE: &str = "'CON', 'PRN', 'AUX', 'NUL', 'COM1'-'COM9' and 'LPT1'-'LPT9' are reserved file names on Windows; pick another id";
+
+/// Whether `name` is a Windows device name (case-insensitive). Ids cannot contain `.`, so the stem is the whole id.
+fn is_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            upper
+                .strip_prefix(prefix)
+                .is_some_and(|digit| matches!(digit.as_bytes(), [b'1'..=b'9']))
+        })
+}
+
 fn is_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
@@ -128,10 +141,14 @@ fn check_name(kind: NameKind, value: &str, rule: &'static str) -> Result<(), Nam
 pub struct SessionId(String);
 
 impl SessionId {
-    /// Validates `id` against `[A-Za-z0-9_-]{1,64}`.
+    /// Validates `id` against `[A-Za-z0-9_-]{1,64}`, and refuses the file names Windows reserves (`CON`, `PRN`,
+    /// `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, in any case), because the id is also a file-name stem.
     pub fn new(id: impl Into<String>) -> Result<Self, NameError> {
         let id = id.into();
         check_name(NameKind::Session, &id, SESSION_RULE)?;
+        if is_device_name(&id) {
+            return Err(NameError::new(NameKind::Session, &id, DEVICE_RULE));
+        }
         Ok(Self(id))
     }
 
@@ -505,6 +522,24 @@ mod tests {
         }
         assert!(SessionId::new("a".repeat(64)).is_ok());
         assert!(SessionId::new("Az09_-").is_ok());
+    }
+
+    #[test]
+    fn windows_device_names_are_refused_in_any_case() {
+        for value in [
+            "CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9", "Lpt5",
+        ] {
+            let error = SessionId::new(value).unwrap_err();
+            assert_eq!(error.kind, NameKind::Session, "{value:?}");
+            assert!(error.rule.contains("Windows"), "{value:?}");
+            let json = serde_json::to_string(value).unwrap();
+            assert!(serde_json::from_str::<SessionId>(&json).is_err());
+        }
+        for value in [
+            "COM0", "COM10", "LPT", "COM", "CONSOLE", "con1", "aux-1", "nul_", "my-con",
+        ] {
+            assert!(SessionId::new(value).is_ok(), "{value:?}");
+        }
     }
 
     #[test]

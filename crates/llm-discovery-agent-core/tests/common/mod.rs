@@ -4,6 +4,7 @@
 
 pub mod capture;
 pub mod invariants;
+pub mod session_scenarios;
 
 use std::sync::Arc;
 

@@ -22,6 +22,9 @@ pub enum RecordFinish {
     LengthLimit,
     /// The reply was cut to fit the record cap.
     Truncated,
+    /// A marker this version does not know, read from a record a newer version wrote.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a compaction did.
@@ -154,6 +157,18 @@ impl Record {
             | Self::Reset { at, .. } => *at,
         }
     }
+}
+
+/// The `type` tags of the record kinds this version reads. A stored line with another tag is
+/// `SkipReason::UnknownType`; a line with one of these tags that does not parse is `SkipReason::Parse`, and its
+/// `seq` still counts, so a damaged record is not mistaken for a gap (H2).
+#[allow(dead_code)] // read by the file store in step 3.2
+pub(crate) const RECORD_TYPES: [&str; 4] = ["message", "compaction", "turn_end", "reset"];
+
+/// Whether `tag` names a record kind this version reads.
+#[allow(dead_code)] // used by the file store in step 3.2
+pub(crate) fn is_known_record_type(tag: &str) -> bool {
+    RECORD_TYPES.contains(&tag)
 }
 
 /// What a caller appends; the store assigns `seq` and `at`. Appending `Reset` or `Compaction` is atomic (D87).
@@ -549,6 +564,172 @@ mod tests {
                 at: at(),
             },
         ]
+    }
+
+    /// The records the first snapshot does not reach: tool calls and reasoning, a tool result, and the
+    /// `TurnEnd` shapes that carry nested data (M6).
+    fn richer_records() -> Vec<Record> {
+        let call = llm_discovery_client::ToolCall::new(
+            "call_1",
+            "weather",
+            serde_json::json!({"city": "Oslo"}),
+        );
+        let mut ai = AiMessage::new("checking").with_reasoning("the user wants the weather");
+        ai.tool_calls = vec![call.clone()];
+        let mut model = llm_discovery_client::ModelInfo::new("llama3");
+        model.origin = Some(llm_discovery_client::Url::parse("http://127.0.0.1:11434/").unwrap());
+        model.protocol = Some(llm_discovery_client::Protocol::OpenAiCompatible);
+        let failure = crate::outcome::ModelFailure::new(
+            llm_discovery_client::ErrorKind::Server,
+            true,
+            "the server answered 503",
+            model,
+        )
+        .with_status(503)
+        .with_retry_after_ms(1500);
+        let end = |seq: u64, stop: StopReason| Record::TurnEnd {
+            seq: Seq(seq),
+            at: at(),
+            turn: turn(),
+            stop,
+            usage: UsageTotals::new(),
+            recovered: false,
+        };
+        vec![
+            Record::Message {
+                seq: Seq(1),
+                at: at(),
+                turn: turn(),
+                message: Message::Ai(ai),
+                provenance: Provenance::User,
+                idempotency_key: None,
+                finish: None,
+                skill: None,
+            },
+            Record::Message {
+                seq: Seq(2),
+                at: at(),
+                turn: turn(),
+                message: Message::tool(
+                    &call,
+                    llm_discovery_client::ToolOutput::json(serde_json::json!({"temp": 3})),
+                ),
+                provenance: Provenance::User,
+                idempotency_key: None,
+                finish: None,
+                skill: None,
+            },
+            end(3, StopReason::ModelFailed { failure }),
+            end(
+                4,
+                StopReason::ContextOverflow {
+                    tokens: 9000,
+                    limit: 8192,
+                    exact: false,
+                    window_source: Some(crate::context::WindowSource::Assumed),
+                },
+            ),
+            end(
+                5,
+                StopReason::Hook {
+                    code: "revoked".to_owned(),
+                    message: "access was revoked".to_owned(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn richer_record_snapshots() {
+        insta::assert_json_snapshot!("format_v1_richer_records", richer_records());
+        for record in richer_records() {
+            let json = serde_json::to_string(&record).unwrap();
+            assert_eq!(serde_json::from_str::<Record>(&json).unwrap(), record);
+        }
+    }
+
+    #[test]
+    fn record_types_name_every_variant_and_nothing_else() {
+        let mut seen: Vec<String> = every_record()
+            .iter()
+            .map(|r| {
+                serde_json::to_value(r).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        seen.sort();
+        seen.dedup();
+        let mut known: Vec<String> = RECORD_TYPES.iter().map(|s| (*s).to_owned()).collect();
+        known.sort();
+        assert_eq!(seen, known);
+        assert!(is_known_record_type("turn_end") && !is_known_record_type("audit"));
+    }
+
+    #[test]
+    fn an_unknown_record_type_is_rejected_and_a_known_one_with_bad_fields_is_a_parse_error() {
+        let unknown = serde_json::json!({"type": "audit", "seq": 4, "at_ms": 1});
+        assert!(serde_json::from_value::<Record>(unknown).is_err());
+        // a known type that does not parse: the line is `Parse`, not `UnknownType`, and its seq is readable
+        let broken = serde_json::json!({"type": "turn_end", "seq": 5, "at_ms": 1, "turn": 7});
+        assert!(serde_json::from_value::<Record>(broken.clone()).is_err());
+        assert!(is_known_record_type(broken["type"].as_str().unwrap()));
+        assert_eq!(broken["seq"], 5);
+    }
+
+    #[test]
+    fn a_value_a_newer_version_wrote_reads_as_unknown_and_the_turn_stays_closed() {
+        use crate::context::WindowSource;
+        use crate::outcome::{BudgetKind, CancelReason, InputRejection, Seam};
+
+        let stop: StopReason =
+            serde_json::from_str(r#"{"type":"from_the_future","detail":{"x":1}}"#).unwrap();
+        assert_eq!(stop, StopReason::Unknown);
+        let end = serde_json::json!({
+            "type": "turn_end", "seq": 9, "at_ms": 1, "turn": "t_1_1",
+            "stop": {"type": "from_the_future"},
+            "usage": {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "model_calls": 0,
+                      "tool_calls": 0, "complete": true}
+        });
+        let Record::TurnEnd { stop, .. } = serde_json::from_value(end).unwrap() else {
+            unreachable!("a turn end")
+        };
+        assert_eq!(stop, StopReason::Unknown);
+
+        assert_eq!(
+            serde_json::from_str::<CancelReason>(r#"{"type":"gone"}"#).unwrap(),
+            CancelReason::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<InputRejection>(r#"{"type":"gone"}"#).unwrap(),
+            InputRejection::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<Provenance>(r#"{"type":"gone"}"#).unwrap(),
+            Provenance::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<BudgetKind>(r#""gone""#).unwrap(),
+            BudgetKind::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<Seam>(r#""gone""#).unwrap(),
+            Seam::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RecordFinish>(r#""gone""#).unwrap(),
+            RecordFinish::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<WindowSource>(r#""gone""#).unwrap(),
+            WindowSource::Unknown
+        );
+        // the known values still read as themselves
+        assert_eq!(
+            serde_json::from_str::<CancelReason>(r#"{"type":"user"}"#).unwrap(),
+            CancelReason::User
+        );
     }
 
     #[test]

@@ -5,11 +5,12 @@
 
 use llm_discovery_agent::mock::MockChatModel;
 use llm_discovery_agent::{
-    Agent, AgentBuilder, AgentConfig, AgentError, AgentEvent, AgentRun, Approver, CancelReason,
-    CancelToken, ChatModel, ChatModelExt, ChatStream, ClientError, ContextManager, ContextOverflow,
-    DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, ErrorKind, HistoryStore, Hook,
-    MemoryStore, ModelPool, Protocol, ProviderId, RunOutcome, Session, StopReason, Tool,
-    ToolPolicy, ToolSet, Url, session_format, troubleshooting,
+    AdmissionError, Agent, AgentBuilder, AgentConfig, AgentError, AgentEvent, AgentRun, Approver,
+    CancelReason, CancelToken, ChatModel, ChatModelExt, ChatStream, ClientError, ContextManager,
+    ContextOverflow, DiscoveredEndpoint, DiscoveredModel, DrainReport, EndpointUrlError, ErrorKind,
+    HistoryStore, Hook, MemoryStore, ModelPool, Protocol, ProviderId, RunOutcome, Session,
+    StopReason, Supervisor, SupervisorConfig, SupervisorStats, Tool, ToolPolicy, ToolSet,
+    TurnHandle, Url, session_format, troubleshooting,
 };
 
 #[test]
@@ -50,8 +51,41 @@ fn agent_paths_resolve() {
     let _: Option<ModelPool> = None;
     let _: Option<Session> = None;
     let _: Option<ToolSet<()>> = None;
+    let _: Option<Supervisor> = None;
+    let _: Option<SupervisorConfig> = None;
+    let _: Option<TurnHandle> = None;
+    let _: Option<AdmissionError> = None;
+    let _: Option<DrainReport> = None;
+    let _: Option<SupervisorStats> = None;
     let _: fn(ModelPool) -> AgentBuilder<()> = llm_discovery_agent::agent::Agent::<()>::builder;
     let _ = llm_discovery_agent::testing::skill;
+}
+
+#[test]
+fn quick_start_paths_resolve() {
+    use llm_discovery_agent::{
+        ApprovalDecision, ApproverFn, NewRecord, Opened, Record, RunContext, SessionId, SkillName,
+        SkillSet, SkillSource, SlotOptions, StoreLock, ToolName, ToolOutput, ToolSpec, ToolTraits,
+        TurnInput,
+    };
+
+    let _: Option<Opened> = None;
+    let _: Option<SessionId> = None;
+    let _: Option<SkillName> = None;
+    let _: Option<SkillSet> = None;
+    let _: Option<Box<dyn SkillSource>> = None;
+    let _: Option<SlotOptions> = None;
+    let _: Option<ToolName> = None;
+    let _: Option<ToolOutput> = None;
+    let _: Option<ToolSpec> = None;
+    let _: Option<ToolTraits> = None;
+    let _: Option<TurnInput> = None;
+    let _: Option<RunContext<()>> = None;
+    let _: Option<ApprovalDecision> = None;
+    let _: Option<Record> = None;
+    let _: Option<NewRecord> = None;
+    let _: Option<StoreLock> = None;
+    let _: Option<ApproverFn<()>> = None;
 }
 
 #[cfg(feature = "context")]

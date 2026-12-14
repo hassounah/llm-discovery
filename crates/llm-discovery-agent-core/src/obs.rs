@@ -16,6 +16,7 @@ use llm_discovery::sanitize_display;
 use llm_discovery_client::{ErrorKind, ModelInfo, ToolCall, Url};
 
 use crate::context::CatalogueTrim;
+use crate::error::echo;
 use crate::event::SkillHiddenReason;
 use crate::ids::{SessionId, TurnId};
 use crate::outcome::{Seam, StopReason, UsageTotals};
@@ -34,6 +35,8 @@ pub(crate) enum Unbounded {
     ApprovalTimeout,
     /// `budget.deadline` is `None`.
     Deadline,
+    /// `turn_timeout` of the supervisor is `None` (D91).
+    TurnTimeout,
 }
 
 /// Where a hook ran when it panicked.
@@ -56,8 +59,9 @@ pub(crate) enum Recount {
     AfterPermit,
 }
 
+/// The model id as a log field: control characters removed and capped at 64 bytes, like every echoed name.
 fn model_label(info: &ModelInfo) -> String {
-    sanitize_display(&info.model_id).into_owned()
+    echo(&info.model_id)
 }
 
 fn origin_label(info: &ModelInfo) -> String {
@@ -113,6 +117,7 @@ fn seam_code(seam: Seam) -> &'static str {
     match seam {
         Seam::PromptSource => "prompt_source",
         Seam::ContextManager => "context_manager",
+        _ => "other",
     }
 }
 
@@ -123,6 +128,7 @@ fn unbounded_code(which: Unbounded) -> &'static str {
         Unbounded::MaxToolTimeout => "max_tool_timeout",
         Unbounded::ApprovalTimeout => "approval_timeout",
         Unbounded::Deadline => "deadline",
+        Unbounded::TurnTimeout => "turn_timeout",
     }
 }
 
@@ -172,6 +178,7 @@ fn stop_code(stop: &StopReason) -> &'static str {
         StopReason::InputRejected { .. } => "input_rejected",
         StopReason::Hook { .. } => "hook",
         StopReason::ReplyTooLarge { .. } => "reply_too_large",
+        StopReason::SeamPanicked { .. } => "seam_panicked",
         _ => "other",
     }
 }
@@ -310,6 +317,7 @@ pub(crate) fn hook_panicked(at: HookPoint) {
 }
 
 /// The request was over the model's limit after a re-count and was not sent (WARN).
+#[cfg(feature = "context")]
 pub(crate) fn request_over_limit(phase: Recount) {
     let name = match phase {
         Recount::AfterHook => "after_hook",
@@ -319,6 +327,7 @@ pub(crate) fn request_over_limit(phase: Recount) {
 }
 
 /// A token counter panicked and the heuristic was used for that call (WARN).
+#[cfg(feature = "context")]
 pub(crate) fn counter_panicked() {
     tracing::warn!(target: "llm_discovery_agent::context", "token counter panicked");
 }
@@ -333,8 +342,28 @@ pub(crate) fn consumer_detached(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "consumer detached");
 }
 
+/// The watchdog cancelled a turn that ran past `turn_timeout` (WARN).
+pub(crate) fn watchdog_cancelled(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn timed out; cancelled");
+}
+
+/// The watchdog aborted a turn that ignored its cancel for the whole grace period (WARN).
+pub(crate) fn watchdog_aborted(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn ignored the cancel; aborted");
+}
+
+/// A panic escaped a turn (layer 3, D90). The payload is never logged (WARN).
+pub(crate) fn turn_panicked(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn panicked");
+}
+
+/// The supervisor could not write the closing `TurnEnd` of a turn it stopped (WARN).
+pub(crate) fn close_failed(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "could not close the turn in the store");
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use tracing::subscriber::with_default;
@@ -344,7 +373,7 @@ mod tests {
     use crate::ids::ToolName;
 
     /// A minimal capturing subscriber, so the guard test does not need a dev-dependency.
-    mod tracing_subscriber_shim {
+    pub(crate) mod tracing_subscriber_shim {
         use std::fmt::Write as _;
         use std::sync::{Arc, Mutex};
 
@@ -352,9 +381,12 @@ mod tests {
         use tracing::span::{Attributes, Id, Record};
         use tracing::{Event, Metadata, Subscriber};
 
+        /// Re-exported so that tests outside this file need no `tracing` import (D105).
+        pub(crate) use tracing::subscriber::with_default;
+
         #[derive(Clone, Default)]
-        pub(super) struct Capture {
-            pub(super) lines: Arc<Mutex<Vec<String>>>,
+        pub(crate) struct Capture {
+            pub(crate) lines: Arc<Mutex<Vec<String>>>,
         }
 
         struct Fields(String);
@@ -362,6 +394,12 @@ mod tests {
         impl Visit for Fields {
             fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
                 let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+
+            // Raw, not `Debug`: a quoted string would hide a control character as `\n`, and the tests that
+            // check for control characters would pass whatever the code does.
+            fn record_str(&mut self, field: &Field, value: &str) {
+                let _ = write!(self.0, "{}={} ", field.name(), value);
             }
         }
 

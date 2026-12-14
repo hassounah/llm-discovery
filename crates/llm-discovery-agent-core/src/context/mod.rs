@@ -177,6 +177,9 @@ pub enum WindowSource {
     TrainedCapped,
     /// A guess: `ContextConfig::assumed_window`.
     Assumed,
+    /// A source this version does not know, read from a record a newer version wrote.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The window, limits and threshold a fit used. Always available in a [`FitReport`].

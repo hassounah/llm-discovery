@@ -3,6 +3,7 @@
 
 use super::passthrough::PassThrough;
 use super::{ContextConfig, ContextManager, ContextOverflowStop, FitInput, FitReport, View};
+use crate::error::ConfigError;
 use crate::ids::BoxFuture;
 
 /// The built-in context manager: elide, summarize, drop turns, truncate the input, fail closed (D39).
@@ -28,6 +29,16 @@ impl StagedContext {
             config,
             fallback: PassThrough::new(),
         }
+    }
+
+    /// A manager with `config`, after `ContextConfig::validate`.
+    ///
+    /// # Errors
+    ///
+    /// A `ConfigError` for a value that would make every fit wrong.
+    pub fn try_new(config: ContextConfig) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self::new(config))
     }
 
     /// The options.
