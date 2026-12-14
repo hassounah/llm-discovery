@@ -330,14 +330,45 @@ pub fn check_floor_markers(
     )
     .map_err(|e| e.to_string())?;
     let version = Regex::new(r#"version\s*=\s*"([^"]*)""#).map_err(|e| e.to_string())?;
+    let assignment = Regex::new(r"^\s*([A-Za-z0-9_-]+)\s*[.=]").map_err(|e| e.to_string())?;
     let mut problems = Vec::new();
     for (number, text) in manifest.lines().enumerate() {
         let Some(caps) = line.captures(text) else {
+            // Fail closed: a line that mentions `floor:` in any case and is not another crate's
+            // `name = ...` line must have matched. That catches `# Floor:` typos, `workspace = true`,
+            // tables and a marker on a continuation line.
+            let others = assignment.captures(text).is_some_and(|c| {
+                !matches!(
+                    &c[1],
+                    "llm-discovery"
+                            | "llm-discovery-client"
+                            // Keys of a dependency table: `[dependencies.llm-discovery]` and friends.
+                            | "version"
+                            | "path"
+                            | "features"
+                            | "default-features"
+                            | "optional"
+                            | "package"
+                            | "workspace"
+                )
+            });
+            // A line that is only a comment is prose about markers, not a marker.
+            let prose = text.trim_start().starts_with('#');
+            if text.to_ascii_lowercase().contains("floor:") && !others && !prose {
+                problems.push(format!(
+                    "{file}:{}: a `floor:` marker that is not in the form \
+                     `llm-discovery[-client] = {{ ... version = \"X\" ... }} # floor: X (...)`: {}",
+                    number + 1,
+                    text.trim()
+                ));
+            }
             continue;
         };
         let (dep, body, marker) = (&caps[1], &caps[2], &caps[3]);
         let at = format!("{file}:{}: `{dep}`", number + 1);
-        let Some(floor) = Version::parse(marker) else {
+        let Some(floor) = Version::parse(marker)
+            .filter(|_| marker.split('.').all(|part| part.parse::<u64>().is_ok()))
+        else {
             problems.push(format!("{at}: cannot read the floor marker `{marker}`"));
             continue;
         };
@@ -358,14 +389,15 @@ pub fn check_floor_markers(
                  the requirement may not be higher than the addition needs"
             ));
         }
-        if let Some(local) = locals.get(dep)
-            && *local >= floor
-            && lower != floor
-        {
-            problems.push(format!(
+        match locals.get(dep) {
+            None => problems.push(format!(
+                "{at}: cannot check the marker: no local version of {dep} in `cargo metadata`"
+            )),
+            Some(local) if *local >= floor && lower != floor => problems.push(format!(
                 "{at}: {dep} is {local} here, at or above the floor marker {floor}, but the \
                  requirement `{requirement}` was not raised to {floor}"
-            ));
+            )),
+            Some(_) => {}
         }
     }
     Ok(problems)
@@ -478,10 +510,11 @@ pub fn strip_non_code(source: &str) -> String {
 
 /// When a raw string starts at `bytes[at]` (an `r`), the number of `#` in its delimiter.
 fn raw_string_start(bytes: &[u8], at: usize, is_ident: impl Fn(u8) -> bool) -> Option<usize> {
-    // `r` ends an identifier such as `bar` or `for`; only `r` and `br` at a token start open a raw string.
+    // `r` ends an identifier such as `bar` or `for`; only `r`, `br` and `cr` at a token start open a raw
+    // string.
     if at > 0
         && is_ident(bytes[at - 1])
-        && !(bytes[at - 1] == b'b' && (at < 2 || !is_ident(bytes[at - 2])))
+        && !(matches!(bytes[at - 1], b'b' | b'c') && (at < 2 || !is_ident(bytes[at - 2])))
     {
         return None;
     }
@@ -564,21 +597,41 @@ pub fn check_logging_source(
         logging_rules()?
     };
     let code = strip_non_code(source);
-    let mut problems = Vec::new();
-    for (number, line) in code.lines().enumerate() {
-        for rule in &rules {
-            if rule.pattern.is_match(line) {
-                let place = if is_obs { "in" } else { "outside" };
-                problems.push(format!(
-                    "{label}:{}: {} {place} {OBS_FILE} (D105): {}",
-                    number + 1,
-                    rule.what,
-                    line.trim()
+    let lines: Vec<&str> = code.lines().collect();
+    let place = if is_obs { "in" } else { "outside" };
+    let mut found_at: Vec<(usize, usize, String)> = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        // The rules run on the whole text, so a call that rustfmt split over lines is still seen; the
+        // line comes from the offset of the match. One problem per offending line and rule.
+        let mut reported = BTreeSet::new();
+        for found in rule.pattern.find_iter(&code) {
+            // For the `obs.rs` rule the offender is the `?` or `%`, which may be on a later line than
+            // the `(` or `,` that opens the match.
+            let at = if is_obs {
+                found.start() + found.as_str().find(['?', '%']).unwrap_or(0)
+            } else {
+                found.start()
+            };
+            let number = code[..at].matches('\n').count();
+            if reported.insert(number) {
+                let text = lines.get(number).map_or("", |l| l.trim());
+                found_at.push((
+                    number,
+                    index,
+                    format!(
+                        "{label}:{}: {} {place} {OBS_FILE} (D105): {text}",
+                        number + 1,
+                        rule.what,
+                    ),
                 ));
             }
         }
     }
-    Ok(problems)
+    found_at.sort();
+    Ok(found_at
+        .into_iter()
+        .map(|(_, _, problem)| problem)
+        .collect())
 }
 
 /// Collects every `.rs` file under `dir`, sorted.
@@ -1194,6 +1247,78 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_line_that_matches_no_marker_form_is_reported() {
+        let forms = [
+            // A typo in the keyword.
+            "llm-discovery = { path = \"../llm-discovery\", version = \"0.1.2\" } # Floor: 0.1.2 (x)\n",
+            "llm-discovery = { path = \"../llm-discovery\", version = \"0.1.2\" } # note floor: 0.1.2\n",
+            // The workspace form and a bare version.
+            "llm-discovery.workspace = true # floor: 0.1.2 (x)\n",
+            "llm-discovery-client = \"0.1.0\" # floor: 0.1.0 (x)\n",
+            // A table, and a marker on a continuation line.
+            "[dependencies.llm-discovery]\nversion = \"0.1.2\" # floor: 0.1.2\n",
+            "llm-discovery = { path = \"../llm-discovery\",\n    version = \"0.1.2\" } # floor: 0.1.2 (x)\n",
+        ];
+        for manifest in forms {
+            let problems = markers(manifest, "0.1.2", "0.1.0");
+            assert!(
+                problems.iter().any(|p| p.contains("not in the form")),
+                "not reported: {manifest}: {problems:?}"
+            );
+        }
+        // The line number and text are in the message.
+        let problems = markers(
+            &format!(
+                "{}llm-discovery.workspace = true # floor: 0.1.2\n",
+                core_line("0.1.2", "")
+            ),
+            "0.1.2",
+            "0.1.0",
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("Cargo.toml:2:"), "{problems:?}");
+        // Another crate's marker, and a plain comment about nothing, are not ours to check.
+        let fine = "tokio = { version = \"1.54\" } # floor: 9.9.9\nserde.workspace = true # floor: 1.0.0\n# a comment\n";
+        assert!(markers(fine, "0.1.2", "0.1.0").is_empty());
+    }
+
+    #[test]
+    fn a_wildcard_floor_is_unreadable() {
+        for marker in ["x", "*", "0.x", "0.1.*", "0.1.x"] {
+            let manifest = core_line("0.1.2", &format!(" # floor: {marker} (a)"));
+            let problems = markers(&manifest, "0.1.2", "0.1.0");
+            assert_eq!(problems.len(), 1, "{marker}: {problems:?}");
+            assert!(problems[0].contains("cannot read"), "{problems:?}");
+        }
+        // Short numeric forms still read.
+        let manifest = core_line("0.1.0", " # floor: 0.1 (a)");
+        assert!(markers(&manifest, "0.1.0", "0.1.0").is_empty());
+    }
+
+    #[test]
+    fn a_missing_local_version_is_an_error_not_a_skip() {
+        let manifest = core_line("0.1.2", " # floor: 0.1.3 (C-1)");
+        let problems =
+            check_floor_markers("Cargo.toml", &manifest, &BTreeMap::new()).expect("rules");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("no local version of llm-discovery"),
+            "{problems:?}"
+        );
+        // Only the missing dependency is reported.
+        let only_client = BTreeMap::from([(
+            "llm-discovery-client".to_owned(),
+            Version::parse("0.1.0").expect("version"),
+        )]);
+        assert_eq!(
+            check_floor_markers("Cargo.toml", &manifest, &only_client)
+                .expect("rules")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn the_real_agent_manifests_pass_the_marker_check() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for manifest in AGENT_MANIFESTS {
@@ -1320,6 +1445,53 @@ mod tests {
             obs("// tracing::info!(?v)\nfn f() {}"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn rustfmt_layouts_split_over_lines_are_still_caught_with_the_right_line() {
+        let obs = |source: &str| check_logging_source("obs.rs", source, true).expect("rules");
+        // The shapes rustfmt produces for a long event.
+        let after_comma = "fn f() {\n    tracing::info!(\n        count = 3,\n        ?value,\n        \"x\"\n    );\n}\n";
+        let problems = obs(after_comma);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("obs.rs:4:"), "{problems:?}");
+        let after_paren =
+            "fn f() {\n    tracing::info!(\n        %value,\n        \"x\"\n    );\n}\n";
+        let problems = obs(after_paren);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("obs.rs:3:"), "{problems:?}");
+        let split_equals =
+            "fn f() {\n    tracing::info!(\n        value =\n            ?v,\n    );\n}\n";
+        assert_eq!(obs(split_equals).len(), 1);
+        // Two offenders on two lines are two problems, in line order.
+        let two = "fn f() {\n    tracing::info!(\n        ?a,\n        ?b,\n    );\n}\n";
+        let problems = obs(two);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("obs.rs:3:") && problems[1].starts_with("obs.rs:4:"));
+        // A split layout without formatting stays clean.
+        let fine = "fn f() -> Result<(), E> {\n    tracing::info!(\n        count = 3,\n        name = \"x\",\n    );\n    g(\n        a,\n        b,\n    )?;\n    Ok(())\n}\n";
+        assert_eq!(obs(fine), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_log_call_split_over_lines_is_caught_outside_obs() {
+        let problems = logging("fn f() {\n    tracing\n        ::info!(\"x\");\n}\n");
+        assert!(!problems.is_empty(), "{problems:?}");
+        let problems = logging("fn f() {\n    info!\n    (\"x\");\n}\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("lib.rs:2:"), "{problems:?}");
+    }
+
+    #[test]
+    fn raw_c_strings_are_blanked_like_raw_strings() {
+        assert_eq!(
+            logging(
+                "const A: &CStr = cr\"tracing::info!(x)\";\nconst B: &CStr = cr#\"println!(x)\"#;\n"
+            ),
+            Vec::<String>::new()
+        );
+        // An identifier ending in `cr` is not a raw string opener.
+        assert!(!logging("fn f() { let cr = 1; tracing::info!(cr); }").is_empty());
     }
 
     #[test]

@@ -55,14 +55,8 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
         .current_dir(root)
         .args(["check", "--manifest-path"])
         .arg(fixture.join("Cargo.toml"))
-        .args([
-            "--target-dir",
-            "target/compile-fail",
-            "--message-format",
-            "short",
-            "--color",
-            "never",
-        ])
+        // The human format: `--message-format short` drops the `note:` lines, and phrase 2 is in a note.
+        .args(["--target-dir", "target/compile-fail", "--color", "never"])
         .output()
         .map_err(|e| format!("failed to run cargo check on the fixture: {e}"))?;
     Ok(check_stderr(
@@ -75,13 +69,39 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
-    const BOTH: &str = "error: the trait bound `Weather: Tool<Ctx>` is not satisfied\n\
-        note: `Weather` is not a tool for this agent's context type\n\
-        help: build the agent with AgentBuilder::<YourContext>::new\n";
+    /// What rustc prints in its default (human) format for the fixture: phrase 1 on the `error:` line,
+    /// and phrase 2 in a `= note:` line below the snippet. `--message-format short` prints only the
+    /// first line of each diagnostic.
+    const BOTH: &str = "\
+error[E0277]: `Weather` is not a tool for this agent's context type `Ctx`
+  --> src/main.rs:12:24
+   |
+12 |     let tools = ToolSet::new().with(Weather);
+   |                                ---- ^^^^^^^ the trait `Tool<Ctx>` is not implemented for `Weather`
+   |                                |
+   |                                required by a bound introduced by this call
+   |
+   = note: build the agent with `AgentBuilder::<YourContext>::new`, or implement `Tool<C>` generically over `C`
+note: required by a bound in `ToolSet::<C>::with`
+  --> /x/src/tool/set.rs:40:20
+
+error: aborting due to 1 previous error
+";
+
+    /// The `short` format of the same diagnostic: phrase 1 only.
+    const SHORT: &str = "src/main.rs:12:24: error[E0277]: `Weather` is not a tool for this agent's context type `Ctx`\n\
+        error: aborting due to 1 previous error\n";
 
     #[test]
     fn both_phrases_present_and_a_failed_build_passes() {
         assert_eq!(check_stderr(false, BOTH), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_short_format_would_fail_the_check_because_it_drops_the_note() {
+        let problems = check_stderr(false, SHORT);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("AgentBuilder::<YourContext>::new"));
     }
 
     #[test]
