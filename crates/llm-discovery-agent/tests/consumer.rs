@@ -17,15 +17,14 @@
 
 use std::io::Write;
 
+#[cfg(feature = "file-store")]
+use llm_discovery_agent::FileStore;
+use llm_discovery_agent::mock::MockChatModel;
 use llm_discovery_agent::{
     Agent, AgentError, AgentEvent, ApprovalDecision, ApproverFn, DiscoveredModel, ModelPool,
     Opened, ProviderId, RunContext, Session, SessionId, Skill, SkillName, SkillSet, SkillTrust,
     SlotOptions, ToolName, ToolOutput, ToolSet, ToolSpec, ToolTraits, TurnInput,
 };
-// Step 3.2 removes this gate.
-#[cfg(any())]
-use llm_discovery_agent::FileStore;
-use llm_discovery_agent::mock::MockChatModel;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -125,9 +124,9 @@ async fn quick_start() -> Result<(), AgentError> {
         }))
         .build()?;
 
-    // Step 3.2 removes the first gate (`FileStore`), step 3.1 the second (`Session::open_or_create`); each
-    // takes its stand-in away. After 3.1 only `store` keeps a stand-in, until 3.2.
-    #[cfg(any())]
+    // Step 3.2 removed the `FileStore` gate; step 2.2b removes the `Session::open_or_create` one (it needs the
+    // agent's tools and approver to be wired), and with it the stand-in below.
+    #[cfg(feature = "file-store")]
     let store = std::sync::Arc::new(
         FileStore::builder("./sessions")
             .redactor(agent.redactor())
