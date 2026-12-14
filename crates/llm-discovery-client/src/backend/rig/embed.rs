@@ -13,6 +13,7 @@
 //! for when `dimensions` was set. Anything else is [`ClientError::Decode`] with both numbers (D53).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{ACCEPT, CONTENT_TYPE};
@@ -27,7 +28,7 @@ use crate::backend::is_one_of;
 use crate::chat::Usage;
 use crate::dispatch::Target;
 use crate::embed::{EmbeddingRequest, Embeddings};
-use crate::error::{ClientError, Scrubber};
+use crate::error::{ClientError, Scrubber, parse_retry_after};
 use crate::options::Protocol;
 use crate::transport::{Body, Transport, TransportError};
 
@@ -71,11 +72,12 @@ pub(super) async fn embed(
         .await
         .map_err(|e| transport_error(e, &ctx))?;
     let status = reply.status;
+    let retry_after = parse_retry_after(&reply.headers);
     let text = Body::bytes(reply.body)
         .await
         .map_err(|e| transport_error(e, &ctx))?;
     if !status.is_success() {
-        return Err(status_error(status.as_u16(), &text, &ctx));
+        return Err(status_error(status.as_u16(), &text, retry_after, &ctx));
     }
     decode(&text, &request, native, &ctx)
 }
@@ -86,7 +88,12 @@ pub(super) fn transport_error(error: TransportError, ctx: &ErrorContext<'_>) -> 
 
 /// A non-success reply: the body is at most 64 KiB (the transport truncates it), and goes through the
 /// scrub pipeline.
-pub(super) fn status_error(status: u16, body: &Bytes, ctx: &ErrorContext<'_>) -> ClientError {
+pub(super) fn status_error(
+    status: u16,
+    body: &Bytes,
+    retry_after: Option<Duration>,
+    ctx: &ErrorContext<'_>,
+) -> ClientError {
     match status {
         401 | 403 => ClientError::unauthorized(ctx.origin, ctx.model, status, ctx.key.is_some()),
         _ => ClientError::status_error(
@@ -94,6 +101,7 @@ pub(super) fn status_error(status: u16, body: &Bytes, ctx: &ErrorContext<'_>) ->
             ctx.model,
             status,
             &String::from_utf8_lossy(body),
+            retry_after,
             Scrubber::new(ctx.key),
         ),
     }
@@ -240,4 +248,30 @@ fn in_input_order(
         }
     }
     Ok(data.into_iter().map(|item| item.embedding).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> ErrorContext<'static> {
+        ErrorContext {
+            origin: "http://127.0.0.1:11434",
+            model: "tiny",
+            key: None,
+        }
+    }
+
+    #[test]
+    fn a_non_success_embed_reply_keeps_its_retry_after() {
+        let body = Bytes::from_static(b"{\"error\":\"slow down\"}");
+        let error = status_error(429, &body, Some(Duration::from_secs(3)), &ctx());
+        assert_eq!(error.status(), Some(429));
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(3)));
+        let none = status_error(503, &body, None, &ctx());
+        assert_eq!(none.retry_after(), None);
+        // An auth failure is its own variant and carries no hint.
+        let auth = status_error(401, &body, Some(Duration::from_secs(3)), &ctx());
+        assert_eq!(auth.retry_after(), None);
+    }
 }

@@ -69,7 +69,9 @@ pub use chat::{
 };
 pub use embed::{EmbeddingClient, EmbeddingModel, EmbeddingModelExt, EmbeddingRequest, Embeddings};
 pub use endpoint::EndpointClient;
-pub use error::{ApiKeyError, ClientError, ErrorKind, NoEndpointReason, PartKind, StallPhase};
+pub use error::{
+    ApiKeyError, ClientError, ContextOverflow, ErrorKind, NoEndpointReason, PartKind, StallPhase,
+};
 pub use key::ApiKey;
 pub use llm_discovery::{
     DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, ModelCard, ModelFeature, ProbeReport,

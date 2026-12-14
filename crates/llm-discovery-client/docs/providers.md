@@ -80,6 +80,23 @@ on the wire (whether the server then accepts it is the table above).
 
 <!-- generated:end -->
 
+## Context-window rejections
+
+`ClientError::context_overflow()` classifies a `Status` error as "the request did not fit the context
+window" when its status is 400, 413 or 422 **and** its message matches one of the patterns below. It reads
+only numbers out of the text. `kind()` still says `Server`. Each row was checked against the server's own
+source (the default branch, December 2026); the file is the one that builds the message.
+
+| Server | Pattern (case-insensitive) | Status | Numbers read | Source |
+| --- | --- | --- | --- | --- |
+| llama.cpp | `exceeds the available context size`, `is larger than the max context size` | 400 | the two sizes in the message, or the `n_prompt_tokens` and `n_ctx` fields of the error JSON | `tools/server/server-context.cpp` (`send_error` with `ERROR_TYPE_EXCEED_CONTEXT_SIZE`, in the prompt-processing step), `tools/server/server-task.cpp` (`server_task_result_error::to_json`, the two fields) |
+| vLLM | `maximum context length is` | 400 | the limit, and the prompt size after `your prompt contains` (`at least` allowed), `your request has` or `you requested` | `vllm/renderers/params.py` (`VLLMValidationError`: "This model's maximum context length is ...") |
+| SGLang | `exceeds the model's maximum context length`, `exceeds the maximum allowed length`, and the vLLM sentence it embeds | 400 | the limit after `maximum context length is`, the total after `You requested a total of`, or `Input length (N tokens)` and `maximum allowed length (M tokens)` | `python/sglang/srt/managers/tokenizer_manager.py` (`_validate_one_request`), `python/sglang/srt/managers/utils.py` (`get_context_length_sentence`, `get_input_length_error`) |
+| TGI | `` `inputs` must have less than ``, `` `inputs` tokens + `max_new_tokens` must be <= `` | 422 | the limit and the `Given:` size | `router/src/validation.rs` (`ValidationError::InputLength` and `MaxTotalTokens`), `router/src/server.rs` (`ValidationError` maps to 422) |
+| LiteLLM | `ContextWindowExceededError`, `context_length_exceeded` | 400 | none | `litellm/exceptions.py` (`ContextWindowExceededError`, status 400, message prefix `litellm.ContextWindowExceededError:`) |
+
+A 400 that matches none of these is not an overflow: the method returns `None`.
+
 Other things the client refuses on every wire: a base64 part over 8 MiB, a system message with a part that is
 not text, a document that is not a PDF and not UTF-8 text, an image, audio or video with no MIME type the
 wire can name, and an `extra_body` key that is the request itself (`model`, `messages`, `tools`,

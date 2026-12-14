@@ -524,6 +524,76 @@ impl fmt::Debug for ModelInfo {
     }
 }
 
+/// The wire form of [`ModelInfo`]: the origin is only ever `scheme://host:port`.
+#[derive(Serialize)]
+struct ModelInfoOut<'a> {
+    model_id: &'a str,
+    provider: Option<&'a ProviderId>,
+    origin: Option<String>,
+    protocol: Option<Protocol>,
+}
+
+#[derive(Deserialize)]
+struct ModelInfoIn {
+    model_id: String,
+    #[serde(default)]
+    provider: Option<ProviderId>,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    protocol: Option<Protocol>,
+}
+
+impl Serialize for ModelInfo {
+    /// Writes the origin as `scheme://host:port`: userinfo, path, query and fragment never reach the
+    /// output. An origin that has no host form (an opaque one) is written as absent.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ModelInfoOut {
+            model_id: &self.model_id,
+            provider: self.provider.as_ref(),
+            origin: self
+                .origin
+                .as_ref()
+                .map(origin_text)
+                .filter(|text| text != "null"),
+            protocol: self.protocol,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelInfo {
+    /// Reads the origin back into a `Url`. A value with a path other than `/`, a query, a fragment or
+    /// userinfo is rejected: a stored file must not smuggle a secret into a later log line.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ModelInfoIn::deserialize(deserializer)?;
+        let origin = wire
+            .origin
+            .map(|text| parse_origin(&text).map_err(serde::de::Error::custom))
+            .transpose()?;
+        Ok(Self {
+            model_id: wire.model_id,
+            provider: wire.provider,
+            origin,
+            protocol: wire.protocol,
+        })
+    }
+}
+
+/// Parses a bare `scheme://host[:port]` origin; anything more is an error that does not echo it.
+fn parse_origin(text: &str) -> Result<Url, &'static str> {
+    const BAD: &str =
+        "invalid origin: expected scheme://host[:port] with no userinfo, path, query or fragment";
+    let url = Url::parse(text).map_err(|_| BAD)?;
+    let bare = url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host().is_some();
+    if bare { Ok(url) } else { Err(BAD) }
+}
+
 /// A chat model: the object-safe trait that [`ChatClient`] and the [mock](crate::mock) implement, and
 /// that you can implement for your own fakes.
 ///
@@ -924,6 +994,86 @@ mod tests {
     fn roundtrip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(v: &T) {
         let json = serde_json::to_string(v).unwrap();
         assert_eq!(&serde_json::from_str::<T>(&json).unwrap(), v, "{json}");
+    }
+
+    const DIRTY_ORIGIN: &str =
+        "https://user:secret@host:8443/v1/chat?api_key=sk-abcdefghijklmnopqrstu";
+
+    fn info_with_origin(origin: &str) -> ModelInfo {
+        let mut info = ModelInfo::new("tiny");
+        info.provider = Some(ProviderId::VLLM);
+        info.origin = Some(Url::parse(origin).unwrap());
+        info.protocol = Some(Protocol::OpenAiCompatible);
+        info
+    }
+
+    #[test]
+    fn model_info_serializes_only_the_origin_and_round_trips() {
+        let info = info_with_origin(DIRTY_ORIGIN);
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(json.contains(r#""origin":"https://host:8443""#), "{json}");
+        for leak in ["user", "secret", "v1", "api_key", "sk-"] {
+            assert!(!json.contains(leak), "{leak} in {json}");
+        }
+        let back: ModelInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.model_id, "tiny");
+        assert_eq!(back.provider, Some(ProviderId::VLLM));
+        assert_eq!(back.protocol, Some(Protocol::OpenAiCompatible));
+        assert_eq!(back.origin.unwrap().as_str(), "https://host:8443/");
+        // A second trip is stable.
+        let again = serde_json::to_string(&info_with_origin("https://host:8443")).unwrap();
+        assert_eq!(again, json);
+    }
+
+    #[test]
+    fn model_info_without_optionals_round_trips() {
+        let info = ModelInfo::new("tiny");
+        let json = serde_json::to_string(&info).unwrap();
+        assert_eq!(
+            json,
+            r#"{"model_id":"tiny","provider":null,"origin":null,"protocol":null}"#
+        );
+        assert_eq!(serde_json::from_str::<ModelInfo>(&json).unwrap(), info);
+        // The optional keys may be missing.
+        let sparse: ModelInfo = serde_json::from_str(r#"{"model_id":"tiny"}"#).unwrap();
+        assert_eq!(sparse, info);
+    }
+
+    #[test]
+    fn model_info_origin_with_default_port_and_opaque_origin() {
+        let json = serde_json::to_string(&info_with_origin("http://localhost/x")).unwrap();
+        assert!(json.contains(r#""origin":"http://localhost""#), "{json}");
+        let opaque = serde_json::to_string(&info_with_origin("data:text/plain,hi")).unwrap();
+        assert!(opaque.contains(r#""origin":null"#), "{opaque}");
+    }
+
+    #[test]
+    fn model_info_deserialize_rejects_an_origin_with_more_than_scheme_host_port() {
+        for bad in [
+            "https://host:8443/v1",
+            "https://host:8443?x=1",
+            "https://host:8443/#frag",
+            "https://user@host:8443",
+            "https://user:pw@host:8443",
+            "not a url",
+            "",
+        ] {
+            let json = format!(r#"{{"model_id":"tiny","origin":"{bad}"}}"#);
+            let error = serde_json::from_str::<ModelInfo>(&json)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid origin"), "{bad:?}: {error}");
+            // The message never echoes the rejected value.
+            assert!(!error.contains("pw") && !error.contains("host:"), "{error}");
+        }
+        for good in [
+            "https://host:8443",
+            "https://host:8443/",
+            "http://127.0.0.1:11434",
+        ] {
+            let json = format!(r#"{{"model_id":"tiny","origin":"{good}"}}"#);
+            serde_json::from_str::<ModelInfo>(&json).expect(good);
+        }
     }
 
     fn full_request() -> ChatRequest {

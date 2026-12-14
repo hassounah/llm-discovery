@@ -8,7 +8,10 @@
 
 use std::time::Duration;
 
+use http::HeaderMap;
+use http::header::RETRY_AFTER;
 use llm_discovery::{sanitize_display, sanitize_multiline};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
@@ -290,6 +293,9 @@ pub enum ClientError {
         message: Option<String>,
         /// The start of the body (scrubbed).
         body: String,
+        /// The server's `Retry-After` hint, when it sent delta-seconds. An HTTP-date, or any value that
+        /// is not a plain number of seconds, gives `None`.
+        retry_after: Option<Duration>,
     },
     /// The server answered with a redirect. Redirects are never followed.
     #[non_exhaustive]
@@ -456,6 +462,140 @@ impl ClientError {
             _ => None,
         }
     }
+
+    /// The server's `Retry-After` hint, for a [`ClientError::Status`] whose reply carried one as a
+    /// number of seconds. An HTTP-date, or a value that is not a plain non-negative integer, gives
+    /// `None`. The value is the server's own: cap it before sleeping on it.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Status { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    /// Whether this error says the request did not fit the model's context window, and the numbers when
+    /// the server gave them.
+    ///
+    /// Only a [`ClientError::Status`] with HTTP 400, 413 or 422 (TGI's validation status) is classified,
+    /// and only when the server's own message matches one of its known patterns (llama.cpp, vLLM,
+    /// SGLang, TGI and LiteLLM; see `docs/providers.md` for each pattern and its source). `kind()` still
+    /// says [`ErrorKind::Server`]. Only numbers are parsed out of the text; none of it is kept.
+    #[must_use]
+    pub fn context_overflow(&self) -> Option<ContextOverflow> {
+        let Self::Status {
+            status: 400 | 413 | 422,
+            message,
+            body,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let text = message.as_deref().unwrap_or(body).to_lowercase();
+        let body = body.to_lowercase();
+        let hit = OVERFLOW_PATTERNS
+            .iter()
+            .any(|p| text.contains(p) || body.contains(p));
+        if !hit {
+            return None;
+        }
+        // The numbers may sit in the message or, for llama.cpp, in the JSON fields of the body.
+        let find = |markers: &[&str]| {
+            markers
+                .iter()
+                .find_map(|m| number_after(&text, m).or_else(|| number_after(&body, m)))
+        };
+        Some(ContextOverflow {
+            limit: find(LIMIT_MARKERS),
+            requested: find(REQUESTED_MARKERS),
+        })
+    }
+}
+
+/// What a context-window rejection says about the sizes, as far as the server said. See
+/// [`ClientError::context_overflow`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContextOverflow {
+    /// The model's context limit in tokens, when the server said it.
+    pub limit: Option<u64>,
+    /// The size of the rejected request in tokens, when the server said it.
+    pub requested: Option<u64>,
+}
+
+impl ContextOverflow {
+    /// A classification with the given sizes.
+    #[must_use]
+    pub fn new(limit: Option<u64>, requested: Option<u64>) -> Self {
+        Self { limit, requested }
+    }
+}
+
+/// Lower-case fragments of the context-window rejections, one group per server (the source of each is
+/// in `docs/providers.md`).
+const OVERFLOW_PATTERNS: &[&str] = &[
+    // llama.cpp
+    "exceeds the available context size",
+    "is larger than the max context size",
+    // vLLM (and the OpenAI-compatible servers that copy it)
+    "maximum context length is",
+    // SGLang
+    "exceeds the model's maximum context length",
+    "exceeds the maximum allowed length",
+    // TGI
+    "`inputs` must have less than",
+    "`inputs` tokens + `max_new_tokens` must be <=",
+    // LiteLLM
+    "contextwindowexceedederror",
+    "context_length_exceeded",
+];
+
+/// Where a limit follows, in the order they are tried.
+const LIMIT_MARKERS: &[&str] = &[
+    "maximum context length is",
+    "maximum context length of",
+    "maximum allowed length (",
+    "`inputs` must have less than",
+    "must be <=",
+    "available context size (",
+    "max context size (",
+    "n_ctx",
+];
+
+/// Where the request's size follows, in the order they are tried.
+const REQUESTED_MARKERS: &[&str] = &[
+    "you requested a total of",
+    "you requested",
+    "your request has",
+    "your prompt contains at least",
+    "your prompt contains",
+    "input length (",
+    "given:",
+    "request (",
+    "input (",
+    "n_prompt_tokens",
+];
+
+/// The unsigned number that follows `marker` in `text`, after spaces and the punctuation that
+/// separates a label from its value (`"n_ctx":4096`, `(4096 tokens)`, `Given: 5000`).
+fn number_after(text: &str, marker: &str) -> Option<u64> {
+    let rest = &text[text.find(marker)? + marker.len()..];
+    let rest = rest.trim_start_matches([' ', '\t', '"', ':', '=', '(']);
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// Reads a `Retry-After` header as delta-seconds. An HTTP-date, a sign, a fraction, an exponent, an
+/// empty value or one past `u64` gives `None`.
+pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let text = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().map(Duration::from_secs)
 }
 
 // The constructors below scrub server text; `map_error` and the clients call them.
@@ -607,6 +747,7 @@ impl ClientError {
         model: &str,
         status: u16,
         raw_body: &str,
+        retry_after: Option<Duration>,
         scrub: Scrubber<'_>,
     ) -> Self {
         Self::Status {
@@ -618,6 +759,7 @@ impl ClientError {
             message: parse_error_message(&scrub.redact(raw_body))
                 .map(|m| scrub.clean(&m, MAX_TEXT_BYTES)),
             body: scrub.clean(raw_body, MAX_TEXT_BYTES),
+            retry_after,
         }
     }
 
@@ -762,7 +904,8 @@ pub enum StallPhase {
 
 /// A coarse class of [`ClientError`], for branching.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// The caller's setup is wrong: the record, an option, the key or the request.
     Config,
@@ -842,6 +985,7 @@ mod tests {
             "m",
             400,
             &format!("{{\"error\":{{\"message\":\"bad {escaped}\"}}}}"),
+            None,
             scrub(&key),
         );
         let ClientError::Status { message, body, .. } = &err else {
@@ -911,6 +1055,7 @@ mod tests {
             "m",
             500,
             "<html>\nboom</html>",
+            None,
             Scrubber::none(),
         );
         assert_eq!(
@@ -922,6 +1067,7 @@ mod tests {
             "m",
             400,
             "{\"error\":\"bad\"}",
+            None,
             Scrubber::none(),
         );
         assert_eq!(e.to_string(), "http://h:1 answered HTTP 400 for 'm': bad");
@@ -983,9 +1129,17 @@ mod tests {
                 "llama3",
                 429,
                 "{\"error\":{\"message\":\"slow down\"}}",
+                None,
                 Scrubber::none(),
             ),
-            ClientError::status_error(&origin(), "llama3", 502, "bad gateway", Scrubber::none()),
+            ClientError::status_error(
+                &origin(),
+                "llama3",
+                502,
+                "bad gateway",
+                None,
+                Scrubber::none(),
+            ),
             ClientError::Redirect {
                 origin: origin(),
                 model: model(),
@@ -1150,7 +1304,8 @@ mod tests {
 
     #[test]
     fn transient_and_status_follow_the_retry_table() {
-        let status = |s: u16| ClientError::status_error("http://h:1", "m", s, "", Scrubber::none());
+        let status =
+            |s: u16| ClientError::status_error("http://h:1", "m", s, "", None, Scrubber::none());
         for s in [408, 425, 429, 500, 502, 599] {
             assert!(status(s).is_transient(), "{s}");
         }
@@ -1253,7 +1408,7 @@ mod tests {
             ];
             for form in forms {
                 let body = format!("{{\"error\":{{\"message\":\"bad {form} end\"}}}}");
-                let err = ClientError::status_error("http://h:1", "m", 400, &body, scrub);
+                let err = ClientError::status_error("http://h:1", "m", 400, &body, None, scrub);
                 let shown = format!("{err} {err:?}");
                 assert!(!shown.contains(text), "{text} / {form}: {shown}");
                 assert!(!shown.contains(&escaped), "{text} / {form}: {shown}");
@@ -1305,7 +1460,7 @@ mod tests {
         let errors = [
             ClientError::connect(dirty, dirty, "r", none),
             ClientError::tls(dirty, dirty, "r", none),
-            ClientError::status_error(dirty, dirty, 500, "b", none),
+            ClientError::status_error(dirty, dirty, 500, "b", None, none),
             ClientError::decode(dirty, Some(dirty), "r", none),
             ClientError::backend(dirty, "r", none),
             ClientError::no_usable_endpoint(dirty, NoEndpointReason::EmptyModelId),
@@ -1424,5 +1579,260 @@ mod tests {
         ] {
             assert!(ERRORS_PAGE.contains(needle), "the page lacks {needle}");
         }
+    }
+
+    const ALL_KINDS: [ErrorKind; 10] = [
+        ErrorKind::Config,
+        ErrorKind::Auth,
+        ErrorKind::Connect,
+        ErrorKind::Tls,
+        ErrorKind::Timeout,
+        ErrorKind::Server,
+        ErrorKind::Protocol,
+        ErrorKind::Unsupported,
+        ErrorKind::Limit,
+        ErrorKind::Output,
+    ];
+
+    #[test]
+    fn every_error_kind_round_trips_and_its_names_are_pinned() {
+        let mut names = Vec::new();
+        for kind in ALL_KINDS {
+            let json = serde_json::to_string(&kind).expect("serialize");
+            let back: ErrorKind = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, kind, "{json}");
+            names.push(json);
+        }
+        insta::assert_snapshot!(names.join("\n"));
+        // `Hash` is part of the contract: a kind keys a map.
+        let set: std::collections::HashSet<ErrorKind> = ALL_KINDS.into_iter().collect();
+        assert_eq!(set.len(), ALL_KINDS.len());
+    }
+
+    fn headers(value: &str) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        map.insert(RETRY_AFTER, value.parse().expect("a header value"));
+        map
+    }
+
+    #[test]
+    fn retry_after_reads_delta_seconds_only() {
+        assert_eq!(
+            parse_retry_after(&headers("3")),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            parse_retry_after(&headers(" 120 ")),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(parse_retry_after(&headers("0")), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after(&headers("18446744073709551615")),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        for hostile in [
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "-1",
+            "+5",
+            "abc",
+            "1e3",
+            "2.5",
+            "",
+            "   ",
+            "99999999999999999999999",
+            "3 4",
+        ] {
+            assert_eq!(parse_retry_after(&headers(hostile)), None, "{hostile:?}");
+        }
+        assert_eq!(parse_retry_after(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn retry_after_leaves_display_kind_and_transience_alone() {
+        let with = |retry_after| {
+            ClientError::status_error(
+                "http://h:1",
+                "m",
+                429,
+                "{\"error\":\"slow down\"}",
+                retry_after,
+                Scrubber::none(),
+            )
+        };
+        let (a, b) = (with(None), with(Some(Duration::from_secs(3))));
+        assert_eq!(a.to_string(), b.to_string());
+        assert_eq!(a.kind(), b.kind());
+        assert_eq!(a.is_transient(), b.is_transient());
+        assert!(b.is_transient());
+        assert_eq!(a.retry_after(), None);
+        assert_eq!(b.retry_after(), Some(Duration::from_secs(3)));
+        let other = ClientError::timeout("http://h:1", "m", Duration::from_secs(1));
+        assert_eq!(other.retry_after(), None);
+    }
+
+    fn rejected(status: u16, body: &str) -> ClientError {
+        ClientError::status_error("http://h:1", "m", status, body, None, Scrubber::none())
+    }
+
+    fn overflow(limit: Option<u64>, requested: Option<u64>) -> Option<ContextOverflow> {
+        Some(ContextOverflow::new(limit, requested))
+    }
+
+    #[test]
+    fn each_server_context_rejection_is_classified_with_and_without_numbers() {
+        // (server, status, body, the numbers it carries)
+        let cases: Vec<(&str, u16, &str, Option<ContextOverflow>)> = vec![
+            (
+                "llama.cpp, numbers in the message",
+                400,
+                r#"{"error":{"code":400,"message":"request (5000 tokens) exceeds the available context size (4096 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":5000,"n_ctx":4096}}"#,
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "llama.cpp, input form",
+                400,
+                r#"{"error":{"code":400,"message":"input (5000 tokens) is larger than the max context size (4096 tokens). skipping","type":"exceed_context_size_error"}}"#,
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "llama.cpp, numbers only in the JSON fields",
+                400,
+                r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"},"n_prompt_tokens":5000,"n_ctx":4096}"#,
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "llama.cpp, no numbers",
+                400,
+                r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}}"#,
+                overflow(None, None),
+            ),
+            (
+                "vLLM, prompt form",
+                400,
+                r#"{"error":{"message":"This model's maximum context length is 4096 tokens. However, your prompt contains 5000 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.","type":"BadRequestError","code":400}}"#,
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "vLLM, at least",
+                400,
+                r#"{"error":{"message":"This model's maximum context length is 4096 tokens. However, your prompt contains at least 4097 input tokens, which exceeds this limit even without any output tokens."}}"#,
+                overflow(Some(4096), Some(4097)),
+            ),
+            (
+                "vLLM, request form",
+                400,
+                r#"{"object":"error","message":"This model's maximum context length is 4096 tokens. However, your request has 5000 input tokens. Please reduce the length of the input messages.","type":"BadRequestError","code":400}"#,
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "vLLM, completion form",
+                400,
+                r#"{"error":{"message":"This model's maximum context length is 4096 tokens. However, you requested 5100 tokens (5000 in the messages, 100 in the completion)."}}"#,
+                overflow(Some(4096), Some(5100)),
+            ),
+            (
+                "vLLM, no numbers",
+                400,
+                r#"{"error":{"message":"This model's maximum context length is exceeded"}}"#,
+                overflow(None, None),
+            ),
+            (
+                "SGLang",
+                400,
+                r#"{"object":"error","message":"Requested token count exceeds the model's maximum context length. This model's maximum context length is 4096 tokens on this server. You requested a total of 5100 tokens: 5000 tokens from the input messages and 100 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit.","type":"BadRequestError","code":400}"#,
+                overflow(Some(4096), Some(5100)),
+            ),
+            (
+                "SGLang, input form",
+                400,
+                "Input length (5000 tokens) exceeds the maximum allowed length (4096 tokens). This model's maximum context length is 4096 tokens on this server. ",
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "TGI",
+                422,
+                r#"{"error":"Input validation error: `inputs` must have less than 4096 tokens. Given: 5000","error_type":"validation"}"#,
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "TGI, total form",
+                422,
+                r#"{"error":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 5000 `inputs` tokens and 100 `max_new_tokens`","error_type":"validation"}"#,
+                overflow(Some(4096), Some(5000)),
+            ),
+            (
+                "LiteLLM",
+                400,
+                r#"{"error":{"message":"litellm.ContextWindowExceededError: ContextWindowExceededError: OpenAIException - Input tokens exceed the configured limit","type":"invalid_request_error","code":"400"}}"#,
+                overflow(None, None),
+            ),
+            (
+                "OpenAI code",
+                400,
+                r#"{"error":{"message":"too long","code":"context_length_exceeded"}}"#,
+                overflow(None, None),
+            ),
+        ];
+        for (server, status, body, want) in cases {
+            assert_eq!(rejected(status, body).context_overflow(), want, "{server}");
+        }
+    }
+
+    #[test]
+    fn a_status_that_is_not_an_overflow_is_not_classified() {
+        for (status, body) in [
+            (400, r#"{"error":{"message":"unknown parameter: foo"}}"#),
+            (400, ""),
+            (500, "This model's maximum context length is 4096 tokens."),
+            (404, "This model's maximum context length is 4096 tokens."),
+            (
+                422,
+                r#"{"error":"Template error: missing variable","error_type":"template"}"#,
+            ),
+            (
+                429,
+                "the request exceeds the available context size, try increasing it",
+            ),
+        ] {
+            assert_eq!(
+                rejected(status, body).context_overflow(),
+                None,
+                "{status} {body}"
+            );
+        }
+        let unauthorized = ClientError::unauthorized("http://h:1", "m", 401, false);
+        assert_eq!(unauthorized.context_overflow(), None);
+    }
+
+    #[test]
+    fn a_413_is_classified_and_kind_does_not_change() {
+        let error = rejected(413, "This model's maximum context length is 8192 tokens.");
+        assert_eq!(error.context_overflow(), overflow(Some(8192), None));
+        assert_eq!(error.kind(), ErrorKind::Server);
+    }
+
+    #[test]
+    fn hostile_numbers_in_a_rejection_do_not_panic_or_parse() {
+        for body in [
+            "This model's maximum context length is 99999999999999999999999 tokens.",
+            "This model's maximum context length is -5 tokens. your request has abc",
+            "This model's maximum context length is",
+            "n_ctx",
+        ] {
+            let found = rejected(400, body).context_overflow();
+            if let Some(found) = found {
+                assert_eq!(found.limit, None, "{body}");
+                assert_eq!(found.requested, None, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn context_overflow_serializes_with_its_field_names() {
+        let value = ContextOverflow::new(Some(4096), None);
+        let json = serde_json::to_string(&value).expect("serialize");
+        assert_eq!(json, r#"{"limit":4096,"requested":null}"#);
+        let back: ContextOverflow = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, value);
     }
 }

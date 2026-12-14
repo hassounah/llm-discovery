@@ -12,11 +12,15 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures_util::stream;
 use llm_discovery::ModelFeature;
 
-use crate::chat::{ChatEvent, ChatModel, ChatRequest, ChatResponse, ChatStream, ModelInfo};
+use crate::chat::{
+    ChatEvent, ChatModel, ChatRequest, ChatResponse, ChatStream, FinishReason, ModelInfo,
+};
 use crate::embed::{EmbeddingModel, EmbeddingRequest, Embeddings};
 use crate::error::{ClientError, Scrubber};
+use crate::message::{AiMessage, ToolCall};
 use crate::support::Support;
 
 /// The origin the mocks put in their errors.
@@ -34,14 +38,68 @@ pub enum MockFailure {
     Connect,
     /// The server answered 401.
     Unauthorized,
+    /// The server answered with this HTTP status and this body. For a body built at run time, use
+    /// [`MockChatModel::fail_with_body`].
+    StatusWithBody {
+        /// The HTTP status.
+        status: u16,
+        /// The reply body.
+        body: &'static str,
+    },
+    /// The server answered HTTP 400 with a context-window rejection (a vLLM-style message) that
+    /// [`ClientError::context_overflow`] classifies, carrying whichever sizes are `Some`.
+    ContextOverflow {
+        /// The model's limit in tokens.
+        limit: Option<u64>,
+        /// The request's size in tokens.
+        requested: Option<u64>,
+    },
+    /// The server answered HTTP 429 with `Retry-After: <retry_after_secs>`.
+    RateLimited {
+        /// The `Retry-After` delta-seconds.
+        retry_after_secs: u64,
+    },
+}
+
+/// The body a [`MockFailure::ContextOverflow`] answers with.
+fn overflow_body(limit: Option<u64>, requested: Option<u64>) -> String {
+    match (limit, requested) {
+        (Some(l), Some(r)) => format!(
+            "This model's maximum context length is {l} tokens. However, your request has {r} input tokens."
+        ),
+        (Some(l), None) => format!("This model's maximum context length is {l} tokens."),
+        (None, Some(r)) => format!(
+            "This model's maximum context length is exceeded: your request has {r} input tokens."
+        ),
+        (None, None) => "This model's maximum context length is exceeded.".to_owned(),
+    }
 }
 
 impl MockFailure {
     fn error(self, model: &str) -> ClientError {
         match self {
             Self::Status(code) => {
-                ClientError::status_error(MOCK_ORIGIN, model, code, "", Scrubber::none())
+                ClientError::status_error(MOCK_ORIGIN, model, code, "", None, Scrubber::none())
             }
+            Self::StatusWithBody { status, body } => {
+                ClientError::status_error(MOCK_ORIGIN, model, status, body, None, Scrubber::none())
+            }
+            Self::ContextOverflow { limit, requested } => ClientError::status_error(
+                MOCK_ORIGIN,
+                model,
+                400,
+                &overflow_body(limit, requested),
+                None,
+                Scrubber::none(),
+            ),
+            Self::RateLimited { retry_after_secs } => ClientError::status_error(
+                MOCK_ORIGIN,
+                model,
+                429,
+                "",
+                Some(Duration::from_secs(retry_after_secs)),
+                Scrubber::none(),
+            ),
             Self::Timeout => ClientError::timeout(MOCK_ORIGIN, model, Duration::from_secs(30)),
             Self::Connect => {
                 ClientError::connect(MOCK_ORIGIN, model, "connection refused", Scrubber::none())
@@ -56,6 +114,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn body_error(model: &str, status: u16, body: &str) -> ClientError {
+    ClientError::status_error(MOCK_ORIGIN, model, status, body, None, Scrubber::none())
+}
+
 fn nothing_scripted(model: &str) -> ClientError {
     ClientError::backend(
         MOCK_ORIGIN,
@@ -68,6 +130,9 @@ enum ChatStep {
     Reply(ChatResponse),
     Events(Vec<ChatEvent>),
     Fail(MockFailure),
+    FailBody(u16, String),
+    StreamThenFail(Vec<ChatEvent>, MockFailure),
+    Hang,
 }
 
 struct ChatState {
@@ -117,6 +182,40 @@ impl MockChatModel {
     #[must_use]
     pub fn fail(self, failure: MockFailure) -> Self {
         self.push(ChatStep::Fail(failure))
+    }
+
+    /// Scripts a reply with the given text, tool calls and finish reason.
+    #[must_use]
+    pub fn reply_with_finish(
+        self,
+        text: impl Into<String>,
+        calls: Vec<ToolCall>,
+        finish: FinishReason,
+    ) -> Self {
+        let mut message = AiMessage::new(text);
+        message.tool_calls = calls;
+        self.reply(ChatResponse::new(message, finish))
+    }
+
+    /// Scripts an HTTP error whose body is built at run time (a canary, overflow numbers).
+    ///
+    /// The body goes through the same scrub pipeline as a real server's.
+    #[must_use]
+    pub fn fail_with_body(self, status: u16, body: impl Into<String>) -> Self {
+        self.push(ChatStep::FailBody(status, body.into()))
+    }
+
+    /// Scripts a stream that yields `events` and then fails with `failure`. `chat` fails with it too.
+    #[must_use]
+    pub fn reply_stream_then_fail(self, events: Vec<ChatEvent>, failure: MockFailure) -> Self {
+        self.push(ChatStep::StreamThenFail(events, failure))
+    }
+
+    /// Scripts a call that never completes: `chat` never resolves and `stream` never yields. Drop the
+    /// future or the stream to end it (a cancel test does).
+    #[must_use]
+    pub fn hang(self) -> Self {
+        self.push(ChatStep::Hang)
     }
 
     /// Sets what `supports` answers for a feature. Other features are `Unknown`.
@@ -207,6 +306,15 @@ impl ChatModel for MockChatModel {
                         .await
                 }
                 Some(ChatStep::Fail(failure)) => Err(failure.error(&model)),
+                Some(ChatStep::FailBody(status, body)) => Err(body_error(&model, status, &body)),
+                Some(ChatStep::StreamThenFail(events, failure)) => {
+                    let items = events
+                        .into_iter()
+                        .map(Ok)
+                        .chain([Err(failure.error(&model))]);
+                    ChatStream::from_events(items).collect_response().await
+                }
+                Some(ChatStep::Hang) => std::future::pending().await,
                 None => Err(nothing_scripted(&model)),
             }
         })
@@ -223,6 +331,16 @@ impl ChatModel for MockChatModel {
             Ok(Some(ChatStep::Fail(failure))) => {
                 ChatStream::from_events([Err(failure.error(model))])
             }
+            Ok(Some(ChatStep::FailBody(status, body))) => {
+                ChatStream::from_events([Err(body_error(model, status, &body))])
+            }
+            Ok(Some(ChatStep::StreamThenFail(events, failure))) => ChatStream::from_events(
+                events
+                    .into_iter()
+                    .map(Ok)
+                    .chain([Err(failure.error(model))]),
+            ),
+            Ok(Some(ChatStep::Hang)) => ChatStream::from_stream(stream::pending()),
             Ok(None) => ChatStream::from_events([Err(nothing_scripted(model))]),
         }
     }
@@ -348,9 +466,10 @@ mod tests {
     use futures_util::StreamExt;
 
     use super::*;
-    use crate::chat::FinishReason;
-    use crate::message::{AiMessage, ToolCall};
+    use crate::error::ContextOverflow;
     use crate::{ChatModelExt, EmbeddingModelExt};
+
+    static_assertions::assert_impl_all!(MockFailure: Copy, Eq);
 
     fn reply(text: &str) -> ChatResponse {
         ChatResponse::new(AiMessage::new(text), FinishReason::Stop)
@@ -507,5 +626,168 @@ mod tests {
         assert_eq!(model.describe().model_id, "e");
         assert_eq!(model.model_id(), "e");
         assert!(format!("{model:?}").contains("MockEmbeddingModel"));
+    }
+
+    fn done(text: &str) -> ChatEvent {
+        ChatEvent::Done(reply(text))
+    }
+
+    #[tokio::test]
+    async fn the_new_failures_carry_what_they_promise() {
+        let model = MockChatModel::new("m")
+            .fail(MockFailure::ContextOverflow {
+                limit: Some(4096),
+                requested: Some(5000),
+            })
+            .fail(MockFailure::ContextOverflow {
+                limit: None,
+                requested: None,
+            })
+            .fail(MockFailure::RateLimited {
+                retry_after_secs: 7,
+            })
+            .fail(MockFailure::StatusWithBody {
+                status: 503,
+                body: "overloaded",
+            })
+            .fail(MockFailure::Status(500));
+        let e = model.invoke("a").await.unwrap_err();
+        assert_eq!(e.status(), Some(400));
+        assert_eq!(
+            e.context_overflow(),
+            Some(ContextOverflow::new(Some(4096), Some(5000)))
+        );
+        let e = model.invoke("b").await.unwrap_err();
+        assert_eq!(e.context_overflow(), Some(ContextOverflow::new(None, None)));
+        let e = model.invoke("c").await.unwrap_err();
+        assert_eq!(e.status(), Some(429));
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(7)));
+        assert!(e.is_transient());
+        let e = model.invoke("d").await.unwrap_err();
+        assert!(e.to_string().contains("overloaded"), "{e}");
+        assert_eq!(e.context_overflow(), None);
+        assert_eq!(model.invoke("e").await.unwrap_err().retry_after(), None);
+    }
+
+    #[tokio::test]
+    async fn the_new_failures_stream_too() {
+        let model = MockChatModel::new("m")
+            .fail(MockFailure::RateLimited {
+                retry_after_secs: 2,
+            })
+            .fail(MockFailure::ContextOverflow {
+                limit: Some(10),
+                requested: None,
+            });
+        let e = ChatModel::stream(&model, "x".into())
+            .collect_response()
+            .await
+            .unwrap_err();
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(2)));
+        let e = ChatModel::stream(&model, "x".into())
+            .collect_response()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.context_overflow(),
+            Some(ContextOverflow::new(Some(10), None))
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_with_body_builds_the_body_at_run_time() {
+        let limit = 2048;
+        let model = MockChatModel::new("m")
+            .fail_with_body(
+                400,
+                format!("This model's maximum context length is {limit} tokens."),
+            )
+            .fail_with_body(500, "boom");
+        let e = model.invoke("a").await.unwrap_err();
+        assert_eq!(
+            e.context_overflow(),
+            Some(ContextOverflow::new(Some(2048), None))
+        );
+        let e = ChatModel::stream(&model, "x".into())
+            .collect_response()
+            .await
+            .unwrap_err();
+        assert_eq!(e.status(), Some(500));
+        assert!(e.to_string().contains("boom"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn fail_with_body_goes_through_the_mock_scrub_without_a_key() {
+        let model = MockChatModel::new("m").fail_with_body(500, "line one\nline two");
+        let shown = model.invoke("a").await.unwrap_err().to_string();
+        assert!(!shown.contains('\n'), "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_then_a_failure_yields_the_events_then_the_error() {
+        let events = vec![
+            ChatEvent::TextDelta("par".into()),
+            ChatEvent::TextDelta("tial".into()),
+        ];
+        let model = MockChatModel::new("m")
+            .reply_stream_then_fail(events.clone(), MockFailure::Timeout)
+            .reply_stream_then_fail(events.clone(), MockFailure::Connect);
+        let mut stream = ChatModel::stream(&model, "x".into());
+        assert_eq!(stream.next().await.unwrap().unwrap(), events[0]);
+        assert_eq!(stream.next().await.unwrap().unwrap(), events[1]);
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(error, ClientError::Timeout { .. }), "{error:?}");
+        assert!(stream.next().await.is_none());
+        // The unary path fails with the same error.
+        let error = model.invoke("y").await.unwrap_err();
+        assert!(matches!(error, ClientError::Connect { .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn reply_with_finish_sets_text_calls_and_reason() {
+        let call = ToolCall::new("1", "weather", serde_json::json!({"city": "Oslo"}));
+        let model = MockChatModel::new("m")
+            .reply_with_finish("", vec![call.clone()], FinishReason::ToolCalls)
+            .reply_with_finish("cut", vec![], FinishReason::Length);
+        let first = model.chat("a".into()).await.unwrap();
+        assert_eq!(first.message.tool_calls, vec![call]);
+        assert_eq!(first.finish_reason, FinishReason::ToolCalls);
+        let second = ChatModel::stream(&model, "b".into())
+            .collect_response()
+            .await
+            .unwrap();
+        assert_eq!(second.message.text, "cut");
+        assert_eq!(second.finish_reason, FinishReason::Length);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_unary_call_never_resolves() {
+        let model = MockChatModel::new("m").hang().reply(reply("after"));
+        let outcome = tokio::time::timeout(Duration::from_secs(3600), model.invoke("a")).await;
+        assert!(outcome.is_err(), "a hung call resolved");
+        // The script moved on: the next call gets the next step.
+        assert_eq!(model.invoke("b").await.unwrap().text, "after");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_stream_never_yields_and_dropping_it_leaves_no_task() {
+        let model = MockChatModel::new("m").hang().reply_stream(vec![done("x")]);
+        let mut stream = ChatModel::stream(&model, "a".into());
+        let outcome = tokio::time::timeout(Duration::from_secs(3600), stream.next()).await;
+        assert!(outcome.is_err(), "a hung stream yielded");
+        drop(stream);
+
+        // A task that owns a hung stream is ended by an abort, and nothing outlives it.
+        let mut hung = ChatModel::stream(&MockChatModel::new("h").hang(), "a".into());
+        let task = tokio::spawn(async move { hung.next().await });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let alive = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        assert_eq!(alive, 0, "a task is still alive");
+        // The mock itself still works.
+        assert_eq!(model.invoke("b").await.unwrap().text, "x");
     }
 }

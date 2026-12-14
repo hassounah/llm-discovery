@@ -21,7 +21,7 @@ use url::Url;
 use super::convert::ErrorContext;
 use super::embed::{status_error, transport_error};
 use crate::dispatch::Target;
-use crate::error::{ClientError, Scrubber};
+use crate::error::{ClientError, Scrubber, parse_retry_after};
 use crate::options::Protocol;
 use crate::transport::{Body, Transport};
 
@@ -185,12 +185,13 @@ async fn get(
         .await
         .map_err(|e| transport_error(e, ctx))?;
     let status = reply.status;
+    let retry_after = parse_retry_after(&reply.headers);
     let body = Body::bytes_capped(reply.body, budget)
         .await
         .map_err(|e| transport_error(e, ctx))?;
     if status.is_success() {
         Ok(body)
     } else {
-        Err(status_error(status.as_u16(), &body, ctx))
+        Err(status_error(status.as_u16(), &body, retry_after, ctx))
     }
 }
