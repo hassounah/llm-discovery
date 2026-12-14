@@ -1,8 +1,5 @@
 //! The output cap, the ceilings and the output fence (D52, D53, D80, D82).
 
-// Called by the dispatcher, which step 2.2b wires into the agent.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::time::Duration;
 
 use llm_discovery_client::ToolOutput;

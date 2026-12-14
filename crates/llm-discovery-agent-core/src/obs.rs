@@ -411,6 +411,14 @@ pub(crate) fn unbounded(which: Unbounded) {
     tracing::warn!(target: "llm_discovery_agent::turn", limit = unbounded_code(which), "no limit set");
 }
 
+/// `trust_tool_hints(false)` is set: a tool's own approval mark no longer forces a question (WARN, D78).
+pub(crate) fn tool_hints_untrusted() {
+    tracing::warn!(
+        target: "llm_discovery_agent::tool",
+        "tool approval hints are not trusted; the policy alone decides"
+    );
+}
+
 /// A supervised turn was detached because its consumer stalled (WARN).
 pub(crate) fn consumer_detached(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "consumer detached");

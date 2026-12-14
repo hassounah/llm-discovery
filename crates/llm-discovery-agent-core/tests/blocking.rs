@@ -416,10 +416,7 @@ fn the_runtime_has_two_named_workers_and_time() {
 
 // ------------------------------------------------------------------------------------------ 4.3-A7
 
-// The dispatcher is step 2.3's, in lane 2 until MP4; this branch has only its seam, so the call is not run
-// yet. Remove the `ignore` when MP4 lands (task 2.2b).
 #[test]
-#[ignore = "needs the real dispatcher of step 2.3 (MP4)"]
 fn a_sync_approver_and_a_sync_tool_answer_through_the_blocking_agent() {
     let _g = serial();
     let asked = Arc::new(AtomicUsize::new(0));

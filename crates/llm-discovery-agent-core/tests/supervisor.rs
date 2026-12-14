@@ -15,14 +15,15 @@ use std::time::Duration;
 
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
-    AdmissionError, Agent, AgentError, AgentEvent, BoxFuture, CancelReason, Checkpoint,
+    AdmissionError, Agent, AgentError, AgentEvent, BoxFuture, CancelReason, Checkpoint, FnTool,
     HistoryStore, Hook, HookAction, LoadReport, MemoryStore, Message, NewRecord, Record,
     RunContext, RunOutcome, Session, SessionId, SessionState, StopReason, StoreError, StoreLock,
-    Supervisor, SupervisorConfig, SupervisorStats, TurnContext, TurnHandle, TurnInput,
+    Supervisor, SupervisorConfig, SupervisorStats, ToolError, ToolOutput, ToolResult, ToolSpec,
+    TurnContext, TurnHandle, TurnInput,
 };
 
 use common::session_scenarios::{agent_of, records};
-use common::{builder, said};
+use common::{asks, builder, call, said};
 
 fn id(name: &str) -> SessionId {
     SessionId::new(name).unwrap()
@@ -388,6 +389,55 @@ async fn the_watchdog_cancels_a_cooperative_turn_at_the_timeout() {
             ..
         }
     ));
+}
+
+/// T8 re-run with a real tool (step 2.2b): the tool ignores the cancel, and the dispatcher drops it after
+/// `tool_cancel_grace` (2 s), which is inside the watchdog's grace (5 s). The loop closes the turn itself.
+#[tokio::test(start_paused = true)]
+async fn the_watchdog_cancel_drops_a_real_tool_that_ignores_it_and_the_loop_closes_the_turn() {
+    let store = memory();
+    let session = open(&store, "tool").await;
+    let stuck = FnTool::<()>::new(
+        ToolSpec::new(
+            "stuck",
+            "never returns",
+            serde_json::json!({"type": "object"}),
+        ),
+        |_: serde_json::Value, _cx| async {
+            std::future::pending::<()>().await;
+            Ok(ToolOutput::text("unreachable"))
+        },
+    );
+    let (_, b) = builder(MockChatModel::new("m").reply(asks(vec![call("c1", "stuck")])));
+    let agent = b.tool(stuck).build().unwrap();
+    let config = SupervisorConfig::new()
+        .with_turn_timeout(Some(Duration::from_secs(10)))
+        .with_grace(Duration::from_secs(5));
+    let sup = Supervisor::new(config);
+    let handle = start(&sup, &agent, &session, "go").unwrap();
+    let outcome = handle.outcome().await.unwrap();
+    assert_eq!(cancelled_with(&outcome), Some(&CancelReason::Timeout));
+    assert!(matches!(
+        &outcome.steps[0].tools[0].result,
+        ToolResult::Error {
+            error: ToolError::Cancelled,
+            ..
+        }
+    ));
+    let ends: Vec<_> = records(&store, session.id())
+        .await
+        .into_iter()
+        .filter(|r| matches!(r, Record::TurnEnd { .. }))
+        .collect();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert!(matches!(
+        &ends[0],
+        Record::TurnEnd {
+            recovered: false,
+            ..
+        }
+    ));
+    assert_eq!(sup.stats(), SupervisorStats::default());
 }
 
 #[tokio::test(start_paused = true)]

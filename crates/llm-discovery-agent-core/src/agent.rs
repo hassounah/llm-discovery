@@ -13,9 +13,9 @@ use llm_discovery_client::{Message, ModelInfo};
 
 use crate::config::{AgentConfig, Priority, Sampling};
 use crate::context::{ContextManager, PromptSource, TokenCounter};
-use crate::dispatch::{Dispatcher, StubDispatcher};
+use crate::dispatch::Dispatcher;
 use crate::error::{AgentError, ConfigError};
-use crate::ids::{SessionId, ToolName, TurnId};
+use crate::ids::{NameError, NameKind, SessionId, ToolName, TurnId};
 use crate::obs::{self, Unbounded};
 use crate::policy::{AllowAll, Approver, Hook, ToolPolicy};
 use crate::pool::{ModelPool, ModelRequirements};
@@ -26,6 +26,7 @@ use crate::session::{Busy, Session};
 use crate::skill::{
     SelectAll, SkillName, SkillSelector, SkillSet, SkillSource, SkillTrust, ToolGating,
 };
+use crate::tool::dispatcher::ToolDispatcher;
 use crate::tool::{Tool, ToolSet};
 
 /// What a run carries for the app. `C` is never inspected (D1).
@@ -724,12 +725,20 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     ///
     /// A `ConfigError` for: a duplicate or invalid tool name; a source prefix that is empty or not a valid
     /// name part; a tool named like `SkillConfig.tool_name`; an invalid fence override (D81); a short secret
-    /// (D104). The checks that need the dispatcher (a marked tool with no approver, a static skill naming a
-    /// missing tool) arrive with step 2.2b.
+    /// (D104). The three build checks of outcome 9 run here too: a marked tool with no way to approve it (D78),
+    /// source prefixes and the names they could collide with (D80), and a static skill set that names a tool
+    /// nothing provides (D97).
     pub fn build(self) -> Result<Agent<C>, AgentError> {
         self.config.notices.validate()?;
         check_limits(&self.config)?;
         self.check_tool_names()?;
+        let has_approval_path =
+            self.approver.is_some() || self.inherit_approver || self.allow_unapproved_marked_tools;
+        self.tools.check_build(&self.config, has_approval_path)?;
+        self.check_skill_tools()?;
+        if !self.config.approval.trust_tool_hints {
+            obs::tool_hints_untrusted();
+        }
         let mut redactor = match &self.redactor {
             Some(shared) => (**shared).clone(),
             None => Redactor::new(),
@@ -741,6 +750,16 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         let policy = self.policy.unwrap_or_else(|| Arc::new(AllowAll));
         let context = default_context(self.context, self.without_context);
         warn_unbounded(&self.config);
+        let redactor = Arc::new(redactor);
+        let dispatcher = Arc::new(ToolDispatcher::new(
+            &self.tools,
+            Arc::clone(&policy),
+            self.approver.clone(),
+            &self.hooks,
+            &self.config,
+            Arc::clone(&redactor),
+            self.redact_content,
+        ));
         Ok(Agent {
             inner: Arc::new(AgentInner {
                 pool: self.pool,
@@ -758,20 +777,39 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                 hooks: self.hooks,
                 context,
                 counter: self.counter,
-                dispatcher: Arc::new(StubDispatcher),
+                dispatcher,
                 requirements: self.requirements,
-                redactor: Arc::new(redactor),
+                redactor,
                 redact_content: self.redact_content,
             }),
         })
     }
 
-    fn check_tool_names(&self) -> Result<(), ConfigError> {
+    /// D97: a static `SkillSet` that requires a tool nothing provides is a build error.
+    fn check_skill_tools(&self) -> Result<(), ConfigError> {
+        for set in &self.skills {
+            if let Err((skill, tool)) = set.validate_against(&self.tools) {
+                return Err(ConfigError::new(
+                    "skills",
+                    format!(
+                        "the skill '{}' requires the tool '{}', which is neither registered nor under a source prefix; register the tool, or remove it from the skill's `required_tools`",
+                        crate::error::echo(skill.as_str()),
+                        crate::error::echo(tool.as_str())
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A local tool name that is invalid or used twice is a `NameError` of kind `Tool` (security L5, code L7);
+    /// the rest are `ConfigError`s.
+    fn check_tool_names(&self) -> Result<(), AgentError> {
         let loader = self.config.skills.tool_name.as_str();
         let mut seen: HashSet<String> = HashSet::new();
         for tool in &self.tools.tools {
             let name = tool.spec().name;
-            ToolName::new(name.as_str()).map_err(|e| ConfigError::new("tools", e.to_string()))?;
+            ToolName::new(name.as_str())?;
             if name == loader {
                 return Err(ConfigError::new(
                     "tools",
@@ -779,16 +817,16 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                         "a tool is named '{}', like skills.tool_name; rename the tool or set another skills.tool_name",
                         crate::error::echo(&name)
                     ),
-                ));
+                )
+                .into());
             }
             if !seen.insert(name.clone()) {
-                return Err(ConfigError::new(
-                    "tools",
-                    format!(
-                        "two tools are named '{}'; give each tool a unique name",
-                        crate::error::echo(&name)
-                    ),
-                ));
+                return Err(NameError::new(
+                    NameKind::Tool,
+                    &name,
+                    "two tools have this name; give each tool a unique name",
+                )
+                .into());
             }
         }
         let mut prefixes: HashSet<&str> = HashSet::new();
@@ -800,7 +838,8 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                         "the source prefix '{}' is not valid; use 1-16 ASCII letters, digits or '-' (no '_', which starts the '__' separator)",
                         crate::error::echo(&entry.prefix)
                     ),
-                ));
+                )
+                .into());
             }
             if !prefixes.insert(entry.prefix.as_str()) {
                 return Err(ConfigError::new(
@@ -809,7 +848,8 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                         "two sources use the prefix '{}'; give each source its own prefix",
                         crate::error::echo(&entry.prefix)
                     ),
-                ));
+                )
+                .into());
             }
         }
         Ok(())
@@ -1096,9 +1136,9 @@ mod tests {
             .tool(tool_named("a"))
             .build()
             .unwrap_err();
-        assert!(dup.to_string().contains("unique"), "{dup}");
+        assert!(matches!(&dup, AgentError::Name(e) if e.kind == NameKind::Tool && e.value == "a"));
         let invalid = builder().tool(tool_named("bad name")).build().unwrap_err();
-        assert!(matches!(invalid, AgentError::Config(_)));
+        assert!(matches!(&invalid, AgentError::Name(e) if e.kind == NameKind::Tool));
         let loader = builder()
             .tool(tool_named("load_skill"))
             .build()

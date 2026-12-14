@@ -1,5 +1,5 @@
-//! `ToolSet` (TRD 4.8). Step 2.1 holds the tools and sources; the build-time checks of 2.2b and the typed
-//! adapters of 2.3 come later.
+//! `ToolSet` (TRD 4.8): the tools and sources, the closure adapters, and the build-time checks that
+//! `AgentBuilder::build` runs (D78, D80).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -154,7 +154,6 @@ impl<C: Send + Sync + 'static> ToolSet<C> {
     /// A `ConfigError` naming the tool or prefix and the fix, for: a statically registered tool that requires
     /// approval when nothing can approve it; a source prefix that is empty, invalid or used twice; a direct
     /// tool or the skill loader named like `prefix__…`; and a `SkillScoped` base that names no tool.
-    #[cfg_attr(not(test), allow(dead_code))] // called by `AgentBuilder::build` in step 2.2b
     pub(crate) fn check_build(
         &self,
         config: &AgentConfig,
@@ -199,7 +198,6 @@ impl<C: Send + Sync + 'static> ToolSet<C> {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // reached through `check_build`
     fn check_prefixes(&self, names: &[String], loader: &str) -> Result<(), ConfigError> {
         let mut seen: Vec<&str> = Vec::new();
         for entry in &self.sources {
@@ -245,7 +243,6 @@ impl<C: Send + Sync + 'static> ToolSet<C> {
 }
 
 /// A source prefix (D80): 1 to 16 characters from `[A-Za-z0-9-]`, so it never holds the `__` separator.
-#[cfg_attr(not(test), allow(dead_code))] // reached through `check_build`
 fn valid_prefix(prefix: &str) -> bool {
     (1..=16).contains(&prefix.len())
         && prefix
@@ -254,6 +251,16 @@ fn valid_prefix(prefix: &str) -> bool {
 }
 
 impl<C> ToolSet<C> {
+    /// Whether a tool called `name` is registered directly, or `name` is under a registered source prefix
+    /// (`prefix__…`, D80). A source's tools are only known at run time, so the prefix is what can be checked.
+    pub(crate) fn provides(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t.spec().name == name)
+            || self.sources.iter().any(|s| {
+                name.strip_prefix(s.prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with("__"))
+            })
+    }
+
     /// The number of tools, sources not counted.
     #[must_use]
     pub fn len(&self) -> usize {

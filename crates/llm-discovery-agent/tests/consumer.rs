@@ -124,24 +124,23 @@ async fn quick_start() -> Result<(), AgentError> {
         }))
         .build()?;
 
-    // Step 3.2 removed the `FileStore` gate; step 2.2b removes the `Session::open_or_create` one (it needs the
-    // agent's tools and approver to be wired), and with it the stand-in below.
+    // The `FileStore` line needs the `file-store` feature, which the facade enables by default.
     #[cfg(feature = "file-store")]
     let store = std::sync::Arc::new(
         FileStore::builder("./sessions")
             .redactor(agent.redactor())
             .build()?,
     );
-    #[cfg(any())]
+    #[cfg(feature = "file-store")]
     let Opened {
         session, report, ..
     } = Session::open_or_create(store, SessionId::new("demo")?).await?;
-    #[cfg(any())]
+    #[cfg(feature = "file-store")]
     if !report.is_clean() {
         eprintln!("[recovered session: {report:?}]");
     }
-    #[cfg(not(any()))]
-    let session: Session = todo!("steps 3.1 and 3.2");
+    #[cfg(not(feature = "file-store"))]
+    let session: Session = todo!("a session needs a store; this build has no file-store feature");
 
     let mut run = agent.run_in(
         &session,

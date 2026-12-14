@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::testing::{tool_context, turn_context};
 use llm_discovery_agent_core::{
-    ApprovalDecision, ApprovalRequest, Approver, ApproverFn, ConfigError, DenyReason, FnTool,
-    Notices, OutputCap, Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolProgress,
+    ApprovalDecision, ApprovalRequest, Approver, ApproverFn, DenyReason, FnTool, NameError,
+    NameKind, Notices, OutputCap, Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolProgress,
     ToolResult, ToolSet, ToolSpec, ToolTraits, TurnId,
 };
 use serde::Deserialize;
@@ -127,25 +127,27 @@ fn invalid_and_duplicate_tool_names_are_rejected_when_the_agent_is_built() {
             Ok(ToolOutput::text("ok"))
         })
     };
-    let build = |set: ToolSet<()>| -> Result<(), ConfigError> {
+    let build = |set: ToolSet<()>| -> Result<(), NameError> {
         common::builder(MockChatModel::new("m"))
             .1
             .tools(set)
             .build()
             .map(drop)
             .map_err(|error| match error {
-                llm_discovery_agent_core::AgentError::Config(config) => config,
-                other => panic!("a config error expected, got {other:?}"),
+                llm_discovery_agent_core::AgentError::Name(name) => name,
+                other => panic!("a name error expected, got {other:?}"),
             })
     };
-    let invalid = build(ToolSet::new().with(named("has space")));
-    assert_eq!(invalid.unwrap_err().option, "tools");
-    let empty = build(ToolSet::new().with(named("")));
-    assert_eq!(empty.unwrap_err().option, "tools");
+    let invalid = build(ToolSet::new().with(named("has space"))).unwrap_err();
+    assert_eq!(invalid.kind, NameKind::Tool);
+    assert_eq!(invalid.value, "has space");
+    let empty = build(ToolSet::new().with(named(""))).unwrap_err();
+    assert_eq!(empty.kind, NameKind::Tool);
     let duplicate = build(ToolSet::new().with(named("same")).with(named("same")));
     let error = duplicate.unwrap_err();
-    assert_eq!(error.option, "tools");
-    assert!(error.reason.contains("'same'"), "{}", error.reason);
+    assert_eq!(error.kind, NameKind::Tool);
+    assert_eq!(error.value, "same");
+    assert!(error.rule.contains("unique"), "{}", error.rule);
     assert!(build(ToolSet::new().with(named("fine")).with(named("also-fine"))).is_ok());
 }
 

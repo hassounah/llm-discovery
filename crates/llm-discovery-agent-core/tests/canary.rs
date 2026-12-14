@@ -11,7 +11,9 @@ mod common;
 
 use llm_discovery_agent_core::mock::{MockChatModel, MockFailure};
 use llm_discovery_agent_core::{
-    Agent, AgentConfig, BoxFuture, ChatRequest, Hook, HookAction, StopReason, TurnContext,
+    Agent, AgentConfig, AgentEvent, ApprovalConfig, ApprovalDecision, ApproverFn, BoxFuture,
+    ChatRequest, FnTool, Hook, HookAction, StopReason, ToolCall, ToolError, ToolOutput, ToolSpec,
+    ToolTraits, TurnContext,
 };
 
 use common::capture::Capture;
@@ -84,6 +86,76 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
             .reply(said("ok")),
     );
     drain(b.build().unwrap().ask("go")).await;
+
+    // T11 tool cases (SH2): a canary in a call's arguments, a tool's output, a ToolError message and an
+    // approval reason, with `redact_content` and the canary registered as a secret
+    let approver = ApproverFn::new(|_request, _cx| async { ApprovalDecision::deny(CANARY) });
+    let loud = FnTool::<()>::new(
+        ToolSpec::new("loud", "d", serde_json::json!({"type": "object"})),
+        |_: serde_json::Value, _cx| async { Ok(ToolOutput::text(format!("out {CANARY}"))) },
+    );
+    let failing = FnTool::<()>::new(
+        ToolSpec::new("failing", "d", serde_json::json!({"type": "object"})),
+        |_: serde_json::Value, _cx| async { Err(ToolError::failed(&format!("bad {CANARY}"))) },
+    );
+    let marked = FnTool::<()>::new(
+        ToolSpec::new("marked", "d", serde_json::json!({"type": "object"})),
+        |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("ran")) },
+    )
+    .with_traits(ToolTraits::new().with_requires_approval(true));
+    let with_canary = |id: &str, name: &str| {
+        ToolCall::new(
+            id,
+            name,
+            serde_json::json!({ "q": CANARY, CANARY: [CANARY] }),
+        )
+    };
+    let (_, b) = builder(
+        MockChatModel::new("m")
+            .reply(asks(vec![
+                with_canary("a", "loud"),
+                with_canary("b", "failing"),
+                with_canary("c", "marked"),
+            ]))
+            .reply(said("done")),
+    );
+    let agent = b
+        .tool(loud)
+        .tool(failing)
+        .tool(marked)
+        .approver(approver)
+        .redact(CANARY)
+        .redact_content(true)
+        .build()
+        .unwrap();
+    let events = drain(agent.ask("go")).await;
+    invariants::check(&events);
+    for event in &events {
+        if matches!(
+            event,
+            AgentEvent::ToolStarted { .. }
+                | AgentEvent::ToolFinished(_)
+                | AgentEvent::ApprovalRequested(_)
+        ) {
+            assert!(
+                !format!("{event:?}").contains(CANARY),
+                "an event leaked the canary: {event:?}"
+            );
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ApprovalRequested(_))),
+        "the approval was asked"
+    );
+
+    // trust_tool_hints(false) is logged at build
+    let (_, b) = builder(MockChatModel::new("m"));
+    let config =
+        AgentConfig::default().with_approval(ApprovalConfig::new().with_trust_tool_hints(false));
+    let _ = b.config(config).build().unwrap();
+    assert!(!capture.warns("hints").is_empty());
 
     assert!(!capture.all().is_empty(), "the capture saw the turn logs");
     for entry in capture.all() {

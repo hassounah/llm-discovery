@@ -10,9 +10,6 @@
 //! with the arguments the model sent. Error text is scrubbed always. Error text the constructors cut at the cap
 //! also loses a trailing start of a registered secret.
 
-// The agent builder wires this dispatcher in step 2.2b; until then only tests build one.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -326,6 +323,8 @@ enum Raced<T> {
     Done(T),
     TimedOut,
     Cancelled,
+    /// The turn's deadline passed while the tool ran.
+    Deadline,
 }
 
 impl<C: Send + Sync + 'static> ToolDispatcher<C> {
@@ -360,6 +359,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
     }
 
     /// Whether a skill may be catalogued this turn; a panic gives `false` (D74, D90).
+    #[cfg_attr(not(test), allow(dead_code))] // read by the skill catalogue in step 4.6a
     pub(crate) fn skill_visible(
         &self,
         skill: &Skill,
@@ -624,7 +624,10 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         match raced {
             Raced::Done(Some(answer)) => Ok(answer),
             Raced::Done(None) => Err(unrun(call.clone(), DenyReason::ApproverFailed)),
-            Raced::TimedOut => Err(unrun(call.clone(), DenyReason::ApprovalTimedOut)),
+            // the wait is already bounded by the remaining deadline, so a deadline is a timeout here
+            Raced::TimedOut | Raced::Deadline => {
+                Err(unrun(call.clone(), DenyReason::ApprovalTimedOut))
+            }
             Raced::Cancelled => Err(unrun(call.clone(), DenyReason::policy(CANCELLED))),
         }
     }
@@ -737,6 +740,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         cancel: &CancelToken,
     ) -> Result<ToolOutput, ToolError> {
         let timeout = entry.traits.timeout;
+        let remaining = tcx.turn().remaining().time;
         let tool = &entry.tool;
         let fut = async {
             guard_async(ToolSeam::ToolCall, || tool.call(call, tcx))
@@ -746,13 +750,21 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         tokio::pin!(fut);
         let timer = sleep_or_never(timeout);
         tokio::pin!(timer);
+        let deadline = sleep_or_never(remaining);
+        tokio::pin!(deadline);
         let raced = tokio::select! {
             out = &mut fut => Raced::Done(out),
             () = &mut timer => Raced::TimedOut,
+            () = &mut deadline => Raced::Deadline,
             () = cancel.cancelled() => Raced::Cancelled,
         };
         match raced {
             Raced::Done(out) => out,
+            // the turn's deadline passed: the future is dropped at once, without a grace period (D84)
+            Raced::Deadline => {
+                call_cancel.cancel();
+                Err(ToolError::Cancelled)
+            }
             Raced::TimedOut => {
                 call_cancel.cancel();
                 Err(ToolError::timeout(timeout.unwrap_or_default()))

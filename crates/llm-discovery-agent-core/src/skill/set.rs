@@ -1,12 +1,13 @@
 //! `SkillSet`: in-memory skills sorted by name, with one trust level for the whole set (D67, D95).
-//! `required_tools` and `validate_against` land in step 2.2b with the other build checks.
+//! `required_tools` and `validate_against` are the D97 build check.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use super::{ListedSkill, Skill, SkillConfig, SkillError, SkillName, SkillSource, SkillTrust};
-use crate::ids::BoxFuture;
+use crate::ids::{BoxFuture, ToolName};
+use crate::tool::ToolSet;
 
 /// In-memory skills, sorted by name, with one trust level for the set. A new set is `Untrusted`. `Debug` shows
 /// names and trust only.
@@ -94,6 +95,38 @@ impl SkillSet {
     #[must_use]
     pub fn trust(&self) -> SkillTrust {
         self.trust
+    }
+
+    /// Every tool some skill of the set requires, once each, in name order (D97).
+    #[must_use]
+    pub fn required_tools(&self) -> Vec<ToolName> {
+        let names: BTreeSet<&ToolName> = self
+            .skills
+            .values()
+            .flat_map(|skill| skill.required_tools.iter())
+            .collect();
+        names.into_iter().cloned().collect()
+    }
+
+    /// Checks that every required tool is registered on `tools`, either directly or under a source prefix that
+    /// is registered (D97). The tools of a source are only known at run time, so a name under a registered
+    /// prefix passes here and is checked when the source lists.
+    ///
+    /// # Errors
+    ///
+    /// The first skill (in name order) with the first of its required tools that nothing provides.
+    pub(crate) fn validate_against<C>(
+        &self,
+        tools: &ToolSet<C>,
+    ) -> Result<(), (SkillName, ToolName)> {
+        for skill in self.skills.values() {
+            for tool in &skill.required_tools {
+                if !tools.provides(tool.as_str()) {
+                    return Err((skill.name.clone(), tool.clone()));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
