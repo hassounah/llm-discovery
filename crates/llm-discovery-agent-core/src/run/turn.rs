@@ -33,7 +33,7 @@ use crate::step::merge::{merge_system, needs_notice};
 use crate::step::repair::IdRepair;
 use crate::step::{
     CallEnv, Collected, Cut, HookStop, ModelResult, Recheck, StreamCheckpoint, call_model, guarded,
-    scrub_value,
+    scrub_event, scrub_exchange, scrub_value,
 };
 use crate::tool::{ToolError, ToolExchange, ToolResult};
 
@@ -290,6 +290,13 @@ impl<C: Send + Sync + 'static> Turn<C> {
     fn clean_step(&self, step: &Step) -> Step {
         let mut out = step.clone();
         out.message = self.clean_ai(&step.message);
+        if self.agent.redact_content {
+            out.tools = step
+                .tools
+                .iter()
+                .map(|exchange| scrub_exchange(&self.agent.redactor, exchange))
+                .collect();
+        }
         out
     }
 
@@ -880,7 +887,16 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let (run_calls, extra) = ai.tool_calls.split_at(split);
         let sink = {
             let emitter = self.emitter.clone();
-            EventSink::new(move |event| emitter.push(event))
+            let redactor = Arc::clone(&self.agent.redactor);
+            let scrub = self.agent.redact_content;
+            EventSink::new(move |event| {
+                let event = if scrub {
+                    scrub_event(&redactor, event)
+                } else {
+                    event
+                };
+                emitter.push(event);
+            })
         };
         let mut exchanges = if run_calls.is_empty() {
             Vec::new()
@@ -897,12 +913,18 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 ToolResult::error(ToolError::denied(DenyReason::TooManyCalls)),
                 Duration::ZERO,
             );
-            self.emitter
-                .emit(AgentEvent::ToolStarted { call: call.clone() })
-                .await;
-            self.emitter
-                .emit(AgentEvent::ToolFinished(exchange.clone()))
-                .await;
+            let (started, finished) = (
+                AgentEvent::ToolStarted { call: call.clone() },
+                AgentEvent::ToolFinished(exchange.clone()),
+            );
+            for event in [started, finished] {
+                let event = if self.agent.redact_content {
+                    scrub_event(&self.agent.redactor, event)
+                } else {
+                    event
+                };
+                self.emitter.emit(event).await;
+            }
             exchanges.push(exchange);
         }
         self.usage.tool_calls = self

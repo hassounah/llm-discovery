@@ -98,6 +98,46 @@ impl Redactor {
         current
     }
 
+    /// For streamed text: the byte index in `pending` before which no later text can change what
+    /// [`Redactor::scrub`] makes of it. Text from the index on must wait for more input (or the end).
+    ///
+    /// Held back: the longest suffix that is a prefix of a registered literal, and, with the built-in
+    /// patterns on, the last word (a key, `sk-` key or `name=value` may still grow) with a `Bearer` before it.
+    pub(crate) fn hold_from(&self, pending: &str) -> usize {
+        let mut hold = pending.len();
+        for literal in &self.literals {
+            let ends: Vec<usize> = literal
+                .char_indices()
+                .map(|(at, _)| at)
+                .filter(|at| *at > 0)
+                .collect();
+            for end in ends.into_iter().rev() {
+                if pending.ends_with(&literal[..end]) {
+                    hold = hold.min(pending.len() - end);
+                    break;
+                }
+            }
+        }
+        if self.patterns {
+            let is_break = |c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';');
+            let word_start = pending
+                .char_indices()
+                .rev()
+                .find(|(_, c)| is_break(*c))
+                .map_or(0, |(at, c)| at + c.len_utf8());
+            let mut start = word_start;
+            let before = pending[..word_start].trim_end_matches([' ', '\t']);
+            if before.len() < word_start {
+                let previous = before.rsplit(is_break).next().unwrap_or_default();
+                if previous.eq_ignore_ascii_case("bearer") {
+                    start = before.len() - previous.len();
+                }
+            }
+            hold = hold.min(start);
+        }
+        hold
+    }
+
     /// Whether the redactor changes nothing: no literals and no patterns.
     #[must_use]
     pub fn is_empty(&self) -> bool {

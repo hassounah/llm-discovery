@@ -11,10 +11,10 @@ pub(crate) mod merge;
 pub(crate) mod pump;
 pub(crate) mod repair;
 pub(crate) mod retry;
+pub(crate) mod scrub;
 pub(crate) mod think;
 
 use crate::context::ContextOverflowStop;
-use std::borrow::Cow;
 use std::future::{Future, poll_fn};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use futures_util::FutureExt;
 use llm_discovery::CancelToken;
 use llm_discovery_client::{
     ChatEvent, ChatModel, ChatRequest, ChatResponse, ClientError, ContextOverflow, ErrorKind,
-    FinishReason, ModelInfo, ToolCall,
+    FinishReason, ModelInfo, ToolCall, ToolOutput,
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -33,11 +33,14 @@ use crate::config::{Priority, RetryPolicy, StreamBuffer, ThinkTags};
 use crate::event::{AgentEvent, Phase};
 use crate::ids::BoxFuture;
 use crate::outcome::ModelFailure;
+use crate::policy::Decision;
 use crate::pool::iface::{Outcome, SlotRef, SlotSource};
 use crate::redact::Redactor;
 use crate::run::Emitter;
+use crate::tool::{ToolError, ToolExchange, ToolResult};
 use hold::WhitespaceHold;
 use pump::{End, Entry, Item, Pump};
+use scrub::Scrubs;
 use think::{Piece, ThinkSplitter, split_whole};
 
 /// Calls app code and awaits what it returns; `None` when it panicked, whether while building the future or
@@ -186,14 +189,6 @@ pub(crate) struct CallEnv<'a> {
 }
 
 impl CallEnv<'_> {
-    fn clean<'t>(&self, text: &'t str) -> Cow<'t, str> {
-        if self.redact_content {
-            self.redactor.scrub(text)
-        } else {
-            Cow::Borrowed(text)
-        }
-    }
-
     async fn forward(&self, event: ChatEvent, got: &mut Collected) {
         got.forwarded = true;
         self.emitter.emit(AgentEvent::Model(event)).await;
@@ -243,10 +238,62 @@ pub(crate) fn scrub_value(redactor: &Redactor, value: &serde_json::Value) -> ser
     }
 }
 
+/// A call with its argument strings scrubbed (D55).
+pub(crate) fn scrub_call(redactor: &Redactor, call: &ToolCall) -> ToolCall {
+    ToolCall::new(
+        call.id.clone(),
+        call.name.clone(),
+        scrub_value(redactor, &call.arguments),
+    )
+}
+
+/// An exchange with the call arguments, a rewritten decision and the result text scrubbed (D55).
+pub(crate) fn scrub_exchange(redactor: &Redactor, exchange: &ToolExchange) -> ToolExchange {
+    let mut out = exchange.clone();
+    out.call = scrub_call(redactor, &exchange.call);
+    if let Decision::Rewritten { arguments, .. } = &exchange.decision {
+        out.decision = Decision::rewritten(scrub_value(redactor, arguments));
+    }
+    match &mut out.result {
+        ToolResult::Output { output, .. } => match output {
+            ToolOutput::Text { text, .. } => *text = redactor.scrub(text).into_owned(),
+            ToolOutput::Json { value, .. } => *value = scrub_value(redactor, value),
+            _ => {}
+        },
+        ToolResult::Error { error, .. } => match error {
+            ToolError::Failed { message, .. } => *message = redactor.scrub(message).into_owned(),
+            ToolError::InvalidArguments { reason, .. } => {
+                *reason = redactor.scrub(reason).into_owned();
+            }
+            _ => {}
+        },
+    }
+    out
+}
+
+/// A dispatcher event with its tool content scrubbed (D55).
+pub(crate) fn scrub_event(redactor: &Redactor, event: AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::ToolStarted { call, .. } => AgentEvent::ToolStarted {
+            call: scrub_call(redactor, &call),
+        },
+        AgentEvent::ToolFinished(exchange) => {
+            AgentEvent::ToolFinished(scrub_exchange(redactor, &exchange))
+        }
+        other => other,
+    }
+}
+
+/// Sends a non-empty delta.
+async fn send(env: &CallEnv<'_>, got: &mut Collected, event: ChatEvent) {
+    env.forward(event, got).await;
+}
+
 async fn forward_pieces(
     env: &CallEnv<'_>,
     got: &mut Collected,
     hold: &mut WhitespaceHold,
+    scrubs: &mut Scrubs,
     pieces: Vec<Piece>,
 ) {
     for piece in pieces {
@@ -254,24 +301,65 @@ async fn forward_pieces(
             Piece::Text(text) => {
                 if let Some(shown) = hold.feed(text) {
                     got.text.push_str(&shown);
-                    let event = ChatEvent::TextDelta(env.clean(&shown).into_owned());
-                    env.forward(event, got).await;
+                    let safe = scrubs.text(env.redactor, &shown);
+                    if !safe.is_empty() {
+                        send(env, got, ChatEvent::TextDelta(safe)).await;
+                    }
                 }
             }
             Piece::Reasoning(text) => {
                 got.reasoning.push_str(&text);
-                let event = ChatEvent::ReasoningDelta(env.clean(&text).into_owned());
-                env.forward(event, got).await;
+                let safe = scrubs.reasoning(env.redactor, &text);
+                if !safe.is_empty() {
+                    send(env, got, ChatEvent::ReasoningDelta(safe)).await;
+                }
             }
         }
     }
 }
 
-/// Relays one pump until it ends or the step is cut.
+/// Sends what the scrubbers still hold: the stream ended, failed or was cut.
+async fn flush_scrubs(env: &CallEnv<'_>, got: &mut Collected, scrubs: &mut Scrubs) {
+    if !scrubs.enabled() {
+        return;
+    }
+    let text = scrubs.finish_text(env.redactor);
+    if !text.is_empty() {
+        send(env, got, ChatEvent::TextDelta(text)).await;
+    }
+    let reasoning = scrubs.finish_reasoning(env.redactor);
+    if !reasoning.is_empty() {
+        send(env, got, ChatEvent::ReasoningDelta(reasoning)).await;
+    }
+    for index in scrubs.open_calls() {
+        let rest = scrubs.finish_call(env.redactor, index);
+        if !rest.is_empty() {
+            send(env, got, ChatEvent::tool_call_delta(index, rest)).await;
+        }
+    }
+}
+
+/// Relays one pump until it ends or the step is cut; what the scrubbers hold is sent first.
 async fn relay(env: &CallEnv<'_>, pump: &Pump) -> AttemptEnd {
+    let mut got = Collected::default();
+    let mut scrubs = Scrubs::new(env.redact_content);
+    let end = relay_events(env, pump, &mut got, &mut scrubs).await;
+    flush_scrubs(env, &mut got, &mut scrubs).await;
+    match end {
+        AttemptEnd::Cut(cut, _) => AttemptEnd::Cut(cut, got),
+        AttemptEnd::Failed(error, _) => AttemptEnd::Failed(error, got),
+        other => other,
+    }
+}
+
+async fn relay_events(
+    env: &CallEnv<'_>,
+    pump: &Pump,
+    got: &mut Collected,
+    scrubs: &mut Scrubs,
+) -> AttemptEnd {
     let mut splitter = ThinkSplitter::new(env.tags, env.reasoning_model);
     let mut hold = WhitespaceHold::new();
-    let mut got = Collected::default();
     let mut done: Option<Box<ChatResponse>> = None;
     let mut timer = env.checkpoint_every.map(|every| {
         let every = every.max(Duration::from_millis(1));
@@ -282,11 +370,11 @@ async fn relay(env: &CallEnv<'_>, pump: &Pump) -> AttemptEnd {
     loop {
         let item = tokio::select! {
             biased;
-            () = env.cancel.cancelled() => return AttemptEnd::Cut(Cut::Cancelled, got),
-            () = until(env.deadline) => return AttemptEnd::Cut(Cut::Deadline, got),
+            () = env.cancel.cancelled() => return AttemptEnd::Cut(Cut::Cancelled, Collected::default()),
+            () = until(env.deadline) => return AttemptEnd::Cut(Cut::Deadline, Collected::default()),
             () = tick(&mut timer) => {
                 if let Some(stop) = env.checkpoint.during_stream().await {
-                    return AttemptEnd::Cut(Cut::Hook(stop), got);
+                    return AttemptEnd::Cut(Cut::Hook(stop), Collected::default());
                 }
                 continue;
             }
@@ -295,42 +383,54 @@ async fn relay(env: &CallEnv<'_>, pump: &Pump) -> AttemptEnd {
         match item {
             Item::Entry(Entry::Text(text)) => {
                 let pieces = splitter.feed(&text);
-                forward_pieces(env, &mut got, &mut hold, pieces).await;
+                forward_pieces(env, got, &mut hold, scrubs, pieces).await;
             }
             Item::Entry(Entry::Reasoning(text)) => {
                 let pieces = vec![Piece::Reasoning(text)];
-                forward_pieces(env, &mut got, &mut hold, pieces).await;
+                forward_pieces(env, got, &mut hold, scrubs, pieces).await;
             }
             Item::Entry(Entry::ToolStart { index, name }) => {
-                env.forward(ChatEvent::tool_call_start(index, name), &mut got)
+                env.forward(ChatEvent::tool_call_start(index, name), got)
                     .await;
             }
             Item::Entry(Entry::ToolDelta { index, arguments }) => {
-                let arguments = env.clean(&arguments).into_owned();
-                env.forward(ChatEvent::tool_call_delta(index, arguments), &mut got)
-                    .await;
+                let safe = scrubs.arguments(env.redactor, index, &arguments);
+                if !safe.is_empty() {
+                    send(env, got, ChatEvent::tool_call_delta(index, safe)).await;
+                }
             }
             Item::Entry(Entry::ToolEnd(call)) => {
+                if scrubs.enabled() {
+                    // the held tail of every open call goes out before the call's end
+                    for index in scrubs.open_calls() {
+                        let rest = scrubs.finish_call(env.redactor, index);
+                        if !rest.is_empty() {
+                            send(env, got, ChatEvent::tool_call_delta(index, rest)).await;
+                        }
+                    }
+                }
                 let shown = if env.redact_content {
                     let arguments = scrub_value(env.redactor, &call.arguments);
                     ToolCall::new(call.id.clone(), call.name.clone(), arguments)
                 } else {
                     call
                 };
-                env.forward(ChatEvent::ToolCallEnd(shown), &mut got).await;
+                env.forward(ChatEvent::ToolCallEnd(shown), got).await;
             }
             Item::Entry(Entry::Done(response)) => done = Some(Box::new(response)),
             Item::End(End::Finished) => {
                 let rest = splitter.finish();
-                forward_pieces(env, &mut got, &mut hold, rest).await;
+                forward_pieces(env, got, &mut hold, scrubs, rest).await;
                 hold.finish();
                 return match done {
                     Some(response) => AttemptEnd::Reply(response),
                     None => AttemptEnd::NoDone,
                 };
             }
-            Item::End(End::Failed(error)) => return AttemptEnd::Failed(error, got),
-            Item::End(End::Stalled) => return AttemptEnd::Cut(Cut::Stalled, got),
+            Item::End(End::Failed(error)) => {
+                return AttemptEnd::Failed(error, Collected::default());
+            }
+            Item::End(End::Stalled) => return AttemptEnd::Cut(Cut::Stalled, Collected::default()),
         }
     }
 }
@@ -480,7 +580,7 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                         attempt: attempt + 1,
                         delay,
                         kind: error.kind(),
-                        error: Arc::new(error),
+                        failure: failure_of(&error, env.info, env.redactor),
                     })
                     .await;
                 if let Some(cut) = backoff_wait(env, delay).await {

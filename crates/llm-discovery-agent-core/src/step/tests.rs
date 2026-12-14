@@ -33,3 +33,51 @@ fn reasoning_from_server_and_tags_joins() {
     assert_eq!(join_reasoning(Some(""), None), None);
     assert_eq!(join_reasoning(None, Some("b".into())).as_deref(), Some("b"));
 }
+
+#[test]
+fn scrub_exchange_cleans_arguments_decision_and_result_text() {
+    use std::time::Duration;
+
+    let redactor = Redactor::without_patterns()
+        .with_secret("CANARY-exchange-1")
+        .unwrap();
+    let call = ToolCall::new("c", "t", json!({"q": "CANARY-exchange-1", "n": 3}));
+    let text = ToolExchange::new(
+        call.clone(),
+        Decision::rewritten(json!({"q": "CANARY-exchange-1"})),
+        ToolResult::output(ToolOutput::text("found CANARY-exchange-1")),
+        Duration::ZERO,
+    );
+    let clean = scrub_exchange(&redactor, &text);
+    assert!(!format!("{clean:?}").contains("CANARY-exchange-1"));
+    assert_eq!(clean.call.arguments["n"], 3);
+    let value = ToolExchange::new(
+        call.clone(),
+        Decision::Allowed,
+        ToolResult::output(ToolOutput::json(json!({"k": ["CANARY-exchange-1"]}))),
+        Duration::ZERO,
+    );
+    assert!(!format!("{:?}", scrub_exchange(&redactor, &value)).contains("CANARY-exchange-1"));
+    let failed = ToolExchange::new(
+        call,
+        Decision::Allowed,
+        ToolResult::error(ToolError::Failed {
+            message: "boom CANARY-exchange-1".to_owned(),
+        }),
+        Duration::ZERO,
+    );
+    assert!(!format!("{:?}", scrub_exchange(&redactor, &failed)).contains("CANARY-exchange-1"));
+    let started = scrub_event(
+        &redactor,
+        AgentEvent::ToolStarted {
+            call: text.call.clone(),
+        },
+    );
+    assert!(!format!("{started:?}").contains("CANARY-exchange-1"));
+    let finished = scrub_event(&redactor, AgentEvent::ToolFinished(failed));
+    assert!(!format!("{finished:?}").contains("CANARY-exchange-1"));
+    assert!(matches!(
+        scrub_event(&redactor, AgentEvent::Status(Phase::Summarizing)),
+        AgentEvent::Status(_)
+    ));
+}

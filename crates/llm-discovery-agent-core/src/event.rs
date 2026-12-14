@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::context::{CatalogueTrim, FitReport, TokenEstimate};
 use crate::error::{AgentError, cap_multiline};
 use crate::ids::{SessionId, ToolName, TurnId};
-use crate::outcome::{RunOutcome, Step};
+use crate::outcome::{ModelFailure, RunOutcome, Step};
 use crate::policy::ApprovalRequest;
 use crate::session::LoadReport;
 use crate::skill::{SkillName, SkillTrust};
@@ -411,8 +411,8 @@ pub enum AgentEvent {
         delay: Duration,
         /// The error class.
         kind: ErrorKind,
-        /// The error.
-        error: Arc<ClientError>,
+        /// The failure, scrubbed with the agent's redactor (D55, D104).
+        failure: ModelFailure,
     },
     /// The turn moved to another model.
     #[non_exhaustive]

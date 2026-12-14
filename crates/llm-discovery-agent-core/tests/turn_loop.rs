@@ -1112,3 +1112,147 @@ async fn tool_call_events_are_scrubbed_with_redact_content() {
     invariants::check(&events);
     assert!(!format!("{:?}", outcome(&events).steps[0].message).contains(canary));
 }
+
+// ------------------------------------------------------------------------- redaction gaps (fix 2.2)
+
+fn text_deltas(events: &[AgentEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Model(ChatEvent::TextDelta(t)) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retrying_event_is_scrubbed_with_the_agents_secrets() {
+    let canary = "CANARY-body-secret-7781";
+    let model = MockChatModel::new("m")
+        .fail_with_body(500, format!("upstream said {canary} is bad"))
+        .reply(said("ok"));
+    let (_, b) = builder(model);
+    let agent = b.redact(canary).build().unwrap();
+    let events = drain(agent.ask("go")).await;
+    invariants::check(&events);
+    let retrying: Vec<&AgentEvent> = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Retrying { .. }))
+        .collect();
+    assert_eq!(retrying.len(), 1);
+    let shown = format!("{:?}", retrying[0]);
+    assert!(!shown.contains(canary), "{shown}");
+    match retrying[0] {
+        AgentEvent::Retrying { failure, .. } => {
+            assert!(!failure.to_string().contains(canary));
+            assert!(failure.message.contains("[redacted]"), "{failure:?}");
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_literal_secret_split_over_two_and_three_deltas_never_reaches_an_event() {
+    let canary = "CANARY-split-secret-4412";
+    for chunks in [
+        vec!["the key is CANARY-split-", "secret-4412 ok"],
+        vec!["the key is CANA", "RY-split-secr", "et-4412 ok"],
+    ] {
+        let model = MockChatModel::new("m")
+            .reply_stream(streamed(&chunks, &format!("the key is {canary} ok")));
+        let (_, b) = builder(model);
+        let agent = b.redact(canary).redact_content(true).build().unwrap();
+        let events = drain(agent.ask("go")).await;
+        invariants::check(&events);
+        assert!(!format!("{events:?}").contains(canary));
+        assert_eq!(run_text(&events), "the key is [redacted] ok");
+    }
+}
+
+#[tokio::test]
+async fn a_bearer_token_split_over_deltas_is_scrubbed() {
+    let model = MockChatModel::new("m").reply_stream(streamed(
+        &["send Bea", "rer abcd", "efgh.ijkl now"],
+        "send Bearer abcdefgh.ijkl now",
+    ));
+    let (_, b) = builder(model);
+    let agent = b.redact_content(true).build().unwrap();
+    let events = drain(agent.ask("go")).await;
+    let dump = format!("{events:?}");
+    assert!(
+        !dump.contains("abcdefgh") && !dump.contains("abcd"),
+        "{dump}"
+    );
+    assert_eq!(run_text(&events), "send [redacted] now");
+}
+
+#[tokio::test]
+async fn tool_call_argument_deltas_split_over_chunks_are_scrubbed() {
+    let canary = "CANARY-arg-split-5521";
+    let mut asked = call("c1", "t");
+    asked.arguments = serde_json::json!({"q": canary});
+    let model = MockChatModel::new("m")
+        .reply_stream(vec![
+            ChatEvent::tool_call_start(0, "t"),
+            ChatEvent::tool_call_delta(0, "{\"q\":\"CANARY-arg-"),
+            ChatEvent::tool_call_delta(0, "split-5521\"}"),
+            ChatEvent::Done(asks(vec![asked])),
+        ])
+        .reply(said("end"));
+    let (_, b) = builder(model);
+    let agent = b.redact(canary).redact_content(true).build().unwrap();
+    let events = drain(agent.ask("go")).await;
+    invariants::check(&events);
+    assert!(!format!("{events:?}").contains(canary));
+    let args: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Model(ChatEvent::ToolCallDelta { arguments, .. }) => {
+                Some(arguments.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(args.contains("[redacted]"), "{args}");
+}
+
+#[tokio::test]
+async fn nothing_is_held_back_without_redact_content() {
+    // the pump coalesces consecutive deltas, so the one delta ends in a would-be pattern prefix
+    let model = MockChatModel::new("m").reply_stream(streamed(&["send ", "Bearer"], "send Bearer"));
+    let (_, b) = builder(model);
+    let agent = b.build().unwrap();
+    let events = drain(agent.ask("go")).await;
+    assert_eq!(text_deltas(&events), ["send Bearer"]);
+}
+
+#[tokio::test]
+async fn a_held_tail_is_flushed_when_the_stream_ends() {
+    let model = MockChatModel::new("m").reply_stream(streamed(&["hello wor", "ld"], "hello world"));
+    let (_, b) = builder(model);
+    let agent = b.redact_content(true).build().unwrap();
+    let events = drain(agent.ask("go")).await;
+    assert_eq!(run_text(&events), "hello world");
+}
+
+#[tokio::test]
+async fn too_many_calls_events_and_records_are_scrubbed() {
+    let canary = "CANARY-many-secret-9034";
+    let calls: Vec<ToolCall> = (0..33)
+        .map(|n| {
+            let mut c = call(&format!("c{n}"), "t");
+            c.arguments = serde_json::json!({"q": canary});
+            c
+        })
+        .collect();
+    let model = MockChatModel::new("m")
+        .reply(asks(calls))
+        .reply(said("end"));
+    let (_, b) = builder(model);
+    let agent = b.redact(canary).redact_content(true).build().unwrap();
+    let events = drain(agent.ask("go")).await;
+    invariants::check(&events);
+    let dump = format!("{events:?}");
+    assert!(!dump.contains(canary), "secret reached an event or record");
+    assert_eq!(outcome(&events).steps[0].tools.len(), 33);
+}
