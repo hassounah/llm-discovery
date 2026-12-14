@@ -415,32 +415,45 @@ impl ContextBudget {
         }
     }
 
-    /// The window and its source, first known wins (D35).
+    /// The window and its source (D35), then the learned window (D40, D88).
+    ///
+    /// A guess (`Assumed`, `TrainedCapped`) is replaced by what the server said, capped at the trained length
+    /// when that is known. A window from the slot, the config or the model card only goes down: a lower learned
+    /// window wins under any source, a higher one is ignored.
     fn window_of(
         slot: &ModelSlot,
         config: &ContextConfig,
         learned: Option<u64>,
     ) -> (u64, WindowSource) {
-        if let Some(window) = slot.options.window {
-            return (window, WindowSource::SlotOverride);
-        }
-        if let Some(window) = config.window_override {
-            return (window, WindowSource::Override);
-        }
-        if let Some(window) = learned {
-            return (window, WindowSource::ServerReported);
-        }
         let card = slot.card.as_ref();
-        if let Some(window) = card.and_then(|c| c.served_context_length) {
-            return (window, WindowSource::Served);
-        }
-        if let Some(trained) = card.and_then(|c| c.trained_context_length) {
-            return (
+        let (window, source) = if let Some(window) = slot.options.window {
+            (window, WindowSource::SlotOverride)
+        } else if let Some(window) = config.window_override {
+            (window, WindowSource::Override)
+        } else if let Some(window) = card.and_then(|c| c.served_context_length) {
+            (window, WindowSource::Served)
+        } else if let Some(trained) = card.and_then(|c| c.trained_context_length) {
+            (
                 trained.min(config.assumed_window),
                 WindowSource::TrainedCapped,
-            );
+            )
+        } else {
+            (config.assumed_window, WindowSource::Assumed)
+        };
+        let Some(learned) = learned else {
+            return (window, source);
+        };
+        match source {
+            WindowSource::Assumed | WindowSource::TrainedCapped => {
+                let trained = card.and_then(|c| c.trained_context_length);
+                (
+                    trained.map_or(learned, |t| learned.min(t)),
+                    WindowSource::ServerReported,
+                )
+            }
+            _ if learned < window => (learned, WindowSource::ServerReported),
+            _ => (window, source),
         }
-        (config.assumed_window, WindowSource::Assumed)
     }
 
     /// Whether the fixed overhead alone leaves no room: the turn must stop before any call (D36).
@@ -561,6 +574,59 @@ mod tests {
         assert_eq!(s.timeout, Duration::from_secs(60));
         assert_eq!(serde_json::from_str::<SummaryConfig>("{}").unwrap(), s);
         assert_eq!(serde_json::to_value(&s).unwrap()["timeout_ms"], 60_000);
+    }
+
+    #[test]
+    fn a_learned_window_only_lowers_a_known_one_and_replaces_a_guess() {
+        let config = ContextConfig::default();
+        let with = |slot: &ModelSlot, config: &ContextConfig, learned| {
+            let b = ContextBudget::derive_with_learned(
+                slot,
+                &ChatRequest::new(Vec::new()),
+                FixedCost::default(),
+                config,
+                Some(learned),
+            );
+            (b.window, b.window_source)
+        };
+        // a slot override and a config override go down to a lower learned window, and ignore a higher one
+        let slot = slot_with(SlotOptions::new().with_window(8000), None);
+        assert_eq!(
+            with(&slot, &config, 3000),
+            (3000, WindowSource::ServerReported)
+        );
+        assert_eq!(
+            with(&slot, &config, 9000),
+            (8000, WindowSource::SlotOverride)
+        );
+        let slot = slot_with(SlotOptions::new(), None);
+        let overridden = config.clone().with_window_override(8000);
+        assert_eq!(
+            with(&slot, &overridden, 3000),
+            (3000, WindowSource::ServerReported)
+        );
+        assert_eq!(
+            with(&slot, &overridden, 9000),
+            (8000, WindowSource::Override)
+        );
+        // a served window is never raised
+        let served = slot_with(SlotOptions::new(), Some(card(Some(2000), Some(100_000))));
+        assert_eq!(
+            with(&served, &config, 1000),
+            (1000, WindowSource::ServerReported)
+        );
+        assert_eq!(with(&served, &config, 5000), (2000, WindowSource::Served));
+        // a guess is replaced, and capped at the trained length
+        let guess = slot_with(SlotOptions::new(), None);
+        assert_eq!(
+            with(&guess, &config, 32_000),
+            (32_000, WindowSource::ServerReported)
+        );
+        let trained = slot_with(SlotOptions::new(), Some(card(None, Some(16_000))));
+        assert_eq!(
+            with(&trained, &config, 32_000),
+            (16_000, WindowSource::ServerReported)
+        );
     }
 
     #[test]

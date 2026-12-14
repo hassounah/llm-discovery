@@ -41,8 +41,18 @@ pub(crate) fn backoff_with(
         .base_delay
         .saturating_mul(doubling)
         .min(policy.max_delay);
-    let jitter = f64::from(policy.jitter.clamp(0.0, 1.0));
-    let factor = 1.0 + jitter * (2.0 * fraction.clamp(0.0, 1.0) - 1.0);
+    // NaN would make `mul_f64` panic, so a non-finite jitter or fraction counts as none
+    let jitter = if policy.jitter.is_finite() {
+        f64::from(policy.jitter.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let factor = 1.0 + jitter * (2.0 * fraction - 1.0);
     exponential.mul_f64(factor).min(policy.max_delay)
 }
 
@@ -74,6 +84,16 @@ mod tests {
         assert!((secs(3) - 4.0).abs() < 1e-9);
         assert!((secs(10) - 10.0).abs() < 1e-9, "capped at max_delay");
         assert!((secs(100) - 10.0).abs() < 1e-9, "a huge exponent saturates");
+    }
+
+    #[test]
+    fn a_nan_jitter_or_fraction_does_not_panic() {
+        let nan = RetryPolicy::default().with_jitter(f32::NAN);
+        let plain = backoff_with(&nan, 2, None, 0.3);
+        assert!((plain.as_secs_f64() - 2.0).abs() < 1e-9);
+        let policy = RetryPolicy::default();
+        let any = backoff_with(&policy, 2, None, f64::NAN);
+        assert!((any.as_secs_f64() - 2.0).abs() < 1e-9);
     }
 
     #[test]

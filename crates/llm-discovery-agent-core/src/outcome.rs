@@ -424,6 +424,10 @@ pub struct Step {
     pub tools: Vec<ToolExchange>,
     /// The model attempts this step took.
     pub attempts: u32,
+    /// Whether the step was cut short (cancel, deadline, stall or a hook) and holds only the partial reply that
+    /// was shown. `finish_reason` carries no meaning then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 impl Step {
@@ -443,7 +447,15 @@ impl Step {
             usage: None,
             tools: Vec::new(),
             attempts: 1,
+            interrupted: false,
         }
+    }
+
+    /// Marks the step as cut short.
+    #[must_use]
+    pub fn with_interrupted(mut self) -> Self {
+        self.interrupted = true;
+        self
     }
 
     /// Sets the usage.

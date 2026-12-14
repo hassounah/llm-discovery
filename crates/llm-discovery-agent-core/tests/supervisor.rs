@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
-    AdmissionError, Agent, AgentError, AgentEvent, BoxFuture, CancelReason, ChatRequest,
+    AdmissionError, Agent, AgentError, AgentEvent, BoxFuture, CancelReason, Checkpoint,
     HistoryStore, Hook, HookAction, LoadReport, MemoryStore, Message, NewRecord, Record,
     RunContext, RunOutcome, Session, SessionId, SessionState, StopReason, StoreError, StoreLock,
     Supervisor, SupervisorConfig, SupervisorStats, TurnContext, TurnHandle, TurnInput,
@@ -81,18 +81,21 @@ fn cancelled_with(outcome: &RunOutcome) -> Option<&CancelReason> {
     }
 }
 
-/// A hook that sleeps before the model call and does not look at the cancel token.
+/// A hook that sleeps at the first checkpoint of a step and does not look at the cancel token. (The model-call
+/// hooks are raced against the cancel token by the loop, so this seam is the one that can ignore it.)
 struct Slow(Duration);
 
 impl Hook<()> for Slow {
-    fn before_model<'a>(
+    fn checkpoint<'a>(
         &'a self,
-        _request: &'a mut ChatRequest,
+        at: Checkpoint,
         _cx: &'a TurnContext<()>,
     ) -> BoxFuture<'a, HookAction> {
         let delay = self.0;
         Box::pin(async move {
-            tokio::time::sleep(delay).await;
+            if at == Checkpoint::BeforeStep {
+                tokio::time::sleep(delay).await;
+            }
             HookAction::Continue
         })
     }

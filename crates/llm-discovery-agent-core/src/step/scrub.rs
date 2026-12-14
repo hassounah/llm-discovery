@@ -4,19 +4,41 @@
 
 use std::collections::BTreeMap;
 
-use crate::redact::Redactor;
+use crate::redact::{HOLD_CAP, MASK, Redactor, is_break};
 
 /// One stream's pending tail.
 #[derive(Debug, Default)]
 pub(crate) struct DeltaScrubber {
     pending: String,
+    /// Set after a hold passed `HOLD_CAP`: the rest of that word is dropped up to the next break (H3).
+    skipping: bool,
 }
 
 impl DeltaScrubber {
     /// Adds `text` and returns what is now safe to send (possibly nothing).
+    ///
+    /// A hold longer than `HOLD_CAP` is not kept: the mask is sent once for it and the rest of the word is
+    /// skipped, so memory stays bounded and a stream that never breaks cannot starve the consumer.
     pub(crate) fn feed(&mut self, redactor: &Redactor, text: &str) -> String {
+        let mut text = text;
+        if self.skipping {
+            match text.find(is_break) {
+                Some(at) => {
+                    self.skipping = false;
+                    text = &text[at..];
+                }
+                None => return String::new(),
+            }
+        }
         self.pending.push_str(text);
         let hold = redactor.hold_from(&self.pending);
+        if self.pending.len() - hold > HOLD_CAP {
+            let mut out = redactor.scrub(&self.pending[..hold]).into_owned();
+            out.push_str(MASK);
+            self.pending.clear();
+            self.skipping = true;
+            return out;
+        }
         let out = redactor.scrub(&self.pending[..hold]).into_owned();
         self.pending.drain(..hold);
         out
@@ -24,8 +46,20 @@ impl DeltaScrubber {
 
     /// The end of the stream: scrubs and returns everything that was held.
     pub(crate) fn finish(&mut self, redactor: &Redactor) -> String {
+        self.skipping = false;
         let out = redactor.scrub(&self.pending).into_owned();
         self.pending.clear();
+        out
+    }
+
+    /// The stream failed or was cut: a held tail that is the start of a registered secret is dropped (a
+    /// partial secret must not be shown); any other held text is scrubbed and returned.
+    pub(crate) fn abandon(&mut self, redactor: &Redactor) -> String {
+        let hold = redactor.literal_tail(&self.pending);
+        let keep = self.pending.len() - hold;
+        let out = redactor.scrub(&self.pending[..keep]).into_owned();
+        self.pending.clear();
+        self.skipping = false;
         out
     }
 }
@@ -88,14 +122,31 @@ impl Scrubs {
             .unwrap_or_default()
     }
 
-    /// The held tail of the text stream.
-    pub(crate) fn finish_text(&mut self, redactor: &Redactor) -> String {
-        self.text.finish(redactor)
+    /// The held tail of the text stream; `complete` is false when the stream failed or was cut, and a partial
+    /// literal is then dropped.
+    pub(crate) fn finish_text(&mut self, redactor: &Redactor, complete: bool) -> String {
+        if complete {
+            self.text.finish(redactor)
+        } else {
+            self.text.abandon(redactor)
+        }
     }
 
-    /// The held tail of the reasoning stream.
-    pub(crate) fn finish_reasoning(&mut self, redactor: &Redactor) -> String {
-        self.reasoning.finish(redactor)
+    /// The held tail of the reasoning stream (see [`Scrubs::finish_text`]).
+    pub(crate) fn finish_reasoning(&mut self, redactor: &Redactor, complete: bool) -> String {
+        if complete {
+            self.reasoning.finish(redactor)
+        } else {
+            self.reasoning.abandon(redactor)
+        }
+    }
+
+    /// The held tail of every call whose stream did not end (see [`Scrubs::finish_text`]).
+    pub(crate) fn abandon_calls(&mut self, redactor: &Redactor) -> Vec<(usize, String)> {
+        std::mem::take(&mut self.calls)
+            .into_iter()
+            .map(|(index, mut scrubber)| (index, scrubber.abandon(redactor)))
+            .collect()
     }
 
     /// The indexes of calls that still hold text.
@@ -198,9 +249,105 @@ mod tests {
         assert_eq!(scrubs.finish_call(&r, 0), "");
         assert_eq!(scrubs.finish_call(&r, 9), "");
         assert_eq!(scrubs.text(&r, "SEC"), "");
-        assert_eq!(scrubs.finish_text(&r), "SEC");
+        assert_eq!(scrubs.finish_text(&r, true), "SEC");
         assert_eq!(scrubs.reasoning(&r, "SEC"), "");
-        assert_eq!(scrubs.finish_reasoning(&r), "SEC");
+        assert_eq!(scrubs.finish_reasoning(&r, true), "SEC");
+    }
+}
+
+#[cfg(test)]
+mod bounded_and_hardened {
+    use super::*;
+
+    fn run(redactor: &Redactor, chunks: &[&str]) -> String {
+        let mut scrubber = DeltaScrubber::default();
+        let mut out: String = chunks.iter().map(|c| scrubber.feed(redactor, c)).collect();
+        out.push_str(&scrubber.finish(redactor));
+        out
+    }
+
+    #[test]
+    fn a_bearer_after_a_non_break_character_is_held_and_scrubbed() {
+        let r = Redactor::new();
+        for before in [":", "(", "=", "-", "[", " "] {
+            for cut in ["Bearer ", "Bear", "Bearer"] {
+                let first = format!("Authorization{before}{cut}");
+                let rest = &"Bearer abc123secrettoken"[cut.len()..];
+                let out = run(&r, &[&first, rest, " done"]);
+                assert!(!out.contains("abc123"), "{before:?} {cut:?}: {out}");
+                assert!(out.contains("[redacted]"), "{before:?} {cut:?}: {out}");
+            }
+        }
+        assert_eq!(
+            run(&r, &["Authorization:Bearer ", "abc123secrettoken"]),
+            "Authorization:[redacted]"
+        );
+    }
+
+    #[test]
+    fn key_value_with_a_dotted_value_is_held_to_its_break() {
+        let r = Redactor::new();
+        assert_eq!(
+            run(&r, &["a token=abc.", "def.ghi", " z"]),
+            "a [redacted] z"
+        );
+    }
+
+    #[test]
+    fn a_failed_stream_drops_a_held_partial_literal_of_four_bytes_or_more() {
+        let r = Redactor::without_patterns()
+            .with_secret("SECRET-VALUE-1")
+            .unwrap();
+        let mut s = DeltaScrubber::default();
+        assert_eq!(s.feed(&r, "ends with SECRET-"), "ends with ");
+        assert_eq!(s.abandon(&r), "");
+        let mut s = DeltaScrubber::default();
+        assert_eq!(s.feed(&r, "ends with SEC"), "ends with ");
+        assert_eq!(s.abandon(&r), "SEC", "under 4 bytes shows no secret");
+        let mut s = DeltaScrubber::default();
+        s.feed(&r, "x SECRET-");
+        assert_eq!(s.finish(&r), "SECRET-", "a finished stream releases it");
+    }
+
+    #[test]
+    fn base64_hex_and_cjk_streams_are_shown_incrementally() {
+        let r = Redactor::new();
+        let base64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo+/abc+/def==";
+        let cjk = "\u{4f60}\u{597d}\u{4e16}\u{754c}".repeat(8);
+        for stream in [base64.to_owned(), cjk] {
+            let mut s = DeltaScrubber::default();
+            let mut shown = 0;
+            let chars: Vec<char> = stream.chars().collect();
+            for chunk in chars.chunks(5) {
+                let text: String = chunk.iter().collect();
+                shown += s.feed(&r, &text).len();
+            }
+            assert!(shown > stream.len() / 2, "{shown} of {}", stream.len());
+        }
+    }
+
+    #[test]
+    fn a_word_that_never_ends_is_masked_once_at_the_cap_and_skipped_to_the_next_break() {
+        let r = Redactor::new();
+        let mut s = DeltaScrubber::default();
+        let word = "a".repeat(crate::redact::HOLD_CAP + 10);
+        let mut out = s.feed(&r, &word);
+        assert_eq!(out, "[redacted]");
+        out = s.feed(&r, &"b".repeat(50));
+        assert_eq!(out, "", "still inside the skipped word");
+        out = s.feed(&r, "ccccc next");
+        assert_eq!(out, " ", "the skipped word ended at the space");
+        assert_eq!(s.finish(&r), "next");
+    }
+
+    #[test]
+    fn hold_from_is_linear_in_the_pending_text() {
+        let r = Redactor::new();
+        let text = "word ".repeat(40_000);
+        let started = std::time::Instant::now();
+        let at = r.hold_from(&text);
+        assert!(at >= text.len() - 5);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }
 

@@ -15,6 +15,8 @@ use crate::config::ThinkTags;
 
 /// How many characters are held while the start of the stream could still become an opener.
 const MAX_PREFIX_BUFFER: usize = 64;
+/// How many bytes the orphan rule holds while it waits for a closer.
+const MAX_ORPHAN_BUFFER: usize = 4096;
 
 /// One piece of a split stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,9 +100,30 @@ impl ThinkSplitter {
             State::Orphan => {
                 self.buffer.push_str(text);
                 self.orphan_check(&mut out);
+                if matches!(self.state, State::Orphan) && self.buffer.len() > MAX_ORPHAN_BUFFER {
+                    // no closer within the bound: it is plain text after all, and streaming resumes
+                    self.release_orphan(&mut out);
+                }
             }
         }
         out
+    }
+
+    /// The server sent a reasoning delta of its own, so the stream is not an opener-less template: the orphan
+    /// rule is off from here on and any text it held is released.
+    pub(crate) fn server_reasoning_seen(&mut self) -> Vec<Piece> {
+        let mut out = Vec::new();
+        self.reasoning_model = false;
+        if matches!(self.state, State::Orphan) {
+            self.release_orphan(&mut out);
+        }
+        out
+    }
+
+    fn release_orphan(&mut self, out: &mut Vec<Piece>) {
+        let held = std::mem::take(&mut self.buffer);
+        self.state = State::Pass;
+        self.push_text(out, held);
     }
 
     /// What is still held at the end of the stream. An opener that never closed is reasoning.
@@ -159,6 +182,9 @@ impl ThinkSplitter {
         if self.reasoning_model {
             self.state = State::Orphan;
             self.orphan_check(out);
+            if matches!(self.state, State::Orphan) && self.buffer.len() > MAX_ORPHAN_BUFFER {
+                self.release_orphan(out);
+            }
             return;
         }
         let held = std::mem::take(&mut self.buffer);
@@ -309,6 +335,40 @@ mod tests {
             "a model that does not report reasoning is left alone"
         );
         assert!(reasoning.is_empty());
+    }
+
+    #[test]
+    fn the_orphan_hold_is_bounded_and_a_server_reasoning_delta_turns_it_off() {
+        // no closer within the bound: the text streams again
+        let mut splitter = ThinkSplitter::new(&ThinkTags::default(), true);
+        let long = "word ".repeat(MAX_ORPHAN_BUFFER / 4);
+        let pieces = splitter.feed(&long);
+        assert_eq!(pieces, [Piece::Text(long.clone())]);
+        assert_eq!(
+            splitter.feed("more"),
+            [Piece::Text("more".to_owned())],
+            "text passes after the cap"
+        );
+
+        // the server sent reasoning itself: nothing is held, and held text is released
+        let mut splitter = ThinkSplitter::new(&ThinkTags::default(), true);
+        assert!(splitter.feed("held so far").is_empty());
+        assert_eq!(
+            splitter.server_reasoning_seen(),
+            [Piece::Text("held so far".to_owned())]
+        );
+        assert_eq!(
+            splitter.feed("plain text now"),
+            [Piece::Text("plain text now".to_owned())]
+        );
+        let mut fresh = ThinkSplitter::new(&ThinkTags::default(), true);
+        assert!(fresh.server_reasoning_seen().is_empty());
+        assert_eq!(
+            fresh.feed("a reply with no opener at all, long enough to leave the prefix check"),
+            [Piece::Text(
+                "a reply with no opener at all, long enough to leave the prefix check".to_owned()
+            )]
+        );
     }
 
     #[test]

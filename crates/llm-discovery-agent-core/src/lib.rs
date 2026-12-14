@@ -16,6 +16,9 @@ pub use llm_discovery_client::{
 };
 
 pub mod agent;
+#[cfg(feature = "blocking")]
+#[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
+pub mod blocking;
 pub mod config;
 pub mod context;
 pub mod error;
@@ -45,8 +48,8 @@ pub use config::{
 };
 pub use context::{
     CatalogueTrim, ContextBudgetSummary, ContextManager, ContextOverflowStop, FitInput, FitReport,
-    Origin, PromptSection, PromptSource, SectionBody, SectionPriority, SummaryOutcome,
-    TokenCounter, TokenEstimate, View, ViewItem, WindowSource,
+    Origin, PromptSection, PromptSource, ReplyObservation, SectionBody, SectionPriority,
+    SummaryOutcome, TokenCounter, TokenEstimate, View, ViewItem, WindowSource,
 };
 #[cfg(feature = "context")]
 pub use context::{

@@ -23,12 +23,27 @@ use crate::pool::ModelSlot;
 pub(crate) struct Limit {
     slot: ModelSlot,
     counter: Option<Arc<dyn TokenCounter>>,
+    /// The context manager's own options: the limit is derived from the same window and reserve the fit used.
+    #[cfg(feature = "context")]
+    config: ContextConfig,
 }
 
 impl Limit {
     /// A checker for `slot`. `counter` is the app's, if it installed one.
     pub(crate) fn new(slot: ModelSlot, counter: Option<Arc<dyn TokenCounter>>) -> Self {
-        Self { slot, counter }
+        Self {
+            slot,
+            counter,
+            #[cfg(feature = "context")]
+            config: ContextConfig::default(),
+        }
+    }
+
+    /// Derives the limit from `config` instead of the defaults (D89).
+    #[cfg(feature = "context")]
+    pub(crate) fn with_config(mut self, config: ContextConfig) -> Self {
+        self.config = config;
+        self
     }
 
     /// Counts `request`; `Some` when it is over the limit. `phase` names the re-count in the log.
@@ -38,7 +53,9 @@ impl Limit {
         request: &ChatRequest,
         phase: Recount,
     ) -> Option<ContextOverflowStop> {
-        let heuristic = HeuristicCounter::new();
+        let heuristic = HeuristicCounter::new()
+            .with_media_tokens(self.config.media_tokens)
+            .with_padding(self.config.heuristic_padding);
         let estimate: TokenEstimate = match &self.counter {
             Some(counter) => match guarded(|| counter.count(request)).await {
                 Some(estimate) => estimate,
@@ -49,12 +66,7 @@ impl Limit {
             },
             None => heuristic.count(request).await,
         };
-        let budget = ContextBudget::derive(
-            &self.slot,
-            request,
-            FixedCost::default(),
-            &ContextConfig::default(),
-        );
+        let budget = ContextBudget::derive(&self.slot, request, FixedCost::default(), &self.config);
         if estimate.tokens > budget.hard_limit {
             obs::request_over_limit(phase);
             return Some(ContextOverflowStop::new(

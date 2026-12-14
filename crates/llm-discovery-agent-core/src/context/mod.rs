@@ -5,17 +5,22 @@
 
 #[cfg(feature = "context")]
 mod budget;
+// The calibration, the stage functions and the prompt fit are pure and tested here; `StagedContext` calls them in
+// step 3.3b, so until then they are dead code outside the tests.
 #[cfg(feature = "context")]
+#[cfg_attr(not(test), allow(dead_code))]
 mod count;
 #[cfg(feature = "context")]
 mod exact;
 #[cfg(feature = "context")]
 mod passthrough;
 #[cfg(feature = "context")]
+#[cfg_attr(not(test), allow(dead_code))]
 mod prompt;
 #[cfg(feature = "context")]
 mod staged;
 #[cfg(feature = "context")]
+#[cfg_attr(not(test), allow(dead_code))]
 mod stages;
 
 use std::sync::Arc;
@@ -114,13 +119,26 @@ impl ViewItem {
 pub struct View {
     /// The items, oldest first.
     pub items: Vec<ViewItem>,
+    /// The index of the first item of the current turn, so stages never touch it when they drop or elide
+    /// whole old turns. 0 means the whole view is the current turn.
+    pub current_turn_start: usize,
 }
 
 impl View {
-    /// A view of `items`.
+    /// A view of `items`, all of them in the current turn.
     #[must_use]
     pub fn new(items: Vec<ViewItem>) -> Self {
-        Self { items }
+        Self {
+            items,
+            current_turn_start: 0,
+        }
+    }
+
+    /// Sets where the current turn starts (clamped to the item count).
+    #[must_use]
+    pub fn with_current_turn_start(mut self, index: usize) -> Self {
+        self.current_turn_start = index.min(self.items.len());
+        self
     }
 
     /// The messages only.
@@ -152,11 +170,29 @@ impl TokenEstimate {
 pub trait TokenCounter: Send + Sync {
     /// The estimate for `request`.
     fn count<'a>(&'a self, request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate>;
+
+    /// The estimate for `request` as sent to `slot`. A counter that tokenizes per model, or calibrates per
+    /// slot, overrides this; the default ignores the slot.
+    fn count_for<'a>(
+        &'a self,
+        _slot: &'a ModelSlot,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, TokenEstimate> {
+        self.count(request)
+    }
 }
 
 impl<T: TokenCounter + ?Sized> TokenCounter for Arc<T> {
     fn count<'a>(&'a self, request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate> {
         (**self).count(request)
+    }
+
+    fn count_for<'a>(
+        &'a self,
+        slot: &'a ModelSlot,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, TokenEstimate> {
+        (**self).count_for(slot, request)
     }
 }
 
@@ -493,23 +529,103 @@ impl<'a> FitInput<'a> {
     }
 }
 
+/// What a manager learns from one model reply (D37, D40, D41, D88).
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::ReplyObservation;
+///
+/// let seen = ReplyObservation::new().with_input_tokens(900).with_estimated_tokens(1000);
+/// assert_eq!(seen.input_tokens, Some(900));
+/// assert!(!seen.prompt_truncated);
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplyObservation {
+    /// The prompt tokens the server reported.
+    pub input_tokens: Option<u64>,
+    /// What the counter estimated for the same request.
+    pub estimated_tokens: Option<u64>,
+    /// Whether the silent-truncation guard flagged the reply; calibration never learns from it (D41).
+    pub prompt_truncated: bool,
+    /// The window limit parsed from a server overflow reply (D40).
+    pub overflow_limit: Option<u64>,
+}
+
+impl ReplyObservation {
+    /// An observation with nothing in it.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the reported input tokens.
+    #[must_use]
+    pub fn with_input_tokens(mut self, tokens: u64) -> Self {
+        self.input_tokens = Some(tokens);
+        self
+    }
+
+    /// Sets the estimate made before the call.
+    #[must_use]
+    pub fn with_estimated_tokens(mut self, tokens: u64) -> Self {
+        self.estimated_tokens = Some(tokens);
+        self
+    }
+
+    /// Sets the truncation flag.
+    #[must_use]
+    pub fn with_prompt_truncated(mut self, yes: bool) -> Self {
+        self.prompt_truncated = yes;
+        self
+    }
+
+    /// Sets the limit parsed from an overflow reply.
+    #[must_use]
+    pub fn with_overflow_limit(mut self, limit: u64) -> Self {
+        self.overflow_limit = Some(limit);
+        self
+    }
+}
+
 /// Fits the view into the model's window before every call (D39).
 pub trait ContextManager: Send + Sync {
+    /// Tells the manager what a reply showed about `slot`: the reported tokens against the estimate, and a
+    /// window limit the server named. The loop calls it after every reply. The default learns nothing.
+    fn observe(&self, _slot: &ModelSlot, _observation: &ReplyObservation) {}
+
     /// The fitted view and a report when a stage did work, or a fail-closed overflow.
     fn fit<'a>(
         &'a self,
         view: View,
         input: FitInput<'a>,
     ) -> BoxFuture<'a, Result<(View, Option<FitReport>), ContextOverflowStop>>;
+
+    /// The options the manager fits with, when it has any. The re-count of D89 derives its limit from them, so a
+    /// raised `window_override` or a set `reply_reserve` applies there too; `None` means the defaults.
+    #[cfg(feature = "context")]
+    fn fit_config(&self) -> Option<&ContextConfig> {
+        None
+    }
 }
 
 impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
+    fn observe(&self, slot: &ModelSlot, observation: &ReplyObservation) {
+        (**self).observe(slot, observation);
+    }
+
     fn fit<'a>(
         &'a self,
         view: View,
         input: FitInput<'a>,
     ) -> BoxFuture<'a, Result<(View, Option<FitReport>), ContextOverflowStop>> {
         (**self).fit(view, input)
+    }
+
+    #[cfg(feature = "context")]
+    fn fit_config(&self) -> Option<&ContextConfig> {
+        (**self).fit_config()
     }
 }
 

@@ -1260,3 +1260,58 @@ async fn too_many_calls_events_and_records_are_scrubbed() {
     assert!(!dump.contains(canary), "secret reached an event or record");
     assert_eq!(outcome(&events).steps[0].tools.len(), 33);
 }
+
+// ------------------------------------------------------------- without the `context` feature (2.2 review)
+
+/// The counterparts of the tests gated on `context`: without the feature there is no context manager, no
+/// estimate and no re-count, and the turn still runs.
+#[cfg(not(feature = "context"))]
+mod without_context {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_turn_completes_with_no_context_events() {
+        let (model, events) = run_once(MockChatModel::new("m").reply(said("hello")), "hi").await;
+        let outcome = outcome(&events);
+        assert!(outcome.stop.is_completed());
+        assert_eq!(outcome.reply_text(), Some("hello"));
+        assert_eq!(model.requests().len(), 1);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ContextFitted(_)))
+        );
+        assert!(outcome.fit.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_usage_is_incomplete_and_there_is_no_estimate() {
+        let (_, events) = run_once(MockChatModel::new("m").reply(said("hello")), "hi there").await;
+        let usage = outcome(&events).usage;
+        assert!(!usage.complete);
+        assert_eq!(usage.estimated_input_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn there_is_no_recount_so_a_grown_request_and_a_hostile_counter_change_nothing() {
+        let (model, builder) = builder(MockChatModel::new("m").reply(said("x")));
+        let agent = builder
+            .hook(OnModel(Box::new(|request| {
+                request
+                    .messages
+                    .push(Message::human("word ".repeat(40_000)));
+                HookAction::Continue
+            })))
+            .token_counter(FlakyCounter {
+                calls: 0.into(),
+                later: 10_000_000,
+                panics: true,
+            })
+            .build()
+            .unwrap();
+        let events = drain(agent.ask("hi")).await;
+        invariants::check(&events);
+        assert!(outcome(&events).stop.is_completed());
+        assert_eq!(model.requests().len(), 1);
+    }
+}

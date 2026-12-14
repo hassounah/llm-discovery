@@ -62,6 +62,10 @@ impl ContextManager for StagedContext {
     ) -> BoxFuture<'a, Result<(View, Option<FitReport>), ContextOverflowStop>> {
         self.fallback.fit(view, input)
     }
+
+    fn fit_config(&self) -> Option<&ContextConfig> {
+        Some(&self.config)
+    }
 }
 
 #[cfg(test)]

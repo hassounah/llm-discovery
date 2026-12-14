@@ -15,6 +15,8 @@ pub(crate) mod scrub;
 pub(crate) mod think;
 
 use crate::context::ContextOverflowStop;
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -35,7 +37,7 @@ use crate::ids::BoxFuture;
 use crate::outcome::ModelFailure;
 use crate::policy::Decision;
 use crate::pool::iface::{Outcome, SlotRef, SlotSource};
-use crate::redact::Redactor;
+use crate::redact::{MASK, Redactor};
 use crate::run::Emitter;
 use crate::tool::{ToolError, ToolExchange, ToolResult};
 use hold::WhitespaceHold;
@@ -100,10 +102,10 @@ pub(crate) struct Collected {
 
 /// The result of one attempt at the stream.
 enum AttemptEnd {
-    /// The stream finished with a `Done`.
-    Reply(Box<ChatResponse>),
+    /// The stream finished with a `Done`; the flag says whether any event was forwarded.
+    Reply(Box<ChatResponse>, bool),
     /// The stream ended without a `Done`.
-    NoDone,
+    NoDone(Collected),
     /// The stream failed.
     Failed(ClientError, Collected),
     /// The step was cut.
@@ -128,6 +130,8 @@ pub(crate) enum ModelResult {
     Failed {
         /// The failure.
         failure: ModelFailure,
+        /// What the consumer saw of the last attempt before it failed.
+        collected: Collected,
     },
     /// The server said the request does not fit its window.
     Overflow(ContextOverflow),
@@ -204,7 +208,7 @@ impl CallEnv<'_> {
 }
 
 /// Sleeps until `at`, or forever.
-async fn until(at: Option<Instant>) {
+pub(crate) async fn until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
@@ -220,29 +224,34 @@ async fn tick(timer: &mut Option<tokio::time::Interval>) {
     }
 }
 
-/// Scrubs the string leaves of a JSON value (D55).
+/// Scrubs a JSON value (D55): string leaves, object keys, and a number whose text a secret matches (it becomes
+/// the mask string, since a masked number is not a number).
 pub(crate) fn scrub_value(redactor: &Redactor, value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(text) => {
             serde_json::Value::String(redactor.scrub(text).into_owned())
         }
+        serde_json::Value::Number(number) => match redactor.scrub(&number.to_string()) {
+            Cow::Borrowed(_) => value.clone(),
+            Cow::Owned(_) => serde_json::Value::String(MASK.to_owned()),
+        },
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.iter().map(|v| scrub_value(redactor, v)).collect())
         }
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), scrub_value(redactor, v)))
+                .map(|(k, v)| (redactor.scrub(k).into_owned(), scrub_value(redactor, v)))
                 .collect(),
         ),
         other => other.clone(),
     }
 }
 
-/// A call with its argument strings scrubbed (D55).
+/// A call with its id, name and argument leaves scrubbed (D55).
 pub(crate) fn scrub_call(redactor: &Redactor, call: &ToolCall) -> ToolCall {
     ToolCall::new(
-        call.id.clone(),
-        call.name.clone(),
+        redactor.scrub(&call.id).into_owned(),
+        redactor.scrub(&call.name).into_owned(),
         scrub_value(redactor, &call.arguments),
     )
 }
@@ -318,21 +327,30 @@ async fn forward_pieces(
     }
 }
 
-/// Sends what the scrubbers still hold: the stream ended, failed or was cut.
-async fn flush_scrubs(env: &CallEnv<'_>, got: &mut Collected, scrubs: &mut Scrubs) {
+/// Sends what the scrubbers still hold. `complete` is false when the stream failed or was cut: a held tail that
+/// is the start of a registered secret is then dropped instead of shown.
+async fn flush_scrubs(env: &CallEnv<'_>, got: &mut Collected, scrubs: &mut Scrubs, complete: bool) {
     if !scrubs.enabled() {
         return;
     }
-    let text = scrubs.finish_text(env.redactor);
+    let text = scrubs.finish_text(env.redactor, complete);
     if !text.is_empty() {
         send(env, got, ChatEvent::TextDelta(text)).await;
     }
-    let reasoning = scrubs.finish_reasoning(env.redactor);
+    let reasoning = scrubs.finish_reasoning(env.redactor, complete);
     if !reasoning.is_empty() {
         send(env, got, ChatEvent::ReasoningDelta(reasoning)).await;
     }
-    for index in scrubs.open_calls() {
-        let rest = scrubs.finish_call(env.redactor, index);
+    let calls: Vec<(usize, String)> = if complete {
+        scrubs
+            .open_calls()
+            .into_iter()
+            .map(|index| (index, scrubs.finish_call(env.redactor, index)))
+            .collect()
+    } else {
+        scrubs.abandon_calls(env.redactor)
+    };
+    for (index, rest) in calls {
         if !rest.is_empty() {
             send(env, got, ChatEvent::tool_call_delta(index, rest)).await;
         }
@@ -344,11 +362,21 @@ async fn relay(env: &CallEnv<'_>, pump: &Pump) -> AttemptEnd {
     let mut got = Collected::default();
     let mut scrubs = Scrubs::new(env.redact_content);
     let end = relay_events(env, pump, &mut got, &mut scrubs).await;
-    flush_scrubs(env, &mut got, &mut scrubs).await;
+    let complete = matches!(end, AttemptEnd::Reply(..) | AttemptEnd::NoDone(_));
+    flush_scrubs(env, &mut got, &mut scrubs, complete).await;
+    if !complete && env.redact_content {
+        // what a failed or cut stream leaves behind is kept as a partial step: the tail that could still have
+        // become a secret is dropped from it too, as it was from the events
+        let keep = env.redactor.hold_from(&got.text);
+        got.text.truncate(keep);
+        let keep = env.redactor.hold_from(&got.reasoning);
+        got.reasoning.truncate(keep);
+    }
     match end {
         AttemptEnd::Cut(cut, _) => AttemptEnd::Cut(cut, got),
         AttemptEnd::Failed(error, _) => AttemptEnd::Failed(error, got),
-        other => other,
+        AttemptEnd::Reply(response, _) => AttemptEnd::Reply(response, got.forwarded),
+        AttemptEnd::NoDone(_) => AttemptEnd::NoDone(got),
     }
 }
 
@@ -361,6 +389,7 @@ async fn relay_events(
     let mut splitter = ThinkSplitter::new(env.tags, env.reasoning_model);
     let mut hold = WhitespaceHold::new();
     let mut done: Option<Box<ChatResponse>> = None;
+    let mut started: VecDeque<usize> = VecDeque::new();
     let mut timer = env.checkpoint_every.map(|every| {
         let every = every.max(Duration::from_millis(1));
         let mut timer = tokio::time::interval_at(Instant::now() + every, every);
@@ -373,7 +402,13 @@ async fn relay_events(
             () = env.cancel.cancelled() => return AttemptEnd::Cut(Cut::Cancelled, Collected::default()),
             () = until(env.deadline) => return AttemptEnd::Cut(Cut::Deadline, Collected::default()),
             () = tick(&mut timer) => {
-                if let Some(stop) = env.checkpoint.during_stream().await {
+                // the hook is raced against cancel and the deadline too (D28)
+                let stop = tokio::select! {
+                    biased;
+                    cut = env.wait_cut() => return AttemptEnd::Cut(cut, Collected::default()),
+                    stop = env.checkpoint.during_stream() => stop,
+                };
+                if let Some(stop) = stop {
                     return AttemptEnd::Cut(Cut::Hook(stop), Collected::default());
                 }
                 continue;
@@ -386,10 +421,18 @@ async fn relay_events(
                 forward_pieces(env, got, &mut hold, scrubs, pieces).await;
             }
             Item::Entry(Entry::Reasoning(text)) => {
-                let pieces = vec![Piece::Reasoning(text)];
+                // the server reports reasoning itself: the orphan rule is off, and text it held is released
+                let mut pieces = splitter.server_reasoning_seen();
+                pieces.push(Piece::Reasoning(text));
                 forward_pieces(env, got, &mut hold, scrubs, pieces).await;
             }
             Item::Entry(Entry::ToolStart { index, name }) => {
+                started.push_back(index);
+                let name = if env.redact_content {
+                    env.redactor.scrub(&name).into_owned()
+                } else {
+                    name
+                };
                 env.forward(ChatEvent::tool_call_start(index, name), got)
                     .await;
             }
@@ -400,18 +443,17 @@ async fn relay_events(
                 }
             }
             Item::Entry(Entry::ToolEnd(call)) => {
-                if scrubs.enabled() {
-                    // the held tail of every open call goes out before the call's end
-                    for index in scrubs.open_calls() {
-                        let rest = scrubs.finish_call(env.redactor, index);
-                        if !rest.is_empty() {
-                            send(env, got, ChatEvent::tool_call_delta(index, rest)).await;
-                        }
+                if scrubs.enabled()
+                    && let Some(index) = started.pop_front()
+                {
+                    // only the call that ends releases its held tail; the others are still streaming
+                    let rest = scrubs.finish_call(env.redactor, index);
+                    if !rest.is_empty() {
+                        send(env, got, ChatEvent::tool_call_delta(index, rest)).await;
                     }
                 }
                 let shown = if env.redact_content {
-                    let arguments = scrub_value(env.redactor, &call.arguments);
-                    ToolCall::new(call.id.clone(), call.name.clone(), arguments)
+                    scrub_call(env.redactor, &call)
                 } else {
                     call
                 };
@@ -423,8 +465,8 @@ async fn relay_events(
                 forward_pieces(env, got, &mut hold, scrubs, rest).await;
                 hold.finish();
                 return match done {
-                    Some(response) => AttemptEnd::Reply(response),
-                    None => AttemptEnd::NoDone,
+                    Some(response) => AttemptEnd::Reply(response, false),
+                    None => AttemptEnd::NoDone(Collected::default()),
                 };
             }
             Item::End(End::Failed(error)) => {
@@ -461,6 +503,15 @@ fn protocol_failure(info: &ModelInfo) -> ModelFailure {
         ErrorKind::Protocol,
         false,
         "the model's reply broke the protocol: it said it called tools but sent none; try again or use another model",
+        info.clone(),
+    )
+}
+
+fn no_done_failure(info: &ModelInfo) -> ModelFailure {
+    ModelFailure::new(
+        ErrorKind::Protocol,
+        false,
+        "the model's stream ended without a final event; try again or use another model",
         info.clone(),
     )
 }
@@ -521,7 +572,16 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
             }
             Err(Err(error)) => return ModelResult::Refused(error),
         };
-        if let Some(over) = env.recheck.over_limit(request).await {
+        // the re-count is app code (a counter), so it is raced against cancel and the deadline (D28)
+        let over = tokio::select! {
+            biased;
+            cut = env.wait_cut() => {
+                drop(permit);
+                return cut_result(cut, attempt);
+            }
+            over = env.recheck.over_limit(request) => over,
+        };
+        if let Some(over) = over {
             drop(permit);
             return ModelResult::OverLimit(over);
         }
@@ -530,7 +590,7 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
         let end = relay(env, &pump).await;
         drop(pump);
         match end {
-            AttemptEnd::Reply(response) if !is_protocol_fault(&response) => {
+            AttemptEnd::Reply(response, _) if !is_protocol_fault(&response) => {
                 env.source.report(env.slot, Outcome::Success);
                 let (text, inline) =
                     split_whole(&response.message.text, env.tags, env.reasoning_model);
@@ -542,16 +602,18 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                     attempts: attempt,
                 };
             }
-            AttemptEnd::Reply(_) | AttemptEnd::NoDone => {
-                if attempt >= max_attempts.min(2) {
-                    env.source.report(env.slot, Outcome::Failure);
-                    return ModelResult::Failed {
-                        failure: protocol_failure(env.info),
-                    };
+            AttemptEnd::Reply(_, forwarded) => {
+                let got = Collected {
+                    forwarded,
+                    ..Collected::default()
+                };
+                if let Some(result) = redo_or_fail(env, attempt, max_attempts, false, got).await {
+                    return result;
                 }
-                let delay = retry::backoff(env.retry, attempt, None);
-                if let Some(cut) = backoff_wait(env, delay).await {
-                    return cut_result(cut, attempt);
+            }
+            AttemptEnd::NoDone(got) => {
+                if let Some(result) = redo_or_fail(env, attempt, max_attempts, true, got).await {
+                    return result;
                 }
             }
             AttemptEnd::Failed(error, got) => {
@@ -571,6 +633,7 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                     env.source.report(env.slot, outcome);
                     return ModelResult::Failed {
                         failure: failure_of(&error, env.info, env.redactor),
+                        collected: got,
                     };
                 }
                 let delay = retry::backoff(env.retry, attempt, Some(&error));
@@ -604,6 +667,43 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
             }
         }
     }
+}
+
+/// A reply that broke the protocol (no final event, or a tool-call finish with no calls): another attempt, or
+/// the failure. `Some` is the result of the whole call; `None` means the next attempt may start.
+async fn redo_or_fail(
+    env: &CallEnv<'_>,
+    attempt: u32,
+    max_attempts: u32,
+    no_done: bool,
+    got: Collected,
+) -> Option<ModelResult> {
+    if attempt >= max_attempts.min(2) {
+        env.source.report(env.slot, Outcome::Failure);
+        let failure = if no_done {
+            no_done_failure(env.info)
+        } else {
+            protocol_failure(env.info)
+        };
+        return Some(ModelResult::Failed {
+            failure,
+            collected: got,
+        });
+    }
+    let delay = retry::backoff(env.retry, attempt, None);
+    if let Some(cut) = backoff_wait(env, delay).await {
+        return Some(cut_result(cut, attempt));
+    }
+    if got.forwarded {
+        // what the consumer saw of the failed attempt is void (D27)
+        env.emitter
+            .emit(AgentEvent::StepReset {
+                index: env.index,
+                attempt: attempt + 1,
+            })
+            .await;
+    }
+    None
 }
 
 fn cut_result(cut: Cut, attempts: u32) -> ModelResult {
