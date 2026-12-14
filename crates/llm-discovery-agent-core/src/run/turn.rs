@@ -281,7 +281,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 requirements: describe(&agent.requirements),
             });
         };
-        let Some(slot) = agent.pool.slot(&slot_ref).cloned() else {
+        let Some(slot) = agent.pool.slot(&slot_ref) else {
             return Err(AgentError::internal("the pool lost a selected slot"));
         };
         let info = slot.info();

@@ -1,14 +1,17 @@
 //! The model pool (TRD 4.10, D30, D83, D88, D94).
 //!
-//! Step 2.1 declares the data, the two selection traits and the pool handle over a single slot. Ranking,
-//! the builder, limits with priority, refresh and health are step 2.4.
+//! Step 2.1 declared the data, the two selection traits and the pool handle over a single slot. Step 2.4 adds
+//! the builder, the filter and ranking (`select`), the origin limiters (`limits`), the cool-down and the real
+//! `SlotSource` (`health`) and record refresh (`refresh`). `ModelPool::single` and `From<Arc<dyn ChatModel>>`
+//! still serve the loop through the single-slot stub until step 2.4b swaps in the real source.
 
 mod builder;
-mod health;
+pub(crate) mod health;
 pub(crate) mod iface;
 mod limits;
 mod refresh;
-mod select;
+pub(crate) mod select;
+pub(crate) mod state;
 mod traits;
 
 use std::collections::BTreeSet;
@@ -24,7 +27,9 @@ use llm_discovery_client::{ChatModel, ModelInfo, Protocol, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ms;
+use health::PoolSource;
 use iface::{SingleSlot, SlotSource};
+use state::{Parts, PoolState};
 
 /// Per-slot options.
 ///
@@ -368,15 +373,26 @@ pub struct ServerTraits {
 }
 
 impl ServerTraits {
-    /// Derives the traits from what the client knows about its model: Ollama truncates silently, and the
-    /// OpenAI-compatible local servers want one leading system message.
+    /// Derives the traits from what the client knows about its model (D25.9, D41).
+    ///
+    /// Ollama truncates an oversized prompt silently: the provider is `ollama` or the protocol is
+    /// `OllamaNative`. The OpenAI-compatible protocol wants one leading system message, so a later one becomes
+    /// a `[system notice]` human message: the protocol is `OpenAiCompatible`, or it is not known and the
+    /// provider is a known one other than Ollama. A model that says nothing gets neither.
     #[must_use]
     pub fn derive(info: &ModelInfo) -> Self {
         let ollama = info.provider.as_ref() == Some(&ProviderId::OLLAMA);
         let native_ollama = info.protocol == Some(Protocol::OllamaNative);
+        let openai_compatible = match info.protocol {
+            Some(Protocol::OpenAiCompatible) => true,
+            Some(Protocol::OllamaNative) => false,
+            Some(Protocol::Auto) | None => info.provider.is_some() && !ollama,
+            // a protocol this version does not know
+            Some(_) => false,
+        };
         Self {
             silently_truncates: ollama || native_ollama,
-            merge_non_leading_system: info.provider.is_some(),
+            merge_non_leading_system: openai_compatible,
         }
     }
 }
@@ -464,8 +480,7 @@ impl std::fmt::Debug for ModelSlot {
 /// ```
 #[derive(Clone)]
 pub struct ModelPool {
-    slots: Arc<Vec<ModelSlot>>,
-    limits: OriginLimits,
+    state: Arc<PoolState>,
     source: Arc<dyn SlotSource>,
 }
 
@@ -476,22 +491,32 @@ impl ModelPool {
         Self::from_model(Arc::new(model))
     }
 
+    /// A builder for a pool of several models (D30).
+    #[must_use]
+    pub fn builder() -> ModelPoolBuilder {
+        ModelPoolBuilder::new()
+    }
+
+    /// The single-slot pool: step 2.4b swaps the stub source for [`PoolSource`] here.
     fn from_model(model: Arc<dyn ChatModel>) -> Self {
-        let slot = ModelSlot::new(model, None);
-        let slots = Arc::new(vec![slot]);
-        let limits = OriginLimits::new();
-        let source: Arc<dyn SlotSource> = Arc::new(SingleSlot::new(Arc::clone(&slots)));
-        Self {
-            slots,
-            limits,
-            source,
-        }
+        let state = Arc::new(PoolState::new(
+            vec![ModelSlot::new(model, None)],
+            Parts::default(),
+        ));
+        let source: Arc<dyn SlotSource> = Arc::new(SingleSlot::new(Arc::clone(&state)));
+        Self { state, source }
+    }
+
+    /// A pool over built state, served by the real source.
+    pub(crate) fn from_state(state: Arc<PoolState>) -> Self {
+        let source: Arc<dyn SlotSource> = Arc::new(PoolSource::new(Arc::clone(&state)));
+        Self { state, source }
     }
 
     /// The slots.
     #[must_use]
     pub fn slots(&self) -> Vec<ModelSlot> {
-        self.slots.as_ref().clone()
+        self.state.slots()
     }
 
     /// The ranking for `need`, for display and tests.
@@ -500,21 +525,20 @@ impl ModelPool {
         self.source
             .select(need)
             .into_iter()
-            .filter_map(|r| self.slots.get(r.index()))
-            .map(ModelSlot::info)
+            .filter_map(|r| self.state.slot(r.index()))
+            .map(|slot| slot.info())
             .collect()
     }
 
     /// Makes a quarantined origin trusted (D83). Returns whether anything changed.
     pub fn promote(&self, origin: &Url) -> bool {
-        let _ = origin;
-        false
+        self.state.promote(origin)
     }
 
     /// The per-origin limits.
     #[must_use]
     pub fn origin_limits(&self) -> &OriginLimits {
-        &self.limits
+        &self.state.limits
     }
 
     /// The slot source the loop reads (crate-private until step 2.4b).
@@ -525,8 +549,8 @@ impl ModelPool {
 
     /// The slot behind `slot`.
     #[cfg_attr(not(test), allow(dead_code))] // read by the loop in step 2.2
-    pub(crate) fn slot(&self, slot: &iface::SlotRef) -> Option<&ModelSlot> {
-        self.slots.get(slot.index())
+    pub(crate) fn slot(&self, slot: &iface::SlotRef) -> Option<ModelSlot> {
+        self.state.slot(slot.index())
     }
 }
 
@@ -539,7 +563,7 @@ impl From<Arc<dyn ChatModel>> for ModelPool {
 impl std::fmt::Debug for ModelPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModelPool")
-            .field("slots", &self.slots)
+            .field("slots", &self.state.slots())
             .finish_non_exhaustive()
     }
 }
@@ -633,9 +657,53 @@ mod tests {
     }
 
     #[test]
-    fn server_traits_follow_the_provider() {
-        let plain = ModelInfo::new("m");
-        assert_eq!(ServerTraits::derive(&plain), ServerTraits::default());
+    fn server_traits_follow_the_provider_and_the_protocol() {
+        let info = |provider: Option<ProviderId>, protocol: Option<Protocol>| {
+            let mut info = ModelInfo::new("m");
+            info.provider = provider;
+            info.protocol = protocol;
+            info
+        };
+        let derive = |provider, protocol| ServerTraits::derive(&info(provider, protocol));
+        let traits = |silently_truncates, merge_non_leading_system| ServerTraits {
+            silently_truncates,
+            merge_non_leading_system,
+        };
+        // a model that says nothing gets nothing
+        assert_eq!(derive(None, None), ServerTraits::default());
+        // Ollama truncates silently, by provider or by protocol, and wants no merge on its native protocol
+        assert_eq!(derive(Some(ProviderId::OLLAMA), None), traits(true, false));
+        assert_eq!(
+            derive(Some(ProviderId::OLLAMA), Some(Protocol::OllamaNative)),
+            traits(true, false)
+        );
+        assert_eq!(
+            derive(None, Some(Protocol::OllamaNative)),
+            traits(true, false)
+        );
+        // OpenAI-compatible servers get the `[system notice]` rule; Ollama's own /v1 still truncates
+        assert_eq!(
+            derive(None, Some(Protocol::OpenAiCompatible)),
+            traits(false, true)
+        );
+        assert_eq!(
+            derive(Some(ProviderId::OLLAMA), Some(Protocol::OpenAiCompatible)),
+            traits(true, true)
+        );
+        assert_eq!(
+            derive(Some(ProviderId::LM_STUDIO), Some(Protocol::Auto)),
+            traits(false, true)
+        );
+        assert_eq!(
+            derive(Some(ProviderId::LM_STUDIO), None),
+            traits(false, true)
+        );
+    }
+
+    #[test]
+    fn slots_derive_their_traits_from_the_client() {
+        let model: Arc<dyn ChatModel> = Arc::new(MockChatModel::new("m"));
+        assert_eq!(ModelSlot::new(model, None).traits, ServerTraits::default());
     }
 
     #[test]

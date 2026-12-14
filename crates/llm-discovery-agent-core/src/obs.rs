@@ -359,6 +359,25 @@ pub(crate) fn tool_seam_panicked(seam: ToolSeam) {
     tracing::warn!(target: "llm_discovery_agent::tool", seam = name, "panic caught at a tool seam");
 }
 
+/// An app seam of the pool that panicked (D90).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolSeam {
+    /// `ModelSelector::rank`.
+    Selector,
+    /// `RecordSource::refresh`.
+    RecordSource,
+}
+
+/// A panic in an app seam of the pool was caught (WARN); the payload is never logged.
+pub(crate) fn pool_seam_panicked(seam: PoolSeam) {
+    let name = match seam {
+        PoolSeam::Selector => "selector",
+        PoolSeam::RecordSource => "record_source",
+    };
+    tracing::warn!(target: "llm_discovery_agent::pool", seam = name, "panic caught at a pool seam");
+}
+
 /// The request was over the model's limit after a re-count and was not sent (WARN).
 #[cfg(feature = "context")]
 pub(crate) fn request_over_limit(phase: Recount) {
