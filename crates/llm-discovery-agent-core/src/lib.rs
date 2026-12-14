@@ -36,6 +36,7 @@ pub mod tool;
 
 mod dispatch;
 mod obs;
+mod step;
 
 pub use agent::{Agent, AgentBuilder, BudgetRemaining, RunContext, TurnContext};
 pub use config::{

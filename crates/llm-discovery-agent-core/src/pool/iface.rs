@@ -47,6 +47,14 @@ impl Permit {
     pub(crate) fn unlimited() -> Self {
         Self { _guard: None }
     }
+
+    /// A permit that holds `guard` until it is dropped (tests of the stream pump use it; the real limiter
+    /// of step 2.4 builds its permits the same way).
+    pub(crate) fn holding(guard: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            _guard: Some(guard),
+        }
+    }
 }
 
 /// What the loop needs from a pool.

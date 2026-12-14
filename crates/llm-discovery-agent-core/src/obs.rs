@@ -28,10 +28,32 @@ use crate::skill::{SkillError, SkillName, SkillTrust};
 pub(crate) enum Unbounded {
     /// `tool_timeout` is `None`.
     ToolTimeout,
+    /// `max_tool_timeout` is `None`.
+    MaxToolTimeout,
     /// `approval.timeout` is `None`.
     ApprovalTimeout,
     /// `budget.deadline` is `None`.
     Deadline,
+}
+
+/// Where a hook ran when it panicked.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookPoint {
+    /// `Hook::checkpoint`.
+    Checkpoint,
+    /// `Hook::before_model`.
+    BeforeModel,
+}
+
+/// Which re-count found the request over the limit (D89).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recount {
+    /// After `Hook::before_model`.
+    AfterHook,
+    /// After the origin permit was granted.
+    AfterPermit,
 }
 
 fn model_label(info: &ModelInfo) -> String {
@@ -98,6 +120,7 @@ fn seam_code(seam: Seam) -> &'static str {
 fn unbounded_code(which: Unbounded) -> &'static str {
     match which {
         Unbounded::ToolTimeout => "tool_timeout",
+        Unbounded::MaxToolTimeout => "max_tool_timeout",
         Unbounded::ApprovalTimeout => "approval_timeout",
         Unbounded::Deadline => "deadline",
     }
@@ -275,6 +298,29 @@ pub(crate) fn record_quarantined(origin: &Url) {
 /// A panic in app code was caught at a seam (WARN).
 pub(crate) fn panic_caught(seam: Seam) {
     tracing::warn!(target: "llm_discovery_agent::turn", seam = seam_code(seam), "panic caught at a seam");
+}
+
+/// A hook panicked and the turn was stopped (WARN). The payload is never logged.
+pub(crate) fn hook_panicked(at: HookPoint) {
+    let point = match at {
+        HookPoint::Checkpoint => "checkpoint",
+        HookPoint::BeforeModel => "before_model",
+    };
+    tracing::warn!(target: "llm_discovery_agent::turn", hook = point, "hook panicked");
+}
+
+/// The request was over the model's limit after a re-count and was not sent (WARN).
+pub(crate) fn request_over_limit(phase: Recount) {
+    let name = match phase {
+        Recount::AfterHook => "after_hook",
+        Recount::AfterPermit => "after_permit",
+    };
+    tracing::warn!(target: "llm_discovery_agent::context", phase = name, "request over the limit after a re-count");
+}
+
+/// A token counter panicked and the heuristic was used for that call (WARN).
+pub(crate) fn counter_panicked() {
+    tracing::warn!(target: "llm_discovery_agent::context", "token counter panicked");
 }
 
 /// A limit was left off at build time (WARN).

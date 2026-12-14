@@ -1,0 +1,929 @@
+//! Layer 1, the turn (TRD 5.3 steps 2-4): setup, the step loop, budgets, stops and the one terminal event.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use llm_discovery::ModelFeature;
+use llm_discovery_client::{
+    AiMessage, ChatRequest, ContentPart, FinishReason, Message, ModelInfo, ToolCall, ToolSpec,
+};
+use tokio::time::Instant;
+
+use super::{Emitter, InputMessage, Provenance, StopHandle, TurnInput};
+use crate::agent::{AgentInner, BudgetRemaining, TurnContext};
+use crate::config::Priority;
+use crate::context::{
+    FitInput, FitReport, Origin, PromptSection, SectionBody, SummaryOutcome, View, ViewItem,
+    WindowSource,
+};
+use crate::dispatch::{ActiveSkills, EventSink, Offered, Prepared};
+use crate::error::AgentError;
+use crate::event::{AgentEvent, Warning};
+use crate::fence::fence;
+use crate::ids::{BoxFuture, ToolName, TurnId};
+use crate::obs::{self, HookPoint, Recount};
+use crate::outcome::{
+    BudgetKind, CancelReason, InputRejection, RunOutcome, Seam, Step, StopReason, UsageTotals,
+};
+use crate::policy::{Checkpoint, DenyReason, Hook, HookAction};
+use crate::pool::ModelSlot;
+use crate::pool::iface::SlotRef;
+use crate::step::limit::{AfterPermit, Limit, NoRecheck};
+use crate::step::merge::{merge_system, needs_notice};
+use crate::step::repair::IdRepair;
+use crate::step::{
+    CallEnv, Collected, Cut, HookStop, ModelResult, Recheck, StreamCheckpoint, call_model, guarded,
+    scrub_value,
+};
+use crate::tool::{ToolError, ToolExchange, ToolResult};
+
+/// The record cap (D48, D85): 1 MiB.
+pub(crate) const RECORD_CAP: usize = 1 << 20;
+
+/// What the turn is started with.
+pub(crate) struct TurnSetup<C> {
+    pub(crate) agent: Arc<AgentInner<C>>,
+    pub(crate) app: Arc<C>,
+    pub(crate) history: Vec<Message>,
+    pub(crate) input: TurnInput,
+    pub(crate) turn_id: TurnId,
+    pub(crate) stop: StopHandle,
+    pub(crate) priority: Priority,
+}
+
+/// How a turn ends.
+enum Ending {
+    Stop(StopReason),
+    Fail(AgentError),
+}
+
+fn panic_stop() -> HookStop {
+    HookStop {
+        code: "panic".to_owned(),
+        message: "a hook panicked".to_owned(),
+    }
+}
+
+/// Runs `at` on every hook in order; the first stop wins. A panic stops the turn (D90).
+async fn run_checkpoint<C: Send + Sync + 'static>(
+    hooks: &[Arc<dyn Hook<C>>],
+    at: Checkpoint,
+    cx: &TurnContext<C>,
+) -> Option<HookStop> {
+    for hook in hooks {
+        match guarded(|| hook.checkpoint(at, cx)).await {
+            Some(HookAction::Continue) => {}
+            Some(HookAction::Stop { code, message }) => return Some(HookStop { code, message }),
+            None => {
+                obs::hook_panicked(HookPoint::Checkpoint);
+                return Some(panic_stop());
+            }
+        }
+    }
+    None
+}
+
+struct Checkpoints<C> {
+    hooks: Vec<Arc<dyn Hook<C>>>,
+    cx: TurnContext<C>,
+}
+
+impl<C: Send + Sync + 'static> StreamCheckpoint for Checkpoints<C> {
+    fn during_stream(&self) -> BoxFuture<'_, Option<HookStop>> {
+        Box::pin(run_checkpoint(
+            &self.hooks,
+            Checkpoint::DuringStream,
+            &self.cx,
+        ))
+    }
+}
+
+fn describe(requirements: &crate::pool::ModelRequirements) -> String {
+    serde_json::to_string(requirements).unwrap_or_else(|_| "unprintable".to_owned())
+}
+
+fn text_bytes(parts: &[ContentPart]) -> usize {
+    parts
+        .iter()
+        .map(|part| match part {
+            ContentPart::Text { text, .. } => text.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Cuts `text` to at most `limit` bytes on a char boundary.
+fn cut_at_boundary(text: &mut String, limit: usize) {
+    let mut at = limit.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    text.truncate(at);
+}
+
+/// Runs one turn to its single terminal event.
+pub(crate) async fn run<C: Send + Sync + 'static>(setup: TurnSetup<C>, emitter: Emitter) {
+    let started = Instant::now();
+    let turn_id = setup.turn_id.clone();
+    let mut turn = match Turn::new(setup, emitter.clone()) {
+        Ok(turn) => turn,
+        Err(error) => {
+            emitter.emit(AgentEvent::Failed(error)).await;
+            return;
+        }
+    };
+    obs::turn_started(&turn_id, None, &turn.info);
+    emitter
+        .emit(AgentEvent::TurnStarted {
+            turn_id: turn_id.clone(),
+            session: None,
+            model: turn.info.clone(),
+        })
+        .await;
+    let ending = turn.drive().await;
+    match ending {
+        Ending::Fail(error) => emitter.emit(AgentEvent::Failed(error)).await,
+        Ending::Stop(stop) => {
+            let outcome = turn.outcome(stop);
+            obs::turn_end(
+                &turn_id,
+                &outcome.stop,
+                u32::try_from(outcome.steps.len()).unwrap_or(u32::MAX),
+                started.elapsed(),
+                &outcome.usage,
+            );
+            emitter.emit(AgentEvent::Finished(outcome)).await;
+        }
+    }
+}
+
+struct Turn<C> {
+    agent: Arc<AgentInner<C>>,
+    emitter: Emitter,
+    stop: StopHandle,
+    cx: TurnContext<C>,
+    slot_ref: SlotRef,
+    slot: ModelSlot,
+    info: ModelInfo,
+    priority: Priority,
+    turn_id: TurnId,
+    max_steps: u32,
+    deadline: Option<Instant>,
+    history: Vec<Message>,
+    input: Option<TurnInput>,
+    reasoning_model: bool,
+    limit: Option<Limit>,
+    sections: Vec<PromptSection>,
+    prepared: Prepared,
+    // progress
+    view: Vec<ViewItem>,
+    steps: Vec<Step>,
+    usage: UsageTotals,
+    fit: Option<FitReport>,
+    reply: Option<AiMessage>,
+    ids: IdRepair,
+    window_warned: bool,
+    pending_cut_off: bool,
+    estimate: u64,
+}
+
+impl<C: Send + Sync + 'static> Turn<C> {
+    fn new(setup: TurnSetup<C>, emitter: Emitter) -> Result<Self, AgentError> {
+        let TurnSetup {
+            agent,
+            app,
+            history,
+            input,
+            turn_id,
+            stop,
+            priority,
+        } = setup;
+        let refs = agent.pool.source().select(&agent.requirements);
+        let Some(slot_ref) = refs.first().copied() else {
+            return Err(AgentError::NoSuitableModel {
+                requirements: describe(&agent.requirements),
+            });
+        };
+        let Some(slot) = agent.pool.slot(&slot_ref).cloned() else {
+            return Err(AgentError::internal("the pool lost a selected slot"));
+        };
+        let info = slot.info();
+        let cx = TurnContext::new(app, turn_id.clone(), info.clone(), stop.token().clone())
+            .with_priority(priority);
+        let budget = &agent.config.budget;
+        let max_steps = input
+            .overrides
+            .max_steps
+            .map_or(budget.max_steps, |n| n.min(budget.max_steps))
+            .get();
+        let window = match (budget.deadline, input.overrides.deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let deadline = window.map(|d| Instant::now() + d);
+        let reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
+        let limit = agent
+            .context
+            .as_ref()
+            .map(|_| Limit::new(slot.clone(), agent.counter.clone()));
+        Ok(Self {
+            agent,
+            emitter,
+            stop,
+            cx,
+            slot_ref,
+            slot,
+            info,
+            priority,
+            turn_id,
+            max_steps,
+            deadline,
+            history,
+            input: Some(input),
+            reasoning_model,
+            limit,
+            sections: Vec::new(),
+            prepared: Prepared::default(),
+            view: Vec::new(),
+            steps: Vec::new(),
+            usage: UsageTotals::new(),
+            fit: None,
+            reply: None,
+            ids: IdRepair::new(),
+            window_warned: false,
+            pending_cut_off: false,
+            estimate: 0,
+        })
+    }
+
+    // ---------------------------------------------------------------- scrubbing
+
+    fn clean(&self, text: &str) -> String {
+        if self.agent.redact_content {
+            self.agent.redactor.scrub(text).into_owned()
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn clean_ai(&self, message: &AiMessage) -> AiMessage {
+        if !self.agent.redact_content {
+            return message.clone();
+        }
+        let mut out = message.clone();
+        out.text = self.clean(&message.text);
+        out.reasoning = message.reasoning.as_deref().map(|r| self.clean(r));
+        out.tool_calls = message
+            .tool_calls
+            .iter()
+            .map(|call| {
+                ToolCall::new(
+                    call.id.clone(),
+                    call.name.clone(),
+                    scrub_value(&self.agent.redactor, &call.arguments),
+                )
+            })
+            .collect();
+        out
+    }
+
+    fn clean_step(&self, step: &Step) -> Step {
+        let mut out = step.clone();
+        out.message = self.clean_ai(&step.message);
+        out
+    }
+
+    fn outcome(&self, stop: StopReason) -> RunOutcome {
+        let mut outcome = RunOutcome::new(self.turn_id.clone(), stop)
+            .with_steps(self.steps.iter().map(|s| self.clean_step(s)).collect())
+            .with_usage(self.usage)
+            .with_model(self.info.clone());
+        if let Some(reply) = &self.reply {
+            outcome = outcome.with_reply(self.clean_ai(reply));
+        }
+        if let Some(fit) = &self.fit {
+            outcome = outcome.with_fit(fit.clone());
+        }
+        outcome
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    fn cancel_reason(&self) -> CancelReason {
+        self.stop.reason().unwrap_or(CancelReason::User)
+    }
+
+    fn hook_stop(&self, stop: HookStop) -> Ending {
+        Ending::Stop(StopReason::Hook {
+            code: stop.code,
+            message: self.agent.redactor.scrub(&stop.message).into_owned(),
+        })
+    }
+
+    fn budget_hit(&self) -> Option<BudgetKind> {
+        let budget = &self.agent.config.budget;
+        let usage = &self.usage;
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Some(BudgetKind::Deadline);
+        }
+        if budget
+            .max_model_calls
+            .is_some_and(|max| usage.model_calls >= max)
+        {
+            return Some(BudgetKind::ModelCalls);
+        }
+        let input = usage
+            .input_tokens
+            .saturating_add(usage.estimated_input_tokens);
+        if budget.max_input_tokens.is_some_and(|max| input >= max) {
+            return Some(BudgetKind::InputTokens);
+        }
+        if budget
+            .max_output_tokens
+            .is_some_and(|max| usage.output_tokens >= max)
+        {
+            return Some(BudgetKind::OutputTokens);
+        }
+        if budget
+            .max_tool_calls
+            .is_some_and(|max| usage.tool_calls >= max)
+        {
+            return Some(BudgetKind::ToolCalls);
+        }
+        None
+    }
+
+    fn remaining(&self, step: u32) -> BudgetRemaining {
+        let budget = &self.agent.config.budget;
+        let mut left = BudgetRemaining::new(self.max_steps.saturating_sub(step));
+        left.input_tokens = budget
+            .max_input_tokens
+            .map(|max| max.saturating_sub(self.usage.input_tokens));
+        left.output_tokens = budget
+            .max_output_tokens
+            .map(|max| max.saturating_sub(self.usage.output_tokens));
+        left.tool_calls = budget
+            .max_tool_calls
+            .map(|max| max.saturating_sub(self.usage.tool_calls));
+        left.time = self
+            .deadline
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        left
+    }
+
+    fn view_messages(&self) -> View {
+        View::new(self.view.clone())
+    }
+
+    // ---------------------------------------------------------------- setup
+
+    /// Builds the first view: the prompt, the history and the new human message.
+    #[allow(clippy::result_large_err)] // `Ending` is built once per turn, so its size is no concern
+    async fn setup(&mut self) -> Result<(), Ending> {
+        let Some(input) = self.input.take() else {
+            return Err(Ending::Fail(AgentError::internal(
+                "the input was taken twice",
+            )));
+        };
+        let human = match input.message {
+            InputMessage::New { message } => message,
+            InputMessage::Retry { of } => {
+                return Err(Ending::Stop(StopReason::InputRejected {
+                    reason: InputRejection::NoSuchRecord { seq: of },
+                }));
+            }
+        };
+        let bytes =
+            serde_json::to_vec(&human).map_or_else(|_| text_bytes(&human.content), |v| v.len());
+        if bytes > RECORD_CAP {
+            return Err(Ending::Stop(StopReason::InputRejected {
+                reason: InputRejection::TooLarge {
+                    bytes: bytes as u64,
+                    limit: RECORD_CAP as u64,
+                },
+            }));
+        }
+        let notices = &self.agent.config.notices;
+        let content = if input.provenance == Provenance::User {
+            human.content
+        } else {
+            human
+                .content
+                .into_iter()
+                .map(|part| match &part {
+                    ContentPart::Text { text, .. } => {
+                        ContentPart::text(fence(&notices.fence_external, &notices.fences(), text))
+                    }
+                    _ => part,
+                })
+                .collect()
+        };
+
+        let mut sections: Vec<PromptSection> = Vec::new();
+        for source in &self.agent.prompt_sources {
+            match guarded(|| source.sections(&self.cx)).await {
+                Some(found) => sections.extend(found),
+                None => {
+                    obs::panic_caught(Seam::PromptSource);
+                    return Err(Ending::Stop(StopReason::SeamPanicked {
+                        seam: Seam::PromptSource,
+                    }));
+                }
+            }
+        }
+        let mut system: Vec<String> = Vec::new();
+        if let Some(text) = &self.agent.system {
+            system.push(text.clone());
+        }
+        for section in &sections {
+            if let SectionBody::Text { text } = &section.body {
+                system.push(text.clone());
+            }
+        }
+        let mut view = Vec::new();
+        if !system.is_empty() {
+            view.push(ViewItem::new(
+                Message::system(system.join("\n\n")),
+                Origin::Prompt,
+            ));
+        }
+        for message in std::mem::take(&mut self.history) {
+            view.push(ViewItem::new(message, Origin::Synthetic));
+        }
+        view.push(ViewItem::new(
+            Message::human_parts(content),
+            Origin::Synthetic,
+        ));
+        self.view = view;
+        self.sections = sections;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- the loop
+
+    async fn drive(&mut self) -> Ending {
+        if let Err(ending) = self.setup().await {
+            return ending;
+        }
+        self.prepared = self.agent.dispatcher.prepare(&self.cx).await;
+        for index in 0..self.max_steps {
+            if let Some(ending) = self.step(index).await {
+                return ending;
+            }
+        }
+        Ending::Stop(StopReason::StepLimit {
+            steps: self.max_steps,
+        })
+    }
+
+    fn request_with(&self, messages: Vec<Message>, tools: Vec<ToolSpec>) -> ChatRequest {
+        let sampling = &self.agent.config.sampling;
+        let left = self
+            .agent
+            .config
+            .budget
+            .max_output_tokens
+            .map(|max| max.saturating_sub(self.usage.output_tokens).max(1));
+        let mut request = ChatRequest::new(messages);
+        request.tools = tools;
+        request.temperature = sampling.temperature;
+        request.top_p = sampling.top_p;
+        request.seed = sampling.seed;
+        request.reasoning_effort = sampling.reasoning_effort;
+        request.max_tokens = match (sampling.max_tokens, left) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        request
+    }
+
+    async fn warn(&self, warning: Warning) {
+        self.emitter.emit(AgentEvent::Warning(warning)).await;
+    }
+
+    fn did_work(report: &FitReport) -> bool {
+        report.before.tokens != report.after.tokens
+            || report.elided > 0
+            || report.skills_elided > 0
+            || report.dropped_turns > 0
+            || report.input_truncated
+            || !matches!(
+                report.summary,
+                SummaryOutcome::NotNeeded | SummaryOutcome::Disabled
+            )
+    }
+
+    /// One step. `None` continues with the next; `Some` ends the turn.
+    async fn step(&mut self, index: u32) -> Option<Ending> {
+        let cx = self
+            .cx
+            .clone()
+            .with_step(index)
+            .with_model(self.info.clone())
+            .with_remaining(self.remaining(index));
+        let config = self.agent.config.clone();
+
+        // 3.1 checkpoint, cancel, budget
+        if self.stop.is_cancelled() {
+            return Some(Ending::Stop(StopReason::Cancelled {
+                reason: self.cancel_reason(),
+            }));
+        }
+        if let Some(stop) = run_checkpoint(&self.agent.hooks, Checkpoint::BeforeStep, &cx).await {
+            return Some(self.hook_stop(stop));
+        }
+        if let Some(kind) = self.budget_hit() {
+            return Some(Ending::Stop(StopReason::Budget { kind }));
+        }
+
+        // 3.2 notices
+        let last = index + 1 >= self.max_steps;
+        let tools_off = last && config.final_step_without_tools;
+        let mut notices_out: Vec<Message> = Vec::new();
+        if self.max_steps - index <= config.wrap_up_margin {
+            notices_out.push(Message::system(config.notices.wrap_up.clone()));
+        }
+        if std::mem::take(&mut self.pending_cut_off) {
+            notices_out.push(Message::system(config.notices.reply_cut_off.clone()));
+        }
+
+        // the offered set is fixed here, before any hook runs (D89)
+        let offered = if tools_off {
+            Offered::default()
+        } else {
+            self.agent
+                .dispatcher
+                .offer(&self.prepared, &ActiveSkills::default(), &cx)
+        };
+
+        // 3.3 fit
+        let proto = self.request_with(Vec::new(), offered.specs.clone());
+        let (view, report) = match self.agent.context.clone() {
+            Some(manager) => {
+                let input = FitInput::new(&self.slot, &proto, &self.sections, &config.notices)
+                    .with_step(index)
+                    .with_priority(self.priority);
+                match guarded(|| manager.fit(self.view_messages(), input)).await {
+                    Some(Ok(pair)) => pair,
+                    Some(Err(over)) => return Some(Ending::Stop(over.into_stop())),
+                    None => {
+                        obs::panic_caught(Seam::ContextManager);
+                        return Some(Ending::Stop(StopReason::SeamPanicked {
+                            seam: Seam::ContextManager,
+                        }));
+                    }
+                }
+            }
+            None => (self.view_messages(), None),
+        };
+        if self.stop.is_cancelled() {
+            return Some(Ending::Stop(StopReason::Cancelled {
+                reason: self.cancel_reason(),
+            }));
+        }
+        let context = report.as_ref().map(|r| r.after);
+        if let Some(report) = &report {
+            self.estimate = report.after.tokens;
+            if Self::did_work(report) {
+                self.emitter
+                    .emit(AgentEvent::ContextFitted(report.clone()))
+                    .await;
+                self.fit = Some(report.clone());
+            }
+            if report.budget.source == WindowSource::Assumed && !self.window_warned {
+                self.window_warned = true;
+                obs::window_assumed(&self.info, report.budget.window);
+                self.warn(Warning::window_assumed(
+                    &self.info.model_id,
+                    report.budget.window,
+                ))
+                .await;
+            }
+        }
+
+        // 3.4 the request, the hooks and the re-count
+        let mut messages = view.messages();
+        messages.extend(notices_out);
+        let as_notice = needs_notice(&self.slot, config.non_leading_system);
+        let messages = merge_system(messages, as_notice);
+        let mut request = self.request_with(messages, offered.specs.clone());
+        for hook in &self.agent.hooks {
+            match guarded(|| hook.before_model(&mut request, &cx)).await {
+                Some(HookAction::Stop { code, message }) => {
+                    return Some(self.hook_stop(HookStop { code, message }));
+                }
+                Some(HookAction::Continue) => {}
+                None => {
+                    obs::hook_panicked(HookPoint::BeforeModel);
+                    return Some(self.hook_stop(panic_stop()));
+                }
+            }
+        }
+        if let Some(limit) = &self.limit
+            && let Some(over) = limit.check(&request, Recount::AfterHook).await
+        {
+            return Some(Ending::Stop(over.into_stop()));
+        }
+        obs::step_started(index, 1, &self.info);
+        let tool_names: Vec<ToolName> = offered
+            .specs
+            .iter()
+            .filter_map(|spec| ToolName::new(spec.name.as_str()).ok())
+            .collect();
+        self.emitter
+            .emit(AgentEvent::StepStarted {
+                index,
+                model: self.info.clone(),
+                context,
+                tools: tool_names,
+            })
+            .await;
+
+        // 3.5 the model call
+        let result = {
+            let checkpoints = Checkpoints {
+                hooks: self.agent.hooks.clone(),
+                cx: cx.clone(),
+            };
+            let after_permit;
+            let none = NoRecheck;
+            let recheck: &dyn Recheck = match &self.limit {
+                Some(limit) => {
+                    after_permit = AfterPermit(limit.clone());
+                    &after_permit
+                }
+                None => &none,
+            };
+            let env = CallEnv {
+                model: &self.slot.model,
+                slot: self.slot_ref,
+                source: self.agent.pool.source(),
+                info: &self.info,
+                priority: self.priority,
+                index,
+                retry: &config.retry,
+                buffer: config.stream_buffer,
+                stall: config.consumer_stall_timeout,
+                cancel: self.stop.token(),
+                deadline: self.deadline,
+                checkpoint_every: (!self.agent.hooks.is_empty())
+                    .then_some(config.checkpoint_interval),
+                checkpoint: &checkpoints,
+                recheck,
+                emitter: &self.emitter,
+                tags: &config.reasoning.think_tags,
+                reasoning_model: self.reasoning_model,
+                redactor: &self.agent.redactor,
+                redact_content: self.agent.redact_content,
+            };
+            call_model(&env, &request).await
+        };
+
+        // 3.6 errors
+        match result {
+            ModelResult::Reply {
+                response,
+                text,
+                reasoning,
+                attempts,
+            } => {
+                self.on_reply(
+                    index, response, text, reasoning, attempts, &request, &offered, &cx, tools_off,
+                )
+                .await
+            }
+            ModelResult::Failed { failure } => {
+                self.usage.add_usage(None);
+                Some(Ending::Stop(StopReason::ModelFailed { failure }))
+            }
+            ModelResult::Overflow(overflow) => {
+                self.usage.add_usage(None);
+                Some(Ending::Stop(StopReason::ContextOverflow {
+                    tokens: overflow.requested.unwrap_or(0),
+                    limit: overflow.limit.unwrap_or(0),
+                    exact: true,
+                    window_source: None,
+                }))
+            }
+            ModelResult::OverLimit(over) => Some(Ending::Stop(over.into_stop())),
+            ModelResult::Cut {
+                cut,
+                collected,
+                attempts,
+            } => Some(self.on_cut(index, cut, collected, attempts).await),
+            ModelResult::Refused(error) => Some(Ending::Fail(error)),
+        }
+    }
+
+    /// The step was cut: keep what was shown as a partial step, then stop (D84, D93).
+    async fn on_cut(&mut self, index: u32, cut: Cut, got: Collected, attempts: u32) -> Ending {
+        self.usage.add_usage(None);
+        if !got.text.is_empty() || !got.reasoning.is_empty() {
+            let mut message = AiMessage::new(got.text);
+            if !got.reasoning.is_empty() {
+                message.reasoning = Some(got.reasoning);
+            }
+            let step = Step::new(
+                index,
+                self.info.clone(),
+                message,
+                FinishReason::Other("interrupted".to_owned()),
+            )
+            .with_attempts(attempts);
+            self.emitter
+                .emit(AgentEvent::StepFinished(self.clean_step(&step)))
+                .await;
+            self.steps.push(step);
+        }
+        match cut {
+            Cut::Cancelled => Ending::Stop(StopReason::Cancelled {
+                reason: self.cancel_reason(),
+            }),
+            Cut::Deadline => Ending::Stop(StopReason::Budget {
+                kind: BudgetKind::Deadline,
+            }),
+            Cut::Stalled => Ending::Stop(StopReason::Cancelled {
+                reason: CancelReason::ConsumerStalled,
+            }),
+            Cut::Hook(stop) => self.hook_stop(stop),
+        }
+    }
+
+    /// 3.7-3.9: collect the message, apply the caps, finish the step and run the tools.
+    #[allow(clippy::too_many_arguments)]
+    async fn on_reply(
+        &mut self,
+        index: u32,
+        response: llm_discovery_client::ChatResponse,
+        text: String,
+        reasoning: Option<String>,
+        attempts: u32,
+        request: &ChatRequest,
+        offered: &Offered,
+        cx: &TurnContext<C>,
+        tools_off: bool,
+    ) -> Option<Ending> {
+        let finish = response.finish_reason;
+        let usage = response.usage;
+        self.usage.add_usage(usage.as_ref());
+        if usage.as_ref().is_none_or(|u| u.input_tokens.is_none()) {
+            self.usage.estimated_input_tokens = self
+                .usage
+                .estimated_input_tokens
+                .saturating_add(self.estimate);
+        }
+        let mut calls = response.message.tool_calls;
+        self.ids.repair(index, &mut calls);
+        let mut ai = AiMessage::new(text);
+        ai.tool_calls = calls;
+        ai.reasoning = reasoning;
+
+        let make_step = |ai: &AiMessage, tools: Vec<ToolExchange>| {
+            let mut step = Step::new(index, self.info.clone(), ai.clone(), finish.clone())
+                .with_tools(tools)
+                .with_attempts(attempts);
+            if let Some(usage) = usage {
+                step = step.with_usage(usage);
+            }
+            step
+        };
+
+        // D85: the record cap
+        let size = serde_json::to_vec(&ai).map_or(0, |bytes| bytes.len());
+        if size > RECORD_CAP {
+            cut_at_boundary(&mut ai.text, RECORD_CAP);
+            ai.tool_calls.clear();
+            ai.reasoning = None;
+            self.warn(Warning::reply_truncated(size as u64, RECORD_CAP as u64))
+                .await;
+            let step = make_step(&ai, Vec::new());
+            self.emitter
+                .emit(AgentEvent::StepFinished(self.clean_step(&step)))
+                .await;
+            self.steps.push(step);
+            self.reply = Some(ai);
+            return Some(Ending::Stop(StopReason::ReplyTooLarge {
+                bytes: size as u64,
+                limit: RECORD_CAP as u64,
+            }));
+        }
+
+        let mut kept = ai.clone();
+        kept.reasoning = None;
+        let n_calls = u32::try_from(ai.tool_calls.len()).unwrap_or(u32::MAX);
+        let steps_taken = index + 1;
+        let end_of_steps = |dropped: bool| {
+            (tools_off && (index > 0 || dropped))
+                .then_some(StopReason::StepLimit { steps: steps_taken })
+        };
+
+        // D92: the reply hit the token limit
+        if finish == FinishReason::Length {
+            if n_calls > 0 {
+                self.warn(Warning::tool_calls_truncated(n_calls)).await;
+                ai.tool_calls.clear();
+                kept.tool_calls.clear();
+            } else {
+                let limit = request.max_tokens.unwrap_or(0);
+                self.warn(Warning::reply_truncated(ai.text.len() as u64, limit))
+                    .await;
+            }
+            let step = make_step(&ai, Vec::new());
+            self.emitter
+                .emit(AgentEvent::StepFinished(self.clean_step(&step)))
+                .await;
+            self.steps.push(step);
+            self.reply = Some(ai);
+            if n_calls == 0 {
+                return Some(Ending::Stop(
+                    end_of_steps(false).unwrap_or(StopReason::Completed),
+                ));
+            }
+            if tools_off {
+                return Some(Ending::Stop(StopReason::StepLimit { steps: steps_taken }));
+            }
+            self.view
+                .push(ViewItem::new(Message::Ai(kept), Origin::Synthetic));
+            self.pending_cut_off = true;
+            return None;
+        }
+
+        // no calls: the turn is done
+        if n_calls == 0 {
+            let step = make_step(&ai, Vec::new());
+            self.emitter
+                .emit(AgentEvent::StepFinished(self.clean_step(&step)))
+                .await;
+            self.steps.push(step);
+            self.reply = Some(ai);
+            return Some(Ending::Stop(
+                end_of_steps(false).unwrap_or(StopReason::Completed),
+            ));
+        }
+
+        // the forced final step: the calls are dropped (D25.3)
+        if tools_off {
+            self.warn(Warning::tool_calls_dropped(n_calls)).await;
+            ai.tool_calls.clear();
+            let step = make_step(&ai, Vec::new());
+            self.emitter
+                .emit(AgentEvent::StepFinished(self.clean_step(&step)))
+                .await;
+            self.steps.push(step);
+            self.reply = Some(ai);
+            return Some(Ending::Stop(StopReason::StepLimit { steps: steps_taken }));
+        }
+
+        // 3.9 dispatch
+        let max_calls = self.agent.config.max_tool_calls_per_step as usize;
+        let split = max_calls.min(ai.tool_calls.len());
+        let (run_calls, extra) = ai.tool_calls.split_at(split);
+        let sink = {
+            let emitter = self.emitter.clone();
+            EventSink::new(move |event| emitter.push(event))
+        };
+        let mut exchanges = if run_calls.is_empty() {
+            Vec::new()
+        } else {
+            self.agent
+                .dispatcher
+                .dispatch(run_calls.to_vec(), offered, cx, &sink)
+                .await
+        };
+        for call in extra {
+            let exchange = ToolExchange::new(
+                call.clone(),
+                crate::policy::Decision::denied(DenyReason::TooManyCalls),
+                ToolResult::error(ToolError::denied(DenyReason::TooManyCalls)),
+                Duration::ZERO,
+            );
+            self.emitter
+                .emit(AgentEvent::ToolStarted { call: call.clone() })
+                .await;
+            self.emitter
+                .emit(AgentEvent::ToolFinished(exchange.clone()))
+                .await;
+            exchanges.push(exchange);
+        }
+        self.usage.tool_calls = self
+            .usage
+            .tool_calls
+            .saturating_add(u32::try_from(exchanges.len()).unwrap_or(u32::MAX));
+        self.view
+            .push(ViewItem::new(Message::Ai(kept), Origin::Synthetic));
+        for exchange in &exchanges {
+            let message = exchange
+                .result
+                .to_message(&exchange.call, &self.agent.config.notices);
+            self.view
+                .push(ViewItem::new(Message::Tool(message), Origin::Synthetic));
+        }
+        let step = make_step(&ai, exchanges);
+        self.emitter
+            .emit(AgentEvent::StepFinished(self.clean_step(&step)))
+            .await;
+        self.steps.push(step);
+        self.reply = Some(ai);
+        None
+    }
+}

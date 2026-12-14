@@ -12,12 +12,15 @@ use llm_discovery::CancelToken;
 use llm_discovery_client::{Message, ModelInfo};
 
 use crate::config::{AgentConfig, Priority, Sampling};
-use crate::context::{ContextManager, PromptSource};
+use crate::context::{ContextManager, PromptSource, TokenCounter};
+use crate::dispatch::{Dispatcher, StubDispatcher};
 use crate::error::{AgentError, ConfigError};
 use crate::ids::{SessionId, ToolName, TurnId};
+use crate::obs::{self, Unbounded};
 use crate::policy::{AllowAll, Approver, Hook, ToolPolicy};
 use crate::pool::{ModelPool, ModelRequirements};
 use crate::redact::Redactor;
+use crate::run::turn::{self, TurnSetup};
 use crate::run::{AgentRun, StopHandle, TurnInput};
 use crate::session::Session;
 use crate::skill::{
@@ -313,25 +316,28 @@ impl<C> std::fmt::Debug for TurnContext<C> {
     }
 }
 
-// The loop of step 2.2 and the build checks of 2.2b read these fields.
+// The tools, skills and approval fields are read by steps 2.2b onward.
 #[allow(dead_code)]
-struct AgentInner<C> {
-    pool: ModelPool,
-    config: AgentConfig,
-    system: Option<String>,
-    prompt_sources: Vec<Arc<dyn PromptSource<C>>>,
-    tools: ToolSet<C>,
-    skills: Vec<SkillSet>,
-    skill_sources: Vec<Arc<dyn SkillSource>>,
-    skill_selector: Arc<dyn SkillSelector<C>>,
-    policy: Arc<dyn ToolPolicy<C>>,
-    approver: Option<Arc<dyn Approver<C>>>,
-    inherit_approver: bool,
-    allow_unapproved_marked_tools: bool,
-    hooks: Vec<Arc<dyn Hook<C>>>,
-    context: Option<Arc<dyn ContextManager>>,
-    requirements: ModelRequirements,
-    redactor: Arc<Redactor>,
+pub(crate) struct AgentInner<C> {
+    pub(crate) pool: ModelPool,
+    pub(crate) config: AgentConfig,
+    pub(crate) system: Option<String>,
+    pub(crate) prompt_sources: Vec<Arc<dyn PromptSource<C>>>,
+    pub(crate) tools: ToolSet<C>,
+    pub(crate) skills: Vec<SkillSet>,
+    pub(crate) skill_sources: Vec<Arc<dyn SkillSource>>,
+    pub(crate) skill_selector: Arc<dyn SkillSelector<C>>,
+    pub(crate) policy: Arc<dyn ToolPolicy<C>>,
+    pub(crate) approver: Option<Arc<dyn Approver<C>>>,
+    pub(crate) inherit_approver: bool,
+    pub(crate) allow_unapproved_marked_tools: bool,
+    pub(crate) hooks: Vec<Arc<dyn Hook<C>>>,
+    pub(crate) context: Option<Arc<dyn ContextManager>>,
+    pub(crate) counter: Option<Arc<dyn TokenCounter>>,
+    pub(crate) dispatcher: Arc<dyn Dispatcher<C>>,
+    pub(crate) requirements: ModelRequirements,
+    pub(crate) redactor: Arc<Redactor>,
+    pub(crate) redact_content: bool,
 }
 
 /// A configured agent: cheap to clone, shares everything.
@@ -367,22 +373,31 @@ impl Agent<()> {
 
 impl<C: Send + Sync + 'static> Agent<C> {
     /// One turn over an explicit history. Nothing is persisted.
+    ///
+    /// The run needs a tokio runtime to be polled. Nothing happens until the first poll.
     pub fn run(&self, history: Vec<Message>, input: TurnInput, cx: RunContext<C>) -> AgentRun {
-        let _ = (history, input, cx);
-        self.not_yet()
+        let turn_id = TurnId::generate();
+        let stop = StopHandle::with_token(cx.cancel.clone());
+        let priority = cx.priority.unwrap_or(self.inner.config.priority);
+        let setup = TurnSetup {
+            agent: Arc::clone(&self.inner),
+            app: Arc::clone(&cx.app),
+            history,
+            input,
+            turn_id: turn_id.clone(),
+            stop: stop.clone(),
+            priority,
+        };
+        AgentRun::start(turn_id, stop, move |emitter| turn::run(setup, emitter))
     }
 
     /// One turn in a session: lock, load, close an open turn (D84), run, append as it goes.
     pub fn run_in(&self, session: &Session, input: TurnInput, cx: RunContext<C>) -> AgentRun {
         let _ = (session, input, cx);
-        self.not_yet()
-    }
-
-    /// The turn loop arrives in step 2.2; until then a run fails at once.
-    fn not_yet(&self) -> AgentRun {
+        // Sessions arrive with step 3.1; until then a session run fails at once.
         AgentRun::failed(
             TurnId::generate(),
-            AgentError::internal("the turn loop is not implemented yet"),
+            AgentError::internal("session turns are not implemented yet"),
         )
     }
 
@@ -408,12 +423,6 @@ impl<C: Send + Sync + 'static> Agent<C> {
     #[must_use]
     pub fn requirements(&self) -> &ModelRequirements {
         &self.inner.requirements
-    }
-
-    /// A handle that stops nothing yet; the loop of step 2.2 hands out real ones.
-    #[cfg_attr(not(test), allow(dead_code))] // used by the loop in step 2.2
-    pub(crate) fn new_stop_handle(&self) -> StopHandle {
-        StopHandle::new()
     }
 }
 
@@ -456,6 +465,8 @@ pub struct AgentBuilder<C = ()> {
     hooks: Vec<Arc<dyn Hook<C>>>,
     context: Option<Arc<dyn ContextManager>>,
     without_context: bool,
+    counter: Option<Arc<dyn TokenCounter>>,
+    redact_content: bool,
     requirements: ModelRequirements,
     secrets: Vec<String>,
     redactor: Option<Arc<Redactor>>,
@@ -481,6 +492,8 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
             hooks: Vec::new(),
             context: None,
             without_context: false,
+            counter: None,
+            redact_content: false,
             requirements: ModelRequirements::default(),
             secrets: Vec::new(),
             redactor: None,
@@ -589,6 +602,22 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         self
     }
 
+    /// Sets the token counter used for the re-count after every hook and after the origin permit (D89). The
+    /// default is the heuristic. A counter that panics gives the heuristic for that call (D90).
+    #[must_use]
+    pub fn token_counter(mut self, counter: impl TokenCounter + 'static) -> Self {
+        self.counter = Some(Arc::new(counter));
+        self
+    }
+
+    /// Scrubs the registered secrets and the built-in patterns from message text and reasoning in events and
+    /// outcomes too (D55). Failure messages, notices and store errors are always scrubbed.
+    #[must_use]
+    pub fn redact_content(mut self, yes: bool) -> Self {
+        self.redact_content = yes;
+        self
+    }
+
     /// Sets the model requirements.
     #[must_use]
     pub fn requirements(mut self, r: ModelRequirements) -> Self {
@@ -677,6 +706,7 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     /// missing tool) arrive with step 2.2b.
     pub fn build(self) -> Result<Agent<C>, AgentError> {
         self.config.notices.validate()?;
+        check_limits(&self.config)?;
         self.check_tool_names()?;
         let mut redactor = match &self.redactor {
             Some(shared) => (**shared).clone(),
@@ -687,7 +717,8 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         }
         let skill_selector = self.skill_selector.unwrap_or_else(|| Arc::new(SelectAll));
         let policy = self.policy.unwrap_or_else(|| Arc::new(AllowAll));
-        let _ = self.without_context;
+        let context = default_context(self.context, self.without_context);
+        warn_unbounded(&self.config);
         Ok(Agent {
             inner: Arc::new(AgentInner {
                 pool: self.pool,
@@ -703,9 +734,12 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                 inherit_approver: self.inherit_approver,
                 allow_unapproved_marked_tools: self.allow_unapproved_marked_tools,
                 hooks: self.hooks,
-                context: self.context,
+                context,
+                counter: self.counter,
+                dispatcher: Arc::new(StubDispatcher),
                 requirements: self.requirements,
                 redactor: Arc::new(redactor),
+                redact_content: self.redact_content,
             }),
         })
     }
@@ -757,6 +791,100 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
             }
         }
         Ok(())
+    }
+}
+
+/// The context manager the agent runs with: the app's, else the default staged manager, else none (D89: without
+/// a manager there is no re-count).
+fn default_context(
+    installed: Option<Arc<dyn ContextManager>>,
+    without: bool,
+) -> Option<Arc<dyn ContextManager>> {
+    if installed.is_some() || without {
+        return installed;
+    }
+    #[cfg(feature = "context")]
+    {
+        let manager: Arc<dyn ContextManager> = Arc::new(crate::context::StagedContext::default());
+        Some(manager)
+    }
+    #[cfg(not(feature = "context"))]
+    {
+        None
+    }
+}
+
+/// A zero limit would stop every turn at once; the error names the field and the fix.
+fn check_limits(config: &AgentConfig) -> Result<(), ConfigError> {
+    let zero = |option: &'static str, what: &str| {
+        ConfigError::new(
+            option,
+            format!("{what} is 0, which would stop every turn at once; set it to 1 or more"),
+        )
+    };
+    let budget = &config.budget;
+    let counts = [
+        (
+            "budget.max_model_calls",
+            "the model-call limit",
+            budget.max_model_calls.map(u64::from),
+        ),
+        (
+            "budget.max_input_tokens",
+            "the input-token limit",
+            budget.max_input_tokens,
+        ),
+        (
+            "budget.max_output_tokens",
+            "the output-token limit",
+            budget.max_output_tokens,
+        ),
+        (
+            "budget.max_tool_calls",
+            "the tool-call limit",
+            budget.max_tool_calls.map(u64::from),
+        ),
+        (
+            "max_tool_calls_per_step",
+            "the per-step tool-call limit",
+            Some(u64::from(config.max_tool_calls_per_step)),
+        ),
+    ];
+    for (option, what, value) in counts {
+        if value == Some(0) {
+            return Err(zero(option, what));
+        }
+    }
+    let durations = [
+        (
+            "checkpoint_interval",
+            "the checkpoint interval",
+            config.checkpoint_interval,
+        ),
+        (
+            "consumer_stall_timeout",
+            "the consumer stall timeout",
+            config.consumer_stall_timeout,
+        ),
+    ];
+    for (option, what, value) in durations {
+        if value.is_zero() {
+            return Err(zero(option, what));
+        }
+    }
+    Ok(())
+}
+
+/// A `None` timeout is legal but often a stray `null`; log each one (D91).
+fn warn_unbounded(config: &AgentConfig) {
+    if config.tool_timeout.is_none() {
+        obs::unbounded(Unbounded::ToolTimeout);
+    }
+    if config.max_tool_timeout.is_none() {
+        obs::unbounded(Unbounded::MaxToolTimeout);
+    }
+    if config.approval.timeout.is_none() {
+        obs::unbounded(Unbounded::ApprovalTimeout);
     }
 }
 
@@ -908,15 +1036,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_fails_at_once_until_the_loop_exists() {
+    async fn a_session_run_fails_at_once_until_sessions_exist() {
         let agent = builder().build().unwrap();
-        let error = agent.ask("hi").outcome().await.unwrap_err();
-        assert!(error.to_string().contains("not implemented"));
         let session = crate::testing::session();
-        assert!(agent.chat(&session, "hi").outcome().await.is_err());
-        let run = agent.run(Vec::new(), TurnInput::text("x"), RunContext::default());
-        assert!(run.outcome().await.is_err());
-        let _ = agent.new_stop_handle();
+        let error = agent.chat(&session, "hi").outcome().await.unwrap_err();
+        assert!(error.to_string().contains("not implemented"));
+    }
+
+    #[tokio::test]
+    async fn ask_completes_a_turn_with_the_mock() {
+        let agent = Agent::builder(crate::ModelPool::single(MockChatModel::new("m").reply(
+            llm_discovery_client::ChatResponse::new(
+                llm_discovery_client::AiMessage::new("hello"),
+                llm_discovery_client::FinishReason::Stop,
+            ),
+        )))
+        .build()
+        .unwrap();
+        let outcome = agent.ask("hi").outcome().await.unwrap();
+        assert_eq!(outcome.reply_text(), Some("hello"));
+        assert!(outcome.stop.is_completed());
     }
 
     #[test]

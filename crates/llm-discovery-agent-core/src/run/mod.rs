@@ -1,10 +1,12 @@
 //! Turn input and the running turn (TRD 4.3, 4.5).
 //!
-//! Step 2.1 declares the types and a run that delivers queued events. The turn loop that produces events
-//! (layers 0 and 1) is step 2.2.
+//! `AgentRun` is a state machine: a boxed turn future that `poll_next` drives while the bounded queue is empty,
+//! so the turn never runs ahead of the consumer. The turn itself is in `turn`.
+
+pub(crate) mod turn;
 
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -334,17 +336,78 @@ impl StopHandle {
 /// ```
 pub struct AgentRun {
     turn_id: TurnId,
-    queue: VecDeque<AgentEvent>,
+    queue: Arc<Mutex<VecDeque<AgentEvent>>>,
+    /// The turn, until it has finished. Only `poll_next` drives it, and only while the queue is empty, so
+    /// the turn never runs ahead of the consumer (D23).
+    task: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     stop: StopHandle,
 }
 
+/// How many events wait for the consumer before the turn pauses (D23).
+const QUEUE_BOUND: usize = 64;
+
+/// The turn's end of the event queue.
+#[derive(Clone)]
+pub(crate) struct Emitter {
+    queue: Arc<Mutex<VecDeque<AgentEvent>>>,
+}
+
+impl Emitter {
+    /// Queues `event`, waiting while the consumer has not caught up (back-pressure).
+    pub(crate) async fn emit(&self, event: AgentEvent) {
+        let mut pending = Some(event);
+        poll_fn(|cx| {
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.len() >= QUEUE_BOUND {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some(event) = pending.take() {
+                queue.push_back(event);
+            }
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// Queues `event` without waiting: for synchronous callbacks (the dispatcher's sink).
+    pub(crate) fn push(&self, event: AgentEvent) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(event);
+    }
+}
+
 impl AgentRun {
+    /// Starts a turn: `make` gets the emitter and returns the turn's future. Nothing runs until the first poll.
+    pub(crate) fn start<F>(
+        turn_id: TurnId,
+        stop: StopHandle,
+        make: impl FnOnce(Emitter) -> F,
+    ) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let task: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(make(Emitter {
+            queue: Arc::clone(&queue),
+        }));
+        Self {
+            turn_id,
+            queue,
+            task: Some(task),
+            stop,
+        }
+    }
+
     /// A run that delivers `events`, then ends.
-    #[cfg_attr(not(test), allow(dead_code))] // replaced by the state machine of step 2.2
+    #[cfg(test)]
     pub(crate) fn from_events(turn_id: TurnId, events: Vec<AgentEvent>, stop: StopHandle) -> Self {
         Self {
             turn_id,
-            queue: events.into(),
+            queue: Arc::new(Mutex::new(events.into())),
+            task: None,
             stop,
         }
     }
@@ -354,9 +417,17 @@ impl AgentRun {
     pub fn failed(turn_id: TurnId, error: AgentError) -> Self {
         Self {
             turn_id,
-            queue: VecDeque::from([AgentEvent::Failed(error)]),
+            queue: Arc::new(Mutex::new(VecDeque::from([AgentEvent::Failed(error)]))),
+            task: None,
             stop: StopHandle::new(),
         }
+    }
+
+    fn pop(&self) -> Option<AgentEvent> {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
     }
 
     /// The turn's id.
@@ -408,8 +479,28 @@ impl AgentRun {
 impl Stream for AgentRun {
     type Item = AgentEvent;
 
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<AgentEvent>> {
-        Poll::Ready(self.queue.pop_front())
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<AgentEvent>> {
+        loop {
+            if let Some(event) = self.pop() {
+                return Poll::Ready(Some(event));
+            }
+            let Some(task) = self.task.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match task.as_mut().poll(cx) {
+                Poll::Ready(()) => self.task = None,
+                Poll::Pending => {
+                    let queued = !self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_empty();
+                    if !queued {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -423,8 +514,15 @@ impl std::fmt::Debug for AgentRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentRun")
             .field("turn_id", &self.turn_id)
-            .field("queued", &self.queue)
-            .finish()
+            .field(
+                "queued",
+                &self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+            )
+            .finish_non_exhaustive()
     }
 }
 
@@ -544,6 +642,71 @@ mod tests {
             run.outcome().await,
             Err(AgentError::Internal { .. })
         ));
+    }
+
+    fn warning(n: u32) -> AgentEvent {
+        AgentEvent::Warning(crate::event::Warning::tool_calls_dropped(n))
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_emits_more_than_the_bound_is_delivered_in_order() {
+        let stop = StopHandle::new();
+        let run = AgentRun::start(TurnId::generate(), stop, |emitter| async move {
+            for n in 0..200 {
+                emitter.emit(warning(n)).await;
+            }
+            emitter.push(warning(200));
+        });
+        let events: Vec<AgentEvent> = run.collect().await;
+        assert_eq!(events.len(), 201);
+        assert!(
+            events.iter().enumerate().all(|(n, e)| matches!(
+                e,
+                AgentEvent::Warning(crate::event::Warning::ToolCallsDropped { count, .. }) if *count as usize == n
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_turn_runs_only_while_the_consumer_polls_and_dies_with_the_run() {
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s, d) = (Arc::clone(&started), Arc::clone(&dropped));
+        let mut run = AgentRun::start(
+            TurnId::generate(),
+            StopHandle::new(),
+            |emitter| async move {
+                let _flag = Flag(d);
+                s.store(true, std::sync::atomic::Ordering::SeqCst);
+                emitter.emit(warning(1)).await;
+                std::future::pending::<()>().await;
+            },
+        );
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "lazy until polled"
+        );
+        assert!(run.next().await.is_some());
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+        drop(run);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn debug_shows_the_queue_length_and_no_content() {
+        let run = AgentRun::from_events(
+            TurnId::generate(),
+            vec![warning(1), warning(2)],
+            StopHandle::new(),
+        );
+        let shown = format!("{run:?}");
+        assert!(shown.contains("queued: 2"), "{shown}");
     }
 
     #[tokio::test]
