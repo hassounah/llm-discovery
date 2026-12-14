@@ -5,8 +5,11 @@
 
 use llm_discovery_agent::mock::MockChatModel;
 use llm_discovery_agent::{
-    CancelToken, ChatModel, ChatModelExt, ChatStream, DiscoveredEndpoint, DiscoveredModel,
-    EndpointUrlError, ProviderId, Url, session_format, troubleshooting,
+    Agent, AgentBuilder, AgentConfig, AgentError, AgentEvent, AgentRun, Approver, CancelReason,
+    CancelToken, ChatModel, ChatModelExt, ChatStream, ClientError, ContextManager, ContextOverflow,
+    DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, ErrorKind, HistoryStore, Hook,
+    MemoryStore, ModelPool, Protocol, ProviderId, RunOutcome, Session, StopReason, Tool,
+    ToolPolicy, ToolSet, Url, session_format, troubleshooting,
 };
 
 #[test]
@@ -22,11 +25,64 @@ fn default_paths_resolve() {
     let _: Option<ChatStream> = None;
 }
 
+#[test]
+fn agent_paths_resolve() {
+    let _: Option<Agent<()>> = None;
+    let _: Option<AgentBuilder<()>> = None;
+    let _: Option<AgentConfig> = None;
+    let _: Option<AgentError> = None;
+    let _: Option<AgentEvent> = None;
+    let _: Option<AgentRun> = None;
+    let _: Option<RunOutcome> = None;
+    let _: Option<StopReason> = None;
+    let _: Option<CancelReason> = None;
+    let _: Option<ContextOverflow> = None;
+    let _: Option<ClientError> = None;
+    let _: Option<ErrorKind> = None;
+    let _: Option<Protocol> = None;
+    let _: Option<Box<dyn Tool<()>>> = None;
+    let _: Option<Box<dyn ToolPolicy<()>>> = None;
+    let _: Option<Box<dyn Approver<()>>> = None;
+    let _: Option<Box<dyn Hook<()>>> = None;
+    let _: Option<Box<dyn HistoryStore>> = None;
+    let _: Option<Box<dyn ContextManager>> = None;
+    let _: Option<MemoryStore> = None;
+    let _: Option<ModelPool> = None;
+    let _: Option<Session> = None;
+    let _: Option<ToolSet<()>> = None;
+    let _: fn(ModelPool) -> AgentBuilder<()> = llm_discovery_agent::agent::Agent::<()>::builder;
+    let _ = llm_discovery_agent::testing::skill;
+}
+
+#[cfg(feature = "context")]
+mod context_paths {
+    use llm_discovery_agent::{
+        ContextBudget, ContextConfig, FixedCost, HeuristicCounter, StagedContext, SummaryConfig,
+    };
+
+    #[test]
+    fn context_paths_resolve() {
+        let _: Option<ContextBudget> = None;
+        let _: Option<ContextConfig> = None;
+        let _: Option<FixedCost> = None;
+        let _: Option<HeuristicCounter> = None;
+        let _: Option<StagedContext> = None;
+        let _: Option<SummaryConfig> = None;
+    }
+}
+
 #[cfg(feature = "blocking")]
 mod blocking_paths {}
 
 #[cfg(feature = "schemars")]
-mod schemars_paths {}
+mod schemars_paths {
+    use llm_discovery_agent::{Typed, TypedTool};
+
+    #[test]
+    fn schemars_paths_resolve() {
+        let _: Option<Typed<()>> = None;
+    }
+}
 
 #[cfg(feature = "file-store")]
 mod file_store_paths {}
