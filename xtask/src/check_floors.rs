@@ -1332,17 +1332,12 @@ impl Builder for CargoBuilder {
     }
 }
 
-/// Reads the workspace edges to check with `cargo metadata --locked`.
+/// Runs `cargo metadata --locked` in `root`.
 ///
 /// # Errors
 ///
 /// Returns a message when `cargo metadata` fails or its output cannot be read.
-pub fn workspace_edges(root: &Path) -> Result<Vec<Edge>, String> {
-    edges(&workspace_metadata(root)?)
-}
-
-/// Runs `cargo metadata --locked` in `root`.
-fn workspace_metadata(root: &Path) -> Result<Value, String> {
+pub fn workspace_metadata(root: &Path) -> Result<Value, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .current_dir(root)
@@ -2024,16 +2019,22 @@ llm-discovery = { path = "../llm-discovery", version = "0.1.1", features = ["blo
     }
 
     fn real_members() -> Vec<Member> {
-        ["llm-discovery", "llm-discovery-client", "llm-discovery-tui"]
-            .into_iter()
-            .map(|name| Member {
-                name: name.to_owned(),
-                version: v("0.1.2"),
-                publishable: true,
-                manifest: PathBuf::from(format!("crates/{name}/Cargo.toml")),
-                deps: Vec::new(),
-            })
-            .collect()
+        [
+            "llm-discovery",
+            "llm-discovery-client",
+            "llm-discovery-tui",
+            "llm-discovery-agent-core",
+            "llm-discovery-agent",
+        ]
+        .into_iter()
+        .map(|name| Member {
+            name: name.to_owned(),
+            version: v("0.1.2"),
+            publishable: true,
+            manifest: PathBuf::from(format!("crates/{name}/Cargo.toml")),
+            deps: Vec::new(),
+        })
+        .collect()
     }
 
     #[test]
