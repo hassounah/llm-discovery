@@ -77,6 +77,8 @@ pub use pool::{
 };
 pub use redact::Redactor;
 pub use run::{AgentRun, InputMessage, Provenance, RunOverrides, StopHandle, TurnInput};
+#[cfg(feature = "file-store")]
+pub use session::file::{FileStore, FileStoreBuilder};
 pub use session::{
     CompactionStats, HistoryStore, LoadReport, MemoryStore, NewRecord, Opened, Record,
     RecordFinish, SeqGap, Session, SessionState, SkipReason, SkippedLine, StoreLock,

@@ -162,11 +162,11 @@ impl Record {
 /// The `type` tags of the record kinds this version reads. A stored line with another tag is
 /// `SkipReason::UnknownType`; a line with one of these tags that does not parse is `SkipReason::Parse`, and its
 /// `seq` still counts, so a damaged record is not mistaken for a gap (H2).
-#[allow(dead_code)] // read by the file store in step 3.2
+#[cfg_attr(not(feature = "file-store"), allow(dead_code))] // read by the file store
 pub(crate) const RECORD_TYPES: [&str; 4] = ["message", "compaction", "turn_end", "reset"];
 
 /// Whether `tag` names a record kind this version reads.
-#[allow(dead_code)] // used by the file store in step 3.2
+#[cfg_attr(not(feature = "file-store"), allow(dead_code))] // used by the file store
 pub(crate) fn is_known_record_type(tag: &str) -> bool {
     RECORD_TYPES.contains(&tag)
 }

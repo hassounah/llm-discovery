@@ -1,0 +1,6 @@
+{"format":"llm-discovery-agent/session","version":1,"session":"demo","generation":1,"cause":"create","prev_last_seq":0,"created_ms":1765612800000}
+{"crc32":"484c7364","rec":{"type":"message","seq":1,"at_ms":1765612801000,"turn":"t_1","message":{"role":"human","content":[{"type":"text","text":"first"}]},"provenance":{"type":"user"}}}
+{"crc32":"f5c9a823","rec":{"type":"message","seq":2,"at_ms":1765612802000,"turn":"t_1","message":{"role":"ai","text":"second"},"provenance":{"type":"user"}}}
+{"crc32":"7b695abc","rec":{"type":"message","seq":7,"at_ms":1765612807000,"turn":"t_1","message":{"role":"human","content":[{"type":"text","text":"after a gap"}]},"provenance":{"type":"user"}}}
+{"crc32":"bbe32b8e","rec":{"type":"message","seq":8,"at_ms":1765612808000,"turn":"t_1","message":{"role":"ai","text":"reply"},"provenance":{"type":"user"}}}
+{"crc32":"504d15ff","rec":{"type":"turn_end","seq":9,"at_ms":1765612809000,"turn":"t_1","stop":{"type":"completed"},"usage":{"input_tokens":0,"output_tokens":0,"reasoning_tokens":0,"estimated_input_tokens":0,"model_calls":0,"tool_calls":0,"complete":true}}}

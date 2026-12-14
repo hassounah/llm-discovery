@@ -1,0 +1,64 @@
+---
+source: crates/llm-discovery-agent-core/tests/file_store.rs
+expression: "serde_json::json!({ \"state\": state, \"report\": report })"
+---
+{
+  "report": {
+    "skipped": [],
+    "torn_tail": false
+  },
+  "state": {
+    "generation": 1,
+    "id": "demo",
+    "last_seq": 2,
+    "records": [
+      {
+        "at_ms": 1765612801000,
+        "finish": "truncated",
+        "idempotency_key": "msg-42",
+        "message": {
+          "result": {
+            "text": "Check the diff.",
+            "type": "text"
+          },
+          "role": "tool",
+          "tool_call_id": "call_1"
+        },
+        "provenance": {
+          "type": "user"
+        },
+        "seq": 1,
+        "skill": "review",
+        "turn": "t_1",
+        "type": "message"
+      },
+      {
+        "at_ms": 1765612802000,
+        "seq": 2,
+        "stop": {
+          "type": "completed"
+        },
+        "turn": "t_1",
+        "type": "turn_end",
+        "usage": {
+          "complete": true,
+          "estimated_input_tokens": 0,
+          "input_tokens": 0,
+          "model_calls": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": 0,
+          "tool_calls": 0
+        }
+      }
+    ],
+    "usage": {
+      "complete": true,
+      "estimated_input_tokens": 0,
+      "input_tokens": 0,
+      "model_calls": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "tool_calls": 0
+    }
+  }
+}

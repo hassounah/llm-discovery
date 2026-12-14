@@ -276,6 +276,16 @@ pub(crate) fn load_report_not_clean(report: &LoadReport) {
     );
 }
 
+/// The file store could not delete an old generation after a committed switch (WARN). It stays on disk.
+pub(crate) fn store_cleanup_failed(generation: u32) {
+    tracing::warn!(target: "llm_discovery_agent::store", generation, "old generation not deleted");
+}
+
+/// `FileStore::list` skipped a session whose head file could not be used (WARN).
+pub(crate) fn store_head_skipped() {
+    tracing::warn!(target: "llm_discovery_agent::store", "a session head was skipped by list");
+}
+
 /// An open turn was closed with a recovery `TurnEnd` (WARN).
 pub(crate) fn recovered_open_turn(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::store", turn_id = turn.as_str(), "open turn recovered");

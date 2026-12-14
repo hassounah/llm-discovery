@@ -210,3 +210,22 @@ async fn sessions_and_the_memory_store_construct_and_destructure() {
     assert_eq!(session.id().as_str(), "ext");
     assert!(Session::transient().state().await.records.is_empty());
 }
+
+#[cfg(feature = "file-store")]
+#[tokio::test]
+async fn the_file_store_and_its_settings_construct_from_outside() {
+    use llm_discovery_agent_core::session::file::{Durability, FileStore, Recovery, Retention};
+    use llm_discovery_agent_core::{HistoryStore, SessionId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::builder(dir.path().join("sessions"))
+        .durability(Durability::Fsync)
+        .recovery(Recovery::Tolerant)
+        .retention(Retention::All)
+        .redactor(std::sync::Arc::new(Redactor::new()))
+        .build()
+        .unwrap();
+    let (state, report) = store.load(&SessionId::new("ext").unwrap()).await.unwrap();
+    assert!(state.records.is_empty() && report.is_clean());
+    assert!(store.list().await.unwrap().is_empty());
+}
