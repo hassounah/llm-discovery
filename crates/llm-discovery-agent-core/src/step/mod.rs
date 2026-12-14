@@ -32,7 +32,7 @@ use llm_discovery_client::{
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::{Priority, RetryPolicy, StreamBuffer, ThinkTags};
-use crate::event::{AgentEvent, Phase};
+use crate::event::{AgentEvent, Phase, ToolProgress};
 use crate::ids::BoxFuture;
 use crate::outcome::ModelFailure;
 use crate::policy::Decision;
@@ -280,6 +280,19 @@ pub(crate) fn scrub_exchange(redactor: &Redactor, exchange: &ToolExchange) -> To
     out
 }
 
+/// A tool's progress with its text scrubbed: a note, and the events of a sub-agent (D55).
+fn scrub_progress(redactor: &Redactor, update: ToolProgress) -> ToolProgress {
+    match update {
+        ToolProgress::Note { text, .. } => ToolProgress::Note {
+            text: redactor.scrub(&text).into_owned(),
+        },
+        ToolProgress::SubAgent { depth, event, .. } => ToolProgress::SubAgent {
+            depth,
+            event: Box::new(scrub_event(redactor, *event)),
+        },
+    }
+}
+
 /// A dispatcher event with its tool content scrubbed (D55).
 pub(crate) fn scrub_event(redactor: &Redactor, event: AgentEvent) -> AgentEvent {
     match event {
@@ -289,6 +302,10 @@ pub(crate) fn scrub_event(redactor: &Redactor, event: AgentEvent) -> AgentEvent 
         AgentEvent::ToolFinished(exchange) => {
             AgentEvent::ToolFinished(scrub_exchange(redactor, &exchange))
         }
+        AgentEvent::ToolUpdate { call_id, update } => AgentEvent::ToolUpdate {
+            call_id,
+            update: scrub_progress(redactor, update),
+        },
         other => other,
     }
 }

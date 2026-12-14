@@ -99,6 +99,12 @@ impl<C: Send + Sync + 'static> ToolSet<C> {
     }
 
     /// Adds a sync closure tool, run on `spawn_blocking`.
+    ///
+    /// The closure takes `&C`, the app's context, where [`function`](Self::function) takes a whole
+    /// `ToolContext<C>`. The closure runs on a blocking thread that cannot be stopped, so it gets no cancel
+    /// token, progress sink or approver: only the app data, borrowed for the call. A call whose future is
+    /// dropped (a timeout, or a cancel past the grace period) leaves the closure running to completion. Use
+    /// `function` and `ToolContext::cancel` for work that must stop.
     #[must_use]
     pub fn blocking_function<A, F>(self, spec: ToolSpec, traits: ToolTraits, f: F) -> Self
     where
@@ -289,6 +295,39 @@ mod tests {
 
     fn spec(name: &str) -> ToolSpec {
         ToolSpec::new(name, "d", serde_json::json!({"type": "object"}))
+    }
+
+    #[tokio::test]
+    async fn the_builders_apply_their_traits_and_the_blocking_one_runs_off_the_async_thread() {
+        let caller = std::thread::current().id();
+        let traits = ToolTraits::new()
+            .with_read_only(true)
+            .with_parallel_safe(true);
+        let set = ToolSet::<u32>::new()
+            .function_with(
+                spec("a"),
+                traits.clone(),
+                |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("a")) },
+            )
+            .blocking_function(
+                spec("c"),
+                traits.clone(),
+                move |_: serde_json::Value, app| {
+                    assert_ne!(std::thread::current().id(), caller, "on a blocking thread");
+                    Ok(ToolOutput::text(format!("c{app}")))
+                },
+            );
+        assert_eq!(set.tools[0].traits(), traits, "function_with");
+        assert_eq!(set.tools[1].traits(), traits, "blocking_function");
+        assert_eq!(set.tools[1].spec().name, "c");
+        let out = set.tools[1]
+            .call(
+                llm_discovery_client::ToolCall::new("1", "c", serde_json::json!({})),
+                crate::testing::tool_context(7_u32, "1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, ToolOutput::text("c7"));
     }
 
     #[test]

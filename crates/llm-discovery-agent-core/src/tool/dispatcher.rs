@@ -5,6 +5,10 @@
 //! approval limit and the approver (D79), then the `BeforeTool` checkpoint, then execution under the clamped
 //! timeout and the cancel grace, then the cap, the output fence, `after_tool` and `ToolFinished`. Every call
 //! into app code is wrapped, and a panic fails closed (D90).
+//!
+//! Redaction (D55): with `redact_content`, the approver and the events see scrubbed arguments, but the tool runs
+//! with the arguments the model sent. Error text is scrubbed always. Error text the constructors cut at the cap
+//! also loses a trailing start of a registered secret.
 
 // The agent builder wires this dispatcher in step 2.2b; until then only tests build one.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -53,6 +57,9 @@ const FLOOR_REASON: &str = "this tool requires approval";
 /// Why a call that never started has no result.
 const STOPPED_BY_HOOK: &str = "the turn was stopped by a hook";
 const CANCELLED: &str = "the turn was cancelled";
+
+/// The longest a source may take to list its tools for a turn.
+const SOURCE_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a source tool reports when `get` has nothing for a name it listed (D80).
 const SOURCE_TOOL_GONE: &str = "the tool is not available from its source";
@@ -239,6 +246,29 @@ fn source_traits(trust: &SourceTrust, own: ToolTraits) -> ToolTraits {
     }
 }
 
+impl<C> ToolEntry<C> {
+    /// Whether the tool comes from a source the app did not vouch for (D80): neither `Trusted` nor `Override`.
+    fn untrusted_source(&self) -> bool {
+        matches!(
+            &self.origin,
+            ToolOrigin::Source { trust, .. }
+                if !matches!(trust, SourceTrust::Trusted | SourceTrust::Override { .. })
+        )
+    }
+}
+
+/// Drops the start of a registered secret from the end of an error text that was cut at the cap (it ends in `…`):
+/// the constructors cap before the scrub runs, so the cut half no longer matches the secret (D55, D85).
+fn trim_cut_secret(redactor: &Redactor, text: &mut String) {
+    if let Some(body) = text.strip_suffix('…') {
+        let tail = redactor.literal_tail(body);
+        if tail > 0 {
+            let kept = body.len() - tail;
+            *text = format!("{}…", &body[..kept]);
+        }
+    }
+}
+
 /// A call that never started: refused, with the reason as its result.
 fn unrun(call: ToolCall, reason: DenyReason) -> ToolExchange {
     ToolExchange::new(
@@ -391,8 +421,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             );
         }
         for binding in &self.sources {
-            let Some(listed) = guard_async(ToolSeam::SourceList, || binding.source.list()).await
-            else {
+            // a source that hangs must not hold the turn: `list` is bounded by the cap, the deadline and cancel
+            let wait = shorter(Some(SOURCE_LIST_TIMEOUT), cx.remaining().time);
+            let listed = tokio::select! {
+                out = guard_async(ToolSeam::SourceList, || binding.source.list()) => out,
+                () = sleep_or_never(wait) => None,
+                () = cx.cancel().cancelled() => None,
+            };
+            let Some(listed) = listed else {
                 warnings.push(Warning::source_failed(&binding.prefix));
                 continue;
             };
@@ -414,7 +450,12 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                     Some(Some(tool)) => tool,
                     _ => Arc::new(MissingTool { spec: spec.clone() }),
                 };
-                let own = guard_sync(ToolSeam::ToolSpec, || tool.traits()).unwrap_or_default();
+                // a tool whose traits panic is dropped for the turn, as a local one is: default traits would
+                // read as "no approval needed" (D90)
+                let Some(own) = guard_sync(ToolSeam::ToolSpec, || tool.traits()) else {
+                    dropped += 1;
+                    continue;
+                };
                 let traits = self.pin_traits(source_traits(&binding.trust, own), false);
                 specs.push(spec.clone());
                 entries.insert(
@@ -530,6 +571,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             .unwrap_or_else(|| Verdict::deny("the policy failed"))
     }
 
+    /// Whether the turn has used its approvals (D79).
+    fn approval_limit_reached(&self, env: &Env<'_, C>) -> bool {
+        self.config
+            .approval
+            .max_approvals_per_turn
+            .is_some_and(|max| env.state.approvals.load(Ordering::SeqCst) >= max)
+    }
+
     /// Asks the approver (D79). `Err` is a call that is finished without running.
     #[allow(clippy::result_large_err)] // the `Err` is the finished exchange, built once per denied call
     async fn ask(
@@ -541,9 +590,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         env: &Env<'_, C>,
     ) -> Result<ApprovalDecision, ToolExchange> {
         let approval = &self.config.approval;
-        if let Some(max) = approval.max_approvals_per_turn
-            && env.state.approvals.load(Ordering::SeqCst) >= max
-        {
+        if self.approval_limit_reached(env) {
             return Err(unrun(call.clone(), DenyReason::ApprovalLimit));
         }
         env.state.count_approval();
@@ -609,9 +656,16 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             return Admission::Done(unrun(call, DenyReason::RepeatDenied));
         }
 
-        // D78: the policy decides, and a marked tool is asked at least
+        // D78: the policy decides, and a marked tool is asked at least. With `trust_tool_hints(false)` a tool's
+        // own mark is not trusted, but the D80 floor of an untrusted source stays.
+        let floor = entry.traits.requires_approval
+            && (approval.trust_tool_hints || entry.untrusted_source());
+        if floor && self.approval_limit_reached(env) {
+            // a call that must be asked and cannot be: the policy's code does not run (D79)
+            return Admission::Done(unrun(call, DenyReason::ApprovalLimit));
+        }
         let mut verdict = self.check(&call, &entry.spec, cx).await;
-        if entry.traits.requires_approval && approval.trust_tool_hints {
+        if floor {
             verdict = verdict.at_least(Verdict::ask(FLOOR_REASON));
         }
         let mut decision = Decision::Allowed;
@@ -647,8 +701,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                     }
                 }
             }
-            // `Allow`, and a verdict a later version adds as no stricter than Allow
-            _ => {}
+            Verdict::Allow => {}
+            // a verdict a later version adds is not known to be safe: refuse it. Unreachable while the enum
+            // is this one.
+            #[allow(unreachable_patterns)]
+            _ => {
+                env.state.remember_denied(key);
+                return Admission::Done(unrun(call, DenyReason::policy("the policy failed")));
+            }
         }
 
         if let Some((code, message)) = self.checkpoint(env).await {
@@ -732,13 +792,46 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         ToolResult::Output { output, truncated }
     }
 
+    /// The free text of a failure of an untrusted tool, inside the same fence as its output (D82): the text is
+    /// the tool's, and it reaches the model.
+    fn fence_error(&self, error: ToolError, name: &str) -> ToolError {
+        let fenced = |text: String| match fence_output(
+            ToolOutput::text(text.clone()),
+            name,
+            &self.config.notices,
+        ) {
+            ToolOutput::Text { text, .. } => text,
+            _ => text,
+        };
+        let redactor = &self.redactor;
+        match error {
+            ToolError::Failed { mut message } => {
+                trim_cut_secret(redactor, &mut message);
+                ToolError::Failed {
+                    message: fenced(message),
+                }
+            }
+            ToolError::InvalidArguments { mut reason } => {
+                trim_cut_secret(redactor, &mut reason);
+                ToolError::InvalidArguments {
+                    reason: fenced(reason),
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Scrubs the free text of a refusal or failure: always, redact_content or not (D55).
+    ///
+    /// The error constructors cap the text at 2,048 bytes before it gets here, so a secret that straddles the cut
+    /// no longer matches; a text that ends in the cut mark therefore also loses a trailing start of a secret.
     fn scrub_errors(&self, exchange: &mut ToolExchange) {
         let redactor = &self.redactor;
         let clean = |text: &mut String| {
             if let std::borrow::Cow::Owned(scrubbed) = redactor.scrub(text) {
                 *text = scrubbed;
             }
+            trim_cut_secret(redactor, text);
         };
         let clean_reason = |reason: &mut DenyReason| match reason {
             DenyReason::Policy { message } | DenyReason::Approver { message } => clean(message),
@@ -790,6 +883,17 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             entry,
         } = job;
         let cancel = env.cx.cancel();
+        // a job queued in a parallel batch may have waited through a later call's approval: a cancel or a hook
+        // stop in the meantime means it never starts
+        if env.stopped() || cancel.is_cancelled() {
+            let reason = if env.stopped() {
+                STOPPED_BY_HOOK
+            } else {
+                CANCELLED
+            };
+            let exchange = unrun(call, DenyReason::policy(reason));
+            return (index, self.finalize(exchange, env).await);
+        }
         let call_cancel = cancel.child();
         let usage = Arc::new(Mutex::new(None));
         let progress_sink = env.sink.clone();
@@ -835,6 +939,9 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         };
         let result = match outcome {
             Ok(output) => self.shape(output, entry, &call.name),
+            Err(error) if entry.traits.untrusted_output => {
+                ToolResult::error(self.fence_error(error, &call.name))
+            }
             Err(error) => ToolResult::error(error),
         };
         let mut exchange = ToolExchange::new(call, decision, result, elapsed);
@@ -892,12 +999,11 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         let mut slots: Vec<Option<ToolExchange>> = calls.iter().map(|_| None).collect();
         let mut batch: Vec<Job<'a, C>> = Vec::new();
         for (index, call) in calls.into_iter().enumerate() {
-            let parallel = parallel_max.is_some()
-                && offered
-                    .entry(&call.name)
-                    .is_some_and(|entry| entry.traits.parallel_safe);
-            if !parallel && !batch.is_empty() {
-                // a call that is not parallel-safe is a barrier: the batch before it finishes first
+            let known = offered.entry(&call.name);
+            let parallel = parallel_max.is_some() && known.is_some_and(|e| e.traits.parallel_safe);
+            if !parallel && known.is_some() && !batch.is_empty() {
+                // a call that is not parallel-safe is a barrier: the batch before it finishes first. An unknown
+                // or hidden call never runs, so it is not one
                 let jobs = std::mem::take(&mut batch);
                 self.run_batch(jobs, parallel_max.unwrap_or(1), &env, &mut slots)
                     .await;

@@ -14,6 +14,44 @@ fn scrub_value_cleans_nested_strings_only() {
 }
 
 #[test]
+fn scrub_value_cleans_object_keys() {
+    let redactor = Redactor::without_patterns()
+        .with_secret("CANARY-key-1")
+        .unwrap();
+    let clean = scrub_value(&redactor, &json!({"CANARY-key-1": {"CANARY-key-1": 1}}));
+    assert!(!clean.to_string().contains("CANARY-key-1"));
+}
+
+#[test]
+fn scrub_event_cleans_tool_progress_notes_and_sub_agent_events() {
+    let redactor = Redactor::without_patterns()
+        .with_secret("CANARY-progress-1")
+        .unwrap();
+    let note = scrub_event(
+        &redactor,
+        AgentEvent::ToolUpdate {
+            call_id: "c".to_owned(),
+            update: ToolProgress::note("saw CANARY-progress-1"),
+        },
+    );
+    assert!(!format!("{note:?}").contains("CANARY-progress-1"));
+    assert!(format!("{note:?}").contains("saw"));
+    let nested = scrub_event(
+        &redactor,
+        AgentEvent::ToolUpdate {
+            call_id: "c".to_owned(),
+            update: ToolProgress::sub_agent(
+                1,
+                AgentEvent::ToolStarted {
+                    call: ToolCall::new("i", "t", json!({"q": "CANARY-progress-1"})),
+                },
+            ),
+        },
+    );
+    assert!(!format!("{nested:?}").contains("CANARY-progress-1"));
+}
+
+#[test]
 fn protocol_fault_needs_tool_calls_finish_with_nothing_else() {
     use llm_discovery_client::AiMessage;
     let empty = ChatResponse::new(AiMessage::new(""), FinishReason::ToolCalls);

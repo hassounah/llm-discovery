@@ -283,12 +283,26 @@ fn error_texts_for_the_model_use_the_notices_and_are_capped() {
         panic!("a failure")
     };
     assert!(message.len() <= 2048 && !message.contains('\u{1b}'));
+    assert!(message.ends_with('…'), "a cut text says so");
+    let ToolError::InvalidArguments { reason, .. } =
+        ToolError::invalid_arguments(&format!("r\u{1b}[31m{}", "r".repeat(5000)))
+    else {
+        panic!("invalid arguments")
+    };
+    assert!(reason.len() <= 2048 && !reason.contains('\u{1b}'));
+    assert!(reason.ends_with('…'), "a cut text says so");
     let ToolProgress::Note { text, .. } =
         ToolProgress::note(&format!("n\u{1b}[0m{}", "n".repeat(5000)))
     else {
         panic!("a note")
     };
     assert!(text.len() <= 2048 && !text.contains('\u{1b}'));
+    assert!(text.ends_with('…'), "a cut note says so");
+    // text under the cap is kept whole
+    let ToolError::Failed { message, .. } = ToolError::failed("short") else {
+        panic!("a failure")
+    };
+    assert_eq!(message, "short");
 }
 
 // 2.3-A10: fenced output -------------------------------------------------------------------------------------

@@ -49,6 +49,9 @@ impl<C: Send + Sync + 'static> FnTool<C> {
 
     /// A tool from a sync closure, run on `spawn_blocking`. A panic is a `Failed` result.
     ///
+    /// The closure takes `&C`, the app's context, where `new` takes a whole `ToolContext<C>`: a blocking thread
+    /// cannot be stopped, so it gets no cancel token, progress sink or approver, only the app data.
+    ///
     /// A call whose future is dropped (a timeout, a cancel after the grace period) leaves the closure running
     /// to completion: it cannot be stopped. Use `ToolSet::function` and `cx.cancel()` for work that must stop.
     pub fn blocking<A, F>(spec: ToolSpec, f: F) -> Self

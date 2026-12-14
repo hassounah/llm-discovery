@@ -394,8 +394,8 @@ impl<C: Send + Sync + 'static> ApproverFn<C> {
     }
 
     /// An approver from a sync closure, run on `spawn_blocking`. A panic in the closure is raised again in the
-    /// caller, where the dispatcher turns it into `Denied { ApproverFailed }` (D90); a closed runtime denies
-    /// the call.
+    /// caller, where the dispatcher turns it into `Denied { ApproverFailed }` (D90); so does a task that ends
+    /// without an answer, such as one cut off by a closed runtime.
     pub fn blocking<F>(f: F) -> Self
     where
         F: Fn(&ApprovalRequest, &C) -> ApprovalDecision + Send + Sync + 'static,
@@ -409,7 +409,11 @@ impl<C: Send + Sync + 'static> ApproverFn<C> {
                         Ok(decision) => decision,
                         Err(error) => match error.try_into_panic() {
                             Ok(payload) => std::panic::resume_unwind(payload),
-                            Err(_) => ApprovalDecision::deny("the approver failed"),
+                            // the task was cancelled or the runtime closed: there is no answer, which the
+                            // dispatcher records as `ApproverFailed`; `resume_unwind` does not run the hook
+                            Err(_) => {
+                                std::panic::resume_unwind(Box::new("the approver task ended"))
+                            }
                         },
                     }
                 })
