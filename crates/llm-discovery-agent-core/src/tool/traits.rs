@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::TurnContext;
 use crate::config::{Notices, OutputCap, ms};
 use crate::dispatch::TurnState;
-use crate::error::cap_multiline;
+use crate::error::{cap_multiline, echo};
 use crate::event::ToolProgress;
 use crate::fence::fence;
 use crate::ids::BoxFuture;
@@ -19,6 +19,13 @@ use crate::policy::{Approver, Decision, DenyReason};
 
 /// The longest free text in a `ToolError`, in bytes (D85).
 const MAX_ERROR_TEXT: usize = 2_048;
+
+/// The most names an `UnknownTool` lists, and the most bytes they take (D26).
+const MAX_AVAILABLE_NAMES: usize = 32;
+const MAX_AVAILABLE_BYTES: usize = 1_024;
+
+/// The longest source echo in a fence header, in bytes (D82).
+const MAX_SOURCE_ECHO: usize = 64;
 
 /// A tool the model can call.
 #[diagnostic::on_unimplemented(
@@ -170,6 +177,15 @@ impl<C> Clone for ToolContext<C> {
     }
 }
 
+impl<C> std::fmt::Debug for ToolContext<C> {
+    /// Shows the call id only: the app's context and the arguments never reach a log (SM7).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("call_id", &crate::error::echo(&self.call_id))
+            .finish_non_exhaustive()
+    }
+}
+
 impl<C> ToolContext<C> {
     /// A context for one call. The loop passes a child of the turn's token.
     pub(crate) fn new(
@@ -281,7 +297,10 @@ impl<C> ToolContext<C> {
     pub fn fenced(&self, source: &str, text: impl Into<String>) -> ToolOutput {
         let notices = &*self.notices;
         let all = notices.fences();
-        let body = format!("source: {}\n{}", cap_multiline(source, 128), text.into());
+        // one line, at most 64 bytes: a source cannot add header lines (D82)
+        let source = echo(source);
+        debug_assert!(source.len() <= MAX_SOURCE_ECHO);
+        let body = format!("source: {source}\n{}", text.into());
         ToolOutput::text(fence(&notices.fence_tool_output, &all, &body))
     }
 }
@@ -333,12 +352,15 @@ impl ToolResult {
             }
             Self::Error { error } => {
                 let text = match error {
-                    ToolError::UnknownTool => render(
+                    ToolError::UnknownTool { available, .. } => render(
                         &notices.unknown_tool,
-                        &[("name", &call.name), ("available", "")],
+                        &[
+                            ("name", &echo(&call.name)),
+                            ("available", &available.join(", ")),
+                        ],
                     ),
                     ToolError::Denied { reason } => {
-                        render(&notices.denied, &[("reason", &deny_text(reason))])
+                        render(&notices.denied, &[("reason", &reason.to_string())])
                     }
                     ToolError::Cancelled => notices.outcome_unknown.clone(),
                     other => other.to_string(),
@@ -348,20 +370,6 @@ impl ToolResult {
                     .with_error(true)
             }
         }
-    }
-}
-
-fn deny_text(reason: &DenyReason) -> String {
-    match reason {
-        DenyReason::Policy { message } | DenyReason::Approver { message } => message.clone(),
-        DenyReason::NoApprover => "no approver is configured".to_owned(),
-        DenyReason::ApprovalTimedOut => "approval timed out".to_owned(),
-        DenyReason::Hidden => "the tool is not available".to_owned(),
-        DenyReason::TooManyCalls => "too many calls in one step".to_owned(),
-        DenyReason::RepeatDenied => "this call was denied before".to_owned(),
-        DenyReason::ApprovalLimit => "the approval limit of this turn is reached".to_owned(),
-        DenyReason::ApproverFailed => "the approver failed".to_owned(),
-        DenyReason::SubAgentLimit => "the sub-agent limit of this turn is reached".to_owned(),
     }
 }
 
@@ -380,9 +388,15 @@ fn render(template: &str, values: &[(&str, &str)]) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolError {
-    /// No such tool, or it is hidden.
+    /// No such tool, or it is hidden. `available` lists the tools offered in that step (hidden ones are never
+    /// listed), so the model's text survives a reload (D26).
+    #[non_exhaustive]
     #[error("unknown tool")]
-    UnknownTool,
+    UnknownTool {
+        /// The offered names: sanitized, at most 32 names and 1 KiB.
+        #[serde(default)]
+        available: Vec<String>,
+    },
     /// The arguments do not match the schema.
     #[non_exhaustive]
     #[error("invalid arguments: {reason}")]
@@ -392,7 +406,7 @@ pub enum ToolError {
     },
     /// The call was refused.
     #[non_exhaustive]
-    #[error("not allowed: {reason:?}")]
+    #[error("not allowed: {reason}")]
     Denied {
         /// Why.
         reason: DenyReason,
@@ -417,6 +431,23 @@ pub enum ToolError {
 }
 
 impl ToolError {
+    /// An unknown, hidden or gated-out tool. `offered` is what the step offered; the names are sanitized and
+    /// kept to 32 names and 1 KiB (D26).
+    #[must_use]
+    pub fn unknown_tool<S: AsRef<str>>(offered: &[S]) -> Self {
+        let mut available = Vec::new();
+        let mut bytes = 0_usize;
+        for name in offered.iter().take(MAX_AVAILABLE_NAMES) {
+            let shown = echo(name.as_ref());
+            bytes = bytes.saturating_add(shown.len() + 2);
+            if bytes > MAX_AVAILABLE_BYTES {
+                break;
+            }
+            available.push(shown);
+        }
+        Self::UnknownTool { available }
+    }
+
     /// Arguments that do not decode; the reason is sanitized and capped.
     #[must_use]
     pub fn invalid_arguments(reason: &str) -> Self {
@@ -451,10 +482,31 @@ impl ToolError {
 impl From<ClientError> for ToolError {
     fn from(error: ClientError) -> Self {
         match error {
-            ClientError::Decode { .. } => Self::invalid_arguments(&error.to_string()),
+            // a fixed text: the decode reason can quote what the model sent (D24)
+            ClientError::Decode { .. } => Self::invalid_arguments(SCHEMA_MISMATCH),
             other => Self::failed(&other.to_string()),
         }
     }
+}
+
+/// The fixed text for arguments that do not decode into the tool's type (D24).
+const SCHEMA_MISMATCH: &str = "the arguments do not match the tool's schema";
+
+/// The fixed text for argument text that is not JSON (D24).
+const NOT_JSON: &str = "the arguments are not valid JSON";
+
+/// Decodes a call's arguments for a typed tool. A failure is `InvalidArguments` with a fixed text, so nothing
+/// the model sent is echoed back (D24): argument text that is not JSON gets its own text.
+pub(crate) fn decode_arguments<A: serde::de::DeserializeOwned>(
+    call: &ToolCall,
+) -> Result<A, ToolError> {
+    call.arguments_as::<A>().map_err(|_| {
+        let not_json = matches!(
+            &call.arguments,
+            serde_json::Value::String(text) if serde_json::from_str::<serde_json::Value>(text).is_err()
+        );
+        ToolError::invalid_arguments(if not_json { NOT_JSON } else { SCHEMA_MISMATCH })
+    })
 }
 
 /// One call, its decision and its result.
@@ -559,7 +611,7 @@ mod tests {
                 output: ToolOutput::json(serde_json::json!({"a": 1})),
                 truncated: true,
             },
-            ToolResult::error(ToolError::UnknownTool),
+            ToolResult::error(ToolError::unknown_tool(&["weather", "clock"])),
             ToolResult::error(ToolError::invalid_arguments("bad")),
             ToolResult::error(ToolError::denied(DenyReason::Hidden)),
             ToolResult::error(ToolError::timeout(Duration::from_millis(1500))),
@@ -604,7 +656,14 @@ mod tests {
             ToolError::timeout(Duration::from_secs(2)).to_string(),
             "timed out after 2000 ms"
         );
-        assert_eq!(ToolError::UnknownTool.to_string(), "unknown tool");
+        assert_eq!(
+            ToolError::unknown_tool::<&str>(&[]).to_string(),
+            "unknown tool"
+        );
+        assert_eq!(
+            ToolError::denied(DenyReason::NoApprover).to_string(),
+            "not allowed: no approver is configured"
+        );
     }
 
     #[test]
@@ -628,11 +687,16 @@ mod tests {
             msg.result,
             ToolOutput::text(notices.outcome_unknown.clone())
         );
-        let unknown = ToolResult::error(ToolError::UnknownTool).to_message(&c, &notices);
+        let unknown =
+            ToolResult::error(ToolError::unknown_tool(&["clock", "maps"])).to_message(&c, &notices);
         let ToolOutput::Text { text, .. } = unknown.result else {
             unreachable!("text")
         };
         assert!(text.contains("weather") && !text.contains("{name}"));
+        assert!(
+            text.contains("clock, maps") && !text.contains("{available}"),
+            "{text}"
+        );
         let denied = ToolResult::error(ToolError::denied(DenyReason::policy("not today")))
             .to_message(&c, &notices);
         let ToolOutput::Text { text, .. } = denied.result else {
@@ -664,8 +728,83 @@ mod tests {
             DenyReason::SubAgentLimit,
             DenyReason::approver("x"),
         ] {
-            assert!(!deny_text(&reason).is_empty());
+            assert!(!reason.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn unknown_tool_lists_are_sanitized_and_bounded() {
+        let many: Vec<String> = (0..100).map(|n| format!("tool_{n}")).collect();
+        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&many) else {
+            unreachable!("unknown tool")
+        };
+        assert_eq!(available.len(), MAX_AVAILABLE_NAMES);
+        let long: Vec<String> = (0..32).map(|n| format!("{n}{}", "x".repeat(60))).collect();
+        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&long) else {
+            unreachable!("unknown tool")
+        };
+        let total: usize = available.iter().map(|n| n.len() + 2).sum();
+        assert!(total <= MAX_AVAILABLE_BYTES && available.len() < 32);
+        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&["a\u{1b}[31mb\n"])
+        else {
+            unreachable!("unknown tool")
+        };
+        assert!(!available[0].contains('\u{1b}') && !available[0].contains('\n'));
+        // an older record without the list still reads
+        let old: ToolError = serde_json::from_str(r#"{"type":"unknown_tool"}"#).unwrap();
+        assert_eq!(old, ToolError::unknown_tool::<&str>(&[]));
+    }
+
+    #[test]
+    fn typed_decoding_gives_fixed_texts_that_echo_nothing() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Args {
+            #[allow(dead_code)]
+            n: u32,
+        }
+        let wrong = ToolCall::new("1", "t", serde_json::json!({"n": "SECRET-ECHO"}));
+        let ToolError::InvalidArguments { reason } = decode_arguments::<Args>(&wrong).unwrap_err()
+        else {
+            unreachable!("invalid arguments")
+        };
+        assert_eq!(reason, SCHEMA_MISMATCH);
+        let text = ToolCall::new("1", "t", serde_json::json!("not json SECRET-ECHO"));
+        let ToolError::InvalidArguments { reason } = decode_arguments::<Args>(&text).unwrap_err()
+        else {
+            unreachable!("invalid arguments")
+        };
+        assert_eq!(reason, NOT_JSON);
+        // JSON text inside a string still decodes, and the ClientError conversion is fixed too
+        let inner = ToolCall::new("1", "t", serde_json::json!("{\"n\": 3}"));
+        assert!(decode_arguments::<Args>(&inner).is_ok());
+        let error = wrong.arguments_as::<Args>().unwrap_err();
+        assert_eq!(
+            ToolError::from(error),
+            ToolError::invalid_arguments(SCHEMA_MISMATCH)
+        );
+    }
+
+    #[test]
+    fn the_tool_context_debug_shows_the_call_id_only() {
+        let cx = tool_context("CANARY-APP-VALUE".to_owned(), "c7");
+        let shown = format!("{cx:?}");
+        assert!(shown.contains("c7") && !shown.contains("CANARY"), "{shown}");
+    }
+
+    #[test]
+    fn the_fence_header_is_one_short_line() {
+        let cx = tool_context((), "c1");
+        let ToolOutput::Text { text, .. } =
+            cx.fenced(&format!("web\nINJECTED: yes {}", "s".repeat(200)), "body")
+        else {
+            unreachable!("text")
+        };
+        let header = text.lines().find(|l| l.starts_with("source:")).unwrap();
+        assert!(
+            header.len() <= "source: ".len() + MAX_SOURCE_ECHO,
+            "{header}"
+        );
+        assert!(!text.lines().any(|l| l.starts_with("INJECTED")), "{text}");
     }
 
     #[test]

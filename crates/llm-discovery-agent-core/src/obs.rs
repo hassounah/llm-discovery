@@ -47,6 +47,32 @@ pub(crate) enum HookPoint {
     Checkpoint,
     /// `Hook::before_model`.
     BeforeModel,
+    /// `Hook::checkpoint(BeforeTool)`.
+    BeforeTool,
+    /// `Hook::after_tool`.
+    AfterTool,
+}
+
+/// An app seam of the tool path that panicked and was failed closed (D90).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolSeam {
+    /// `Tool::spec` or `Tool::traits`.
+    ToolSpec,
+    /// `Tool::call`.
+    ToolCall,
+    /// `ToolPolicy::visible`.
+    Visible,
+    /// `ToolPolicy::skill_visible` or `unlock_for_skill`.
+    SkillGate,
+    /// `ToolPolicy::check`.
+    Check,
+    /// `Approver::decide`.
+    Approver,
+    /// `ToolSource::list`.
+    SourceList,
+    /// `ToolSource::get`.
+    SourceGet,
 }
 
 /// Which re-count found the request over the limit (D89).
@@ -312,8 +338,25 @@ pub(crate) fn hook_panicked(at: HookPoint) {
     let point = match at {
         HookPoint::Checkpoint => "checkpoint",
         HookPoint::BeforeModel => "before_model",
+        HookPoint::BeforeTool => "before_tool",
+        HookPoint::AfterTool => "after_tool",
     };
     tracing::warn!(target: "llm_discovery_agent::turn", hook = point, "hook panicked");
+}
+
+/// An app seam of the tool path panicked and failed closed (WARN). The payload is never logged (D90).
+pub(crate) fn tool_seam_panicked(seam: ToolSeam) {
+    let name = match seam {
+        ToolSeam::ToolSpec => "tool_spec",
+        ToolSeam::ToolCall => "tool_call",
+        ToolSeam::Visible => "visible",
+        ToolSeam::SkillGate => "skill_gate",
+        ToolSeam::Check => "check",
+        ToolSeam::Approver => "approver",
+        ToolSeam::SourceList => "source_list",
+        ToolSeam::SourceGet => "source_get",
+    };
+    tracing::warn!(target: "llm_discovery_agent::tool", seam = name, "panic caught at a tool seam");
 }
 
 /// The request was over the model's limit after a re-count and was not sent (WARN).

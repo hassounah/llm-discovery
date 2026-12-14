@@ -309,7 +309,7 @@ impl<C: Send + Sync + 'static> Dispatcher<C> for StubDispatcher {
                     let exchange = ToolExchange::new(
                         call,
                         Decision::denied(DenyReason::Hidden),
-                        ToolResult::error(ToolError::UnknownTool),
+                        ToolResult::error(ToolError::unknown_tool::<&str>(&[])),
                         Duration::ZERO,
                     );
                     sink.emit(AgentEvent::ToolFinished(exchange.clone()));
@@ -356,7 +356,10 @@ mod tests {
         let out = dispatched.exchanges;
         assert!(dispatched.stop.is_none());
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].result, ToolResult::error(ToolError::UnknownTool));
+        assert_eq!(
+            out[0].result,
+            ToolResult::error(ToolError::unknown_tool::<&str>(&[]))
+        );
         assert_eq!(out[0].decision, Decision::denied(DenyReason::Hidden));
         assert_eq!(out[1].call.id, "2");
         let events = seen.lock().unwrap();

@@ -6,8 +6,12 @@ use std::sync::Arc;
 use llm_discovery_client::{ToolCall, ToolOutput, ToolSpec};
 use serde::de::DeserializeOwned;
 
+use super::traits::decode_arguments;
 use super::{Tool, ToolContext, ToolError, ToolTraits};
 use crate::ids::BoxFuture;
+
+/// What a tool that panicked or was cut short reports (D90).
+pub(crate) const TOOL_FAILED: &str = "the tool failed unexpectedly";
 
 type Handler<C> = dyn Fn(ToolCall, ToolContext<C>) -> BoxFuture<'static, Result<ToolOutput, ToolError>>
     + Send
@@ -31,9 +35,9 @@ impl<C: Send + Sync + 'static> FnTool<C> {
         let handler = move |call: ToolCall,
                             cx: ToolContext<C>|
               -> BoxFuture<'static, Result<ToolOutput, ToolError>> {
-            match call.arguments_as::<A>() {
+            match decode_arguments::<A>(&call) {
                 Ok(args) => Box::pin(f(args, cx)),
-                Err(error) => Box::pin(std::future::ready(Err(ToolError::from(error)))),
+                Err(error) => Box::pin(std::future::ready(Err(error))),
             }
         };
         Self {
@@ -44,6 +48,9 @@ impl<C: Send + Sync + 'static> FnTool<C> {
     }
 
     /// A tool from a sync closure, run on `spawn_blocking`. A panic is a `Failed` result.
+    ///
+    /// A call whose future is dropped (a timeout, a cancel after the grace period) leaves the closure running
+    /// to completion: it cannot be stopped. Use `ToolSet::function` and `cx.cancel()` for work that must stop.
     pub fn blocking<A, F>(spec: ToolSpec, f: F) -> Self
     where
         A: DeserializeOwned + Send + 'static,
@@ -55,10 +62,10 @@ impl<C: Send + Sync + 'static> FnTool<C> {
               -> BoxFuture<'static, Result<ToolOutput, ToolError>> {
             let f = Arc::clone(&f);
             Box::pin(async move {
-                let args = call.arguments_as::<A>().map_err(ToolError::from)?;
+                let args = decode_arguments::<A>(&call)?;
                 tokio::task::spawn_blocking(move || f(args, cx.app()))
                     .await
-                    .unwrap_or_else(|_| Err(ToolError::failed("the tool panicked")))
+                    .unwrap_or_else(|_| Err(ToolError::failed(TOOL_FAILED)))
             })
         };
         Self {
@@ -162,7 +169,7 @@ mod tests {
                 tool_context((), "1"),
             )
             .await;
-        assert!(matches!(out, Err(ToolError::Failed { .. })));
+        assert_eq!(out, Err(ToolError::failed(TOOL_FAILED)));
         let bad = panics
             .call(
                 ToolCall::new("1", "double", serde_json::json!({})),

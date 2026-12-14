@@ -4,17 +4,25 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use llm_discovery::sanitize_display;
+use llm_discovery::{sanitize_display, sanitize_multiline};
 use llm_discovery_client::{ToolCall, ToolSpec};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::TurnContext;
 use crate::config::ms_opt;
-use crate::error::cap_multiline;
+use crate::error::{cap_multiline, echo};
 use crate::ids::{ApprovalId, BoxFuture, TurnId};
 
 /// The longest `display_arguments` text, in bytes (D79).
 const MAX_DISPLAY_ARGUMENTS: usize = 4096;
+
+/// The longest list of top-level keys in the truncation marker, in bytes (D79).
+const MAX_KEY_LIST: usize = 512;
+
+/// The marker that ends a cut `display_arguments` text (D79).
+fn truncation_marker(shown: usize, total: usize, keys: &str) -> String {
+    format!("… [truncated: showed {shown} of {total} bytes; keys: {keys}]")
+}
 
 /// Options of the approval flow. Hand-written defaults (D91).
 ///
@@ -172,6 +180,23 @@ pub enum DenyReason {
     SubAgentLimit,
 }
 
+impl std::fmt::Display for DenyReason {
+    /// The text the model sees for a refusal (D26); the messages were sanitized when they were built.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Policy { message } | Self::Approver { message } => f.write_str(message),
+            Self::NoApprover => f.write_str("no approver is configured"),
+            Self::ApprovalTimedOut => f.write_str("approval timed out"),
+            Self::Hidden => f.write_str("the tool is not available"),
+            Self::TooManyCalls => f.write_str("too many calls in one step"),
+            Self::RepeatDenied => f.write_str("this call was denied before"),
+            Self::ApprovalLimit => f.write_str("the approval limit of this turn is reached"),
+            Self::ApproverFailed => f.write_str("the approver failed"),
+            Self::SubAgentLimit => f.write_str("the sub-agent limit of this turn is reached"),
+        }
+    }
+}
+
 impl DenyReason {
     /// A policy denial; the message is sanitized and capped (D85).
     #[must_use]
@@ -223,11 +248,53 @@ impl ApprovalRequest {
     }
 
     /// The arguments as pretty JSON, sanitized, at most 4 KiB.
+    ///
+    /// When the cap cuts the text it ends with `… [truncated: showed N of M bytes; keys: a, b]`, so an approver
+    /// is never shown a silently partial request (D79). The keys are the top-level keys, sanitized.
     #[must_use]
     pub fn display_arguments(&self) -> String {
         let pretty = serde_json::to_string_pretty(&self.call.arguments)
             .unwrap_or_else(|_| "<unprintable>".to_owned());
-        cap_multiline(&pretty, MAX_DISPLAY_ARGUMENTS)
+        let clean = sanitize_multiline(&pretty);
+        if clean.len() <= MAX_DISPLAY_ARGUMENTS {
+            return clean.into_owned();
+        }
+        let keys = self.top_level_keys();
+        // the marker's length does not depend on the digits by more than a few bytes: reserve for the largest
+        let reserve = truncation_marker(MAX_DISPLAY_ARGUMENTS, clean.len(), &keys).len();
+        let mut end = MAX_DISPLAY_ARGUMENTS.saturating_sub(reserve);
+        while !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "{}{}",
+            &clean[..end],
+            truncation_marker(end, clean.len(), &keys)
+        )
+    }
+
+    /// The top-level keys of an object argument, sanitized and listed within 512 bytes.
+    fn top_level_keys(&self) -> String {
+        let serde_json::Value::Object(map) = &self.call.arguments else {
+            return "none".to_owned();
+        };
+        let mut keys = String::new();
+        for key in map.keys() {
+            let shown = echo(key);
+            if keys.len() + shown.len() + 2 > MAX_KEY_LIST {
+                keys.push('…');
+                break;
+            }
+            if !keys.is_empty() {
+                keys.push_str(", ");
+            }
+            keys.push_str(&shown);
+        }
+        if keys.is_empty() {
+            "none".to_owned()
+        } else {
+            keys
+        }
     }
 }
 
@@ -326,7 +393,9 @@ impl<C: Send + Sync + 'static> ApproverFn<C> {
         }
     }
 
-    /// An approver from a sync closure, run on `spawn_blocking`. A panic or a closed runtime denies the call.
+    /// An approver from a sync closure, run on `spawn_blocking`. A panic in the closure is raised again in the
+    /// caller, where the dispatcher turns it into `Denied { ApproverFailed }` (D90); a closed runtime denies
+    /// the call.
     pub fn blocking<F>(f: F) -> Self
     where
         F: Fn(&ApprovalRequest, &C) -> ApprovalDecision + Send + Sync + 'static,
@@ -336,9 +405,13 @@ impl<C: Send + Sync + 'static> ApproverFn<C> {
             f: Box::new(move |request, cx| {
                 let f = Arc::clone(&f);
                 Box::pin(async move {
-                    tokio::task::spawn_blocking(move || f(&request, cx.app()))
-                        .await
-                        .unwrap_or_else(|_| ApprovalDecision::deny("the approver failed"))
+                    match tokio::task::spawn_blocking(move || f(&request, cx.app())).await {
+                        Ok(decision) => decision,
+                        Err(error) => match error.try_into_panic() {
+                            Ok(payload) => std::panic::resume_unwind(payload),
+                            Err(_) => ApprovalDecision::deny("the approver failed"),
+                        },
+                    }
                 })
             }),
         }
@@ -433,12 +506,56 @@ mod tests {
     fn display_arguments_is_pretty_sanitized_and_capped() {
         let r = request(serde_json::json!({"path": "a\u{202e}b", "big": "y".repeat(10_000)}));
         let shown = r.display_arguments();
-        assert!(shown.len() <= MAX_DISPLAY_ARGUMENTS && shown.ends_with('…'));
+        assert!(shown.len() <= MAX_DISPLAY_ARGUMENTS && shown.ends_with(']'));
         assert!(!shown.contains('\u{202e}'));
+        // never silently partial: the marker says how much was shown, of how much, and which keys exist
+        let marker = shown.rfind("… [truncated: showed ").unwrap();
+        assert!(shown[marker..].contains("keys: big, path]"), "{shown}");
+        let kept = shown[marker..]
+            .trim_start_matches("… [truncated: showed ")
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert_eq!(kept, marker);
         let small = request(serde_json::json!({"a": 1})).display_arguments();
         assert!(small.contains("\"a\": 1") && small.contains('\n'));
         let text = r.to_string();
         assert!(text.starts_with("delete") && !text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn the_truncation_marker_lists_sanitized_keys_within_a_cap_and_handles_non_objects() {
+        let mut map = serde_json::Map::new();
+        for n in 0..200 {
+            map.insert(format!("key\u{1b}[31m_{n:03}"), serde_json::json!("v"));
+        }
+        map.insert("big".to_owned(), serde_json::json!("z".repeat(9000)));
+        let shown = request(serde_json::Value::Object(map)).display_arguments();
+        assert!(
+            shown.len() <= MAX_DISPLAY_ARGUMENTS && shown.ends_with("…]"),
+            "{}",
+            &shown[shown.len() - 80..]
+        );
+        assert!(!shown.contains('\u{1b}'));
+        let marker = &shown[shown.rfind("… [truncated").unwrap()..];
+        assert!(marker.len() <= MAX_KEY_LIST + 100, "{}", marker.len());
+        let array = request(serde_json::json!(["x".repeat(9000)])).display_arguments();
+        assert!(array.ends_with("keys: none]") && array.len() <= MAX_DISPLAY_ARGUMENTS);
+        // a multibyte character at the cut does not split
+        let wide = request(serde_json::json!({"t": "é".repeat(6000)})).display_arguments();
+        assert!(wide.len() <= MAX_DISPLAY_ARGUMENTS && wide.ends_with(']'));
+    }
+
+    #[test]
+    fn deny_reasons_display_the_model_text() {
+        assert_eq!(DenyReason::policy("not today").to_string(), "not today");
+        assert_eq!(
+            DenyReason::NoApprover.to_string(),
+            "no approver is configured"
+        );
+        assert_eq!(DenyReason::Hidden.to_string(), "the tool is not available");
     }
 
     #[test]
@@ -478,11 +595,13 @@ mod tests {
             blocking.decide(request(serde_json::json!({})), &cx).await,
             ApprovalDecision::deny("app 7")
         );
+        // a panic is raised again in the caller, for the dispatcher's catch_unwind (D90)
         let panicking = ApproverFn::<u32>::blocking(|_request, _app| panic!("boom"));
-        assert_eq!(
-            panicking.decide(request(serde_json::json!({})), &cx).await,
-            ApprovalDecision::deny("the approver failed")
-        );
+        let caught = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+            panicking.decide(request(serde_json::json!({})), &cx),
+        ))
+        .await;
+        assert!(caught.is_err());
         let shared: Arc<dyn Approver<u32>> = Arc::new(asynchronous);
         assert_eq!(
             shared.decide(request(serde_json::json!({})), &cx).await,

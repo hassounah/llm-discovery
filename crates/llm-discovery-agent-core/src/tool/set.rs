@@ -8,9 +8,11 @@ use llm_discovery_client::{ToolOutput, ToolSpec};
 use serde::de::DeserializeOwned;
 
 use super::{FnTool, SourceTrust, Tool, ToolContext, ToolError, ToolSource, ToolTraits};
+use crate::config::AgentConfig;
+use crate::error::{ConfigError, echo};
+use crate::skill::ToolGating;
 
 /// A named source and how much it is trusted.
-#[allow(dead_code)] // `source` and `trust` are read by the dispatcher in step 2.3
 pub(crate) struct SourceEntry<C> {
     pub(crate) prefix: String,
     pub(crate) source: Arc<dyn ToolSource<C>>,
@@ -105,6 +107,144 @@ impl<C: Send + Sync + 'static> ToolSet<C> {
     {
         self.with(FnTool::blocking(spec, f).with_traits(traits))
     }
+
+    /// Adds a typed closure tool: the schema comes from `A` (D98). Needs the `schemars` feature.
+    #[cfg(feature = "schemars")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
+    #[must_use]
+    pub fn typed<A, F, Fut>(self, name: &str, description: &str, f: F) -> Self
+    where
+        A: DeserializeOwned + llm_discovery_client::schemars::JsonSchema + Send + 'static,
+        F: Fn(A, ToolContext<C>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
+    {
+        self.with(FnTool::new(ToolSpec::from_type::<A>(name, description), f))
+    }
+
+    /// Adds a typed closure tool with traits. Needs the `schemars` feature.
+    #[cfg(feature = "schemars")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
+    #[must_use]
+    pub fn typed_with<A, F, Fut>(
+        self,
+        name: &str,
+        description: &str,
+        traits: ToolTraits,
+        f: F,
+    ) -> Self
+    where
+        A: DeserializeOwned + llm_discovery_client::schemars::JsonSchema + Send + 'static,
+        F: Fn(A, ToolContext<C>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
+    {
+        self.with(FnTool::new(ToolSpec::from_type::<A>(name, description), f).with_traits(traits))
+    }
+
+    /// The checks `AgentBuilder::build` runs on the set (BM4, D78, D80, D107). `has_approval_path` is true when
+    /// the agent has an approver, inherits one, or allows unapproved marked tools.
+    ///
+    /// # Errors
+    ///
+    /// A `ConfigError` naming the tool or prefix and the fix, for: a statically registered tool that requires
+    /// approval when nothing can approve it; a source prefix that is empty, invalid or used twice; a direct
+    /// tool or the skill loader named like `prefix__…`; and a `SkillScoped` base that names no tool.
+    #[cfg_attr(not(test), allow(dead_code))] // called by `AgentBuilder::build` in step 2.2b
+    pub(crate) fn check_build(
+        &self,
+        config: &AgentConfig,
+        has_approval_path: bool,
+    ) -> Result<(), ConfigError> {
+        let loader = config.skills.tool_name.as_str();
+        let names: Vec<String> = self.tools.iter().map(|t| t.spec().name).collect();
+        self.check_prefixes(&names, loader)?;
+        if config.approval.trust_tool_hints && !has_approval_path {
+            for tool in &self.tools {
+                if tool.traits().requires_approval {
+                    return Err(ConfigError::new(
+                        "approver",
+                        format!(
+                            "the tool '{}' requires approval and the agent has no approver; set `AgentBuilder::approver`, call `inherit_approver()` for a sub-agent, or `allow_unapproved_marked_tools()` in tests (the call is still denied at run time)",
+                            echo(&tool.spec().name)
+                        ),
+                    ));
+                }
+            }
+        }
+        if let ToolGating::SkillScoped { base } = &config.skills.gating {
+            for name in base {
+                let known = name.as_str() == loader
+                    || names.iter().any(|n| n == name.as_str())
+                    || self.sources.iter().any(|s| {
+                        name.as_str()
+                            .strip_prefix(s.prefix.as_str())
+                            .is_some_and(|rest| rest.starts_with("__"))
+                    });
+                if !known {
+                    return Err(ConfigError::new(
+                        "skills.gating",
+                        format!(
+                            "the base tool '{}' of SkillScoped gating names no tool; register it, or remove it from the base",
+                            echo(name.as_str())
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // reached through `check_build`
+    fn check_prefixes(&self, names: &[String], loader: &str) -> Result<(), ConfigError> {
+        let mut seen: Vec<&str> = Vec::new();
+        for entry in &self.sources {
+            let prefix = entry.prefix.as_str();
+            if !valid_prefix(prefix) {
+                return Err(ConfigError::new(
+                    "tool_source_prefix",
+                    format!(
+                        "the source prefix '{}' is not valid; use 1-16 ASCII letters, digits or '-' (no '_', which starts the '__' separator)",
+                        echo(prefix)
+                    ),
+                ));
+            }
+            if seen.contains(&prefix) {
+                return Err(ConfigError::new(
+                    "tool_source_prefix",
+                    format!(
+                        "two sources use the prefix '{}'; give each source its own prefix",
+                        echo(prefix)
+                    ),
+                ));
+            }
+            seen.push(prefix);
+            let joined = format!("{prefix}__");
+            let clash = names
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(loader))
+                .find(|name| name.starts_with(&joined));
+            if let Some(name) = clash {
+                return Err(ConfigError::new(
+                    "tool_source_prefix",
+                    format!(
+                        "the tool '{}' is named like a tool of the source '{}'; rename it or change the prefix",
+                        echo(name),
+                        echo(prefix)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A source prefix (D80): 1 to 16 characters from `[A-Za-z0-9-]`, so it never holds the `__` separator.
+#[cfg_attr(not(test), allow(dead_code))] // reached through `check_build`
+fn valid_prefix(prefix: &str) -> bool {
+    (1..=16).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl<C> ToolSet<C> {
@@ -174,5 +314,114 @@ mod tests {
         assert_eq!(set.sources[0].prefix, "mcp");
         assert!(ToolSet::<()>::new().is_empty());
         assert!(format!("{set:?}").contains("ToolSet"));
+    }
+
+    fn plain(name: &str) -> FnTool<()> {
+        FnTool::new(spec(name), |_: serde_json::Value, _cx| async {
+            Ok(ToolOutput::text("ok"))
+        })
+    }
+
+    fn build_error(set: &ToolSet<()>, config: &AgentConfig, approval_path: bool) -> ConfigError {
+        set.check_build(config, approval_path).unwrap_err()
+    }
+
+    #[test]
+    fn a_marked_tool_needs_an_approval_path() {
+        let marked = plain("wipe").with_traits(ToolTraits::new().with_requires_approval(true));
+        let set = ToolSet::<()>::new().with(marked).with(plain("read"));
+        let config = AgentConfig::new();
+        let error = build_error(&set, &config, false);
+        assert_eq!(error.option, "approver");
+        assert!(error.reason.contains("'wipe'") && error.reason.contains("approver"));
+        assert!(
+            !error.reason.contains("'read'"),
+            "only the marked tool is named"
+        );
+        // an approver, an inherited one or the explicit escape: fine
+        assert!(set.check_build(&config, true).is_ok());
+        // without the floor there is nothing to pair
+        let lax = AgentConfig::new()
+            .with_approval(crate::policy::ApprovalConfig::new().with_trust_tool_hints(false));
+        assert!(set.check_build(&lax, false).is_ok());
+        // a set with no marked tool needs no approver
+        let unmarked = ToolSet::<()>::new().with(plain("read"));
+        assert!(unmarked.check_build(&config, false).is_ok());
+    }
+
+    #[test]
+    fn source_prefixes_are_checked_and_may_not_collide() {
+        let config = AgentConfig::new();
+        for bad in ["", "has space", "under_score", "a__b", &"p".repeat(17)] {
+            let set = ToolSet::<()>::new().with_source(bad, NoTools, SourceTrust::Trusted);
+            let error = build_error(&set, &config, true);
+            assert_eq!(error.option, "tool_source_prefix", "{bad:?}");
+        }
+        let fine = ToolSet::<()>::new().with_source("mcp-1", NoTools, SourceTrust::Trusted);
+        assert!(fine.check_build(&config, true).is_ok());
+        let twice = ToolSet::<()>::new()
+            .with_source("mcp", NoTools, SourceTrust::Trusted)
+            .with_source("mcp", NoTools, SourceTrust::Untrusted);
+        assert!(
+            build_error(&twice, &config, true)
+                .reason
+                .contains("two sources")
+        );
+        // a direct tool named like a tool of the source
+        let clash = ToolSet::<()>::new().with(plain("mcp__lookup")).with_source(
+            "mcp",
+            NoTools,
+            SourceTrust::Trusted,
+        );
+        let error = build_error(&clash, &config, true);
+        assert!(error.reason.contains("mcp__lookup") && error.reason.contains("'mcp'"));
+        // so is the skill loader, when the app names it that way
+        let loader = AgentConfig::new().with_skills(
+            crate::skill::SkillConfig::new()
+                .with_tool_name(crate::ids::ToolName::new("mcp__load").unwrap()),
+        );
+        let set = ToolSet::<()>::new().with_source("mcp", NoTools, SourceTrust::Trusted);
+        assert!(
+            build_error(&set, &loader, true)
+                .reason
+                .contains("mcp__load")
+        );
+        // the echo of a hostile prefix is sanitized and short
+        let hostile = ToolSet::<()>::new().with_source(
+            &format!("\u{1b}[31m{}", "x".repeat(300)),
+            NoTools,
+            SourceTrust::Trusted,
+        );
+        let error = build_error(&hostile, &config, true);
+        assert!(!error.reason.contains('\u{1b}') && error.reason.len() < 400);
+    }
+
+    #[test]
+    fn a_skill_scoped_base_must_name_a_tool() {
+        let base = |names: &[&str]| {
+            AgentConfig::new().with_skills(
+                crate::skill::SkillConfig::new().with_gating(ToolGating::skill_scoped(
+                    names
+                        .iter()
+                        .map(|n| crate::ids::ToolName::new(*n).unwrap())
+                        .collect(),
+                )),
+            )
+        };
+        let set = ToolSet::<()>::new().with(plain("read")).with_source(
+            "mcp",
+            NoTools,
+            SourceTrust::Trusted,
+        );
+        assert!(
+            set.check_build(&base(&["read", "load_skill", "mcp__anything"]), true)
+                .is_ok(),
+            "a direct tool, the loader and a source's tool"
+        );
+        let error = build_error(&set, &base(&["read", "typo"]), true);
+        assert_eq!(error.option, "skills.gating");
+        assert!(error.reason.contains("'typo'"));
+        // Open gating has no base to check
+        assert!(set.check_build(&AgentConfig::new(), true).is_ok());
     }
 }

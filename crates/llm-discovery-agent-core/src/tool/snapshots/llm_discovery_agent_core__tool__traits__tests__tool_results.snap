@@ -23,7 +23,11 @@ expression: results
   {
     "type": "error",
     "error": {
-      "type": "unknown_tool"
+      "type": "unknown_tool",
+      "available": [
+        "weather",
+        "clock"
+      ]
     }
   },
   {

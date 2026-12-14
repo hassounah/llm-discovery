@@ -87,8 +87,13 @@ impl Verdict {
 }
 
 impl PartialOrd for Verdict {
+    /// Orders by strictness. Two different verdicts of one kind (`ask("a")`, `ask("b")`) are unordered, so the
+    /// ordering agrees with `==`.
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.rank().cmp(&other.rank()))
+        match self.rank().cmp(&other.rank()) {
+            std::cmp::Ordering::Equal if self != other => None,
+            order => Some(order),
+        }
     }
 }
 
@@ -194,6 +199,13 @@ mod tests {
         assert!(Verdict::Allow < Verdict::ask("a"));
         assert!(Verdict::ask("a") < Verdict::deny("d"));
         assert!(Verdict::Allow < Verdict::deny("d"));
+        // the ordering agrees with equality: two different asks are unordered, equal ones are equal
+        assert_eq!(Verdict::ask("a").partial_cmp(&Verdict::ask("b")), None);
+        assert_eq!(
+            Verdict::ask("a").partial_cmp(&Verdict::ask("a")),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert_eq!(Verdict::deny("a").partial_cmp(&Verdict::deny("b")), None);
         assert_eq!(
             Verdict::Allow.at_least(Verdict::ask("floor")),
             Verdict::ask("floor")
