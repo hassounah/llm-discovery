@@ -16,7 +16,7 @@ use crate::context::{
     FitInput, FitReport, Origin, PromptSection, SectionBody, SummaryOutcome, View, ViewItem,
     WindowSource,
 };
-use crate::dispatch::{ActiveSkills, EventSink, Offered, Prepared};
+use crate::dispatch::{ActiveSkills, Dispatched, EventSink, Offered, Prepared, TurnState};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, Warning};
 use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
@@ -240,7 +240,9 @@ struct Turn<C> {
     reasoning_model: bool,
     limit: Option<Limit>,
     sections: Vec<PromptSection>,
-    prepared: Prepared,
+    prepared: Prepared<C>,
+    /// What lives as long as the turn and is shared by its tool calls (D79, D107).
+    tool_state: Arc<TurnState>,
     // progress
     view: Vec<ViewItem>,
     steps: Vec<Step>,
@@ -321,6 +323,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             limit,
             sections: Vec::new(),
             prepared: Prepared::default(),
+            tool_state: Arc::new(TurnState::new()),
             view: Vec::new(),
             steps: Vec::new(),
             usage: UsageTotals::new(),
@@ -657,6 +660,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
             return ending;
         }
         self.prepared = self.agent.dispatcher.prepare(&self.cx).await;
+        for warning in std::mem::take(&mut self.prepared.warnings) {
+            self.warn(warning).await;
+        }
         for index in 0..self.max_steps {
             if let Some(ending) = self.step(index).await {
                 return ending;
@@ -956,7 +962,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         reasoning: Option<String>,
         attempts: u32,
         request: &ChatRequest,
-        offered: &Offered,
+        offered: &Offered<C>,
         cx: &TurnContext<C>,
         tools_off: bool,
     ) -> Option<Ending> {
@@ -1111,12 +1117,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 emitter.push(event);
             })
         };
-        let mut exchanges = if run_calls.is_empty() {
-            Vec::new()
+        let Dispatched {
+            mut exchanges,
+            stop: hook_stop,
+        } = if run_calls.is_empty() {
+            Dispatched::default()
         } else {
             self.agent
                 .dispatcher
-                .dispatch(run_calls.to_vec(), offered, cx, &sink)
+                .dispatch(run_calls.to_vec(), offered, cx, &sink, &self.tool_state)
                 .await
         };
         for call in extra {
@@ -1163,6 +1172,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .await;
         self.steps.push(step);
         self.reply = Some(ai);
-        None
+        // a hook stopped the turn while the tools ran: the step is complete, the turn ends here
+        hook_stop.map(|(code, message)| self.hook_stop(HookStop { code, message }))
     }
 }

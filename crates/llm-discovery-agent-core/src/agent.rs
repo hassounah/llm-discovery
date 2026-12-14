@@ -924,6 +924,7 @@ mod tests {
     use llm_discovery_client::mock::MockChatModel;
 
     use super::*;
+    use crate::event::AgentEvent;
     use crate::ids::BoxFuture;
     use crate::testing::{mock_pool, tool_named};
     use crate::tool::{SourceTrust, ToolSource};
@@ -942,6 +943,101 @@ mod tests {
         fn get(&self, _name: &str) -> Option<Arc<dyn Tool<()>>> {
             None
         }
+    }
+
+    /// A dispatcher that warns at setup and asks the loop to stop after the first step's tools.
+    struct Stopping {
+        seen_state: std::sync::Mutex<Vec<Arc<crate::dispatch::TurnState>>>,
+    }
+
+    impl crate::dispatch::Dispatcher<()> for Stopping {
+        fn prepare<'a>(
+            &'a self,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, crate::dispatch::Prepared<()>> {
+            let mut prepared = crate::dispatch::Prepared::default();
+            prepared
+                .warnings
+                .push(crate::event::Warning::source_failed("srv"));
+            Box::pin(std::future::ready(prepared))
+        }
+
+        fn offer(
+            &self,
+            _prepared: &crate::dispatch::Prepared<()>,
+            _active: &crate::dispatch::ActiveSkills,
+            _cx: &TurnContext<()>,
+        ) -> crate::dispatch::Offered<()> {
+            crate::dispatch::Offered::default()
+        }
+
+        fn dispatch<'a>(
+            &'a self,
+            calls: Vec<llm_discovery_client::ToolCall>,
+            offered: &'a crate::dispatch::Offered<()>,
+            cx: &'a TurnContext<()>,
+            sink: &'a crate::dispatch::EventSink,
+            state: &'a Arc<crate::dispatch::TurnState>,
+        ) -> BoxFuture<'a, crate::dispatch::Dispatched> {
+            self.seen_state.lock().unwrap().push(Arc::clone(state));
+            let inner = crate::dispatch::StubDispatcher;
+            Box::pin(async move {
+                let mut done = crate::dispatch::Dispatcher::<()>::dispatch(
+                    &inner, calls, offered, cx, sink, state,
+                )
+                .await;
+                done.stop = Some(("revoked".to_owned(), "access was revoked".to_owned()));
+                done
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_loop_emits_setup_warnings_and_ends_with_hook_when_dispatch_asks() {
+        use llm_discovery_client::{AiMessage, ChatResponse, FinishReason, ToolCall};
+        let mut reply = AiMessage::new("");
+        reply.tool_calls = vec![ToolCall::new("c1", "ghost", serde_json::json!({}))];
+        let model = MockChatModel::new("m")
+            .reply(ChatResponse::new(reply, FinishReason::ToolCalls))
+            .reply(ChatResponse::new(
+                AiMessage::new("never"),
+                FinishReason::Stop,
+            ));
+        let mut agent = Agent::builder(crate::ModelPool::single(model))
+            .build()
+            .unwrap();
+        let dispatcher = Arc::new(Stopping {
+            seen_state: std::sync::Mutex::default(),
+        });
+        Arc::get_mut(&mut agent.inner).unwrap().dispatcher = dispatcher.clone();
+        let mut run = agent.ask("go");
+        let mut events = Vec::new();
+        while let Some(event) = run.next().await {
+            events.push(event);
+        }
+        let warned = events.iter().position(|e| {
+            matches!(
+                e,
+                AgentEvent::Warning(crate::event::Warning::SourceFailed { .. })
+            )
+        });
+        let started = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::StepStarted { .. }));
+        assert!(warned.is_some() && warned < started, "{events:?}");
+        let Some(AgentEvent::Finished(outcome)) = events.last() else {
+            panic!("finished: {events:?}");
+        };
+        assert!(
+            matches!(&outcome.stop, crate::outcome::StopReason::Hook { code, .. } if code == "revoked")
+        );
+        assert_eq!(
+            outcome.steps.len(),
+            1,
+            "the step with the tools is complete"
+        );
+        assert_eq!(outcome.steps[0].tools.len(), 1);
+        assert_eq!(dispatcher.seen_state.lock().unwrap().len(), 1);
     }
 
     #[test]

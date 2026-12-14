@@ -1,6 +1,6 @@
 //! The `Tool` trait and its data (TRD 4.8).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use llm_discovery::CancelToken;
@@ -9,12 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::TurnContext;
 use crate::config::{Notices, OutputCap, ms};
+use crate::dispatch::TurnState;
 use crate::error::cap_multiline;
 use crate::event::ToolProgress;
 use crate::fence::fence;
 use crate::ids::BoxFuture;
 use crate::outcome::UsageTotals;
-use crate::policy::{Decision, DenyReason};
+use crate::policy::{Approver, Decision, DenyReason};
 
 /// The longest free text in a `ToolError`, in bytes (D85).
 const MAX_ERROR_TEXT: usize = 2_048;
@@ -145,6 +146,13 @@ pub struct ToolContext<C = ()> {
     cancel: CancelToken,
     progress: Option<ProgressSink>,
     notices: Arc<Notices>,
+    /// The parent turn's approver, for a sub-agent that inherits it (D107). Set by dispatch.
+    approver: Option<Arc<dyn Approver<C>>>,
+    /// Where a tool that ran a child turn reports the child's usage (D50): dispatch reads it into
+    /// `ToolExchange.usage`.
+    usage: Arc<Mutex<Option<UsageTotals>>>,
+    /// The turn's shared state: approval count, repeat-denied set, sub-agent counter (D79, D107).
+    turn_state: Option<Arc<TurnState>>,
 }
 
 impl<C> Clone for ToolContext<C> {
@@ -155,6 +163,9 @@ impl<C> Clone for ToolContext<C> {
             cancel: self.cancel.clone(),
             progress: self.progress.clone(),
             notices: Arc::clone(&self.notices),
+            approver: self.approver.clone(),
+            usage: Arc::clone(&self.usage),
+            turn_state: self.turn_state.clone(),
         }
     }
 }
@@ -173,7 +184,58 @@ impl<C> ToolContext<C> {
             cancel,
             progress: None,
             notices,
+            approver: None,
+            usage: Arc::default(),
+            turn_state: None,
         }
+    }
+
+    /// Sets the parent's approver, for a sub-agent that inherits it (D107).
+    #[cfg_attr(not(test), allow(dead_code))] // set by dispatch in step 2.3, read by `AgentTool` in 4.2
+    pub(crate) fn with_approver(mut self, approver: Arc<dyn Approver<C>>) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
+    /// Shares the slot a tool reports a child's usage into.
+    #[cfg_attr(not(test), allow(dead_code))] // set by dispatch in step 2.3
+    pub(crate) fn with_usage_slot(mut self, slot: Arc<Mutex<Option<UsageTotals>>>) -> Self {
+        self.usage = slot;
+        self
+    }
+
+    /// Sets the turn's shared state.
+    #[cfg_attr(not(test), allow(dead_code))] // set by dispatch in step 2.3
+    pub(crate) fn with_turn_state(mut self, state: Arc<TurnState>) -> Self {
+        self.turn_state = Some(state);
+        self
+    }
+
+    /// The parent's approver, when dispatch passed it.
+    #[cfg_attr(not(test), allow(dead_code))] // read by `AgentTool` in step 4.2
+    pub(crate) fn parent_approver(&self) -> Option<&Arc<dyn Approver<C>>> {
+        self.approver.as_ref()
+    }
+
+    /// Records the usage of a child turn, to be folded into `ToolExchange.usage` (D50).
+    #[cfg_attr(not(test), allow(dead_code))] // called by `AgentTool` in step 4.2
+    pub(crate) fn report_usage(&self, usage: UsageTotals) {
+        *self.usage.lock().unwrap_or_else(PoisonError::into_inner) = Some(usage);
+    }
+
+    /// Takes what a tool reported with `report_usage`.
+    #[cfg_attr(not(test), allow(dead_code))] // called by dispatch in step 2.3
+    pub(crate) fn take_reported_usage(&self) -> Option<UsageTotals> {
+        self.usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The turn's shared state, when dispatch passed it.
+    #[cfg_attr(not(test), allow(dead_code))] // read by `AgentTool` in step 4.2
+    pub(crate) fn turn_state(&self) -> Option<&Arc<TurnState>> {
+        self.turn_state.as_ref()
     }
 
     /// Sets where progress goes.
@@ -437,10 +499,36 @@ impl ToolExchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{ApprovalDecision, ApproverFn};
     use crate::testing::{exchange, tool_context};
 
     fn call() -> ToolCall {
         ToolCall::new("c1", "weather", serde_json::json!({"city": "Oslo"}))
+    }
+
+    #[test]
+    fn the_crate_private_slots_carry_the_approver_usage_and_turn_state() {
+        let bare = tool_context((), "c1");
+        assert!(bare.parent_approver().is_none() && bare.turn_state().is_none());
+        assert!(bare.take_reported_usage().is_none());
+
+        let state = Arc::new(TurnState::new());
+        let approver: Arc<dyn Approver<()>> =
+            Arc::new(ApproverFn::blocking(|_, _| ApprovalDecision::approve()));
+        let slot = Arc::new(Mutex::new(None));
+        let cx = bare
+            .with_approver(Arc::clone(&approver))
+            .with_usage_slot(Arc::clone(&slot))
+            .with_turn_state(Arc::clone(&state));
+        let clone = cx.clone();
+        assert!(clone.parent_approver().is_some());
+        assert!(Arc::ptr_eq(clone.turn_state().unwrap(), &state));
+        let mut usage = UsageTotals::new();
+        usage.model_calls = 2;
+        clone.report_usage(usage);
+        // the slot is shared by clones, and taking it empties it
+        assert_eq!(cx.take_reported_usage(), Some(usage));
+        assert!(slot.lock().unwrap().is_none());
     }
 
     #[test]
