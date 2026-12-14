@@ -4,7 +4,7 @@ expression: errors
 ---
 [
   "open \"/s/a.jsonl\" failed: disk gone",
-  "\"/s/a.jsonl\" line 7 is corrupt (Checksum); open with Recovery::Tolerant to skip it",
+  "\"/s/a.jsonl\" line 7 is corrupt (Checksum); repair the file or restore it from a backup",
   "session demo is open elsewhere (another process, or another Session in this one)",
   "record of 2000000 bytes is over the 1048576-byte limit",
   "\"/s\" is unsafe: it is a symlink",

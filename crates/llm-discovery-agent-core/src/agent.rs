@@ -793,11 +793,11 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         }
         let mut prefixes: HashSet<&str> = HashSet::new();
         for entry in &self.tools.sources {
-            if ToolName::new(entry.prefix.as_str()).is_err() || entry.prefix.contains("__") {
+            if !valid_source_prefix(&entry.prefix) {
                 return Err(ConfigError::new(
                     "tool_source_prefix",
                     format!(
-                        "the source prefix '{}' is not a valid name part; use 1-64 letters, digits, '_' or '-', without '__'",
+                        "the source prefix '{}' is not valid; use 1-16 ASCII letters, digits or '-' (no '_', which starts the '__' separator)",
                         crate::error::echo(&entry.prefix)
                     ),
                 ));
@@ -814,6 +814,15 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         }
         Ok(())
     }
+}
+
+/// A tool source's prefix (D80): 1 to 16 characters from `[A-Za-z0-9-]`. No `_`, so `prefix__tool` splits at the
+/// first `__` and a prefix can never contain the separator.
+fn valid_source_prefix(prefix: &str) -> bool {
+    (1..=16).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// The context manager the agent runs with: the app's, else the default staged manager, else none (D89: without
@@ -1045,7 +1054,10 @@ mod tests {
         let agent = builder().build().unwrap();
         assert_eq!(agent.config().budget.max_steps.get(), 20);
         assert_eq!(agent.pool().slots().len(), 1);
-        assert!(agent.redactor().is_empty() || !agent.redactor().is_empty());
+        assert!(
+            !agent.redactor().is_empty(),
+            "a default agent redacts with the built-in patterns"
+        );
         let clone = agent.clone();
         assert_eq!(clone.config(), agent.config());
         assert!(agent.requirements().prefer_loaded);
@@ -1113,6 +1125,23 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(double.to_string().contains("__"));
+        // D80: 1-16 characters from [A-Za-z0-9-]; no '_' at all
+        for bad in ["a_b", "a b", "a.b", "ü", &"x".repeat(17)] {
+            let err = builder()
+                .tools(ToolSet::new().with_source(bad, Source, SourceTrust::Untrusted))
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains("1-16"), "{bad:?}: {err}");
+        }
+        for good in ["a", "mcp", "Web-Search", &"x".repeat(16)] {
+            assert!(
+                builder()
+                    .tools(ToolSet::new().with_source(good, Source, SourceTrust::Untrusted))
+                    .build()
+                    .is_ok(),
+                "{good:?}"
+            );
+        }
         let twice = builder()
             .tools(
                 ToolSet::new()

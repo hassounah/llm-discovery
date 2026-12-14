@@ -110,7 +110,9 @@ pub enum StoreError {
     },
     /// A line failed its checksum or did not parse.
     #[non_exhaustive]
-    #[error("{path:?} line {line} is corrupt ({why:?}); open with Recovery::Tolerant to skip it")]
+    #[error(
+        "{path:?} line {line} is corrupt ({why:?}); repair the file or restore it from a backup"
+    )]
     Corrupt {
         /// The file.
         path: PathBuf,
@@ -164,6 +166,47 @@ impl StoreError {
             Self::TooLarge { .. } => StoreErrorKind::TooLarge,
             Self::Unsafe { .. } => StoreErrorKind::Unsafe,
             Self::Backend { .. } => StoreErrorKind::Backend,
+        }
+    }
+
+    /// A file operation failed: `op` names what was attempted, such as `open`.
+    #[must_use]
+    pub fn io(op: &'static str, path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            op,
+            path: path.into(),
+            source: Arc::new(source),
+        }
+    }
+
+    /// A line failed its checksum or did not parse.
+    #[must_use]
+    pub fn corrupt(path: impl Into<PathBuf>, line: u64, why: SkipReason) -> Self {
+        Self::Corrupt {
+            path: path.into(),
+            line,
+            why,
+        }
+    }
+
+    /// The session is held by another writer: what a store's `lock` returns when it cannot take the lock.
+    #[must_use]
+    pub fn locked(id: SessionId) -> Self {
+        Self::Locked { id }
+    }
+
+    /// A record of `bytes` bytes is over the `limit`.
+    #[must_use]
+    pub fn too_large(bytes: u64, limit: u64) -> Self {
+        Self::TooLarge { bytes, limit }
+    }
+
+    /// A path is unsafe: a symlink, the wrong owner or mode, or an extra link.
+    #[must_use]
+    pub fn unsafe_path(path: impl Into<PathBuf>, why: &'static str) -> Self {
+        Self::Unsafe {
+            path: path.into(),
+            why,
         }
     }
 

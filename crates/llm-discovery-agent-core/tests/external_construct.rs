@@ -129,6 +129,34 @@ fn policy_tool_and_pool_types_construct() {
 }
 
 #[test]
+fn store_errors_are_built_by_a_third_party_store() {
+    use llm_discovery_agent_core::{SkipReason, StoreError, StoreErrorKind};
+
+    let id = SessionId::new("s-1").unwrap();
+    let cases = [
+        (
+            StoreError::io("open", "/tmp/x", std::io::Error::other("denied")),
+            StoreErrorKind::Io,
+        ),
+        (
+            StoreError::corrupt("/tmp/x", 3, SkipReason::Checksum),
+            StoreErrorKind::Corrupt,
+        ),
+        (StoreError::locked(id), StoreErrorKind::Locked),
+        (StoreError::too_large(10, 5), StoreErrorKind::TooLarge),
+        (
+            StoreError::unsafe_path("/tmp/x", "a symlink"),
+            StoreErrorKind::Unsafe,
+        ),
+        (StoreError::backend("down"), StoreErrorKind::Backend),
+    ];
+    for (error, kind) in cases {
+        assert_eq!(error.kind(), kind);
+        assert!(!error.to_string().is_empty());
+    }
+}
+
+#[test]
 fn event_outcome_and_record_types_construct() {
     let _ = (
         Phase::Summarizing,

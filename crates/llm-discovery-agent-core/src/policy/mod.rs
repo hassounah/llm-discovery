@@ -255,7 +255,8 @@ mod tests {
             &traits,
             &cx
         ));
-        let _ = ListedSkill::new;
+        let listed = ListedSkill::new(std::sync::Arc::new(s.clone()));
+        assert_eq!(listed.trust, SkillTrust::Untrusted);
     }
 
     #[tokio::test]

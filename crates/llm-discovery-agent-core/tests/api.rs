@@ -153,7 +153,32 @@ async fn every_seam_accepts_a_value_and_an_arc() {
         hook.checkpoint(Checkpoint::BeforeStep, &cx).await,
         HookAction::Continue
     );
-    let _unused: Option<(PromptSection, FitInput<'_>, FitReport, View, SkillName)> = None;
+}
+
+#[test]
+fn the_value_types_and_futures_are_send_and_sync() {
+    assert_send_sync::<ModelPool>();
+    assert_send_sync::<llm_discovery_agent_core::ModelSlot>();
+    assert_send_sync::<llm_discovery_agent_core::OriginLimits>();
+    assert_send_sync::<View>();
+    assert_send_sync::<FitReport>();
+    assert_send_sync::<PromptSection>();
+    assert_send_sync::<SkillName>();
+    assert_send_sync::<llm_discovery_agent_core::Session>();
+    assert_send_sync::<FitInput<'static>>();
+
+    // The future each async seam returns is Send, so a turn can be spawned.
+    fn future_is_send<T: Send>(_future: &T) {}
+    fn approver(a: &dyn Approver<()>, r: ApprovalRequest, cx: &TurnContext<()>) {
+        future_is_send(&a.decide(r, cx));
+    }
+    fn hook(h: &dyn Hook<()>, cx: &TurnContext<()>) {
+        future_is_send(&h.checkpoint(Checkpoint::BeforeStep, cx));
+    }
+    fn source(s: &dyn ToolSource<()>) {
+        future_is_send(&s.list());
+    }
+    let _ = (approver, hook, source);
 }
 
 fn chain() -> Result<(), AgentError> {

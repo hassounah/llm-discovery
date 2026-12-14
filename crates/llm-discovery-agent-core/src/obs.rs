@@ -381,6 +381,9 @@ pub(crate) mod tests {
         use tracing::span::{Attributes, Id, Record};
         use tracing::{Event, Metadata, Subscriber};
 
+        /// Re-exported so that tests outside this file need no `tracing` import (D105).
+        pub(crate) use tracing::subscriber::with_default;
+
         #[derive(Clone, Default)]
         pub(crate) struct Capture {
             pub(crate) lines: Arc<Mutex<Vec<String>>>,

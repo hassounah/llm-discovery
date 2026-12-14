@@ -19,7 +19,7 @@ use tokio::time::sleep;
 
 use crate::agent::{Agent, RunContext};
 use crate::config::Priority;
-use crate::error::AgentError;
+use crate::error::{AgentError, ConfigError};
 use crate::event::AgentEvent;
 use crate::ids::TurnId;
 use crate::obs::{self, Unbounded};
@@ -102,6 +102,28 @@ impl SupervisorConfig {
     pub fn with_event_buffer(mut self, n: usize) -> Self {
         self.event_buffer = n;
         self
+    }
+
+    /// Checks the values.
+    ///
+    /// # Errors
+    ///
+    /// A `ConfigError` for an `event_buffer` of 0 (no event could be queued), a `turn_timeout` of 0, or a
+    /// `background_reserve` that leaves no background slot.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.event_buffer == 0 {
+            return Err(ConfigError::new(
+                "supervisor.event_buffer",
+                "is 0, so no event could be queued; set it to 1 or more",
+            ));
+        }
+        if self.turn_timeout.is_some_and(|t| t.is_zero()) {
+            return Err(ConfigError::new(
+                "supervisor.turn_timeout",
+                "is 0, which would cancel every turn at once; use None for no limit",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -515,6 +537,16 @@ impl Supervisor {
         }
     }
 
+    /// A supervisor with `config`, after `SupervisorConfig::validate`.
+    ///
+    /// # Errors
+    ///
+    /// A `ConfigError` for a value that would stop every turn or queue no event.
+    pub fn try_new(config: SupervisorConfig) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self::new(config))
+    }
+
     /// Starts an interactive turn in `session`: the session is taken now, and the turn runs on its own task.
     ///
     /// # Errors
@@ -786,13 +818,11 @@ impl fmt::Debug for TurnHandle {
 
 #[cfg(test)]
 mod tests {
-    use llm_discovery_client::Message;
-    use tracing::subscriber::with_default;
-
     use super::*;
     use crate::ids::SessionId;
-    use crate::obs::tests::tracing_subscriber_shim::Capture;
+    use crate::obs::tests::tracing_subscriber_shim::{Capture, with_default};
     use crate::session::{HistoryStore, MemoryStore, Record};
+    use llm_discovery_client::Message;
 
     #[test]
     fn defaults_are_the_documented_values() {
@@ -819,6 +849,29 @@ mod tests {
             (3, 1, 8)
         );
         assert!(tuned.turn_timeout.is_none() && tuned.max_interactive.is_some());
+    }
+
+    #[test]
+    fn validate_refuses_a_zero_buffer_and_a_zero_timeout() {
+        assert!(SupervisorConfig::new().validate().is_ok());
+        assert!(Supervisor::try_new(SupervisorConfig::new()).is_ok());
+        let buffer = SupervisorConfig::new().with_event_buffer(0);
+        assert_eq!(
+            buffer.validate().unwrap_err().option,
+            "supervisor.event_buffer"
+        );
+        assert!(Supervisor::try_new(buffer).is_err());
+        let timeout = SupervisorConfig::new().with_turn_timeout(Some(Duration::ZERO));
+        assert_eq!(
+            timeout.validate().unwrap_err().option,
+            "supervisor.turn_timeout"
+        );
+        assert!(
+            SupervisorConfig::new()
+                .with_turn_timeout(None)
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

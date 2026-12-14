@@ -61,6 +61,33 @@ fn agent_paths_resolve() {
     let _ = llm_discovery_agent::testing::skill;
 }
 
+#[test]
+fn quick_start_paths_resolve() {
+    use llm_discovery_agent::{
+        ApprovalDecision, ApproverFn, NewRecord, Opened, Record, RunContext, SessionId, SkillName,
+        SkillSet, SkillSource, SlotOptions, StoreLock, ToolName, ToolOutput, ToolSpec, ToolTraits,
+        TurnInput,
+    };
+
+    let _: Option<Opened> = None;
+    let _: Option<SessionId> = None;
+    let _: Option<SkillName> = None;
+    let _: Option<SkillSet> = None;
+    let _: Option<Box<dyn SkillSource>> = None;
+    let _: Option<SlotOptions> = None;
+    let _: Option<ToolName> = None;
+    let _: Option<ToolOutput> = None;
+    let _: Option<ToolSpec> = None;
+    let _: Option<ToolTraits> = None;
+    let _: Option<TurnInput> = None;
+    let _: Option<RunContext<()>> = None;
+    let _: Option<ApprovalDecision> = None;
+    let _: Option<Record> = None;
+    let _: Option<NewRecord> = None;
+    let _: Option<StoreLock> = None;
+    let _: Option<ApproverFn<()>> = None;
+}
+
 #[cfg(feature = "context")]
 mod context_paths {
     use llm_discovery_agent::{
