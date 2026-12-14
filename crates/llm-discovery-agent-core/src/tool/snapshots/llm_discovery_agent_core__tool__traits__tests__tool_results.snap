@@ -1,0 +1,65 @@
+---
+source: crates/llm-discovery-agent-core/src/tool/traits.rs
+expression: results
+---
+[
+  {
+    "type": "output",
+    "output": {
+      "type": "text",
+      "text": "ok"
+    }
+  },
+  {
+    "type": "output",
+    "output": {
+      "type": "json",
+      "value": {
+        "a": 1
+      }
+    },
+    "truncated": true
+  },
+  {
+    "type": "error",
+    "error": {
+      "type": "unknown_tool"
+    }
+  },
+  {
+    "type": "error",
+    "error": {
+      "type": "invalid_arguments",
+      "reason": "bad"
+    }
+  },
+  {
+    "type": "error",
+    "error": {
+      "type": "denied",
+      "reason": {
+        "type": "hidden"
+      }
+    }
+  },
+  {
+    "type": "error",
+    "error": {
+      "type": "timeout",
+      "after_ms": 1500
+    }
+  },
+  {
+    "type": "error",
+    "error": {
+      "type": "failed",
+      "message": "boom"
+    }
+  },
+  {
+    "type": "error",
+    "error": {
+      "type": "cancelled"
+    }
+  }
+]

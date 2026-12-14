@@ -1,0 +1,18 @@
+---
+source: crates/llm-discovery-agent-core/src/error.rs
+expression: errors
+---
+[
+  "open \"/s/a.jsonl\" failed: disk gone",
+  "\"/s/a.jsonl\" line 7 is corrupt (Checksum); open with Recovery::Tolerant to skip it",
+  "session demo is open elsewhere (another process, or another Session in this one)",
+  "record of 2000000 bytes is over the 1048576-byte limit",
+  "\"/s\" is unsafe: it is a symlink",
+  "the database is down",
+  "no model in the pool meets the requirements (features: tools); add a record or relax them",
+  "internal error: a task panicked; please report it",
+  "the session already has a turn running; wait for it to finish or cancel it",
+  "no slot is free for this turn; try again later",
+  "the supervisor is shutting down; start the turn on a new supervisor",
+  "invalid option notices.fence_summary: the template needs exactly one '{text}' slot"
+]

@@ -1,0 +1,136 @@
+---
+source: crates/llm-discovery-agent-core/src/outcome.rs
+expression: rows
+---
+[
+  [
+    "{\"type\":\"completed\"}",
+    true,
+    "the turn completed"
+  ],
+  [
+    "{\"type\":\"step_limit\",\"steps\":20}",
+    false,
+    "the step limit was reached after 20 steps; raise Budget::max_steps or ask for a narrower task"
+  ],
+  [
+    "{\"type\":\"budget\",\"kind\":\"model_calls\"}",
+    false,
+    "the model-call budget ran out; raise the limit in Budget or split the task"
+  ],
+  [
+    "{\"type\":\"budget\",\"kind\":\"input_tokens\"}",
+    false,
+    "the input-token budget ran out; raise the limit in Budget or split the task"
+  ],
+  [
+    "{\"type\":\"budget\",\"kind\":\"output_tokens\"}",
+    false,
+    "the output-token budget ran out; raise the limit in Budget or split the task"
+  ],
+  [
+    "{\"type\":\"budget\",\"kind\":\"tool_calls\"}",
+    false,
+    "the tool-call budget ran out; raise the limit in Budget or split the task"
+  ],
+  [
+    "{\"type\":\"budget\",\"kind\":\"deadline\"}",
+    false,
+    "the deadline budget ran out; raise the limit in Budget or split the task"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"user\"}}",
+    false,
+    "the turn was cancelled: cancelled by the caller"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"timeout\"}}",
+    false,
+    "the turn was cancelled: the turn timed out"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"watchdog\"}}",
+    false,
+    "the turn was cancelled: the watchdog aborted the turn"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"shutdown\"}}",
+    false,
+    "the turn was cancelled: shutting down"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"revoked\"}}",
+    false,
+    "the turn was cancelled: authorization was revoked"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"interrupted\"}}",
+    false,
+    "the turn was cancelled: the turn was found open and was closed"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"consumer_stalled\"}}",
+    false,
+    "the turn was cancelled: the consumer stopped reading events"
+  ],
+  [
+    "{\"type\":\"cancelled\",\"reason\":{\"type\":\"other\",\"code\":\"quota\",\"reason\":\"quota exhausted\"}}",
+    false,
+    "the turn was cancelled: quota exhausted (quota)"
+  ],
+  [
+    "{\"type\":\"context_overflow\",\"tokens\":9000,\"limit\":8000,\"exact\":false,\"window_source\":\"assumed\"}",
+    false,
+    "the conversation needs about 9000 tokens but the limit is 8000; the window was assumed, so set the server's real window with SlotOptions::with_window"
+  ],
+  [
+    "{\"type\":\"context_overflow\",\"tokens\":9000,\"limit\":8000,\"exact\":true,\"window_source\":\"slot_override\"}",
+    false,
+    "the conversation needs 9000 tokens but the limit is 8000; shorten the input or start a new session"
+  ],
+  [
+    "{\"type\":\"context_overflow\",\"tokens\":0,\"limit\":0,\"exact\":false,\"window_source\":null}",
+    false,
+    "the conversation needs about 0 tokens but the limit is 0; shorten the input or start a new session"
+  ],
+  [
+    "{\"type\":\"model_failed\",\"failure\":{\"kind\":\"timeout\",\"status\":504,\"transient\":true,\"retry_after_ms\":1500,\"message\":\"timed out\",\"model\":{\"model_id\":\"m\",\"provider\":null,\"origin\":null,\"protocol\":null}}}",
+    false,
+    "the model call failed (Timeout): timed out"
+  ],
+  [
+    "{\"type\":\"input_rejected\",\"reason\":{\"type\":\"too_large\",\"bytes\":2000000,\"limit\":1048576}}",
+    false,
+    "the input was refused: the message is 2000000 bytes; the limit is 1048576. Send a shorter message"
+  ],
+  [
+    "{\"type\":\"input_rejected\",\"reason\":{\"type\":\"duplicate\",\"seq\":4}}",
+    false,
+    "the input was refused: this idempotency key was already used by record 4"
+  ],
+  [
+    "{\"type\":\"input_rejected\",\"reason\":{\"type\":\"no_such_record\",\"seq\":9}}",
+    false,
+    "the input was refused: there is no record 9 to retry"
+  ],
+  [
+    "{\"type\":\"hook\",\"code\":\"auth\",\"message\":\"revoked\"}",
+    false,
+    "a hook stopped the turn (auth): revoked"
+  ],
+  [
+    "{\"type\":\"reply_too_large\",\"bytes\":2000000,\"limit\":1048576}",
+    false,
+    "the reply was 2000000 bytes, over the 1048576-byte record limit, and was cut; ask for a shorter reply"
+  ],
+  [
+    "{\"type\":\"seam_panicked\",\"seam\":\"prompt_source\"}",
+    false,
+    "the prompt source panicked, so the turn was stopped; fix the panic in your code"
+  ],
+  [
+    "{\"type\":\"seam_panicked\",\"seam\":\"context_manager\"}",
+    false,
+    "the context manager panicked, so the turn was stopped; fix the panic in your code"
+  ]
+]

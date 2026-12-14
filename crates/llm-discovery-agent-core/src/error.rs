@@ -1,0 +1,500 @@
+//! Errors (TRD 4.16, D100): one `AgentError` for every builder and admission failure, `Clone` so that
+//! `AgentEvent::Failed` and `outcome()` carry the same owned value.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use llm_discovery::{EndpointUrlError, sanitize_display, sanitize_multiline};
+use llm_discovery_client::ClientError;
+
+use crate::ids::{NameError, SessionId};
+use crate::session::SkipReason;
+use crate::skill::SkillError;
+use crate::supervisor::AdmissionError;
+
+/// The longest quoted input in an error message, in bytes, ellipsis included.
+const ECHO_CAP: usize = 64;
+
+/// Quotes an input value in an error message: sanitized (control, format and separator characters removed) and
+/// capped at 64 bytes with a trailing `…`. Every message that quotes an input goes through this; secrets are
+/// never passed to it (outcome 10).
+pub(crate) fn echo(value: &str) -> String {
+    let clean = sanitize_display(value);
+    if clean.len() <= ECHO_CAP {
+        return clean.into_owned();
+    }
+    let mut end = ECHO_CAP - '…'.len_utf8();
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &clean[..end])
+}
+
+/// Sanitizes free text (keeping newlines and tabs) and caps it at `max_bytes` with a trailing `…` (D85).
+pub(crate) fn cap_multiline(text: &str, max_bytes: usize) -> String {
+    let clean = sanitize_multiline(text);
+    if clean.len() <= max_bytes {
+        return clean.into_owned();
+    }
+    let mut end = max_bytes.saturating_sub('…'.len_utf8());
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &clean[..end])
+}
+
+/// A configuration value that was refused. Names the option, the limit and the fix.
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::ConfigError;
+///
+/// let error = ConfigError::new("redact", "a secret must be at least 8 bytes");
+/// assert_eq!(error.to_string(), "invalid option redact: a secret must be at least 8 bytes");
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid option {option}: {reason}")]
+pub struct ConfigError {
+    /// The option, such as `notices.fence_summary` or `skills`.
+    pub option: &'static str,
+    /// What is wrong and how to fix it. Never holds a secret.
+    pub reason: String,
+}
+
+impl ConfigError {
+    /// An error for `option`.
+    pub fn new(option: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            option,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// What a store failure was.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreErrorKind {
+    /// An I/O failure.
+    Io,
+    /// A corrupt line.
+    Corrupt,
+    /// The session is open elsewhere.
+    Locked,
+    /// A record over the size limit.
+    TooLarge,
+    /// An unsafe path.
+    Unsafe,
+    /// A third-party backend failure.
+    Backend,
+}
+
+/// A history store failure. `Clone`: the `io::Error` source is held in an `Arc`.
+#[non_exhaustive]
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum StoreError {
+    /// A file operation failed.
+    #[non_exhaustive]
+    #[error("{op} {path:?} failed: {source}")]
+    Io {
+        /// What was attempted, such as `open`.
+        op: &'static str,
+        /// The path.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: Arc<io::Error>,
+    },
+    /// A line failed its checksum or did not parse.
+    #[non_exhaustive]
+    #[error("{path:?} line {line} is corrupt ({why:?}); open with Recovery::Tolerant to skip it")]
+    Corrupt {
+        /// The file.
+        path: PathBuf,
+        /// The line number.
+        line: u64,
+        /// Why the line was refused.
+        why: SkipReason,
+    },
+    /// The session is held by another writer.
+    #[non_exhaustive]
+    #[error("session {id} is open elsewhere (another process, or another Session in this one)")]
+    Locked {
+        /// The session.
+        id: SessionId,
+    },
+    /// A record over the limit.
+    #[non_exhaustive]
+    #[error("record of {bytes} bytes is over the {limit}-byte limit")]
+    TooLarge {
+        /// The record size.
+        bytes: u64,
+        /// The limit.
+        limit: u64,
+    },
+    /// A symlink, wrong owner, wrong mode or extra link.
+    #[non_exhaustive]
+    #[error("{path:?} is unsafe: {why}")]
+    Unsafe {
+        /// The path.
+        path: PathBuf,
+        /// What is wrong.
+        why: &'static str,
+    },
+    /// A failure of a third-party store.
+    #[non_exhaustive]
+    #[error("{reason}")]
+    Backend {
+        /// What happened.
+        reason: String,
+    },
+}
+
+impl StoreError {
+    /// The class of this error.
+    #[must_use]
+    pub fn kind(&self) -> StoreErrorKind {
+        match self {
+            Self::Io { .. } => StoreErrorKind::Io,
+            Self::Corrupt { .. } => StoreErrorKind::Corrupt,
+            Self::Locked { .. } => StoreErrorKind::Locked,
+            Self::TooLarge { .. } => StoreErrorKind::TooLarge,
+            Self::Unsafe { .. } => StoreErrorKind::Unsafe,
+            Self::Backend { .. } => StoreErrorKind::Backend,
+        }
+    }
+
+    /// A failure of a third-party store, with a sanitized reason.
+    pub fn backend(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self::Backend {
+            reason: sanitize_display(&reason).into_owned(),
+        }
+    }
+}
+
+/// The class of an [`AgentError`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentErrorKind {
+    /// A store failure.
+    Store,
+    /// Admission was refused.
+    Admission,
+    /// No model fits the requirements.
+    NoModel,
+    /// A configuration error.
+    Config,
+    /// A name rule was broken.
+    Name,
+    /// A skill error.
+    Skill,
+    /// A client error.
+    Client,
+    /// An endpoint record error.
+    Record,
+    /// A bug in the library or a panic in a supervised task.
+    Internal,
+}
+
+/// The one error type of the builders and of admission (D100). `Clone`, so that the event stream and
+/// `outcome()` carry the same owned value.
+#[non_exhaustive]
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum AgentError {
+    /// A history store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The supervisor or a session refused the turn.
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
+    /// No model meets the requirements.
+    #[non_exhaustive]
+    #[error(
+        "no model in the pool meets the requirements ({requirements}); add a record or relax them"
+    )]
+    NoSuitableModel {
+        /// A sanitized summary of the requirements.
+        requirements: String,
+    },
+    /// A configuration value was refused.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// A name rule was broken.
+    #[error(transparent)]
+    Name(#[from] NameError),
+    /// A skill was refused.
+    #[error(transparent)]
+    Skill(#[from] SkillError),
+    /// The client failed (for example while building a model for a record).
+    #[error(transparent)]
+    Client(Arc<ClientError>),
+    /// An endpoint record was refused.
+    #[error(transparent)]
+    Record(#[from] EndpointUrlError),
+    /// A supervised task panicked.
+    #[non_exhaustive]
+    #[error("internal error: {reason}; please report it")]
+    Internal {
+        /// What happened.
+        reason: String,
+    },
+}
+
+impl From<ClientError> for AgentError {
+    fn from(error: ClientError) -> Self {
+        Self::Client(Arc::new(error))
+    }
+}
+
+impl AgentError {
+    /// The class of this error.
+    #[must_use]
+    pub fn kind(&self) -> AgentErrorKind {
+        match self {
+            Self::Store(_) => AgentErrorKind::Store,
+            Self::Admission(_) => AgentErrorKind::Admission,
+            Self::NoSuitableModel { .. } => AgentErrorKind::NoModel,
+            Self::Config(_) => AgentErrorKind::Config,
+            Self::Name(_) => AgentErrorKind::Name,
+            Self::Skill(_) => AgentErrorKind::Skill,
+            Self::Client(_) => AgentErrorKind::Client,
+            Self::Record(_) => AgentErrorKind::Record,
+            Self::Internal { .. } => AgentErrorKind::Internal,
+        }
+    }
+
+    /// Whether trying again later can succeed: a busy session, no free slot, a locked store, or a transient
+    /// client error.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Admission(AdmissionError::SessionBusy | AdmissionError::NoSlot) => true,
+            Self::Store(error) => error.kind() == StoreErrorKind::Locked,
+            Self::Client(error) => error.is_transient(),
+            _ => false,
+        }
+    }
+
+    /// An internal error with a sanitized reason.
+    pub(crate) fn internal(reason: &str) -> Self {
+        Self::Internal {
+            reason: echo(reason),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::NameKind;
+
+    #[test]
+    fn echo_sanitizes_and_caps_at_64_bytes() {
+        let hostile = format!("{}\u{1b}[31m\n\u{202e}", "y".repeat(200));
+        let shown = echo(&hostile);
+        assert!(shown.len() <= 64 && shown.ends_with('…'));
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\n') && !shown.contains('\u{202e}'));
+        assert_eq!(echo("short"), "short");
+        assert_eq!(echo(&"x".repeat(64)), "x".repeat(64));
+        assert_eq!(echo(&"x".repeat(65)).len(), 64);
+        let wide = "\u{e9}".repeat(100);
+        let shown = echo(&wide);
+        assert!(shown.len() <= 64 && shown.ends_with('…'));
+        assert_eq!(echo(&shown), shown);
+    }
+
+    #[test]
+    fn question_mark_converts_every_error_into_agent_error() {
+        fn chain() -> Result<(), AgentError> {
+            let name = NameError::new(NameKind::Tool, "x", "rule");
+            let skill = SkillError::Duplicate {
+                name: "s".to_owned(),
+            };
+            let endpoint = llm_discovery::DiscoveredModel::at("not a url", "m").unwrap_err();
+            let store = StoreError::Locked {
+                id: SessionId::new("s").unwrap(),
+            };
+            let config = ConfigError::new("o", "r");
+            let client =
+                llm_discovery_client::ToolCall::new("1", "t", serde_json::json!("not json"))
+                    .arguments_as::<u32>()
+                    .unwrap_err();
+            let _ = (name.clone(), skill.clone());
+            let results: [Result<(), AgentError>; 6] = [
+                Err(name.into()),
+                Err(skill.into()),
+                Err(endpoint.into()),
+                Err(store.into()),
+                Err(config.into()),
+                Err(client.into()),
+            ];
+            let mut kinds = Vec::new();
+            for result in results {
+                if let Err(error) = result {
+                    kinds.push(error.kind());
+                }
+            }
+            assert_eq!(
+                kinds,
+                [
+                    AgentErrorKind::Name,
+                    AgentErrorKind::Skill,
+                    AgentErrorKind::Record,
+                    AgentErrorKind::Store,
+                    AgentErrorKind::Config,
+                    AgentErrorKind::Client
+                ]
+            );
+            Ok(())
+        }
+        chain().unwrap();
+    }
+
+    #[test]
+    fn kind_table() {
+        let cases: [(AgentError, AgentErrorKind); 5] = [
+            (AdmissionError::Closed.into(), AgentErrorKind::Admission),
+            (
+                AgentError::NoSuitableModel {
+                    requirements: "r".to_owned(),
+                },
+                AgentErrorKind::NoModel,
+            ),
+            (
+                AgentError::Internal {
+                    reason: "x".to_owned(),
+                },
+                AgentErrorKind::Internal,
+            ),
+            (StoreError::backend("b").into(), AgentErrorKind::Store),
+            (ConfigError::new("o", "r").into(), AgentErrorKind::Config),
+        ];
+        for (error, kind) in cases {
+            assert_eq!(error.kind(), kind);
+        }
+    }
+
+    #[test]
+    fn retryable_table() {
+        assert!(AgentError::from(AdmissionError::SessionBusy).is_retryable());
+        assert!(AgentError::from(AdmissionError::NoSlot).is_retryable());
+        assert!(!AgentError::from(AdmissionError::Closed).is_retryable());
+        assert!(
+            AgentError::from(StoreError::Locked {
+                id: SessionId::new("s").unwrap()
+            })
+            .is_retryable()
+        );
+        assert!(!AgentError::from(StoreError::backend("b")).is_retryable());
+        assert!(!AgentError::from(ConfigError::new("o", "r")).is_retryable());
+        assert!(
+            !AgentError::NoSuitableModel {
+                requirements: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(
+            !AgentError::Internal {
+                reason: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(!AgentError::from(NameError::new(NameKind::Tool, "x", "r")).is_retryable());
+    }
+
+    #[test]
+    fn store_error_kinds_and_backend_sanitizing() {
+        assert_eq!(StoreError::backend("x\u{1b}[0m y").to_string(), "x[0m y");
+        let io_error = StoreError::Io {
+            op: "open",
+            path: PathBuf::from("/tmp/x"),
+            source: Arc::new(io::Error::other("boom")),
+        };
+        assert_eq!(io_error.kind(), StoreErrorKind::Io);
+        assert!(io_error.to_string().contains("open"));
+        assert!(std::error::Error::source(&io_error).is_some());
+        let kinds = [
+            StoreError::Corrupt {
+                path: PathBuf::from("p"),
+                line: 3,
+                why: SkipReason::Checksum,
+            }
+            .kind(),
+            StoreError::TooLarge { bytes: 2, limit: 1 }.kind(),
+            StoreError::Unsafe {
+                path: PathBuf::from("p"),
+                why: "symlink",
+            }
+            .kind(),
+        ];
+        assert_eq!(
+            kinds,
+            [
+                StoreErrorKind::Corrupt,
+                StoreErrorKind::TooLarge,
+                StoreErrorKind::Unsafe
+            ]
+        );
+    }
+
+    #[test]
+    fn display_snapshots() {
+        let errors: Vec<String> = vec![
+            StoreError::Io {
+                op: "open",
+                path: PathBuf::from("/s/a.jsonl"),
+                source: Arc::new(io::Error::other("disk gone")),
+            }
+            .to_string(),
+            StoreError::Corrupt {
+                path: PathBuf::from("/s/a.jsonl"),
+                line: 7,
+                why: SkipReason::Checksum,
+            }
+            .to_string(),
+            StoreError::Locked {
+                id: SessionId::new("demo").unwrap(),
+            }
+            .to_string(),
+            StoreError::TooLarge {
+                bytes: 2_000_000,
+                limit: 1_048_576,
+            }
+            .to_string(),
+            StoreError::Unsafe {
+                path: PathBuf::from("/s"),
+                why: "it is a symlink",
+            }
+            .to_string(),
+            StoreError::backend("the database is down").to_string(),
+            AgentError::NoSuitableModel {
+                requirements: "features: tools".to_owned(),
+            }
+            .to_string(),
+            AgentError::Internal {
+                reason: "a task panicked".to_owned(),
+            }
+            .to_string(),
+            AdmissionError::SessionBusy.to_string(),
+            AdmissionError::NoSlot.to_string(),
+            AdmissionError::Closed.to_string(),
+            ConfigError::new(
+                "notices.fence_summary",
+                "the template needs exactly one '{text}' slot",
+            )
+            .to_string(),
+        ];
+        insta::assert_json_snapshot!("error_display", errors);
+    }
+
+    #[test]
+    fn errors_are_clone_send_sync() {
+        static_assertions::assert_impl_all!(AgentError: Clone, Send, Sync, std::error::Error);
+        static_assertions::assert_impl_all!(StoreError: Clone, Send, Sync, std::error::Error);
+        static_assertions::assert_impl_all!(ConfigError: Clone, Send, Sync, std::error::Error);
+    }
+}

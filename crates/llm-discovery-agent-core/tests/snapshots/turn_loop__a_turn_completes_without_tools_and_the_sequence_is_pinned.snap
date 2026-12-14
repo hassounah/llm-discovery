@@ -1,0 +1,12 @@
+---
+source: crates/llm-discovery-agent-core/tests/turn_loop.rs
+expression: "common::labels(&events)"
+---
+[
+    "turn_started",
+    "warning(WindowAssumed { model: \"m\", window: 4096 })",
+    "step_started(0)",
+    "text(hello)",
+    "step_finished(0)",
+    "finished(the turn completed)",
+]

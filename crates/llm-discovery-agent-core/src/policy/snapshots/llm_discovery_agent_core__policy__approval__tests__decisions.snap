@@ -1,0 +1,80 @@
+---
+source: crates/llm-discovery-agent-core/src/policy/approval.rs
+expression: decisions
+---
+[
+  {
+    "type": "allowed"
+  },
+  {
+    "type": "approved"
+  },
+  {
+    "type": "rewritten",
+    "arguments": {
+      "a": 1
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "policy",
+      "message": "no"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "approver",
+      "message": "nope"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "no_approver"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "approval_timed_out"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "hidden"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "too_many_calls"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "repeat_denied"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "approval_limit"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "approver_failed"
+    }
+  },
+  {
+    "type": "denied",
+    "reason": {
+      "type": "sub_agent_limit"
+    }
+  }
+]

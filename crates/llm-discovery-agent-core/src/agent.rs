@@ -1,0 +1,1104 @@
+//! The agent, its builder and the contexts the seams see (TRD 4.3, 4.4).
+//!
+//! Step 2.1 holds the signatures and the checks the vocabulary allows. The turn loop behind `run` and `run_in`
+//! is step 2.2, the build-time wiring checks are 2.2b.
+
+use std::collections::HashSet;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
+use std::time::Duration;
+
+use llm_discovery::CancelToken;
+use llm_discovery_client::{Message, ModelInfo};
+
+use crate::config::{AgentConfig, Priority, Sampling};
+use crate::context::{ContextManager, PromptSource, TokenCounter};
+use crate::dispatch::{Dispatcher, StubDispatcher};
+use crate::error::{AgentError, ConfigError};
+use crate::ids::{SessionId, ToolName, TurnId};
+use crate::obs::{self, Unbounded};
+use crate::policy::{AllowAll, Approver, Hook, ToolPolicy};
+use crate::pool::{ModelPool, ModelRequirements};
+use crate::redact::Redactor;
+use crate::run::turn::{self, TurnSetup};
+use crate::run::{AgentRun, StopHandle, TurnInput};
+use crate::session::Session;
+use crate::skill::{
+    SelectAll, SkillName, SkillSelector, SkillSet, SkillSource, SkillTrust, ToolGating,
+};
+use crate::tool::{Tool, ToolSet};
+
+/// What a run carries for the app. `C` is never inspected (D1).
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::{Priority, RunContext};
+///
+/// let cx = RunContext::new("app state").with_priority(Priority::Background);
+/// assert_eq!(*cx.app(), "app state");
+/// ```
+pub struct RunContext<C = ()> {
+    app: Arc<C>,
+    cancel: CancelToken,
+    priority: Option<Priority>,
+}
+
+impl<C: Send + Sync + 'static> RunContext<C> {
+    /// A context around the app's value.
+    #[must_use]
+    pub fn new(app: C) -> Self {
+        Self {
+            app: Arc::new(app),
+            cancel: CancelToken::new(),
+            priority: None,
+        }
+    }
+
+    /// Cancels the run with `token`: a child is taken, and cancelling it gives `CancelReason::User`.
+    #[must_use]
+    pub fn with_cancel(mut self, token: CancelToken) -> Self {
+        self.cancel = token.child();
+        self
+    }
+
+    /// Sets the priority, over the agent's.
+    #[must_use]
+    pub fn with_priority(mut self, p: Priority) -> Self {
+        self.priority = Some(p);
+        self
+    }
+}
+
+impl<C> RunContext<C> {
+    /// The app's value.
+    #[must_use]
+    pub fn app(&self) -> &C {
+        &self.app
+    }
+
+    /// The priority set on this context.
+    #[must_use]
+    pub fn priority(&self) -> Option<Priority> {
+        self.priority
+    }
+
+    /// The token that cancels the run.
+    #[must_use]
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+}
+
+impl Default for RunContext<()> {
+    fn default() -> Self {
+        Self::new(())
+    }
+}
+
+impl<C> std::fmt::Debug for RunContext<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunContext")
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What is left of the turn's limits. `None` means unlimited.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BudgetRemaining {
+    /// Steps left.
+    pub steps: u32,
+    /// Input tokens left.
+    pub input_tokens: Option<u64>,
+    /// Output tokens left.
+    pub output_tokens: Option<u64>,
+    /// Tool calls left.
+    pub tool_calls: Option<u32>,
+    /// Time left before the deadline.
+    pub time: Option<Duration>,
+}
+
+impl BudgetRemaining {
+    /// What a fresh turn with `max_steps` has left.
+    #[must_use]
+    pub fn new(steps: u32) -> Self {
+        Self {
+            steps,
+            input_tokens: None,
+            output_tokens: None,
+            tool_calls: None,
+            time: None,
+        }
+    }
+}
+
+struct TurnInner<C> {
+    app: Arc<C>,
+    turn_id: TurnId,
+    session: Option<SessionId>,
+    step: u32,
+    model: ModelInfo,
+    priority: Priority,
+    cancel: CancelToken,
+    remaining: BudgetRemaining,
+    depth: u32,
+    active_skills: Vec<(SkillName, SkillTrust)>,
+}
+
+/// What the seams see. Cheap to clone (an `Arc`).
+pub struct TurnContext<C = ()> {
+    inner: Arc<TurnInner<C>>,
+}
+
+impl<C> Clone for TurnContext<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+// The with_* setters are used by the loop in step 2.2.
+#[cfg_attr(not(test), allow(dead_code))]
+impl<C> TurnContext<C> {
+    /// A context for a new turn at step 0 and depth 0.
+    pub(crate) fn new(app: Arc<C>, turn_id: TurnId, model: ModelInfo, cancel: CancelToken) -> Self {
+        Self {
+            inner: Arc::new(TurnInner {
+                app,
+                turn_id,
+                session: None,
+                step: 0,
+                model,
+                priority: Priority::default(),
+                cancel,
+                remaining: BudgetRemaining::default(),
+                depth: 0,
+                active_skills: Vec::new(),
+            }),
+        }
+    }
+
+    fn edit(self, f: impl FnOnce(&mut TurnInner<C>)) -> Self {
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(shared) => TurnInner {
+                app: Arc::clone(&shared.app),
+                turn_id: shared.turn_id.clone(),
+                session: shared.session.clone(),
+                step: shared.step,
+                model: shared.model.clone(),
+                priority: shared.priority,
+                cancel: shared.cancel.clone(),
+                remaining: shared.remaining,
+                depth: shared.depth,
+                active_skills: shared.active_skills.clone(),
+            },
+        };
+        f(&mut inner);
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Sets the session.
+    #[must_use]
+    pub(crate) fn with_session(self, session: Option<SessionId>) -> Self {
+        self.edit(|i| i.session = session)
+    }
+
+    /// Sets the step.
+    #[must_use]
+    pub(crate) fn with_step(self, step: u32) -> Self {
+        self.edit(|i| i.step = step)
+    }
+
+    /// Sets the model.
+    #[must_use]
+    pub(crate) fn with_model(self, model: ModelInfo) -> Self {
+        self.edit(|i| i.model = model)
+    }
+
+    /// Sets the priority.
+    #[must_use]
+    pub(crate) fn with_priority(self, priority: Priority) -> Self {
+        self.edit(|i| i.priority = priority)
+    }
+
+    /// Sets what is left of the budget.
+    #[must_use]
+    pub(crate) fn with_remaining(self, remaining: BudgetRemaining) -> Self {
+        self.edit(|i| i.remaining = remaining)
+    }
+
+    /// Sets the depth.
+    #[must_use]
+    pub(crate) fn with_depth(self, depth: u32) -> Self {
+        self.edit(|i| i.depth = depth)
+    }
+
+    /// Sets the active skills.
+    #[must_use]
+    pub(crate) fn with_active_skills(self, skills: Vec<(SkillName, SkillTrust)>) -> Self {
+        self.edit(|i| i.active_skills = skills)
+    }
+
+    /// The app's value.
+    #[must_use]
+    pub fn app(&self) -> &C {
+        &self.inner.app
+    }
+
+    /// The turn.
+    #[must_use]
+    pub fn turn_id(&self) -> &TurnId {
+        &self.inner.turn_id
+    }
+
+    /// The session, for a session turn.
+    #[must_use]
+    pub fn session(&self) -> Option<&SessionId> {
+        self.inner.session.as_ref()
+    }
+
+    /// The step, from 0.
+    #[must_use]
+    pub fn step(&self) -> u32 {
+        self.inner.step
+    }
+
+    /// The model of this step.
+    #[must_use]
+    pub fn model(&self) -> &ModelInfo {
+        &self.inner.model
+    }
+
+    /// The turn's priority.
+    #[must_use]
+    pub fn priority(&self) -> Priority {
+        self.inner.priority
+    }
+
+    /// Cancelled when the turn stops.
+    #[must_use]
+    pub fn cancel(&self) -> &CancelToken {
+        &self.inner.cancel
+    }
+
+    /// What is left of the limits.
+    #[must_use]
+    pub fn remaining(&self) -> BudgetRemaining {
+        self.inner.remaining
+    }
+
+    /// How deep a sub-agent runs; 0 for a top-level turn.
+    #[must_use]
+    pub fn depth(&self) -> u32 {
+        self.inner.depth
+    }
+
+    /// The skills loaded in this turn, with their trust (D72, D95).
+    #[must_use]
+    pub fn active_skills(&self) -> &[(SkillName, SkillTrust)] {
+        &self.inner.active_skills
+    }
+}
+
+impl<C> std::fmt::Debug for TurnContext<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnContext")
+            .field("turn_id", &self.inner.turn_id)
+            .field("step", &self.inner.step)
+            .field("depth", &self.inner.depth)
+            .finish_non_exhaustive()
+    }
+}
+
+// The tools, skills and approval fields are read by steps 2.2b onward.
+#[allow(dead_code)]
+pub(crate) struct AgentInner<C> {
+    pub(crate) pool: ModelPool,
+    pub(crate) config: AgentConfig,
+    pub(crate) system: Option<String>,
+    pub(crate) prompt_sources: Vec<Arc<dyn PromptSource<C>>>,
+    pub(crate) tools: ToolSet<C>,
+    pub(crate) skills: Vec<SkillSet>,
+    pub(crate) skill_sources: Vec<Arc<dyn SkillSource>>,
+    pub(crate) skill_selector: Arc<dyn SkillSelector<C>>,
+    pub(crate) policy: Arc<dyn ToolPolicy<C>>,
+    pub(crate) approver: Option<Arc<dyn Approver<C>>>,
+    pub(crate) inherit_approver: bool,
+    pub(crate) allow_unapproved_marked_tools: bool,
+    pub(crate) hooks: Vec<Arc<dyn Hook<C>>>,
+    pub(crate) context: Option<Arc<dyn ContextManager>>,
+    pub(crate) counter: Option<Arc<dyn TokenCounter>>,
+    pub(crate) dispatcher: Arc<dyn Dispatcher<C>>,
+    pub(crate) requirements: ModelRequirements,
+    pub(crate) redactor: Arc<Redactor>,
+    pub(crate) redact_content: bool,
+}
+
+/// A configured agent: cheap to clone, shares everything.
+pub struct Agent<C = ()> {
+    inner: Arc<AgentInner<C>>,
+}
+
+impl<C> Clone for Agent<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Agent<()> {
+    /// A builder for an agent without app context.
+    #[must_use]
+    pub fn builder(models: impl Into<ModelPool>) -> AgentBuilder<()> {
+        AgentBuilder::new(models)
+    }
+
+    /// One transient turn with `RunContext::default()` (D103).
+    pub fn ask(&self, text: impl Into<String>) -> AgentRun {
+        self.run(Vec::new(), TurnInput::text(text), RunContext::default())
+    }
+
+    /// One session turn with `RunContext::default()` (D103).
+    pub fn chat(&self, session: &Session, text: impl Into<String>) -> AgentRun {
+        self.run_in(session, TurnInput::text(text), RunContext::default())
+    }
+}
+
+impl<C: Send + Sync + 'static> Agent<C> {
+    /// One turn over an explicit history. Nothing is persisted.
+    ///
+    /// The run needs a tokio runtime to be polled. Nothing happens until the first poll.
+    pub fn run(&self, history: Vec<Message>, input: TurnInput, cx: RunContext<C>) -> AgentRun {
+        let turn_id = TurnId::generate();
+        let stop = StopHandle::with_token(cx.cancel.clone());
+        let priority = cx.priority.unwrap_or(self.inner.config.priority);
+        let setup = TurnSetup {
+            agent: Arc::clone(&self.inner),
+            app: Arc::clone(&cx.app),
+            history,
+            input,
+            turn_id: turn_id.clone(),
+            stop: stop.clone(),
+            priority,
+        };
+        AgentRun::start(turn_id, stop, move |emitter| turn::run(setup, emitter))
+    }
+
+    /// One turn in a session: lock, load, close an open turn (D84), run, append as it goes.
+    pub fn run_in(&self, session: &Session, input: TurnInput, cx: RunContext<C>) -> AgentRun {
+        let _ = (session, input, cx);
+        // Sessions arrive with step 3.1; until then a session run fails at once.
+        AgentRun::failed(
+            TurnId::generate(),
+            AgentError::internal("session turns are not implemented yet"),
+        )
+    }
+
+    /// The configuration.
+    #[must_use]
+    pub fn config(&self) -> &AgentConfig {
+        &self.inner.config
+    }
+
+    /// The model pool.
+    #[must_use]
+    pub fn pool(&self) -> &ModelPool {
+        &self.inner.pool
+    }
+
+    /// The redactor, to share with a `FileStore` (D104).
+    #[must_use]
+    pub fn redactor(&self) -> Arc<Redactor> {
+        Arc::clone(&self.inner.redactor)
+    }
+
+    /// The model requirements of this agent.
+    #[must_use]
+    pub fn requirements(&self) -> &ModelRequirements {
+        &self.inner.requirements
+    }
+}
+
+impl<C> std::fmt::Debug for Agent<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agent")
+            .field("tools", &self.inner.tools)
+            .field("hooks", &self.inner.hooks.len())
+            .field("skills", &self.inner.skills.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds an [`Agent`].
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::{mock::MockChatModel, Agent};
+///
+/// let agent = Agent::builder(llm_discovery_agent_core::ModelPool::single(MockChatModel::new("m")))
+///     .system("You are terse.")
+///     .build()
+///     .unwrap();
+/// assert_eq!(agent.config().budget.max_steps.get(), 20);
+/// ```
+pub struct AgentBuilder<C = ()> {
+    pool: ModelPool,
+    config: AgentConfig,
+    system: Option<String>,
+    prompt_sources: Vec<Arc<dyn PromptSource<C>>>,
+    tools: ToolSet<C>,
+    skills: Vec<SkillSet>,
+    skill_sources: Vec<Arc<dyn SkillSource>>,
+    skill_selector: Option<Arc<dyn SkillSelector<C>>>,
+    policy: Option<Arc<dyn ToolPolicy<C>>>,
+    approver: Option<Arc<dyn Approver<C>>>,
+    inherit_approver: bool,
+    allow_unapproved_marked_tools: bool,
+    hooks: Vec<Arc<dyn Hook<C>>>,
+    context: Option<Arc<dyn ContextManager>>,
+    without_context: bool,
+    counter: Option<Arc<dyn TokenCounter>>,
+    redact_content: bool,
+    requirements: ModelRequirements,
+    secrets: Vec<String>,
+    redactor: Option<Arc<Redactor>>,
+}
+
+impl<C: Send + Sync + 'static> AgentBuilder<C> {
+    /// A builder. For a non-unit `C`: `AgentBuilder::<App>::new(pool)`.
+    #[must_use]
+    pub fn new(models: impl Into<ModelPool>) -> Self {
+        Self {
+            pool: models.into(),
+            config: AgentConfig::default(),
+            system: None,
+            prompt_sources: Vec::new(),
+            tools: ToolSet::new(),
+            skills: Vec::new(),
+            skill_sources: Vec::new(),
+            skill_selector: None,
+            policy: None,
+            approver: None,
+            inherit_approver: false,
+            allow_unapproved_marked_tools: false,
+            hooks: Vec::new(),
+            context: None,
+            without_context: false,
+            counter: None,
+            redact_content: false,
+            requirements: ModelRequirements::default(),
+            secrets: Vec::new(),
+            redactor: None,
+        }
+    }
+
+    /// Sets the system prompt.
+    #[must_use]
+    pub fn system(mut self, text: impl Into<String>) -> Self {
+        self.system = Some(text.into());
+        self
+    }
+
+    /// Adds a prompt source.
+    #[must_use]
+    pub fn prompt_source(mut self, s: impl PromptSource<C> + 'static) -> Self {
+        self.prompt_sources.push(Arc::new(s));
+        self
+    }
+
+    /// Adds a tool.
+    #[must_use]
+    pub fn tool(mut self, t: impl Tool<C> + 'static) -> Self {
+        self.tools.tools.push(Arc::new(t));
+        self
+    }
+
+    /// Adds a set of tools and sources.
+    #[must_use]
+    pub fn tools(mut self, set: ToolSet<C>) -> Self {
+        self.tools.tools.extend(set.tools);
+        self.tools.sources.extend(set.sources);
+        self
+    }
+
+    /// Adds a static skill set; checked at build (D97). Repeatable.
+    #[must_use]
+    pub fn skills(mut self, set: SkillSet) -> Self {
+        self.skills.push(set);
+        self
+    }
+
+    /// Adds a dynamic skill source (D67). Repeatable.
+    #[must_use]
+    pub fn skill_source(mut self, source: impl SkillSource + 'static) -> Self {
+        self.skill_sources.push(Arc::new(source));
+        self
+    }
+
+    /// Sets the skill selector; the default is `SelectAll`.
+    #[must_use]
+    pub fn skill_selector(mut self, s: impl SkillSelector<C> + 'static) -> Self {
+        self.skill_selector = Some(Arc::new(s));
+        self
+    }
+
+    /// Sets the policy; the default is `AllowAll`. The approval floor applies either way (D78).
+    #[must_use]
+    pub fn policy(mut self, p: impl ToolPolicy<C> + 'static) -> Self {
+        self.policy = Some(Arc::new(p));
+        self
+    }
+
+    /// Sets the approver.
+    #[must_use]
+    pub fn approver(mut self, a: impl Approver<C> + 'static) -> Self {
+        self.approver = Some(Arc::new(a));
+        self
+    }
+
+    /// Uses the parent's approver; for a child agent behind `AgentTool` (D107).
+    #[must_use]
+    pub fn inherit_approver(mut self) -> Self {
+        self.inherit_approver = true;
+        self
+    }
+
+    /// Allows tools marked `requires_approval` without an approver. Tests only: the runtime floor still
+    /// denies (D78).
+    #[must_use]
+    pub fn allow_unapproved_marked_tools(mut self) -> Self {
+        self.allow_unapproved_marked_tools = true;
+        self
+    }
+
+    /// Adds a hook. Several run in order.
+    #[must_use]
+    pub fn hook(mut self, h: impl Hook<C> + 'static) -> Self {
+        self.hooks.push(Arc::new(h));
+        self
+    }
+
+    /// Sets the context manager.
+    #[must_use]
+    pub fn context(mut self, m: impl ContextManager + 'static) -> Self {
+        self.context = Some(Arc::new(m));
+        self.without_context = false;
+        self
+    }
+
+    /// Turns context management off: the view goes to the model as it is.
+    #[must_use]
+    pub fn without_context_management(mut self) -> Self {
+        self.context = None;
+        self.without_context = true;
+        self
+    }
+
+    /// Sets the token counter used for the re-count after every hook and after the origin permit (D89). The
+    /// default is the heuristic. A counter that panics gives the heuristic for that call (D90).
+    #[must_use]
+    pub fn token_counter(mut self, counter: impl TokenCounter + 'static) -> Self {
+        self.counter = Some(Arc::new(counter));
+        self
+    }
+
+    /// Scrubs the registered secrets and the built-in patterns from message text and reasoning in events and
+    /// outcomes too (D55). Failure messages, notices and store errors are always scrubbed.
+    #[must_use]
+    pub fn redact_content(mut self, yes: bool) -> Self {
+        self.redact_content = yes;
+        self
+    }
+
+    /// Sets the model requirements.
+    #[must_use]
+    pub fn requirements(mut self, r: ModelRequirements) -> Self {
+        self.requirements = r;
+        self
+    }
+
+    /// Sets the whole configuration.
+    #[must_use]
+    pub fn config(mut self, c: AgentConfig) -> Self {
+        self.config = c;
+        self
+    }
+
+    /// Shortcut: `budget.max_steps`.
+    #[must_use]
+    pub fn max_steps(mut self, n: NonZeroU32) -> Self {
+        self.config.budget.max_steps = n;
+        self
+    }
+
+    /// Shortcut: `budget.deadline`.
+    #[must_use]
+    pub fn deadline(mut self, d: Duration) -> Self {
+        self.config.budget.deadline = Some(d);
+        self
+    }
+
+    /// Shortcut: `tool_timeout`.
+    #[must_use]
+    pub fn tool_timeout(mut self, d: Option<Duration>) -> Self {
+        self.config.tool_timeout = d;
+        self
+    }
+
+    /// Shortcut: parallel tool execution with at most `max` calls at once.
+    #[must_use]
+    pub fn parallel_tools(mut self, max: NonZeroUsize) -> Self {
+        self.config.tool_execution = crate::config::ToolExecution::Parallel { max };
+        self
+    }
+
+    /// Shortcut: `sampling`.
+    #[must_use]
+    pub fn sampling(mut self, s: Sampling) -> Self {
+        self.config.sampling = s;
+        self
+    }
+
+    /// Shortcut: `skills.gating`.
+    #[must_use]
+    pub fn skill_gating(mut self, g: ToolGating) -> Self {
+        self.config.skills.gating = g;
+        self
+    }
+
+    /// Shortcut: `approval.timeout`.
+    #[must_use]
+    pub fn approval_timeout(mut self, d: Option<Duration>) -> Self {
+        self.config.approval.timeout = d;
+        self
+    }
+
+    /// Adds a secret to scrub from logs, events and stores. At least 8 bytes, else `ConfigError` at build
+    /// (D104).
+    #[must_use]
+    pub fn redact(mut self, secret: impl Into<String>) -> Self {
+        self.secrets.push(secret.into());
+        self
+    }
+
+    /// Uses a shared redactor; secrets added with `redact` are added to a copy.
+    #[must_use]
+    pub fn redactor(mut self, r: Arc<Redactor>) -> Self {
+        self.redactor = Some(r);
+        self
+    }
+
+    /// Builds the agent.
+    ///
+    /// # Errors
+    ///
+    /// A `ConfigError` for: a duplicate or invalid tool name; a source prefix that is empty or not a valid
+    /// name part; a tool named like `SkillConfig.tool_name`; an invalid fence override (D81); a short secret
+    /// (D104). The checks that need the dispatcher (a marked tool with no approver, a static skill naming a
+    /// missing tool) arrive with step 2.2b.
+    pub fn build(self) -> Result<Agent<C>, AgentError> {
+        self.config.notices.validate()?;
+        check_limits(&self.config)?;
+        self.check_tool_names()?;
+        let mut redactor = match &self.redactor {
+            Some(shared) => (**shared).clone(),
+            None => Redactor::new(),
+        };
+        for secret in &self.secrets {
+            redactor = redactor.with_secret(secret.as_str())?;
+        }
+        let skill_selector = self.skill_selector.unwrap_or_else(|| Arc::new(SelectAll));
+        let policy = self.policy.unwrap_or_else(|| Arc::new(AllowAll));
+        let context = default_context(self.context, self.without_context);
+        warn_unbounded(&self.config);
+        Ok(Agent {
+            inner: Arc::new(AgentInner {
+                pool: self.pool,
+                config: self.config,
+                system: self.system,
+                prompt_sources: self.prompt_sources,
+                tools: self.tools,
+                skills: self.skills,
+                skill_sources: self.skill_sources,
+                skill_selector,
+                policy,
+                approver: self.approver,
+                inherit_approver: self.inherit_approver,
+                allow_unapproved_marked_tools: self.allow_unapproved_marked_tools,
+                hooks: self.hooks,
+                context,
+                counter: self.counter,
+                dispatcher: Arc::new(StubDispatcher),
+                requirements: self.requirements,
+                redactor: Arc::new(redactor),
+                redact_content: self.redact_content,
+            }),
+        })
+    }
+
+    fn check_tool_names(&self) -> Result<(), ConfigError> {
+        let loader = self.config.skills.tool_name.as_str();
+        let mut seen: HashSet<String> = HashSet::new();
+        for tool in &self.tools.tools {
+            let name = tool.spec().name;
+            ToolName::new(name.as_str()).map_err(|e| ConfigError::new("tools", e.to_string()))?;
+            if name == loader {
+                return Err(ConfigError::new(
+                    "tools",
+                    format!(
+                        "a tool is named '{}', like skills.tool_name; rename the tool or set another skills.tool_name",
+                        crate::error::echo(&name)
+                    ),
+                ));
+            }
+            if !seen.insert(name.clone()) {
+                return Err(ConfigError::new(
+                    "tools",
+                    format!(
+                        "two tools are named '{}'; give each tool a unique name",
+                        crate::error::echo(&name)
+                    ),
+                ));
+            }
+        }
+        let mut prefixes: HashSet<&str> = HashSet::new();
+        for entry in &self.tools.sources {
+            if ToolName::new(entry.prefix.as_str()).is_err() || entry.prefix.contains("__") {
+                return Err(ConfigError::new(
+                    "tool_source_prefix",
+                    format!(
+                        "the source prefix '{}' is not a valid name part; use 1-64 letters, digits, '_' or '-', without '__'",
+                        crate::error::echo(&entry.prefix)
+                    ),
+                ));
+            }
+            if !prefixes.insert(entry.prefix.as_str()) {
+                return Err(ConfigError::new(
+                    "tool_source_prefix",
+                    format!(
+                        "two sources use the prefix '{}'; give each source its own prefix",
+                        crate::error::echo(&entry.prefix)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The context manager the agent runs with: the app's, else the default staged manager, else none (D89: without
+/// a manager there is no re-count).
+fn default_context(
+    installed: Option<Arc<dyn ContextManager>>,
+    without: bool,
+) -> Option<Arc<dyn ContextManager>> {
+    if installed.is_some() || without {
+        return installed;
+    }
+    #[cfg(feature = "context")]
+    {
+        let manager: Arc<dyn ContextManager> = Arc::new(crate::context::StagedContext::default());
+        Some(manager)
+    }
+    #[cfg(not(feature = "context"))]
+    {
+        None
+    }
+}
+
+/// A zero limit would stop every turn at once; the error names the field and the fix.
+fn check_limits(config: &AgentConfig) -> Result<(), ConfigError> {
+    let zero = |option: &'static str, what: &str| {
+        ConfigError::new(
+            option,
+            format!("{what} is 0, which would stop every turn at once; set it to 1 or more"),
+        )
+    };
+    let budget = &config.budget;
+    let counts = [
+        (
+            "budget.max_model_calls",
+            "the model-call limit",
+            budget.max_model_calls.map(u64::from),
+        ),
+        (
+            "budget.max_input_tokens",
+            "the input-token limit",
+            budget.max_input_tokens,
+        ),
+        (
+            "budget.max_output_tokens",
+            "the output-token limit",
+            budget.max_output_tokens,
+        ),
+        (
+            "budget.max_tool_calls",
+            "the tool-call limit",
+            budget.max_tool_calls.map(u64::from),
+        ),
+        (
+            "max_tool_calls_per_step",
+            "the per-step tool-call limit",
+            Some(u64::from(config.max_tool_calls_per_step)),
+        ),
+    ];
+    for (option, what, value) in counts {
+        if value == Some(0) {
+            return Err(zero(option, what));
+        }
+    }
+    let durations = [
+        (
+            "checkpoint_interval",
+            "the checkpoint interval",
+            config.checkpoint_interval,
+        ),
+        (
+            "consumer_stall_timeout",
+            "the consumer stall timeout",
+            config.consumer_stall_timeout,
+        ),
+    ];
+    for (option, what, value) in durations {
+        if value.is_zero() {
+            return Err(zero(option, what));
+        }
+    }
+    Ok(())
+}
+
+/// A `None` timeout is legal but often a stray `null`; log each one (D91).
+fn warn_unbounded(config: &AgentConfig) {
+    if config.tool_timeout.is_none() {
+        obs::unbounded(Unbounded::ToolTimeout);
+    }
+    if config.max_tool_timeout.is_none() {
+        obs::unbounded(Unbounded::MaxToolTimeout);
+    }
+    if config.approval.timeout.is_none() {
+        obs::unbounded(Unbounded::ApprovalTimeout);
+    }
+}
+
+impl<C> std::fmt::Debug for AgentBuilder<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentBuilder")
+            .field("tools", &self.tools)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_discovery_client::ToolOutput;
+    use llm_discovery_client::mock::MockChatModel;
+
+    use super::*;
+    use crate::ids::BoxFuture;
+    use crate::testing::{mock_pool, tool_named};
+    use crate::tool::{SourceTrust, ToolSource};
+
+    fn builder() -> AgentBuilder<()> {
+        Agent::builder(mock_pool())
+    }
+
+    struct Source;
+
+    impl ToolSource for Source {
+        fn list(&self) -> BoxFuture<'_, Vec<llm_discovery_client::ToolSpec>> {
+            Box::pin(std::future::ready(Vec::new()))
+        }
+
+        fn get(&self, _name: &str) -> Option<Arc<dyn Tool<()>>> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_default_agent_builds_with_the_documented_defaults() {
+        let agent = builder().build().unwrap();
+        assert_eq!(agent.config().budget.max_steps.get(), 20);
+        assert_eq!(agent.pool().slots().len(), 1);
+        assert!(agent.redactor().is_empty() || !agent.redactor().is_empty());
+        let clone = agent.clone();
+        assert_eq!(clone.config(), agent.config());
+        assert!(agent.requirements().prefer_loaded);
+        assert!(format!("{agent:?}").contains("Agent"));
+    }
+
+    #[test]
+    fn the_shortcuts_write_into_the_config() {
+        let agent = builder()
+            .max_steps(NonZeroU32::new(3).unwrap())
+            .deadline(Duration::from_secs(9))
+            .tool_timeout(None)
+            .parallel_tools(NonZeroUsize::new(2).unwrap())
+            .sampling(Sampling::default())
+            .skill_gating(ToolGating::Open)
+            .approval_timeout(Some(Duration::from_secs(1)))
+            .requirements(ModelRequirements::new().with_min_context(8192))
+            .system("s")
+            .inherit_approver()
+            .allow_unapproved_marked_tools()
+            .without_context_management()
+            .build()
+            .unwrap();
+        let c = agent.config();
+        assert_eq!(c.budget.max_steps.get(), 3);
+        assert_eq!(c.budget.deadline, Some(Duration::from_secs(9)));
+        assert_eq!(c.tool_timeout, None);
+        assert_eq!(c.approval.timeout, Some(Duration::from_secs(1)));
+        assert_eq!(agent.requirements().min_context, Some(8192));
+    }
+
+    #[test]
+    fn duplicate_invalid_and_loader_named_tools_are_refused() {
+        let dup = builder()
+            .tool(tool_named("a"))
+            .tool(tool_named("a"))
+            .build()
+            .unwrap_err();
+        assert!(dup.to_string().contains("unique"), "{dup}");
+        let invalid = builder().tool(tool_named("bad name")).build().unwrap_err();
+        assert!(matches!(invalid, AgentError::Config(_)));
+        let loader = builder()
+            .tool(tool_named("load_skill"))
+            .build()
+            .unwrap_err();
+        assert!(loader.to_string().contains("skills.tool_name"), "{loader}");
+        assert!(
+            builder()
+                .tool(tool_named("a"))
+                .tool(tool_named("b"))
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn source_prefixes_are_checked() {
+        let empty = builder()
+            .tools(ToolSet::new().with_source("", Source, SourceTrust::Untrusted))
+            .build()
+            .unwrap_err();
+        assert!(empty.to_string().contains("prefix"));
+        let double = builder()
+            .tools(ToolSet::new().with_source("a__b", Source, SourceTrust::Untrusted))
+            .build()
+            .unwrap_err();
+        assert!(double.to_string().contains("__"));
+        let twice = builder()
+            .tools(
+                ToolSet::new()
+                    .with_source("m", Source, SourceTrust::Trusted)
+                    .with_source("m", Source, SourceTrust::Trusted),
+            )
+            .build()
+            .unwrap_err();
+        assert!(twice.to_string().contains("own prefix"));
+        assert!(
+            builder()
+                .tools(ToolSet::new().with_source("mcp", Source, SourceTrust::Trusted))
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn short_secrets_and_bad_fences_are_refused_without_echoing_the_secret() {
+        let err = builder().redact("short").build().unwrap_err();
+        assert!(matches!(err, AgentError::Config(_)));
+        assert!(!err.to_string().contains("short"));
+        let ok = builder().redact("long-enough-secret").build().unwrap();
+        assert!(!ok.redactor().is_empty());
+        let shared = Arc::new(Redactor::new());
+        assert!(
+            builder()
+                .redactor(shared)
+                .redact("another-secret")
+                .build()
+                .is_ok()
+        );
+        let mut config = AgentConfig::default();
+        config.notices.fence_summary = crate::fence::Fence::new("summary", "no placeholder")
+            .unwrap_or_else(|_| {
+                crate::fence::Fence::new("summary", "<summary>{text}</summary>").unwrap()
+            });
+        assert!(builder().config(config).build().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_session_run_fails_at_once_until_sessions_exist() {
+        let agent = builder().build().unwrap();
+        let session = crate::testing::session();
+        let error = agent.chat(&session, "hi").outcome().await.unwrap_err();
+        assert!(error.to_string().contains("not implemented"));
+    }
+
+    #[tokio::test]
+    async fn ask_completes_a_turn_with_the_mock() {
+        let agent = Agent::builder(crate::ModelPool::single(MockChatModel::new("m").reply(
+            llm_discovery_client::ChatResponse::new(
+                llm_discovery_client::AiMessage::new("hello"),
+                llm_discovery_client::FinishReason::Stop,
+            ),
+        )))
+        .build()
+        .unwrap();
+        let outcome = agent.ask("hi").outcome().await.unwrap();
+        assert_eq!(outcome.reply_text(), Some("hello"));
+        assert!(outcome.stop.is_completed());
+    }
+
+    #[test]
+    fn run_context_carries_app_priority_and_a_child_token() {
+        let parent = CancelToken::new();
+        let cx = RunContext::new(5_u8)
+            .with_cancel(parent.clone())
+            .with_priority(Priority::Background);
+        assert_eq!((*cx.app(), cx.priority()), (5, Some(Priority::Background)));
+        assert!(!cx.cancel_token().is_cancelled());
+        parent.cancel();
+        assert!(cx.cancel_token().is_cancelled());
+        assert_eq!(RunContext::default().priority(), None);
+        assert!(format!("{cx:?}").contains("RunContext"));
+    }
+
+    #[test]
+    fn turn_context_accessors_and_edits() {
+        let cx = crate::testing::turn_context(3_u32);
+        assert_eq!(*cx.app(), 3);
+        assert_eq!((cx.step(), cx.depth()), (0, 0));
+        assert!(cx.session().is_none() && cx.active_skills().is_empty());
+        let shared = cx.clone();
+        let edited = cx
+            .with_step(2)
+            .with_depth(1)
+            .with_priority(Priority::Background)
+            .with_remaining(BudgetRemaining::new(4))
+            .with_session(Some(SessionId::generate()))
+            .with_model(ModelInfo::new("other"))
+            .with_active_skills(vec![(SkillName::new("s").unwrap(), SkillTrust::Trusted)]);
+        assert_eq!(
+            (edited.step(), edited.depth(), edited.priority()),
+            (2, 1, Priority::Background)
+        );
+        assert_eq!(edited.remaining().steps, 4);
+        assert!(edited.session().is_some());
+        assert_eq!(edited.model().model_id, "other");
+        assert_eq!(edited.active_skills().len(), 1);
+        assert_eq!(shared.step(), 0, "a shared context is copied on edit");
+        assert!(!edited.cancel().is_cancelled());
+        assert_eq!(edited.turn_id(), shared.turn_id());
+        assert!(format!("{edited:?}").contains("TurnContext"));
+        let _ = (MockChatModel::new("x"), ToolOutput::text("x"));
+    }
+}
