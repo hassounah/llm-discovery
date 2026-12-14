@@ -5,7 +5,7 @@ use std::time::Duration;
 use llm_discovery_client::ChatRequest;
 use serde::{Deserialize, Serialize};
 
-use super::WindowSource;
+use super::{ContextOverflowStop, WindowSource};
 use crate::config::ms;
 use crate::error::ConfigError;
 use crate::pool::{ModelRequirements, ModelSlot};
@@ -370,6 +370,10 @@ fn fraction_of(tokens: u64, fraction: f64) -> u64 {
     (tokens as f64 * fraction.clamp(0.0, 1.0)).floor() as u64
 }
 
+fn ceil_fraction_of(tokens: u64, fraction: f64) -> u64 {
+    (tokens as f64 * fraction.clamp(0.0, 1.0)).ceil() as u64
+}
+
 impl ContextBudget {
     /// The budget of `slot` for `request`, with no learned window.
     #[must_use]
@@ -398,7 +402,8 @@ impl ContextBudget {
             .or(config.reply_reserve)
             .unwrap_or_else(|| (window / 8).clamp(MIN_RESERVE, MAX_RESERVE));
         let hard_limit = window.saturating_sub(reply_reserve);
-        let safety = MIN_SAFETY.max(fraction_of(hard_limit, config.safety_fraction));
+        // the margin is a minimum, so it rounds up
+        let safety = MIN_SAFETY.max(ceil_fraction_of(hard_limit, config.safety_fraction));
         let threshold = hard_limit.saturating_sub(safety);
         let room = threshold.saturating_sub(fixed.total());
         Self {
@@ -425,14 +430,17 @@ impl ContextBudget {
         config: &ContextConfig,
         learned: Option<u64>,
     ) -> (u64, WindowSource) {
+        // A length of 0 is a missing or broken value, never a window: it counts as unknown (M2).
+        let known = |n: Option<u64>| n.filter(|n| *n > 0);
         let card = slot.card.as_ref();
-        let (window, source) = if let Some(window) = slot.options.window {
+        let trained = known(card.and_then(|c| c.trained_context_length));
+        let (window, source) = if let Some(window) = known(slot.options.window) {
             (window, WindowSource::SlotOverride)
-        } else if let Some(window) = config.window_override {
+        } else if let Some(window) = known(config.window_override) {
             (window, WindowSource::Override)
-        } else if let Some(window) = card.and_then(|c| c.served_context_length) {
+        } else if let Some(window) = known(card.and_then(|c| c.served_context_length)) {
             (window, WindowSource::Served)
-        } else if let Some(trained) = card.and_then(|c| c.trained_context_length) {
+        } else if let Some(trained) = trained {
             (
                 trained.min(config.assumed_window),
                 WindowSource::TrainedCapped,
@@ -440,29 +448,49 @@ impl ContextBudget {
         } else {
             (config.assumed_window, WindowSource::Assumed)
         };
-        let Some(learned) = learned else {
+        let Some(learned) = known(learned) else {
             return (window, source);
         };
         match source {
-            WindowSource::Assumed | WindowSource::TrainedCapped => {
-                let trained = card.and_then(|c| c.trained_context_length);
-                (
-                    trained.map_or(learned, |t| learned.min(t)),
-                    WindowSource::ServerReported,
-                )
-            }
+            WindowSource::Assumed | WindowSource::TrainedCapped => (
+                trained.map_or(learned, |t| learned.min(t)),
+                WindowSource::ServerReported,
+            ),
             _ if learned < window => (learned, WindowSource::ServerReported),
             _ => (window, source),
         }
     }
 
-    /// Whether the fixed overhead alone leaves no room: the turn must stop before any call (D36).
+    /// The fixed overhead: system text, tool schemas and the summary reserve.
     #[must_use]
-    pub fn fixed_overhead_overflows(&self) -> bool {
+    pub fn fixed_total(&self) -> u64 {
         self.system_tokens
             .saturating_add(self.tool_schema_tokens)
             .saturating_add(self.summary_reserve)
-            >= self.threshold
+    }
+
+    /// Whether the fixed overhead alone leaves no room: the turn must stop before any call (D36).
+    #[must_use]
+    pub fn fixed_overhead_overflows(&self) -> bool {
+        self.fixed_total() >= self.threshold
+    }
+
+    /// The fail-closed decision (D36, D39): `Some` when the fixed overhead alone leaves no room (the limit is
+    /// the threshold and the tokens are the overhead), or when `tokens` is over the hard limit. It names the
+    /// window source, so the stop says where the too-small window came from.
+    #[must_use]
+    pub fn overflow_stop(&self, tokens: u64, exact: bool) -> Option<ContextOverflowStop> {
+        if self.fixed_overhead_overflows() {
+            return Some(ContextOverflowStop::new(
+                self.fixed_total(),
+                self.threshold,
+                exact,
+                Some(self.window_source),
+            ));
+        }
+        (tokens > self.hard_limit).then(|| {
+            ContextOverflowStop::new(tokens, self.hard_limit, exact, Some(self.window_source))
+        })
     }
 
     /// The summary every report carries.
@@ -714,13 +742,16 @@ mod tests {
         assert_eq!(b.window, 32_768);
         assert_eq!(b.reply_reserve, 4096);
         assert_eq!(b.hard_limit, 28_672);
-        assert_eq!(b.threshold, 28_672 - 1433);
+        // 5% of 28672 is 1433.6; the margin is a minimum, so it rounds up to 1434
+        assert_eq!(b.threshold, 28_672 - 1434);
+        assert_eq!(b.threshold, 27_238);
         assert_eq!(
             (b.system_tokens, b.tool_schema_tokens, b.summary_reserve),
             (100, 50, 10)
         );
-        assert_eq!(b.keep_budget, (b.threshold - 160) / 2);
-        assert_eq!(b.turn_start_line, fraction_of(b.threshold, 0.85));
+        assert_eq!(b.keep_budget, (27_238 - 160) / 2);
+        // 0.85 of 27238 is 23152.3
+        assert_eq!(b.turn_start_line, 23_152);
         assert!(!b.fixed_overhead_overflows());
         let summary = b.summary();
         assert_eq!(
@@ -742,6 +773,75 @@ mod tests {
         assert_eq!((overflow.hard_limit, overflow.threshold), (0, 0));
         assert!(overflow.fixed_overhead_overflows());
         assert_eq!(overflow.keep_budget, 0);
+    }
+
+    #[test]
+    fn a_zero_length_is_unknown_not_a_window() {
+        let config = ContextConfig::default();
+        let source = |slot: &ModelSlot, learned: Option<u64>| {
+            let b = ContextBudget::derive_with_learned(
+                slot,
+                &ChatRequest::new(Vec::new()),
+                FixedCost::default(),
+                &config,
+                learned,
+            );
+            (b.window, b.window_source)
+        };
+        // a slot window of 0 falls through to the assumed window
+        let zero_slot = slot_with(SlotOptions::new().with_window(0), None);
+        assert_eq!(source(&zero_slot, None), (4096, WindowSource::Assumed));
+        // a served length of 0 falls through to the trained length, and a trained 0 to the assumed window
+        let zero_served = slot_with(SlotOptions::new(), Some(card(Some(0), Some(2048))));
+        assert_eq!(
+            source(&zero_served, None),
+            (2048, WindowSource::TrainedCapped)
+        );
+        let zero_trained = slot_with(SlotOptions::new(), Some(card(None, Some(0))));
+        assert_eq!(source(&zero_trained, None), (4096, WindowSource::Assumed));
+        // a learned 0 is ignored, on a guess and on a known window
+        let guess = slot_with(SlotOptions::new(), None);
+        assert_eq!(source(&guess, Some(0)), (4096, WindowSource::Assumed));
+        let served = slot_with(SlotOptions::new(), Some(card(Some(2000), None)));
+        assert_eq!(source(&served, Some(0)), (2000, WindowSource::Served));
+        // and the derived window is never 0
+        assert!(source(&zero_slot, Some(0)).0 > 0);
+    }
+
+    #[test]
+    fn the_overflow_decision_names_the_source_and_the_boundary() {
+        let slot = slot_with(SlotOptions::new().with_window(1000), None);
+        let mut request = ChatRequest::new(Vec::new());
+        request.max_tokens = Some(0);
+        let config = ContextConfig::default().with_safety_fraction(0.0);
+        let at = |fixed: u64| {
+            ContextBudget::derive(&slot, &request, FixedCost::new(fixed, 0, 0), &config)
+        };
+        // window 1000, no reserve: hard limit 1000, threshold 936 (the 64-token floor)
+        let b = at(0);
+        assert_eq!((b.hard_limit, b.threshold), (1000, 936));
+        assert!(
+            b.overflow_stop(1000, false).is_none(),
+            "at the limit still fits"
+        );
+        let stop = b.overflow_stop(1001, true).unwrap();
+        assert_eq!((stop.tokens, stop.limit, stop.exact), (1001, 1000, true));
+        assert_eq!(stop.window_source, Some(WindowSource::SlotOverride));
+        // a fixed overhead one below the threshold leaves room; equal to it does not
+        assert!(at(935).overflow_stop(0, false).is_none());
+        let stop = at(936).overflow_stop(0, false).unwrap();
+        assert_eq!((stop.tokens, stop.limit), (936, 936));
+        assert_eq!(stop.window_source, Some(WindowSource::SlotOverride));
+        // the source follows the window: a learned window is named as reported by the server
+        let learned = ContextBudget::derive_with_learned(
+            &slot,
+            &request,
+            FixedCost::new(500, 0, 0),
+            &config,
+            Some(400),
+        );
+        let stop = learned.overflow_stop(0, false).unwrap();
+        assert_eq!(stop.window_source, Some(WindowSource::ServerReported));
     }
 
     #[test]

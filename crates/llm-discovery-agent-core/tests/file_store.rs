@@ -1244,6 +1244,7 @@ async fn l5_a_session_can_be_used_again_after_remove() {
     assert_eq!((state.generation, seqs(&state)), (1, vec![1]));
 }
 
+#[cfg(feature = "__test-support")]
 #[tokio::test]
 async fn l7_a_panic_inside_an_append_leaves_the_store_usable() {
     let d = dir();

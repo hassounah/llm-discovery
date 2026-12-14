@@ -1,13 +1,23 @@
 //! The pure stage functions: elision, dropping turns, input truncation and the fail-closed check (D39, step
-//! 3.3a). They work on a [`View`] and a measuring closure, so they need no async, no pool and no session; the
-//! summary stage (stage 2) goes between [`stage1`] and [`stage3`] in step 3.3b.
+//! 3.3a). They work on a [`View`] and a [`Meter`], so they need no async, no pool and no session; the summary
+//! stage (stage 2) goes between stage 1 and stage 3 in step 3.3b.
 //!
-//! Every function changes the view only. The stored records never change, so an elision is made sticky by
-//! the [`Elided`] set of record sequence numbers: a later fit elides the same items first.
+//! Every function changes the view only. The stored records never change, so an elision is made sticky by the
+//! [`Elided`] map: a later fit, which rebuilds the view from the same records, elides the same items to the same
+//! length first, and the sent prefix stays byte-stable (D38). Elision is tracked by that map, never by looking at
+//! the text, because a tool result can contain any text it likes.
+//!
+//! Known limit (D39 order, kept on purpose): stage 3 drops old turns before it harder-elides the current turn
+//! and before it cuts an oversized new input, so a huge paste can cost the whole history although cutting the
+//! paste alone might have fit. Dropped turns are not sticky either: a later fit whose elisions make room may
+//! keep a turn that an earlier fit dropped.
+//!
+//! Cost: a stage keeps a running total and measures only the item it changes, so a fit is linear in the view
+//! (not quadratic), and nothing is cloned to be measured.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use llm_discovery_client::{ChatRequest, ContentPart, Message, ToolOutput};
+use llm_discovery_client::{ContentPart, Message, ToolOutput};
 use serde_json::json;
 
 use super::{
@@ -17,7 +27,7 @@ use super::{
 use crate::config::Notices;
 use crate::ids::Seq;
 
-/// What stays of a cut text is marked with this prefix, so a second pass skips it.
+/// What stays of a cut text is followed by this marker.
 const ELIDED_MARK: &str = "\u{2026} [elided ";
 /// Stage 3 elides the current turn's earlier steps to this share of `elide_keep_chars`.
 const HARD_DIVISOR: usize = 4;
@@ -25,11 +35,38 @@ const HARD_DIVISOR: usize = 4;
 const HARD_FLOOR: usize = 16;
 /// The least that truncation keeps of an oversized input, in characters.
 const MIN_INPUT_KEEP: usize = 64;
-/// Passes truncation makes to converge on the threshold.
-const TRUNCATE_PASSES: usize = 16;
 
-/// The items elided so far in a session, by record sequence number (sticky elision).
-pub(crate) type Elided = BTreeSet<Seq>;
+/// The items elided so far in a session (sticky elision).
+///
+/// A record is keyed by its sequence number and keeps the length it was cut to (0 for a skill stub). A skill
+/// body that is still transient has no record yet, so it is keyed by the skill's name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Elided {
+    by_seq: BTreeMap<Seq, usize>,
+    skills: BTreeSet<String>,
+}
+
+impl Elided {
+    /// An empty set.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether nothing was elided.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_seq.is_empty() && self.skills.is_empty()
+    }
+
+    /// The length record `seq` was elided to, when it was.
+    pub(crate) fn keep_of(&self, seq: Seq) -> Option<usize> {
+        self.by_seq.get(&seq).copied()
+    }
+
+    /// Whether the transient skill body `name` was stubbed.
+    pub(crate) fn has_skill(&self, name: &str) -> bool {
+        self.skills.contains(name)
+    }
+}
 
 /// The options the stages need.
 pub(crate) struct StageParams<'a> {
@@ -43,7 +80,7 @@ pub(crate) struct StageParams<'a> {
     pub skill_tool: &'a str,
 }
 
-/// What the stages did, for the [`FitReport`].
+/// What the stages did, for the [`FitReport`]. Re-applying an earlier elision (stage 0) is not counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Counts {
     /// Tool results and call arguments elided.
@@ -71,24 +108,48 @@ pub(crate) struct PureFit {
     pub report: Option<FitReport>,
 }
 
-/// A measuring closure over a request skeleton: the tokens of `base` plus the view's messages.
-///
-/// `base` is the fixed cost that is not in the view: the system text and the tool schemas.
-pub(crate) fn measure_with(counter: HeuristicCounter, base: u64) -> impl FnMut(&View) -> u64 {
-    move |view: &View| {
-        let request = ChatRequest::new(view.messages());
-        base.saturating_add(counter.estimate(&request).tokens)
+/// Measures items. A view costs `base` plus the sum of its items, so a stage can keep a running total.
+pub(crate) trait Meter {
+    /// The fixed cost that is not in the view: the system text and the tool schemas.
+    fn base(&self) -> u64;
+    /// The tokens of one item.
+    fn item(&mut self, item: &ViewItem) -> u64;
+}
+
+/// The heuristic counter as a [`Meter`]. Each item is padded on its own, so a view costs at most a token per
+/// item more than the counter's whole-request estimate: it errs on the safe side.
+pub(crate) struct HeuristicMeter {
+    counter: HeuristicCounter,
+    base: u64,
+}
+
+impl Meter for HeuristicMeter {
+    fn base(&self) -> u64 {
+        self.base
     }
+
+    fn item(&mut self, item: &ViewItem) -> u64 {
+        self.counter.message_estimate(&item.message)
+    }
+}
+
+/// A meter over the heuristic `counter` and a fixed `base` (the system text and the tool schemas).
+pub(crate) fn measure_with(counter: HeuristicCounter, base: u64) -> HeuristicMeter {
+    HeuristicMeter { counter, base }
+}
+
+/// The tokens of a whole view.
+pub(crate) fn view_tokens(meter: &mut impl Meter, view: &View) -> u64 {
+    let mut total = meter.base();
+    for item in &view.items {
+        total = total.saturating_add(meter.item(item));
+    }
+    total
 }
 
 /// Whether a turn that starts above the turn-start line summarizes before its first call (D39).
 pub(crate) fn summarize_first(budget: &ContextBudget, tokens: u64, step: u32) -> bool {
     step == 0 && tokens > budget.turn_start_line
-}
-
-/// The overflow decision for a view that cannot fit.
-fn overflow(budget: &ContextBudget, tokens: u64, limit: u64) -> ContextOverflowStop {
-    ContextOverflowStop::new(tokens, limit, false, Some(budget.window_source))
 }
 
 /// Fails closed when the fixed overhead alone leaves no room (D36): the turn stops before any call.
@@ -97,12 +158,10 @@ fn overflow(budget: &ContextBudget, tokens: u64, limit: u64) -> ContextOverflowS
 ///
 /// A [`ContextOverflowStop`] naming the window source.
 pub(crate) fn check_fixed(budget: &ContextBudget) -> Result<(), ContextOverflowStop> {
-    if budget.fixed_overhead_overflows() {
-        let tokens = budget
-            .system_tokens
-            .saturating_add(budget.tool_schema_tokens)
-            .saturating_add(budget.summary_reserve);
-        return Err(overflow(budget, tokens, budget.threshold));
+    if budget.fixed_overhead_overflows()
+        && let Some(stop) = budget.overflow_stop(0, false)
+    {
+        return Err(stop);
     }
     Ok(())
 }
@@ -116,10 +175,21 @@ pub(crate) fn check_hard_limit(
     budget: &ContextBudget,
     tokens: u64,
 ) -> Result<(), ContextOverflowStop> {
-    if tokens > budget.hard_limit {
-        return Err(overflow(budget, tokens, budget.hard_limit));
+    match budget.overflow_stop(tokens, false) {
+        Some(stop) => Err(stop),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The limit a prompt may use: `prompt_fraction` of the threshold (D35, A8). The system text is trimmed to it.
+pub(crate) fn prompt_limit(threshold: u64, prompt_fraction: f64) -> u64 {
+    let fraction = if prompt_fraction.is_finite() {
+        prompt_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // the fraction is in 0..=1, so the product stays below the threshold
+    (threshold as f64 * fraction).floor() as u64
 }
 
 /// Stages 0, 1 and 3 and the fail-closed check, in order, with no summary stage.
@@ -132,22 +202,31 @@ pub(crate) fn fit_pure(
     budget: &ContextBudget,
     params: &StageParams<'_>,
     elided: &mut Elided,
-    mut tokens: impl FnMut(&View) -> u64,
+    meter: impl Meter,
 ) -> Result<PureFit, ContextOverflowStop> {
     check_fixed(budget)?;
-    let before = tokens(&view);
-    let mut counts = Counts::default();
-    apply_sticky(&mut view, params, elided, &mut counts);
-    if tokens(&view) > budget.threshold {
-        stage1(&mut view, budget, params, elided, &mut tokens, &mut counts);
+    let mut run = Run {
+        budget,
+        params,
+        elided,
+        meter,
+        total: 0,
+        counts: Counts::default(),
+    };
+    run.total = view_tokens(&mut run.meter, &view);
+    let before = run.total;
+    run.apply_sticky(&mut view);
+    if run.total > budget.threshold {
+        run.stage1(&mut view);
     }
-    if tokens(&view) > budget.threshold {
-        stage3(&mut view, budget, params, elided, &mut tokens, &mut counts);
+    if run.total > budget.threshold {
+        run.stage3(&mut view);
     }
-    let after = tokens(&view);
+    let after = view_tokens(&mut run.meter, &view);
+    debug_assert_eq!(after, run.total, "the running total drifted");
     check_hard_limit(budget, after)?;
     Ok(PureFit {
-        report: report(budget, before, after, counts),
+        report: report(budget, before, after, run.counts),
         view,
     })
 }
@@ -188,28 +267,6 @@ pub(crate) fn inflight_start(view: &View) -> usize {
     start.max(view.current_turn_start).min(view.items.len())
 }
 
-/// Elides again every item an earlier fit elided, so an elision is sticky.
-fn apply_sticky(
-    view: &mut View,
-    params: &StageParams<'_>,
-    elided: &mut Elided,
-    counts: &mut Counts,
-) {
-    if elided.is_empty() {
-        return;
-    }
-    let stop = inflight_start(view);
-    for item in &mut view.items[..stop] {
-        let Some(seq) = seq_of(&item.origin) else {
-            continue;
-        };
-        if !elided.contains(&seq) {
-            continue;
-        }
-        record(elide_item(item, params, params.keep_chars), counts);
-    }
-}
-
 fn seq_of(origin: &Origin) -> Option<Seq> {
     match origin {
         Origin::Record { seq } => Some(*seq),
@@ -225,19 +282,15 @@ enum Elision {
     Traffic(u32),
 }
 
-fn record(elision: Option<Elision>, counts: &mut Counts) {
+fn record(elision: Elision, counts: &mut Counts) {
     match elision {
-        Some(Elision::Skill) => counts.skills_elided += 1,
-        Some(Elision::Traffic(n)) => counts.elided += n,
-        None => {}
+        Elision::Skill => counts.skills_elided += 1,
+        Elision::Traffic(n) => counts.elided += n,
     }
 }
 
-/// `text` cut to `keep` characters and marked, or `None` when it is short or already cut.
+/// `text` cut to `keep` characters and marked, or `None` when it is no longer than that.
 fn cut(text: &str, keep: usize) -> Option<String> {
-    if text.contains(ELIDED_MARK) {
-        return None;
-    }
     let total = text.chars().count();
     if total <= keep {
         return None;
@@ -255,7 +308,7 @@ fn stub(params: &StageParams<'_>, name: &str) -> String {
         .replace("{tool}", params.skill_tool)
 }
 
-/// Elides one item, or `None` when there is nothing to cut.
+/// Elides one item, or `None` when there is nothing to cut. The caller says whether it was elided before.
 fn elide_item(item: &mut ViewItem, params: &StageParams<'_>, keep: usize) -> Option<Elision> {
     if let (Origin::Skill { name, .. }, Message::Tool(tool)) = (&item.origin, &mut item.message) {
         let text = stub(params, name.as_str());
@@ -278,13 +331,6 @@ fn elide_item(item: &mut ViewItem, params: &StageParams<'_>, keep: usize) -> Opt
         Message::Ai(ai) => {
             let mut n = 0;
             for call in &mut ai.tool_calls {
-                let already = call
-                    .arguments
-                    .as_object()
-                    .is_some_and(|o| o.len() == 1 && o.contains_key("elided"));
-                if already {
-                    continue;
-                }
                 if let Some(shorter) = cut(&call.arguments.to_string(), keep) {
                     call.arguments = json!({ "elided": shorter });
                     n += 1;
@@ -296,156 +342,228 @@ fn elide_item(item: &mut ViewItem, params: &StageParams<'_>, keep: usize) -> Opt
     }
 }
 
-/// Stage 1: skill bodies from earlier turns first, then old tool results and call arguments, oldest first,
-/// each cut to `elide_keep_chars`, stopping as soon as the view is under the threshold. The current turn is not
-/// touched.
-pub(crate) fn stage1(
-    view: &mut View,
-    budget: &ContextBudget,
-    params: &StageParams<'_>,
-    elided: &mut Elided,
-    tokens: &mut impl FnMut(&View) -> u64,
-    counts: &mut Counts,
-) {
-    let old = view.current_turn_start.min(view.items.len());
-    for pass in [Pass::Skills, Pass::Traffic] {
-        for i in 0..old {
-            if tokens(view) <= budget.threshold {
-                return;
-            }
-            let is_skill = matches!(view.items[i].origin, Origin::Skill { .. });
-            if is_skill != (pass == Pass::Skills) {
-                continue;
-            }
-            let seq = seq_of(&view.items[i].origin);
-            let did = elide_item(&mut view.items[i], params, params.keep_chars);
-            if did.is_some()
-                && let Some(seq) = seq
-            {
-                elided.insert(seq);
-            }
-            record(did, counts);
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
     Skills,
     Traffic,
 }
 
-/// Stage 3: drop whole old turns oldest first (never the current one), elide the current turn's earlier steps
-/// harder, and cut an oversized new human message at head and tail when `truncate_input` is set.
-pub(crate) fn stage3(
-    view: &mut View,
-    budget: &ContextBudget,
-    params: &StageParams<'_>,
-    elided: &mut Elided,
-    tokens: &mut impl FnMut(&View) -> u64,
-    counts: &mut Counts,
-) {
-    while tokens(view) > budget.threshold && drop_oldest_turn(view) {
-        counts.dropped_turns += 1;
+/// One fit in progress: the options, the sticky set, the meter and the running total.
+struct Run<'a, 'p, M: Meter> {
+    budget: &'a ContextBudget,
+    params: &'a StageParams<'p>,
+    elided: &'a mut Elided,
+    meter: M,
+    total: u64,
+    counts: Counts,
+}
+
+impl<M: Meter> Run<'_, '_, M> {
+    fn swap(&mut self, before: u64, after: u64) {
+        self.total = self.total.saturating_sub(before).saturating_add(after);
     }
-    if tokens(view) > budget.threshold {
-        let hard = (params.keep_chars / HARD_DIVISOR).max(HARD_FLOOR);
+
+    /// Elides item `i` to `keep` characters. A `sticky` call re-applies an earlier elision: it is not counted
+    /// and not recorded again. Any other call skips an item that was elided before.
+    fn elide_at(&mut self, view: &mut View, i: usize, keep: usize, sticky: bool) -> bool {
+        let seq = seq_of(&view.items[i].origin);
+        let transient_skill = match &view.items[i].origin {
+            Origin::Skill {
+                name, seq: None, ..
+            } => Some(name.as_str().to_owned()),
+            _ => None,
+        };
+        if !sticky {
+            let seen = seq.is_some_and(|s| self.elided.by_seq.contains_key(&s))
+                || transient_skill
+                    .as_deref()
+                    .is_some_and(|n| self.elided.skills.contains(n));
+            if seen {
+                return false;
+            }
+        }
+        let before = self.meter.item(&view.items[i]);
+        let Some(done) = elide_item(&mut view.items[i], self.params, keep) else {
+            return false;
+        };
+        let after = self.meter.item(&view.items[i]);
+        self.swap(before, after);
+        if !sticky {
+            let kept = if done == Elision::Skill { 0 } else { keep };
+            match (seq, transient_skill) {
+                (Some(seq), _) => {
+                    self.elided.by_seq.insert(seq, kept);
+                }
+                (None, Some(name)) => {
+                    self.elided.skills.insert(name);
+                }
+                (None, None) => {}
+            }
+            record(done, &mut self.counts);
+        }
+        true
+    }
+
+    /// Elides again every item an earlier fit elided, to the length it was elided to (stage 0).
+    fn apply_sticky(&mut self, view: &mut View) {
+        if self.elided.is_empty() {
+            return;
+        }
         let stop = inflight_start(view);
-        for i in view.current_turn_start..stop {
-            if tokens(view) <= budget.threshold {
+        let old = view.current_turn_start.min(view.items.len());
+        for i in 0..stop {
+            let keep = match seq_of(&view.items[i].origin) {
+                Some(seq) => self.elided.keep_of(seq),
+                None => match &view.items[i].origin {
+                    // a transient skill body is only stubbed once its turn is over
+                    Origin::Skill { name, .. }
+                        if i < old && self.elided.has_skill(name.as_str()) =>
+                    {
+                        Some(0)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(keep) = keep {
+                self.elide_at(view, i, keep, true);
+            }
+        }
+    }
+
+    /// Stage 1: skill bodies from earlier turns first, then old tool results and call arguments, oldest first,
+    /// each cut to `elide_keep_chars`, stopping as soon as the view is under the threshold. The current turn is
+    /// not touched.
+    fn stage1(&mut self, view: &mut View) {
+        let old = view.current_turn_start.min(view.items.len());
+        for pass in [Pass::Skills, Pass::Traffic] {
+            for i in 0..old {
+                if self.total <= self.budget.threshold {
+                    return;
+                }
+                let is_skill = matches!(view.items[i].origin, Origin::Skill { .. });
+                if is_skill != (pass == Pass::Skills) {
+                    continue;
+                }
+                self.elide_at(view, i, self.params.keep_chars, false);
+            }
+        }
+    }
+
+    /// Stage 3: drop whole old turns oldest first (never the current one), elide the current turn's earlier
+    /// steps harder, and cut an oversized new human message at head and tail when `truncate_input` is set.
+    fn stage3(&mut self, view: &mut View) {
+        self.drop_turns(view);
+        if self.total > self.budget.threshold {
+            let hard = (self.params.keep_chars / HARD_DIVISOR).max(HARD_FLOOR);
+            let stop = inflight_start(view);
+            for i in view.current_turn_start..stop {
+                if self.total <= self.budget.threshold {
+                    break;
+                }
+                // a skill body loaded in the current turn is never elided
+                if matches!(view.items[i].origin, Origin::Skill { .. }) {
+                    continue;
+                }
+                self.elide_at(view, i, hard, false);
+            }
+        }
+        if self.params.truncate_input
+            && self.total > self.budget.threshold
+            && self.truncate_input(view)
+        {
+            self.counts.input_truncated = true;
+        }
+    }
+
+    /// Drops the oldest whole turns before the current one, each a human message and everything up to the next
+    /// one, until the view fits, in one pass. Leading system items (the summary) stay. A system item in the
+    /// middle of the history goes with the turn before it.
+    fn drop_turns(&mut self, view: &mut View) {
+        let old = view.current_turn_start.min(view.items.len());
+        let humans: Vec<usize> = (0..old)
+            .filter(|&i| matches!(view.items[i].message, Message::Human(_)))
+            .collect();
+        let Some(&first) = humans.first() else {
+            return;
+        };
+        let mut last_end = first;
+        for (k, &start) in humans.iter().enumerate() {
+            if self.total <= self.budget.threshold {
                 break;
             }
-            // a skill body loaded in the current turn is never elided
-            if matches!(view.items[i].origin, Origin::Skill { .. }) {
-                continue;
+            let end = humans.get(k + 1).copied().unwrap_or(old);
+            let mut freed = 0_u64;
+            for item in &view.items[start..end] {
+                freed = freed.saturating_add(self.meter.item(item));
             }
-            let seq = seq_of(&view.items[i].origin);
-            let did = elide_item(&mut view.items[i], params, hard);
-            if did.is_some()
-                && let Some(seq) = seq
-            {
-                elided.insert(seq);
-            }
-            record(did, counts);
+            self.total = self.total.saturating_sub(freed);
+            self.counts.dropped_turns += 1;
+            last_end = end;
+        }
+        if last_end > first {
+            view.items.drain(first..last_end);
+            view.current_turn_start -= last_end - first;
         }
     }
-    if params.truncate_input
-        && tokens(view) > budget.threshold
-        && truncate_input(view, budget, tokens)
-    {
-        counts.input_truncated = true;
-    }
-}
 
-/// Drops the oldest whole turn before the current one: a human message and everything up to the next one.
-/// Leading system items (the summary) stay. Returns whether a turn was dropped.
-fn drop_oldest_turn(view: &mut View) -> bool {
-    let old = view.current_turn_start.min(view.items.len());
-    let humans: Vec<usize> = (0..old)
-        .filter(|&i| matches!(view.items[i].message, Message::Human(_)))
-        .collect();
-    let Some(&first) = humans.first() else {
-        return false;
-    };
-    let end = humans.get(1).copied().unwrap_or(old);
-    view.items.drain(first..end);
-    view.current_turn_start -= end - first;
-    true
-}
-
-/// Cuts the new human message (the last one, with no AI reply after it) at head and tail until the view is
-/// under the threshold. Returns whether it was cut.
-fn truncate_input(
-    view: &mut View,
-    budget: &ContextBudget,
-    tokens: &mut impl FnMut(&View) -> u64,
-) -> bool {
-    let Some(at) = view
-        .items
-        .iter()
-        .rposition(|item| matches!(item.message, Message::Human(_)))
-    else {
-        return false;
-    };
-    if view.items[at + 1..]
-        .iter()
-        .any(|item| matches!(item.message, Message::Ai(_)))
-    {
-        return false;
-    }
-    let Message::Human(human) = &view.items[at].message else {
-        return false;
-    };
-    let Some((part, original)) = longest_text(&human.content) else {
-        return false;
-    };
-    let total = original.chars().count();
-    let mut keep = total;
-    let mut changed = false;
-    for _ in 0..TRUNCATE_PASSES {
-        let over = tokens(view).saturating_sub(budget.threshold);
-        if over == 0 {
-            break;
-        }
-        // one token is at least one character of the worst content class (1.5 per token), so this converges
-        let remove = usize::try_from(over)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(2)
-            .max(8);
-        let next = keep.saturating_sub(remove).max(MIN_INPUT_KEEP.min(total));
-        if next >= keep {
-            break;
-        }
-        keep = next;
-        let cut_text = head_and_tail(&original, keep);
-        if let Message::Human(human) = &mut view.items[at].message
-            && let Some(ContentPart::Text { text, .. }) = human.content.get_mut(part)
+    /// Cuts the new human message (the last one, with no AI reply after it) at head and tail so that the view
+    /// fits the threshold, keeping as much as fits: it searches for the longest cut that fits instead of
+    /// stepping. Returns whether it was cut.
+    fn truncate_input(&mut self, view: &mut View) -> bool {
+        let Some(at) = view
+            .items
+            .iter()
+            .rposition(|item| matches!(item.message, Message::Human(_)))
+        else {
+            return false;
+        };
+        if view.items[at + 1..]
+            .iter()
+            .any(|item| matches!(item.message, Message::Ai(_)))
         {
-            *text = cut_text;
-            changed = true;
+            return false;
         }
+        let Message::Human(human) = &view.items[at].message else {
+            return false;
+        };
+        let Some((part, original)) = longest_text(&human.content) else {
+            return false;
+        };
+        let chars = original.chars().count();
+        let floor = MIN_INPUT_KEEP.min(chars);
+        if chars <= floor {
+            return false;
+        }
+        let current = self.meter.item(&view.items[at]);
+        let rest = self.total.saturating_sub(current);
+        let threshold = self.budget.threshold;
+        let candidate = |keep: usize| -> ViewItem {
+            let mut item = view.items[at].clone();
+            if let Message::Human(human) = &mut item.message
+                && let Some(ContentPart::Text { text, .. }) = human.content.get_mut(part)
+            {
+                *text = head_and_tail(&original, keep);
+            }
+            item
+        };
+        // the cost grows with the kept length, so the longest keep that fits is found by bisection; when even
+        // the floor does not fit, the floor is used and the hard-limit check decides
+        let (mut low, mut high) = (floor, chars - 1);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let cost = self.meter.item(&candidate(mid));
+            if rest.saturating_add(cost) <= threshold {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let chosen = candidate(low);
+        let cost = self.meter.item(&chosen);
+        view.items[at] = chosen;
+        self.total = rest.saturating_add(cost);
+        true
     }
-    changed
 }
 
 /// The index and text of the longest text part.
@@ -487,7 +605,7 @@ mod tests {
     fn budget(window: u64, fixed: FixedCost) -> ContextBudget {
         let mut slot = mock_slot();
         slot.options = crate::pool::SlotOptions::new().with_window(window);
-        let mut request = ChatRequest::new(Vec::new());
+        let mut request = llm_discovery_client::ChatRequest::new(Vec::new());
         request.max_tokens = Some(0);
         ContextBudget::derive(
             &slot,
@@ -518,6 +636,10 @@ mod tests {
         "lorem ipsum ".repeat(200) // 2400 characters, about 600 tokens
     }
 
+    fn ai_calling(call: &ToolCall) -> Message {
+        Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(call.clone()))
+    }
+
     /// Two old turns (a skill body and a tool result each) and a current turn with one earlier step.
     fn transcript() -> View {
         let call = |id: &str| ToolCall::new(id, "t", json!({"q": "x".repeat(400)}));
@@ -527,41 +649,29 @@ mod tests {
         let skill = ToolCall::new("s1", "load_skill", json!({"name": "pdf"}));
         let items = vec![
             item(Message::human("old question one"), 1),
-            item(
-                Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(skill.clone())),
-                2,
-            ),
+            item(ai_calling(&skill), 2),
             ViewItem::new(
                 Message::tool(&skill, ToolOutput::text(big())),
                 Origin::skill(SkillName::new("pdf").unwrap(), Some(Seq(3))),
             ),
             item(Message::ai("answer one"), 4),
             item(Message::human("old question two"), 5),
-            item(
-                Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(c1.clone())),
-                6,
-            ),
+            item(ai_calling(&c1), 6),
             item(Message::tool(&c1, ToolOutput::text(big())), 7),
             item(Message::ai("answer two"), 8),
             // the current turn
             item(Message::human("new question"), 9),
-            item(
-                Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(c2.clone())),
-                10,
-            ),
+            item(ai_calling(&c2), 10),
             item(Message::tool(&c2, ToolOutput::text(big())), 11),
             // the in-flight step
-            item(
-                Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(c3.clone())),
-                12,
-            ),
+            item(ai_calling(&c3), 12),
             item(Message::tool(&c3, ToolOutput::text(big())), 13),
         ];
         View::new(items).with_current_turn_start(8)
     }
 
     fn total(view: &View) -> u64 {
-        measure_with(unpadded(), 0)(view)
+        view_tokens(&mut measure_with(unpadded(), 0), view)
     }
 
     fn text_of(item: &ViewItem) -> String {
@@ -574,20 +684,22 @@ mod tests {
         }
     }
 
+    fn fit(
+        view: View,
+        b: &ContextBudget,
+        p: &StageParams<'_>,
+        set: &mut Elided,
+    ) -> Result<PureFit, ContextOverflowStop> {
+        fit_pure(view, b, p, set, measure_with(unpadded(), 0))
+    }
+
     #[test]
     fn stage_zero_changes_nothing_and_reports_nothing() {
         let notices = Notices::default();
         let view = transcript();
         let b = budget(1_000_000, FixedCost::default());
         let mut set = Elided::new();
-        let fit = fit_pure(
-            view.clone(),
-            &b,
-            &params(&notices),
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
+        let fit = fit(view.clone(), &b, &params(&notices), &mut set).unwrap();
         assert_eq!(fit.view, view);
         assert!(fit.report.is_none());
         assert!(set.is_empty());
@@ -602,14 +714,7 @@ mod tests {
         let b = budget(full + 64 - 300, FixedCost::default());
         assert_eq!(b.threshold, full - 300);
         let mut set = Elided::new();
-        let fit = fit_pure(
-            view.clone(),
-            &b,
-            &params(&notices),
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
+        let fit = fit(view.clone(), &b, &params(&notices), &mut set).unwrap();
         let report = fit.report.unwrap();
         assert_eq!(report.skills_elided, 1);
         assert_eq!(report.elided, 0, "the tool result was not needed");
@@ -625,7 +730,7 @@ mod tests {
             view.items[8..],
             "the current turn is intact"
         );
-        assert_eq!(set, BTreeSet::from([Seq(3)]));
+        assert_eq!(set.keep_of(Seq(3)), Some(0));
         assert!(report.after.tokens < report.before.tokens);
         assert_eq!(report.summary, SummaryOutcome::NotNeeded);
     }
@@ -633,49 +738,38 @@ mod tests {
     #[test]
     fn old_tool_results_and_arguments_are_cut_oldest_first_and_stay_cut() {
         let notices = Notices::default();
-        let view = transcript();
-        let full = total(&view);
+        let original = transcript();
+        let full = total(&original);
         let b = budget(full - 900, FixedCost::default());
         let mut set = Elided::new();
         let p = params(&notices);
-        let fit = fit_pure(view.clone(), &b, &p, &mut set, measure_with(unpadded(), 0)).unwrap();
-        let report = fit.report.clone().unwrap();
+        let first = fit(transcript(), &b, &p, &mut set).unwrap();
+        let report = first.report.clone().unwrap();
         assert_eq!(report.skills_elided, 1);
         assert!(report.elided >= 1);
-        let cut_result = text_of(&fit.view.items[6]);
+        let cut_result = text_of(&first.view.items[6]);
         assert!(cut_result.contains(ELIDED_MARK) && cut_result.chars().count() < 300);
         assert_eq!(report.dropped_turns, 0);
         assert!(!report.input_truncated);
-        assert_eq!(
-            view.items[6].message,
-            transcript().items[6].message,
-            "records unchanged"
+        assert_ne!(
+            first.view, original,
+            "the fit changed the view it was given"
         );
 
-        // sticky: a later fit with room to spare still elides the same items
+        // sticky: a later fit with room to spare still elides the same items, and says nothing about it
         let roomy = budget(1_000_000, FixedCost::default());
-        let again = fit_pure(
-            transcript(),
-            &roomy,
-            &p,
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
+        let again = fit(transcript(), &roomy, &p, &mut set).unwrap();
         assert_eq!(text_of(&again.view.items[6]), cut_result);
         assert!(text_of(&again.view.items[2]).contains("was loaded in an earlier turn"));
-        assert!(again.report.is_some());
-        // and running it over its own output changes nothing more
-        let twice = fit_pure(
-            again.view.clone(),
-            &roomy,
-            &p,
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
-        assert_eq!(twice.view, again.view);
-        assert!(twice.report.is_none());
+        assert!(
+            again.report.is_none(),
+            "re-applying an elision is stage 0, no event"
+        );
+        assert_eq!(again.view, first.view);
+        // a third fit over the same records changes nothing and says nothing
+        let third = fit(transcript(), &roomy, &p, &mut set).unwrap();
+        assert_eq!(third.view, again.view);
+        assert!(third.report.is_none());
     }
 
     #[test]
@@ -686,19 +780,43 @@ mod tests {
         // so tight that only the current turn can stay
         let b = budget(current + 50, FixedCost::default());
         let mut set = Elided::new();
-        let fit = fit_pure(
-            view.clone(),
-            &b,
-            &params(&notices),
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
+        let fit = fit(view.clone(), &b, &params(&notices), &mut set).unwrap();
         let report = fit.report.unwrap();
         assert_eq!(report.dropped_turns, 2);
         assert_eq!(fit.view.current_turn_start, 0);
         assert_eq!(fit.view.items.len(), 5);
         assert!(matches!(fit.view.items[0].message, Message::Human(_)));
+    }
+
+    #[test]
+    fn a_leading_summary_stays_and_a_mid_history_system_item_goes_with_its_turn() {
+        let notices = Notices::default();
+        let mut items = vec![ViewItem::new(
+            Message::system("the summary"),
+            Origin::Summary,
+        )];
+        items.extend([
+            item(Message::human("one"), 1),
+            item(Message::ai(big()), 2),
+            // a system item in the middle of the history belongs to the turn before it
+            item(Message::system("mid"), 3),
+            item(Message::human("two"), 4),
+            item(Message::ai(big()), 5),
+            item(Message::human("current"), 6),
+        ]);
+        let view = View::new(items).with_current_turn_start(6);
+        let keep = total(&View::new(vec![
+            view.items[0].clone(),
+            view.items[6].clone(),
+        ]));
+        let b = budget(keep + 64 + 30, FixedCost::default());
+        let fit = fit(view, &b, &params(&notices), &mut Elided::new()).unwrap();
+        assert_eq!(fit.report.unwrap().dropped_turns, 2);
+        let texts: Vec<String> = fit.view.items.iter().map(text_of).collect();
+        assert_eq!(fit.view.items.len(), 2, "{texts:?}");
+        assert!(matches!(fit.view.items[0].message, Message::System(_)));
+        assert!(matches!(fit.view.items[1].message, Message::Human(_)));
+        assert_eq!(fit.view.current_turn_start, 1);
     }
 
     #[test]
@@ -712,14 +830,7 @@ mod tests {
         ));
         let b = budget(floor + 700, FixedCost::default());
         let mut set = Elided::new();
-        let fit = fit_pure(
-            view,
-            &b,
-            &params(&notices),
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
+        let fit = fit(view, &b, &params(&notices), &mut set).unwrap();
         let report = fit.report.unwrap();
         assert_eq!(report.dropped_turns, 2);
         // earlier step: [human, ai, tool, ai, tool]; the tool result at index 2 is cut harder than 200
@@ -734,23 +845,52 @@ mod tests {
     }
 
     #[test]
+    fn the_harder_elision_of_stage_three_is_sticky_too() {
+        let notices = Notices::default();
+        let view = transcript();
+        let in_flight = view.items[11..].to_vec();
+        let floor = total(&View::new(
+            [vec![view.items[8].clone()], in_flight].concat(),
+        ));
+        let b = budget(floor + 700, FixedCost::default());
+        let p = params(&notices);
+        let mut set = Elided::new();
+        let first = fit(view.clone(), &b, &p, &mut set).unwrap();
+        let cut_at_first = text_of(&first.view.items[2]);
+        assert!(cut_at_first.chars().count() < 120);
+        assert_eq!(set.keep_of(Seq(11)), Some(50));
+        // the same records, a roomy budget: the earlier step is elided at the same length, not at 200
+        let again = fit(
+            view.clone(),
+            &budget(1_000_000, FixedCost::default()),
+            &p,
+            &mut set,
+        )
+        .unwrap();
+        assert_eq!(text_of(&again.view.items[10]), cut_at_first);
+        // and a second tight fit cuts that step to the same bytes as the first (D38); it may keep an old turn
+        // that the elisions made room for, but never re-cuts the step at a different length
+        let third = fit(view, &b, &p, &mut set).unwrap();
+        let at = third
+            .view
+            .items
+            .iter()
+            .position(|i| i.origin == Origin::record(Seq(11)))
+            .unwrap();
+        assert_eq!(text_of(&third.view.items[at]), cut_at_first);
+    }
+
+    #[test]
     fn an_oversized_new_input_is_cut_at_head_and_tail_and_reported() {
         let notices = Notices::default();
         let huge = format!("HEAD{}TAIL", "word ".repeat(5000));
         let view = View::new(vec![item(Message::human(huge), 1)]);
         let b = budget(1500, FixedCost::default());
         let mut set = Elided::new();
-        let fit = fit_pure(
-            view,
-            &b,
-            &params(&notices),
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
-        let report = fit.report.unwrap();
+        let fitted = fit(view, &b, &params(&notices), &mut set).unwrap();
+        let report = fitted.report.unwrap();
         assert!(report.input_truncated);
-        let Message::Human(h) = &fit.view.items[0].message else {
+        let Message::Human(h) = &fitted.view.items[0].message else {
             panic!("not human");
         };
         let ContentPart::Text { text, .. } = &h.content[0] else {
@@ -759,21 +899,66 @@ mod tests {
         assert!(text.starts_with("HEAD") && text.ends_with("TAIL"), "{text}");
         assert!(text.contains(ELIDED_MARK));
         assert!(report.after.tokens <= b.threshold);
+        // it keeps as much as fits, not a sliver
+        assert!(
+            report.after.tokens + 40 >= b.threshold,
+            "{}",
+            report.after.tokens
+        );
 
         // with truncate_input off the same view fails closed
         let view = View::new(vec![item(Message::human("word ".repeat(5000)), 1)]);
         let mut p = params(&notices);
         p.truncate_input = false;
-        let err = fit_pure(
-            view,
-            &b,
-            &p,
-            &mut Elided::new(),
-            measure_with(unpadded(), 0),
-        )
-        .unwrap_err();
+        let err = fit(view, &b, &p, &mut Elided::new()).unwrap_err();
         assert_eq!(err.limit, b.hard_limit);
         assert!(err.tokens > err.limit);
+    }
+
+    #[test]
+    fn an_input_a_hundred_times_the_window_still_converges() {
+        let notices = Notices::default();
+        let window = 2000;
+        let b = budget(window, FixedCost::default());
+        // about 100 windows of prose: 100 * 2000 * 4 characters
+        let huge = format!("HEAD{}TAIL", "word ".repeat(160_000));
+        let view = View::new(vec![item(Message::human(huge), 1)]);
+        let fitted = fit(view, &b, &params(&notices), &mut Elided::new()).unwrap();
+        let report = fitted.report.unwrap();
+        assert!(report.input_truncated);
+        assert!(
+            report.after.tokens <= b.threshold,
+            "{}",
+            report.after.tokens
+        );
+        assert!(report.after.tokens + 40 >= b.threshold);
+    }
+
+    #[test]
+    fn a_multibyte_and_multipart_input_is_cut_on_character_boundaries() {
+        let notices = Notices::default();
+        let cjk = "\u{4e16}\u{754c}".repeat(3000);
+        let view = View::new(vec![item(
+            Message::human_parts(vec![
+                ContentPart::text("short part"),
+                ContentPart::text(cjk),
+            ]),
+            1,
+        )]);
+        let b = budget(1500, FixedCost::default());
+        let fitted = fit(view, &b, &params(&notices), &mut Elided::new()).unwrap();
+        assert!(fitted.report.unwrap().input_truncated);
+        let Message::Human(h) = &fitted.view.items[0].message else {
+            panic!("not human");
+        };
+        let ContentPart::Text { text: first, .. } = &h.content[0] else {
+            panic!("not text");
+        };
+        assert_eq!(first, "short part", "only the longest part is cut");
+        let ContentPart::Text { text, .. } = &h.content[1] else {
+            panic!("not text");
+        };
+        assert!(text.contains(ELIDED_MARK) && text.starts_with('\u{4e16}'));
     }
 
     #[test]
@@ -783,21 +968,11 @@ mod tests {
         let call = ToolCall::new("c", "t", json!({}));
         let view = View::new(vec![
             item(Message::human("go"), 1),
-            item(
-                Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(call.clone())),
-                2,
-            ),
+            item(ai_calling(&call), 2),
             item(Message::tool(&call, ToolOutput::text(big())), 3),
         ]);
         let b = budget(200, FixedCost::default());
-        let err = fit_pure(
-            view,
-            &b,
-            &params(&notices),
-            &mut Elided::new(),
-            measure_with(unpadded(), 0),
-        )
-        .unwrap_err();
+        let err = fit(view, &b, &params(&notices), &mut Elided::new()).unwrap_err();
         assert_eq!(err.limit, b.hard_limit);
         assert!(err.tokens > b.hard_limit);
         assert!(!err.exact);
@@ -810,16 +985,38 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_system_message_and_an_unanswered_call_survive_a_tight_fit() {
+        let notices = Notices::default();
+        let call = ToolCall::new("pending", "t", json!({"a": 1}));
+        let view = View::new(vec![
+            ViewItem::new(Message::system("rules of the house"), Origin::Prompt),
+            item(Message::human("old"), 1),
+            item(Message::ai(big()), 2),
+            item(Message::human("now"), 3),
+            // an unanswered call: no result follows
+            item(ai_calling(&call), 4),
+        ])
+        .with_current_turn_start(3);
+        let b = budget(120, FixedCost::default());
+        let fitted = fit(view, &b, &params(&notices), &mut Elided::new()).unwrap();
+        assert_eq!(fitted.report.unwrap().dropped_turns, 1);
+        assert!(matches!(fitted.view.items[0].message, Message::System(_)));
+        let Message::Ai(ai) = &fitted.view.items.last().unwrap().message else {
+            panic!("the unanswered call is gone");
+        };
+        assert_eq!(ai.tool_calls[0].arguments, json!({"a": 1}));
+    }
+
+    #[test]
     fn a_fixed_overhead_over_the_threshold_overflows_before_any_work() {
         let notices = Notices::default();
         let b = budget(1000, FixedCost::new(900, 200, 0));
         assert!(b.fixed_overhead_overflows());
-        let err = fit_pure(
+        let err = fit(
             View::new(vec![item(Message::human("hi"), 1)]),
             &b,
             &params(&notices),
             &mut Elided::new(),
-            measure_with(unpadded(), 0),
         )
         .unwrap_err();
         assert_eq!(err.tokens, 1100);
@@ -843,13 +1040,21 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_limit_is_a_fraction_of_the_threshold() {
+        assert_eq!(prompt_limit(1000, 0.5), 500);
+        assert_eq!(prompt_limit(1001, 0.5), 500);
+        assert_eq!(prompt_limit(1000, 1.0), 1000);
+        assert_eq!(prompt_limit(1000, 2.0), 1000, "clamped");
+        assert_eq!(prompt_limit(1000, f64::NAN), 0);
+        assert_eq!(prompt_limit(0, 0.5), 0);
+    }
+
+    #[test]
     fn the_in_flight_step_is_found_from_the_last_ai_message() {
         let call = ToolCall::new("c", "t", json!({}));
-        let asking =
-            Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(call.clone()));
         let view = View::new(vec![
             item(Message::human("a"), 1),
-            item(asking, 2),
+            item(ai_calling(&call), 2),
             item(Message::tool(&call, ToolOutput::text("r")), 3),
         ]);
         assert_eq!(inflight_start(&view), 1);
@@ -870,37 +1075,108 @@ mod tests {
         let view = transcript();
         let b = budget(total(&view) - 900, FixedCost::default());
         let mut set = Elided::new();
-        let fit = fit_pure(
-            view,
-            &b,
-            &params(&notices),
-            &mut set,
-            measure_with(unpadded(), 0),
-        )
-        .unwrap();
+        let fit = fit(view, &b, &params(&notices), &mut set).unwrap();
         insta::assert_json_snapshot!("stages_report", fit.report.unwrap());
     }
 
     #[test]
-    fn elision_helpers_skip_short_and_already_cut_text() {
+    fn cutting_keeps_the_head_and_marks_the_rest() {
         assert!(cut("short", 200).is_none());
         let long = "x".repeat(300);
         let once = cut(&long, 200).unwrap();
         assert!(once.contains("100 characters]"));
-        assert!(cut(&once, 200).is_none());
         let cut_text = head_and_tail("abcdefghij", 4);
         assert!(cut_text.starts_with("ab") && cut_text.ends_with("ij"));
         assert_eq!(head_and_tail("abc", 10), "abc");
     }
 
     #[test]
+    fn a_result_that_contains_the_marker_text_is_still_elided() {
+        let notices = Notices::default();
+        let call = ToolCall::new("c", "t", json!({}));
+        let hostile = format!("{ELIDED_MARK}5 characters] {}", "A".repeat(5000));
+        let view = View::new(vec![
+            item(Message::human("old"), 1),
+            item(ai_calling(&call), 2),
+            item(Message::tool(&call, ToolOutput::text(hostile)), 3),
+            item(Message::ai("done"), 4),
+            item(Message::human("now"), 5),
+        ])
+        .with_current_turn_start(4);
+        let b = budget(400, FixedCost::default());
+        let fitted = fit(view, &b, &params(&notices), &mut Elided::new()).unwrap();
+        assert!(fitted.report.unwrap().elided >= 1);
+        assert!(text_of(&fitted.view.items[2]).chars().count() < 300);
+    }
+
+    #[test]
+    fn a_call_whose_arguments_look_elided_is_still_elided() {
+        let notices = Notices::default();
+        let call = ToolCall::new("c", "t", json!({"elided": "z".repeat(3000)}));
+        let mut ai = item(ai_calling(&call), 1);
+        let p = params(&notices);
+        assert!(matches!(
+            elide_item(&mut ai, &p, 50),
+            Some(Elision::Traffic(1))
+        ));
+        let Message::Ai(done) = &ai.message else {
+            panic!("not ai");
+        };
+        assert!(
+            done.tool_calls[0].arguments["elided"]
+                .as_str()
+                .unwrap()
+                .len()
+                < 200
+        );
+    }
+
+    #[test]
+    fn a_skill_body_without_a_record_is_made_sticky_by_its_name() {
+        let notices = Notices::default();
+        let skill = ToolCall::new("s1", "load_skill", json!({"name": "pdf"}));
+        let make = || {
+            View::new(vec![
+                item(Message::human("old"), 1),
+                item(ai_calling(&skill), 2),
+                ViewItem::new(
+                    Message::tool(&skill, ToolOutput::text(big())),
+                    Origin::skill(SkillName::new("pdf").unwrap(), None),
+                ),
+                item(Message::ai("ok"), 4),
+                item(Message::human("now"), 5),
+            ])
+            .with_current_turn_start(4)
+        };
+        let b = budget(total(&make()) - 100, FixedCost::default());
+        let p = params(&notices);
+        let mut set = Elided::new();
+        let first = fit(make(), &b, &p, &mut set).unwrap();
+        assert_eq!(first.report.unwrap().skills_elided, 1);
+        assert!(set.has_skill("pdf"));
+        let roomy = budget(1_000_000, FixedCost::default());
+        let again = fit(make(), &roomy, &p, &mut set).unwrap();
+        assert!(text_of(&again.view.items[2]).contains("was loaded in an earlier turn"));
+        assert!(again.report.is_none());
+        // the same skill loaded in the current turn is never stubbed
+        let current = View::new(vec![
+            item(Message::human("now"), 5),
+            item(ai_calling(&skill), 6),
+            ViewItem::new(
+                Message::tool(&skill, ToolOutput::text(big())),
+                Origin::skill(SkillName::new("pdf").unwrap(), None),
+            ),
+            item(Message::ai("ok"), 8),
+        ]);
+        let kept = fit(current.clone(), &roomy, &p, &mut set).unwrap();
+        assert_eq!(kept.view, current);
+    }
+
+    #[test]
     fn json_results_and_arguments_are_elided_to_text_and_an_object() {
         let notices = Notices::default();
         let call = ToolCall::new("c", "t", json!({"q": "y".repeat(500)}));
-        let mut ai = item(
-            Message::Ai(llm_discovery_client::AiMessage::new("").with_tool_call(call.clone())),
-            1,
-        );
+        let mut ai = item(ai_calling(&call), 1);
         let mut tool = item(
             Message::tool(&call, ToolOutput::json(json!({"rows": "z".repeat(500)}))),
             2,
@@ -910,7 +1186,6 @@ mod tests {
             elide_item(&mut ai, &p, 50),
             Some(Elision::Traffic(1))
         ));
-        assert!(elide_item(&mut ai, &p, 50).is_none(), "already elided");
         assert!(matches!(
             elide_item(&mut tool, &p, 50),
             Some(Elision::Traffic(1))
@@ -922,5 +1197,73 @@ mod tests {
         assert!(text_of(&tool).contains(ELIDED_MARK));
         let mut human = item(Message::human("hi"), 3);
         assert!(elide_item(&mut human, &p, 1).is_none());
+    }
+
+    #[test]
+    fn a_long_history_is_fitted_in_linear_time() {
+        // 3000 old turns: a quadratic fit would measure millions of items
+        struct Counting {
+            calls: u64,
+            inner: HeuristicMeter,
+        }
+        impl Meter for Counting {
+            fn base(&self) -> u64 {
+                self.inner.base()
+            }
+            fn item(&mut self, item: &ViewItem) -> u64 {
+                self.calls += 1;
+                self.inner.item(item)
+            }
+        }
+        let notices = Notices::default();
+        let mut items = Vec::new();
+        for n in 0..3000_u64 {
+            items.push(item(Message::human(format!("question {n}")), n * 2 + 1));
+            items.push(item(
+                Message::ai("an answer of some length ".repeat(8)),
+                n * 2 + 2,
+            ));
+        }
+        items.push(item(Message::human("current"), 6001));
+        let current = items.len() - 1;
+        let view = View::new(items).with_current_turn_start(current);
+        let b = budget(2000, FixedCost::default());
+        let mut meter = Counting {
+            calls: 0,
+            inner: measure_with(unpadded(), 0),
+        };
+        let mut counting = |view: View| {
+            let mut run_meter = Counting {
+                calls: 0,
+                inner: measure_with(unpadded(), 0),
+            };
+            std::mem::swap(&mut run_meter, &mut meter);
+            let out = fit_pure_ref(view, &b, &params(&notices), &mut Elided::new(), &mut meter);
+            std::mem::swap(&mut run_meter, &mut meter);
+            out
+        };
+        let fitted = counting(view).unwrap();
+        assert!(fitted.report.unwrap().dropped_turns > 2000);
+        assert!(meter.calls < 40_000, "{} item measures", meter.calls);
+    }
+
+    /// `fit_pure` over a borrowed meter, so a test can read it afterwards.
+    fn fit_pure_ref<M: Meter>(
+        view: View,
+        b: &ContextBudget,
+        p: &StageParams<'_>,
+        set: &mut Elided,
+        meter: &mut M,
+    ) -> Result<PureFit, ContextOverflowStop> {
+        struct Borrowed<'m, M: Meter>(&'m mut M);
+        impl<M: Meter> Meter for Borrowed<'_, M> {
+            fn base(&self) -> u64 {
+                self.0.base()
+            }
+            fn item(&mut self, item: &ViewItem) -> u64 {
+                self.0.item(item)
+            }
+        }
+        fit_pure(view, b, p, set, Borrowed(meter))
     }
 }

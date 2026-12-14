@@ -104,12 +104,15 @@ pub(crate) fn render_system(
         .join("\n\n")
 }
 
-/// `text` cut to `max` characters with an ellipsis, or unchanged when it is short.
+/// `text` cut to `max` characters, the ellipsis included, or unchanged when it is short.
 fn cut_description(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
-    let head: String = text.chars().take(max).collect();
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    if max == 0 {
+        return String::new();
+    }
     format!("{head}\u{2026}")
 }
 
@@ -182,9 +185,10 @@ pub(crate) fn fit_sections(
         tokens_of(&render_system(sections, limits.notices, limits.skill_tool))
     };
 
-    let mut drop_priority = |current: &mut Vec<PromptSection>,
-                             priority: SectionPriority,
-                             catalogue: &mut Option<CatalogueTrim>| {
+    let drop_priority = |current: &mut Vec<PromptSection>,
+                         priority: SectionPriority,
+                         catalogue: &mut Option<CatalogueTrim>,
+                         dropped: &mut Vec<String>| {
         while measure(current) > limits.max_tokens {
             let Some(at) = last_of(current, priority) else {
                 break;
@@ -198,12 +202,21 @@ pub(crate) fn fit_sections(
         }
     };
 
-    drop_priority(&mut current, SectionPriority::Medium, &mut catalogue);
+    drop_priority(
+        &mut current,
+        SectionPriority::Medium,
+        &mut catalogue,
+        &mut dropped,
+    );
 
     if measure(&current) > limits.max_tokens {
         for at in 0..current.len() {
             if measure(&current) <= limits.max_tokens {
                 break;
+            }
+            // a Critical section always stays, a catalogue included
+            if current[at].priority == SectionPriority::Critical {
+                continue;
             }
             let SectionBody::Catalogue { entries, .. } = &current[at].body else {
                 continue;
@@ -222,13 +235,23 @@ pub(crate) fn fit_sections(
             }
             current[at].body = SectionBody::Catalogue { entries: kept };
         }
-        // a catalogue trimmed to nothing is no section at all
-        current.retain(
-            |s| !matches!(&s.body, SectionBody::Catalogue { entries, .. } if entries.is_empty()),
-        );
+        // a catalogue trimmed to nothing is no section at all, and its name is reported as dropped
+        current.retain(|s| {
+            let empty =
+                matches!(&s.body, SectionBody::Catalogue { entries, .. } if entries.is_empty());
+            if empty {
+                dropped.push(s.name.clone());
+            }
+            !empty
+        });
     }
 
-    drop_priority(&mut current, SectionPriority::High, &mut catalogue);
+    drop_priority(
+        &mut current,
+        SectionPriority::High,
+        &mut catalogue,
+        &mut dropped,
+    );
 
     let tokens = measure(&current);
     SectionFit {
@@ -499,7 +522,56 @@ mod tests {
         let trim = trim.unwrap();
         assert!(!trim.triggers_dropped && !trim.descriptions_trimmed);
         assert_eq!(trim.dropped.len(), 2);
-        assert_eq!(cut_description("abcdef", 3), "abc\u{2026}");
+        assert_eq!(cut_description("abcdef", 3), "ab\u{2026}");
         assert_eq!(cut_description("abc", 3), "abc");
+        assert_eq!(cut_description("abc", 0), "");
+    }
+
+    #[test]
+    fn a_long_description_is_cut_to_the_default_length_including_the_ellipsis() {
+        let long_text = "d".repeat(500);
+        let cut = cut_description(&long_text, DESCRIPTION_TRIM_CHARS);
+        assert_eq!(cut.chars().count(), 120);
+        assert!(cut.ends_with('\u{2026}'));
+        let multibyte = "\u{4e16}".repeat(200);
+        assert_eq!(cut_description(&multibyte, 120).chars().count(), 120);
+    }
+
+    #[test]
+    fn a_critical_catalogue_is_never_trimmed_or_dropped() {
+        let notices = Notices::default();
+        let entries = catalogue_of(5);
+        let sections = vec![
+            text("persona", SectionPriority::Critical, "be brief"),
+            PromptSection::catalogue("skills", SectionPriority::Critical, entries.clone()),
+        ];
+        let fit = fit_sections(&sections, &limits(&notices, 1), &tokens);
+        assert_eq!(
+            fit.sections, sections,
+            "nothing is cut from a Critical section"
+        );
+        assert!(fit.dropped.is_empty() && fit.catalogue.is_none());
+        // the caller sees that it still does not fit
+        assert!(fit.tokens > 1);
+    }
+
+    #[test]
+    fn a_catalogue_trimmed_to_nothing_is_named_as_dropped_and_high_sections_follow() {
+        let notices = Notices::default();
+        let critical = text("persona", SectionPriority::Critical, "be brief");
+        let sections = vec![
+            critical.clone(),
+            PromptSection::catalogue("skills", SectionPriority::High, catalogue_of(4)),
+            text("rules", SectionPriority::High, &long("rule", 100)),
+        ];
+        let only = tokens(&render_system(
+            std::slice::from_ref(&critical),
+            &notices,
+            "load_skill",
+        ));
+        let fit = fit_sections(&sections, &limits(&notices, only), &tokens);
+        assert_eq!(fit.dropped, ["skills", "rules"]);
+        assert_eq!(fit.catalogue.unwrap().dropped.len(), 4);
+        assert_eq!(fit.sections, vec![critical]);
     }
 }

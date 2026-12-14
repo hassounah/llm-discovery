@@ -68,7 +68,10 @@ impl HeuristicCounter {
     /// Sets the prose ratio (calibration learns it per slot, clamped to 2.0 to 6.0).
     #[must_use]
     pub fn with_prose_ratio(mut self, chars_per_token: f64) -> Self {
-        self.prose_chars_per_token = chars_per_token.clamp(2.0, 6.0);
+        // NaN and infinities keep the current ratio; a number outside the range is clamped
+        if chars_per_token.is_finite() {
+            self.prose_chars_per_token = chars_per_token.clamp(2.0, 6.0);
+        }
         self
     }
 
@@ -79,10 +82,13 @@ impl HeuristicCounter {
         self
     }
 
-    /// Sets the padding factor.
+    /// Sets the padding factor. A factor below 1.0 would undercount, so it is raised to 1.0; NaN and infinities
+    /// keep the current factor.
     #[must_use]
     pub fn with_padding(mut self, padding: f64) -> Self {
-        self.padding = padding;
+        if padding.is_finite() {
+            self.padding = padding.max(1.0);
+        }
         self
     }
 
@@ -99,6 +105,44 @@ impl HeuristicCounter {
                 + self.text_tokens(&tool.parameters.to_string(), Class::Code);
         }
         TokenEstimate::new(pad(tokens, self.padding), false)
+    }
+
+    /// What `request` holds, for calibration (M4): the prose share of its unpadded estimate and whether it has
+    /// media. The prose share is found by counting at two ratios, because only prose tokens move with the ratio.
+    #[must_use]
+    pub(crate) fn shape(&self, request: &ChatRequest) -> Shape {
+        let raw = |ratio: f64| {
+            let mut counter = *self;
+            counter.prose_chars_per_token = ratio;
+            request
+                .messages
+                .iter()
+                .map(|m| counter.message_tokens(m))
+                .sum::<f64>()
+        };
+        let total = raw(self.prose_chars_per_token);
+        // prose characters P: raw(2) - raw(6) = P * (1/2 - 1/6)
+        let prose_chars = (raw(MIN_PROSE_RATIO) - raw(MAX_PROSE_RATIO)) * 3.0;
+        let prose_tokens = prose_chars / self.prose_chars_per_token;
+        let has_media = request.messages.iter().any(|m| match m {
+            Message::System(m) => m.content.iter().any(is_media),
+            Message::Human(m) => m.content.iter().any(is_media),
+            _ => false,
+        });
+        Shape {
+            prose_share: if total > 0.0 {
+                (prose_tokens / total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            has_media,
+        }
+    }
+
+    /// The padded estimate of one message, so a stage can keep a running total and borrow instead of cloning.
+    #[must_use]
+    pub(crate) fn message_estimate(&self, message: &Message) -> u64 {
+        pad(self.message_tokens(message), self.padding)
     }
 
     fn message_tokens(&self, message: &Message) -> f64 {
@@ -198,6 +242,10 @@ impl Default for HeuristicCounter {
     }
 }
 
+fn is_media(part: &ContentPart) -> bool {
+    !matches!(part, ContentPart::Text { .. })
+}
+
 fn pad(tokens: f64, padding: f64) -> u64 {
     // Token counts are far below `u64::MAX`, so the cast cannot overflow.
     (tokens * padding).ceil().max(0.0) as u64
@@ -216,14 +264,42 @@ impl TokenCounter for HeuristicCounter {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```text
 /// let mut calibration = Calibration::new();
-/// calibration.learn(1000, 1500, 1.0, false);
+/// calibration.learn(1000, 1500, 1.0, false, Shape::prose());
 /// assert!(calibration.ratio() < 4.0);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Calibration {
     ratio: f64,
+}
+
+/// The share of a prompt estimate that must be prose for calibration to learn a higher ratio from it.
+const MIN_PROSE_SHARE: f64 = 0.8;
+
+/// What a prompt held, for calibration: how much of its unpadded estimate scales with the prose ratio, and
+/// whether it had media parts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Shape {
+    /// The share of the unpadded estimate that is prose (0.0 to 1.0).
+    pub prose_share: f64,
+    /// Whether any message has a part that is not text.
+    pub has_media: bool,
+}
+
+impl Shape {
+    /// All prose, no media.
+    #[cfg(test)]
+    pub(crate) fn prose() -> Self {
+        Self {
+            prose_share: 1.0,
+            has_media: false,
+        }
+    }
+
+    fn is_mostly_prose(&self) -> bool {
+        !self.has_media && self.prose_share >= MIN_PROSE_SHARE
+    }
 }
 
 impl Calibration {
@@ -246,16 +322,20 @@ impl Calibration {
     }
 
     /// Learns from one reply. `estimated` is the padded estimate made with the current ratio, `reported` the
-    /// server's `input_tokens`, `padding` the factor inside `estimated`. Returns whether it learned.
+    /// server's `input_tokens`, `padding` the factor inside `estimated`, `shape` what the prompt held. Returns
+    /// whether it learned.
     ///
     /// The whole prompt is treated as prose, so the learned ratio is the one that would have made the estimate
-    /// match; code and media keep their fixed costs, which makes this slightly cautious on code-heavy prompts.
+    /// match. That is sound only when the estimate is mostly prose: media, framing and non-ASCII text do not scale
+    /// with the ratio, so from a prompt with media, or with under 80% prose, the ratio may only move down (more
+    /// tokens per character is the cautious direction).
     pub(crate) fn learn(
         &mut self,
         estimated: u64,
         reported: u64,
         padding: f64,
         flagged: bool,
+        shape: Shape,
     ) -> bool {
         if flagged || estimated == 0 || reported == 0 || !(padding.is_finite() && padding > 0.0) {
             return false;
@@ -263,6 +343,9 @@ impl Calibration {
         let unpadded = estimated as f64 / padding;
         let sample = self.ratio * unpadded / reported as f64;
         if !sample.is_finite() {
+            return false;
+        }
+        if !shape.is_mostly_prose() && sample >= self.ratio {
             return false;
         }
         let blended = (1.0 - EWMA_WEIGHT) * self.ratio + EWMA_WEIGHT * sample;
@@ -398,6 +481,56 @@ mod tests {
             &ChatRequest::new(vec![Message::ai(""), Message::human("")]),
         );
         assert!(with > without);
+        // the exact count: two messages (8), the name (7 chars of prose, 1.75), the arguments as code
+        // ({"city":"Oslo"} is 16 characters at 3 per token) and the result as code ({"t":3} is 7)
+        let expected: f64 = 8.0 + 7.0 / 4.0 + 16.0 / 3.0 + 7.0 / 3.0;
+        assert_eq!(with, expected.ceil());
+    }
+
+    #[test]
+    fn code_like_prose_counts_at_the_code_rate() {
+        // more than 10% of the visible characters are {}[]();=<>
+        let code = "fn a(){b(c);d=e[0];}".repeat(10);
+        let n = code.chars().count() as f64;
+        assert_eq!(raw(&unpadded(), &one(&code)), (n / 3.0).ceil() + 4.0);
+        // the same length of plain prose counts at 4
+        let prose = "abcd ".repeat(40);
+        assert_eq!(raw(&unpadded(), &one(&prose)), 200.0 / 4.0 + 4.0);
+    }
+
+    #[test]
+    fn a_run_of_exactly_thirty_two_base64_characters_counts_as_base64() {
+        let run = "A".repeat(32);
+        assert_eq!(raw(&unpadded(), &one(&run)), (32.0_f64 / 1.5 + 4.0).ceil());
+        let short = "A".repeat(31);
+        assert_eq!(
+            raw(&unpadded(), &one(&short)),
+            (31.0_f64 / 4.0).ceil() + 4.0
+        );
+    }
+
+    #[test]
+    fn nan_and_negative_settings_cannot_make_the_count_zero() {
+        let request = one(&"abcd ".repeat(40));
+        let base = HeuristicCounter::new().estimate(&request).tokens;
+        let nan = HeuristicCounter::new()
+            .with_prose_ratio(f64::NAN)
+            .with_padding(f64::NAN)
+            .estimate(&request)
+            .tokens;
+        assert_eq!(nan, base, "NaN keeps the defaults");
+        let negative = HeuristicCounter::new()
+            .with_prose_ratio(-3.0)
+            .with_padding(-2.0)
+            .estimate(&request)
+            .tokens;
+        assert!(negative > 0, "a negative padding is raised to 1.0");
+        let unit = unpadded().with_prose_ratio(-3.0).estimate(&request).tokens;
+        assert_eq!(
+            unit,
+            100 + 4,
+            "a negative ratio is clamped to the floor of 2"
+        );
     }
 
     #[test]
@@ -462,15 +595,15 @@ mod calibration_tests {
         let mut c = Calibration::new();
         assert_eq!(c.ratio(), 4.0);
         // the server counted 1.5x the estimate: fewer characters per token
-        assert!(c.learn(1000, 1500, 1.0, false));
+        assert!(c.learn(1000, 1500, 1.0, false, Shape::prose()));
         assert!(c.ratio() < 4.0 && c.ratio() > 2.0, "{}", c.ratio());
         for _ in 0..50 {
-            c.learn(1000, 100_000, 1.0, false);
+            c.learn(1000, 100_000, 1.0, false, Shape::prose());
         }
         assert_eq!(c.ratio(), 2.0, "clamped at the floor");
         let mut c = Calibration::new();
         for _ in 0..50 {
-            c.learn(1000, 10, 1.0, false);
+            c.learn(1000, 10, 1.0, false, Shape::prose());
         }
         assert_eq!(c.ratio(), 6.0, "clamped at the ceiling");
     }
@@ -478,23 +611,62 @@ mod calibration_tests {
     #[test]
     fn calibration_ignores_a_flagged_reply_and_empty_numbers() {
         let mut c = Calibration::new();
+        let prose = Shape::prose();
         assert!(
-            !c.learn(1000, 100, 1.0, true),
+            !c.learn(1000, 100, 1.0, true, prose),
             "a truncated prompt teaches nothing"
         );
-        assert!(!c.learn(0, 100, 1.0, false));
-        assert!(!c.learn(1000, 0, 1.0, false));
-        assert!(!c.learn(1000, 100, 0.0, false));
-        assert!(!c.learn(1000, 100, f64::NAN, false));
+        assert!(!c.learn(0, 100, 1.0, false, prose));
+        assert!(!c.learn(1000, 0, 1.0, false, prose));
+        assert!(!c.learn(1000, 100, 0.0, false, prose));
+        assert!(!c.learn(1000, 100, f64::NAN, false, prose));
         assert_eq!(c, Calibration::new());
+    }
+
+    #[test]
+    fn a_mixed_prompt_can_only_lower_the_ratio() {
+        // an image and a short text: estimated about 780, reported 300 (the image costs less than assumed)
+        let image = ContentPart::image_url(
+            llm_discovery_client::Url::parse("http://example.com/a.png").unwrap(),
+        );
+        let request = ChatRequest::new(vec![Message::human_parts(vec![
+            ContentPart::text("describe this"),
+            image,
+        ])]);
+        let counter = HeuristicCounter::new();
+        let shape = counter.shape(&request);
+        assert!(shape.has_media);
+        let estimated = counter.estimate(&request).tokens;
+        let mut c = Calibration::new();
+        assert!(
+            !c.learn(estimated, 300, 1.15, false, shape),
+            "an upward move from media is refused"
+        );
+        assert_eq!(c.ratio(), 4.0);
+        // the server counted more than estimated: moving down is the cautious direction and is allowed
+        assert!(c.learn(estimated, estimated * 3, 1.15, false, shape));
+        assert!(c.ratio() < 4.0);
+        // under 80% prose is mixed too
+        let json = ChatRequest::new(vec![
+            Message::human("hi"),
+            Message::human(r#"{"a":[1,2,3],"b":{"c":"d"}}"#.repeat(40)),
+        ]);
+        let shape = counter.shape(&json);
+        assert!(!shape.has_media && shape.prose_share < 0.8, "{shape:?}");
+        let mut c = Calibration::new();
+        assert!(!c.learn(counter.estimate(&json).tokens, 10, 1.15, false, shape));
+        let prose = ChatRequest::new(vec![Message::human("plain words here ".repeat(100))]);
+        let shape = counter.shape(&prose);
+        assert!(shape.prose_share >= 0.8, "{shape:?}");
+        assert!(c.learn(counter.estimate(&prose).tokens, 10, 1.15, false, shape));
     }
 
     #[test]
     fn padding_is_taken_out_before_learning() {
         let mut padded = Calibration::new();
         let mut plain = Calibration::new();
-        padded.learn(1150, 1000, 1.15, false);
-        plain.learn(1000, 1000, 1.0, false);
+        padded.learn(1150, 1000, 1.15, false, Shape::prose());
+        plain.learn(1000, 1000, 1.0, false, Shape::prose());
         assert!((padded.ratio() - plain.ratio()).abs() < 1e-9);
         assert_eq!(plain.ratio(), 4.0, "an exact estimate changes nothing");
     }

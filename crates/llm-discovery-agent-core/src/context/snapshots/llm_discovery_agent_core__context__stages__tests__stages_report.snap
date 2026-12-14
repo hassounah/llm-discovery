@@ -4,18 +4,18 @@ expression: fit.report.unwrap()
 ---
 {
   "before": {
-    "tokens": 2884,
+    "tokens": 2888,
     "exact": false
   },
   "after": {
-    "tokens": 1706,
+    "tokens": 1710,
     "exact": false
   },
   "budget": {
-    "window": 1984,
+    "window": 1988,
     "source": "slot_override",
-    "hard_limit": 1984,
-    "threshold": 1920
+    "hard_limit": 1988,
+    "threshold": 1924
   },
   "elided": 2,
   "skills_elided": 1,

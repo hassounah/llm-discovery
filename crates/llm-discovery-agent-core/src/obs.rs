@@ -303,11 +303,13 @@ pub(crate) fn load_report_not_clean(report: &LoadReport) {
 }
 
 /// The file store could not delete an old generation after a committed switch (WARN). It stays on disk.
+#[cfg(feature = "file-store")]
 pub(crate) fn store_cleanup_failed(generation: u32) {
     tracing::warn!(target: "llm_discovery_agent::store", generation, "old generation not deleted");
 }
 
 /// `FileStore::list` skipped a session whose head file could not be used (WARN).
+#[cfg(feature = "file-store")]
 pub(crate) fn store_head_skipped() {
     tracing::warn!(target: "llm_discovery_agent::store", "a session head was skipped by list");
 }
