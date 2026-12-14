@@ -1,0 +1,25 @@
+---
+source: crates/llm-discovery-agent-core/src/session/record.rs
+expression: report
+---
+{
+  "torn_tail": true,
+  "skipped": [
+    {
+      "line": 2,
+      "seq": 7,
+      "why": "unknown_type"
+    }
+  ],
+  "gaps": [
+    {
+      "after": 1,
+      "next": 4
+    }
+  ],
+  "orphans": [
+    3
+  ],
+  "head_recovered": true,
+  "closed_open_turn": true
+}

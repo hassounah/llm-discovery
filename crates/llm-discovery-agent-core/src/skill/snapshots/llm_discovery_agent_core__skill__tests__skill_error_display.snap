@@ -1,0 +1,14 @@
+---
+source: crates/llm-discovery-agent-core/src/skill/mod.rs
+expression: errors
+---
+[
+  "invalid skill name '-bad': start with a letter or digit, then use letters, digits, '_' and '-', at most 128 bytes",
+  "skill 'team-notes': the description must be 1 to 1024 bytes with no control or format characters; shorten or clean it",
+  "skill 'team-notes': use at most 16 triggers of 1 to 128 bytes each, with no control or format characters",
+  "skill 'team-notes' is 70000 bytes; the limit is 65536; shorten the body or split the skill",
+  "two skills are named 'team-notes'; rename one of them",
+  "skill 'team-notes' needs tool 'weather', which is not registered; register the tool or remove it from the skill's tools",
+  "skill sets with different trust cannot be merged; give both sets the same trust with `with_trust`",
+  "the skill source failed: the database is down"
+]

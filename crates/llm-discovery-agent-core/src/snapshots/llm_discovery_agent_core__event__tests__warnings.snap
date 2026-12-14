@@ -1,0 +1,97 @@
+---
+source: crates/llm-discovery-agent-core/src/event.rs
+expression: warnings
+---
+[
+  {
+    "type": "prompt_truncated",
+    "estimated": 100,
+    "reported": 10
+  },
+  {
+    "type": "store_skipped",
+    "report": {
+      "torn_tail": true,
+      "skipped": []
+    }
+  },
+  {
+    "type": "tool_calls_dropped",
+    "count": 2
+  },
+  {
+    "type": "tool_calls_truncated",
+    "dropped": 1
+  },
+  {
+    "type": "reply_truncated",
+    "bytes": 2000000,
+    "limit": 1048576
+  },
+  {
+    "type": "window_assumed",
+    "model": "qwen3:8b",
+    "window": 4096
+  },
+  {
+    "type": "skill_rejected",
+    "name": "s",
+    "reason": "too large"
+  },
+  {
+    "type": "skill_hidden",
+    "name": "s",
+    "reason": {
+      "type": "missing_tool",
+      "tool": "t"
+    }
+  },
+  {
+    "type": "skill_hidden",
+    "name": "s",
+    "reason": {
+      "type": "policy_hidden"
+    }
+  },
+  {
+    "type": "skill_hidden",
+    "name": "s",
+    "reason": {
+      "type": "tool_hidden",
+      "tool": "t"
+    }
+  },
+  {
+    "type": "skill_demoted",
+    "name": "s"
+  },
+  {
+    "type": "skill_source_failed",
+    "reason": "down"
+  },
+  {
+    "type": "catalogue_trimmed",
+    "trim": {
+      "triggers_dropped": false,
+      "descriptions_trimmed": false,
+      "dropped": []
+    }
+  },
+  {
+    "type": "source_failed",
+    "prefix": "mcp"
+  },
+  {
+    "type": "source_tools_dropped",
+    "prefix": "mcp",
+    "dropped": 3
+  },
+  {
+    "type": "record_rejected",
+    "origin": "http://h:1"
+  },
+  {
+    "type": "record_quarantined",
+    "origin": "http://h:1"
+  }
+]

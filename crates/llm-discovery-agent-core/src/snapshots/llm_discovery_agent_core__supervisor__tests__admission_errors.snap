@@ -1,0 +1,7 @@
+---
+source: crates/llm-discovery-agent-core/src/supervisor.rs
+expression: "[AdmissionError::SessionBusy, AdmissionError::NoSlot,\nAdmissionError::Closed].iter().map(ToString::to_string).collect::<Vec<_>>().join(\"\\n\")"
+---
+the session already has a turn running; wait for it to finish or cancel it
+no slot is free for this turn; try again later
+the supervisor is shutting down; start the turn on a new supervisor

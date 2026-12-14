@@ -1,0 +1,429 @@
+//! Every log call of the crate (TRD 8, D54, D105).
+//!
+//! No other module uses `tracing`, `println!` or `dbg!`; `cargo xtask check-deps` rejects them. Every function
+//! takes typed, content-free parameters: no `&str`, `String` or `Value`. Model-controlled and
+//! server-controlled names pass through `sanitize_display` here, so a caller cannot forget it. No line holds
+//! message text, reasoning, tool arguments or output, skill bodies, approval reasons or summaries.
+//!
+//! Targets: `llm_discovery_agent::{turn,step,tool,context,store,pool,supervisor,skill}`.
+
+// The whole set lands in step 2.1; the loop, the store and the pool call it from steps 2.2 to 4.4.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::time::Duration;
+
+use llm_discovery::sanitize_display;
+use llm_discovery_client::{ErrorKind, ModelInfo, ToolCall, Url};
+
+use crate::context::CatalogueTrim;
+use crate::event::SkillHiddenReason;
+use crate::ids::{SessionId, TurnId};
+use crate::outcome::{Seam, StopReason, UsageTotals};
+use crate::session::LoadReport;
+use crate::skill::{SkillError, SkillName, SkillTrust};
+
+/// A limit that was left off at build time (a `None` timeout).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unbounded {
+    /// `tool_timeout` is `None`.
+    ToolTimeout,
+    /// `approval.timeout` is `None`.
+    ApprovalTimeout,
+    /// `budget.deadline` is `None`.
+    Deadline,
+}
+
+fn model_label(info: &ModelInfo) -> String {
+    sanitize_display(&info.model_id).into_owned()
+}
+
+fn origin_label(info: &ModelInfo) -> String {
+    info.origin.as_ref().map(origin_of).unwrap_or_default()
+}
+
+fn origin_of(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("");
+    match url.port_or_known_default() {
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
+    }
+}
+
+/// A fixed word for an error class (D105: no `Debug` or `Display` of a value in an event).
+fn error_kind_code(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Config => "config",
+        ErrorKind::Auth => "auth",
+        ErrorKind::Connect => "connect",
+        ErrorKind::Tls => "tls",
+        ErrorKind::Timeout => "timeout",
+        ErrorKind::Server => "server",
+        ErrorKind::Protocol => "protocol",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::Limit => "limit",
+        ErrorKind::Output => "output",
+        _ => "other",
+    }
+}
+
+/// A fixed word for a skill validation failure.
+fn skill_error_code(error: &SkillError) -> &'static str {
+    match error {
+        SkillError::Name(_) => "name",
+        SkillError::Description { .. } => "description",
+        SkillError::Triggers { .. } => "triggers",
+        SkillError::TooLarge { .. } => "too_large",
+        _ => "other",
+    }
+}
+
+/// A fixed word for a skill's trust.
+fn trust_code(trust: SkillTrust) -> &'static str {
+    match trust {
+        SkillTrust::Untrusted => "untrusted",
+        SkillTrust::Trusted => "trusted",
+    }
+}
+
+/// A fixed word for a seam.
+fn seam_code(seam: Seam) -> &'static str {
+    match seam {
+        Seam::PromptSource => "prompt_source",
+        Seam::ContextManager => "context_manager",
+    }
+}
+
+/// A fixed word for an unset limit.
+fn unbounded_code(which: Unbounded) -> &'static str {
+    match which {
+        Unbounded::ToolTimeout => "tool_timeout",
+        Unbounded::ApprovalTimeout => "approval_timeout",
+        Unbounded::Deadline => "deadline",
+    }
+}
+
+/// The turn began (DEBUG).
+pub(crate) fn turn_started(turn: &TurnId, session: Option<&SessionId>, model: &ModelInfo) {
+    tracing::debug!(
+        target: "llm_discovery_agent::turn",
+        turn_id = turn.as_str(),
+        session_id = session.map(SessionId::as_str).unwrap_or(""),
+        model = model_label(model).as_str(),
+        origin = origin_label(model).as_str(),
+        "turn started"
+    );
+}
+
+/// The turn ended (INFO).
+pub(crate) fn turn_end(
+    turn: &TurnId,
+    stop: &StopReason,
+    steps: u32,
+    elapsed: Duration,
+    usage: &UsageTotals,
+) {
+    tracing::info!(
+        target: "llm_discovery_agent::turn",
+        turn_id = turn.as_str(),
+        stop = stop_code(stop),
+        steps,
+        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        model_calls = usage.model_calls,
+        tool_calls = usage.tool_calls,
+        "turn end"
+    );
+}
+
+/// A short, fixed code for a stop reason; never content.
+fn stop_code(stop: &StopReason) -> &'static str {
+    match stop {
+        StopReason::Completed => "completed",
+        StopReason::StepLimit { .. } => "step_limit",
+        StopReason::Budget { .. } => "budget",
+        StopReason::Cancelled { .. } => "cancelled",
+        StopReason::ContextOverflow { .. } => "context_overflow",
+        StopReason::ModelFailed { .. } => "model_failed",
+        StopReason::InputRejected { .. } => "input_rejected",
+        StopReason::Hook { .. } => "hook",
+        StopReason::ReplyTooLarge { .. } => "reply_too_large",
+        _ => "other",
+    }
+}
+
+/// A step began (DEBUG).
+pub(crate) fn step_started(index: u32, attempt: u32, model: &ModelInfo) {
+    tracing::debug!(
+        target: "llm_discovery_agent::step",
+        index,
+        attempt,
+        model = model_label(model).as_str(),
+        "step started"
+    );
+}
+
+/// A tool call ended (DEBUG).
+pub(crate) fn tool_finished(call: &ToolCall, ok: bool, elapsed: Duration) {
+    tracing::debug!(
+        target: "llm_discovery_agent::tool",
+        tool = sanitize_display(&call.name).as_ref(),
+        call_id = sanitize_display(&call.id).as_ref(),
+        ok,
+        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        "tool finished"
+    );
+}
+
+/// Skills were chosen for the turn (DEBUG): counts only.
+pub(crate) fn skills_selected(catalogue: usize, always: usize) {
+    tracing::debug!(target: "llm_discovery_agent::skill", catalogue, always, "skills selected");
+}
+
+/// A skill was hidden (DEBUG): the name and the reason code.
+pub(crate) fn skill_hidden(name: &SkillName, reason: &SkillHiddenReason) {
+    let code = match reason {
+        SkillHiddenReason::MissingTool { .. } => "missing_tool",
+        SkillHiddenReason::ToolHidden { .. } => "tool_hidden",
+        _ => "policy_hidden",
+    };
+    tracing::debug!(target: "llm_discovery_agent::skill", skill = name.as_str(), reason = code, "skill hidden");
+}
+
+/// A skill body was loaded (DEBUG): the name and the trust.
+pub(crate) fn skill_loaded(name: &SkillName, trust: SkillTrust) {
+    tracing::debug!(target: "llm_discovery_agent::skill", skill = name.as_str(), trust = trust_code(trust), "skill loaded");
+}
+
+/// A listed skill failed validation (WARN).
+pub(crate) fn skill_rejected(error: &SkillError) {
+    tracing::warn!(target: "llm_discovery_agent::skill", error = skill_error_code(error), "skill rejected");
+}
+
+/// An untrusted always-loaded skill became a catalogue entry (WARN).
+pub(crate) fn skill_demoted(name: &SkillName) {
+    tracing::warn!(target: "llm_discovery_agent::skill", skill = name.as_str(), "skill demoted");
+}
+
+/// The catalogue was trimmed to fit (WARN): counts only.
+pub(crate) fn catalogue_trimmed(trim: &CatalogueTrim) {
+    tracing::warn!(
+        target: "llm_discovery_agent::skill",
+        triggers_dropped = trim.triggers_dropped,
+        descriptions_trimmed = trim.descriptions_trimmed,
+        dropped = trim.dropped.len(),
+        "catalogue trimmed"
+    );
+}
+
+/// The server saw far fewer tokens than the estimate (WARN).
+pub(crate) fn prompt_truncated(estimated: u64, reported: u64) {
+    tracing::warn!(target: "llm_discovery_agent::context", estimated, reported, "prompt truncated by the server");
+}
+
+/// A model's window is a guess (WARN).
+pub(crate) fn window_assumed(model: &ModelInfo, window: u64) {
+    tracing::warn!(target: "llm_discovery_agent::context", model = model_label(model).as_str(), window, "window assumed");
+}
+
+/// A summary call failed (WARN): the error class only.
+pub(crate) fn summary_failed(kind: ErrorKind) {
+    tracing::warn!(target: "llm_discovery_agent::context", kind = error_kind_code(kind), "summary failed");
+}
+
+/// A load found something to repair or skip (WARN): counts and flags.
+pub(crate) fn load_report_not_clean(report: &LoadReport) {
+    tracing::warn!(
+        target: "llm_discovery_agent::store",
+        torn_tail = report.torn_tail,
+        skipped = report.skipped.len(),
+        gaps = report.gaps.len(),
+        orphans = report.orphans.len(),
+        head_recovered = report.head_recovered,
+        closed_open_turn = report.closed_open_turn,
+        "store load was not clean"
+    );
+}
+
+/// An open turn was closed with a recovery `TurnEnd` (WARN).
+pub(crate) fn recovered_open_turn(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::store", turn_id = turn.as_str(), "open turn recovered");
+}
+
+/// The loop moved to another model (WARN).
+pub(crate) fn fallback(from: &ModelInfo, to: &ModelInfo, kind: ErrorKind) {
+    tracing::warn!(
+        target: "llm_discovery_agent::pool",
+        from = model_label(from).as_str(),
+        to = model_label(to).as_str(),
+        kind = error_kind_code(kind),
+        "fallback"
+    );
+}
+
+/// A refreshed record was rejected (WARN): the origin only.
+pub(crate) fn record_rejected(origin: &Url) {
+    tracing::warn!(target: "llm_discovery_agent::pool", origin = origin_of(origin).as_str(), "record rejected");
+}
+
+/// A refreshed record became a quarantined slot (WARN): the origin only.
+pub(crate) fn record_quarantined(origin: &Url) {
+    tracing::warn!(target: "llm_discovery_agent::pool", origin = origin_of(origin).as_str(), "record quarantined");
+}
+
+/// A panic in app code was caught at a seam (WARN).
+pub(crate) fn panic_caught(seam: Seam) {
+    tracing::warn!(target: "llm_discovery_agent::turn", seam = seam_code(seam), "panic caught at a seam");
+}
+
+/// A limit was left off at build time (WARN).
+pub(crate) fn unbounded(which: Unbounded) {
+    tracing::warn!(target: "llm_discovery_agent::turn", limit = unbounded_code(which), "no limit set");
+}
+
+/// A supervised turn was detached because its consumer stalled (WARN).
+pub(crate) fn consumer_detached(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "consumer detached");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::subscriber::with_default;
+    use tracing_subscriber_shim::Capture;
+
+    use super::*;
+    use crate::ids::ToolName;
+
+    /// A minimal capturing subscriber, so the guard test does not need a dev-dependency.
+    mod tracing_subscriber_shim {
+        use std::fmt::Write as _;
+        use std::sync::{Arc, Mutex};
+
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Clone, Default)]
+        pub(super) struct Capture {
+            pub(super) lines: Arc<Mutex<Vec<String>>>,
+        }
+
+        struct Fields(String);
+
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                let line = format!(
+                    "{} {} {}",
+                    event.metadata().level(),
+                    event.metadata().target(),
+                    fields.0
+                );
+                self.lines.lock().unwrap().push(line);
+            }
+
+            fn enter(&self, _: &Id) {}
+
+            fn exit(&self, _: &Id) {}
+        }
+    }
+
+    fn capture(f: impl FnOnce()) -> Vec<String> {
+        let sink = Capture::default();
+        let lines = Arc::clone(&sink.lines);
+        with_default(sink, f);
+        lines.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn every_function_logs_without_content_and_with_its_target() {
+        let hostile = ModelInfo::new("m\u{1b}[31mx");
+        let call = ToolCall::new(
+            "id\u{1b}",
+            "tool\u{202e}",
+            serde_json::json!({"secret": "SECRET-ARGUMENT"}),
+        );
+        let name = SkillName::new("s").unwrap();
+        let url = Url::parse("http://host.example:8080/path?q=SECRET").unwrap();
+        let turn = TurnId::generate();
+        let lines = capture(|| {
+            turn_started(&turn, None, &hostile);
+            turn_end(
+                &turn,
+                &StopReason::Completed,
+                2,
+                Duration::from_millis(5),
+                &UsageTotals::default(),
+            );
+            step_started(0, 1, &hostile);
+            tool_finished(&call, true, Duration::ZERO);
+            skills_selected(3, 1);
+            skill_hidden(&name, &SkillHiddenReason::PolicyHidden);
+            skill_hidden(
+                &name,
+                &SkillHiddenReason::MissingTool {
+                    tool: ToolName::new("t").unwrap(),
+                },
+            );
+            skill_loaded(&name, SkillTrust::Trusted);
+            skill_rejected(&SkillError::duplicate(&name));
+            skill_demoted(&name);
+            catalogue_trimmed(&CatalogueTrim::default());
+            prompt_truncated(10, 1);
+            window_assumed(&hostile, 4096);
+            summary_failed(ErrorKind::Timeout);
+            load_report_not_clean(&LoadReport::new());
+            recovered_open_turn(&turn);
+            fallback(&hostile, &hostile, ErrorKind::Server);
+            record_rejected(&url);
+            record_quarantined(&url);
+            panic_caught(Seam::PromptSource);
+            unbounded(Unbounded::ToolTimeout);
+            unbounded(Unbounded::ApprovalTimeout);
+            unbounded(Unbounded::Deadline);
+            consumer_detached(&turn);
+        });
+        assert_eq!(lines.len(), 24, "{lines:#?}");
+        let all = lines.join("\n");
+        assert!(
+            !all.contains('\u{1b}') && !all.contains('\u{202e}'),
+            "control characters reached a log line"
+        );
+        assert!(!all.contains("SECRET"), "content reached a log line");
+        assert!(
+            all.contains("llm_discovery_agent::turn") && all.contains("llm_discovery_agent::store")
+        );
+        assert!(all.contains("http://host.example:8080") && !all.contains("/path"));
+        assert!(lines.iter().any(|l| l.starts_with("INFO ")));
+        assert!(lines.iter().filter(|l| l.starts_with("WARN ")).count() >= 12);
+        let _ = Mutex::new(());
+    }
+
+    #[test]
+    fn stop_codes_are_fixed_words() {
+        assert_eq!(stop_code(&StopReason::Completed), "completed");
+        assert_eq!(stop_code(&StopReason::StepLimit { steps: 1 }), "step_limit");
+    }
+}
