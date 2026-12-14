@@ -1,7 +1,32 @@
-//! The supervisor (TRD 4.13). Step 2.1 declares the data; the supervisor itself is step 4.1.
+//! The supervisor (TRD 4.13, D49): admission, slots, the watchdog, the drop guard and shutdown.
+//!
+//! A supervised turn is a tokio task. The supervisor takes the session at admission (`SessionBusy` at once), gives
+//! the turn a slot, forwards its events to a bounded channel (a consumer that falls behind is detached and the turn
+//! goes on), and runs the watchdog: at `turn_timeout` the turn is cancelled, and after a further `grace` its task is
+//! aborted. After an abort or a panic the supervisor writes the closing `TurnEnd` behind the session's append mutex
+//! (D84, D85), so the store is closed too.
 
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinError;
+use tokio::time::sleep;
+
+use crate::agent::{Agent, RunContext};
+use crate::config::Priority;
+use crate::error::AgentError;
+use crate::event::AgentEvent;
+use crate::ids::TurnId;
+use crate::obs::{self, Unbounded};
+use crate::outcome::{CancelReason, RunOutcome, StopReason, UsageTotals};
+use crate::run::{AgentRun, StopHandle, TurnInput};
+use crate::session::project;
+use crate::session::{Busy, NewRecord, Session};
 
 /// Options of the supervisor. Hand-written defaults (D91).
 ///
@@ -132,9 +157,642 @@ pub struct SupervisorStats {
     pub detached: usize,
 }
 
+/// Which pool a turn draws from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Interactive,
+    Background,
+}
+
+/// A background turn that waits for a slot.
+struct Waiter {
+    id: u64,
+    grant: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    next_id: u64,
+    interactive: usize,
+    background: usize,
+    detached: usize,
+    queue: VecDeque<Waiter>,
+    live: HashMap<u64, StopHandle>,
+}
+
+struct Shared {
+    config: SupervisorConfig,
+    state: Mutex<State>,
+    idle: Notify,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many background turns may run at once: the slots minus the reserve, and at least one.
+    fn background_capacity(&self) -> usize {
+        self.config
+            .background_slots
+            .get()
+            .saturating_sub(self.config.background_reserve)
+            .max(1)
+    }
+
+    /// Grants free background slots to the queue, first in first out. The state is locked by the caller.
+    fn dispatch(&self, state: &mut State) {
+        while state.background < self.background_capacity() {
+            let Some(waiter) = state.queue.pop_front() else {
+                break;
+            };
+            state.background += 1;
+            if waiter.grant.send(()).is_err() {
+                state.background -= 1;
+            }
+        }
+    }
+}
+
+/// A turn's place in the supervisor. Dropping it frees the slot and the registry entry, whatever way the turn
+/// ended (the drop guard of D49).
+struct Lease {
+    shared: Arc<Shared>,
+    id: u64,
+    class: Class,
+    /// Whether the turn holds a slot (a queued background turn does not, yet).
+    running: bool,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.lock();
+            state.live.remove(&self.id);
+            match (self.class, self.running) {
+                (Class::Interactive, _) => state.interactive = state.interactive.saturating_sub(1),
+                (Class::Background, true) => state.background = state.background.saturating_sub(1),
+                (Class::Background, false) => {
+                    let queued = state.queue.len();
+                    state.queue.retain(|waiter| waiter.id != self.id);
+                    if state.queue.len() == queued {
+                        // not in the queue: the grant was already given, and the slot with it
+                        state.background = state.background.saturating_sub(1);
+                    }
+                }
+            }
+            self.shared.dispatch(&mut state);
+        }
+        self.shared.idle.notify_waiters();
+    }
+}
+
+/// What admission hands to the task that runs the turn.
+struct Admitted {
+    busy: Busy,
+    lease: Lease,
+    slot: Option<oneshot::Receiver<()>>,
+}
+
+/// The turn's end of the event channel, and the usage seen so far.
+struct Feed {
+    tx: mpsc::Sender<AgentEvent>,
+    usage: Arc<Mutex<UsageTotals>>,
+    shared: Arc<Shared>,
+    turn: TurnId,
+    detached: bool,
+}
+
+impl Feed {
+    fn observe(&self, event: &AgentEvent) {
+        let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
+        match event {
+            AgentEvent::StepFinished(step) => usage.add_usage(step.usage.as_ref()),
+            AgentEvent::ToolFinished(_) => usage.tool_calls = usage.tool_calls.saturating_add(1),
+            _ => {}
+        }
+    }
+
+    /// Hands `event` to the consumer. A consumer whose channel is full is detached; the turn goes on.
+    fn forward(&mut self, event: AgentEvent) {
+        if self.detached {
+            return;
+        }
+        match self.tx.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.detached = true;
+                self.shared.lock().detached += 1;
+                obs::consumer_detached(&self.turn);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => self.detached = true,
+        }
+    }
+}
+
+/// Drives a run to its terminal event, feeding the consumer and the usage counter.
+async fn drive(mut run: AgentRun, mut feed: Feed) -> Result<RunOutcome, AgentError> {
+    while let Some(event) = run.next().await {
+        feed.observe(&event);
+        let terminal = match &event {
+            AgentEvent::Finished(outcome) => Some(Ok(outcome.clone())),
+            AgentEvent::Failed(error) => Some(Err(error.clone())),
+            _ => None,
+        };
+        feed.forward(event);
+        if let Some(result) = terminal {
+            return result;
+        }
+    }
+    Err(AgentError::internal(
+        "the run ended without a terminal event",
+    ))
+}
+
+/// Everything the supervising task needs besides the turn itself.
+struct Watch {
+    lease: Lease,
+    slot: Option<oneshot::Receiver<()>>,
+    session: Session,
+    turn: TurnId,
+    stop: StopHandle,
+    tx: mpsc::Sender<AgentEvent>,
+    usage: Arc<Mutex<UsageTotals>>,
+    done: oneshot::Sender<Result<RunOutcome, AgentError>>,
+}
+
+impl Watch {
+    fn usage(&self) -> UsageTotals {
+        *self.usage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Releases the session and the slot, then delivers the result: the order lets a caller who has the outcome
+    /// open the session again.
+    fn finish(self, result: Result<RunOutcome, AgentError>, event: Option<AgentEvent>) {
+        let Self {
+            lease,
+            session,
+            tx,
+            done,
+            ..
+        } = self;
+        drop(session);
+        drop(lease);
+        if let Some(event) = event {
+            let _ = tx.try_send(event);
+        }
+        drop(tx);
+        let _ = done.send(result);
+    }
+}
+
+/// How the turn's task ended.
+enum Ended {
+    /// The turn returned its result.
+    Done(Box<Result<RunOutcome, AgentError>>),
+    /// A panic escaped the turn (the payload is dropped unread).
+    Panicked,
+    /// The runtime stopped the task.
+    Stopped,
+    /// The watchdog aborted the task.
+    Aborted,
+}
+
+impl From<Result<Result<RunOutcome, AgentError>, JoinError>> for Ended {
+    fn from(joined: Result<Result<RunOutcome, AgentError>, JoinError>) -> Self {
+        match joined {
+            Ok(result) => Self::Done(Box::new(result)),
+            Err(error) if error.is_panic() => Self::Panicked,
+            Err(_) => Self::Stopped,
+        }
+    }
+}
+
+async fn elapsed(limit: Option<Duration>) {
+    match limit {
+        Some(limit) => sleep(limit).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Writes the closing `TurnEnd` of a turn that did not end itself, when the store still shows it open and no new
+/// turn has taken the session (a new turn's admission closes it instead, D84). The append mutex is taken by
+/// `Session::append`, so this never overlaps another write (D85).
+async fn close_turn(
+    session: &Session,
+    turn: &TurnId,
+    stop: StopReason,
+    usage: UsageTotals,
+    recovered: bool,
+) {
+    let Some(_busy) = session.begin() else {
+        return;
+    };
+    let Ok(state) = session.refresh().await else {
+        obs::close_failed(turn);
+        return;
+    };
+    if project::open_turn(&state.records).as_ref() != Some(turn) {
+        return;
+    }
+    let end = NewRecord::turn_end(turn.clone(), stop, usage).with_recovered(recovered);
+    if session.append(end).await.is_err() {
+        obs::close_failed(turn);
+    }
+}
+
+/// The task that watches one turn: waits for a slot, runs the turn, enforces the timeout and the grace period,
+/// and closes the store when the turn did not.
+async fn supervise<F>(mut watch: Watch, work: F)
+where
+    F: Future<Output = Result<RunOutcome, AgentError>> + Send + 'static,
+{
+    if let Some(slot) = watch.slot.take() {
+        let granted = tokio::select! {
+            granted = slot => granted.is_ok(),
+            () = watch.stop.token().cancelled() => false,
+        };
+        if !granted {
+            // cancelled before it ever ran: nothing was written
+            let reason = watch.stop.reason().unwrap_or(CancelReason::Shutdown);
+            let outcome = RunOutcome::new(watch.turn.clone(), StopReason::Cancelled { reason });
+            let event = AgentEvent::Finished(outcome.clone());
+            watch.finish(Ok(outcome), Some(event));
+            return;
+        }
+        watch.lease.running = true;
+    }
+
+    let limit = watch.lease.shared.config.turn_timeout;
+    let grace = watch.lease.shared.config.grace;
+    let mut driver = tokio::spawn(work);
+    let first = tokio::select! {
+        joined = &mut driver => Some(joined),
+        () = elapsed(limit) => {
+            obs::watchdog_cancelled(&watch.turn);
+            watch.stop.cancel(CancelReason::Timeout);
+            None
+        }
+        () = watch.stop.token().cancelled() => None,
+    };
+    let ended = match first {
+        Some(joined) => Ended::from(joined),
+        None => tokio::select! {
+            joined = &mut driver => Ended::from(joined),
+            () = sleep(grace) => {
+                driver.abort();
+                let _ = (&mut driver).await;
+                Ended::Aborted
+            }
+        },
+    };
+
+    match ended {
+        Ended::Done(result) => watch.finish(*result, None),
+        Ended::Panicked => {
+            // layer 3 (D90): the payload is dropped unread
+            obs::turn_panicked(&watch.turn);
+            let mut usage = watch.usage();
+            usage.complete = false;
+            let stop = StopReason::Cancelled {
+                reason: CancelReason::Interrupted,
+            };
+            close_turn(&watch.session, &watch.turn, stop, usage, true).await;
+            let failed = || AgentError::internal("the turn panicked");
+            watch.finish(Err(failed()), Some(AgentEvent::Failed(failed())));
+        }
+        Ended::Stopped => {
+            let failed = || AgentError::internal("the turn was stopped by the runtime");
+            watch.finish(Err(failed()), Some(AgentEvent::Failed(failed())));
+        }
+        Ended::Aborted => {
+            obs::watchdog_aborted(&watch.turn);
+            let mut usage = watch.usage();
+            usage.complete = false;
+            let stop = StopReason::Cancelled {
+                reason: CancelReason::Watchdog,
+            };
+            close_turn(&watch.session, &watch.turn, stop.clone(), usage, false).await;
+            let outcome = RunOutcome::new(watch.turn.clone(), stop).with_usage(usage);
+            let event = AgentEvent::Finished(outcome.clone());
+            watch.finish(Ok(outcome), Some(event));
+        }
+    }
+}
+
+/// Runs supervised turns (D49): one per session, bounded by slots, with a watchdog.
+///
+/// Cheap to clone; clones share the slots. `start`, `start_background` and `drain` need a tokio runtime. The
+/// scheduler stays in the app: the supervisor answers "run this now, at this priority", not "when".
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::{Supervisor, SupervisorConfig};
+///
+/// let supervisor = Supervisor::new(SupervisorConfig::default());
+/// assert_eq!(supervisor.stats().interactive, 0);
+/// ```
+#[derive(Clone)]
+pub struct Supervisor {
+    shared: Arc<Shared>,
+}
+
+impl Supervisor {
+    /// A supervisor with `config`. A `None` `turn_timeout` is logged as a warning (D91).
+    #[must_use]
+    pub fn new(config: SupervisorConfig) -> Self {
+        if config.turn_timeout.is_none() {
+            obs::unbounded(Unbounded::TurnTimeout);
+        }
+        Self {
+            shared: Arc::new(Shared {
+                config,
+                state: Mutex::new(State::default()),
+                idle: Notify::new(),
+            }),
+        }
+    }
+
+    /// Starts an interactive turn in `session`: the session is taken now, and the turn runs on its own task.
+    ///
+    /// # Errors
+    ///
+    /// `AdmissionError::Closed` after `stop_all` or `drain`, `SessionBusy` when the session has a turn, and
+    /// `NoSlot` when `max_interactive` turns already run.
+    pub fn start<C: Send + Sync + 'static>(
+        &self,
+        agent: &Agent<C>,
+        session: &Session,
+        input: TurnInput,
+        cx: RunContext<C>,
+    ) -> Result<TurnHandle, AdmissionError> {
+        self.launch(agent, session, input, cx, Class::Interactive)
+    }
+
+    /// Starts a background turn. It waits first in first out for one of `background_slots` slots (less the
+    /// reserve), so low-priority work cannot take the last slot. The session is busy while the turn waits.
+    ///
+    /// # Errors
+    ///
+    /// `AdmissionError::Closed` and `SessionBusy`.
+    pub fn start_background<C: Send + Sync + 'static>(
+        &self,
+        agent: &Agent<C>,
+        session: &Session,
+        input: TurnInput,
+        cx: RunContext<C>,
+    ) -> Result<TurnHandle, AdmissionError> {
+        let cx = if cx.priority().is_none() {
+            cx.with_priority(Priority::Background)
+        } else {
+            cx
+        };
+        self.launch(agent, session, input, cx, Class::Background)
+    }
+
+    fn launch<C: Send + Sync + 'static>(
+        &self,
+        agent: &Agent<C>,
+        session: &Session,
+        input: TurnInput,
+        cx: RunContext<C>,
+        class: Class,
+    ) -> Result<TurnHandle, AdmissionError> {
+        let admitted = self.admit(session, class)?;
+        let run = agent.run_admitted(session, admitted.busy, input, cx);
+        let turn = run.turn_id().clone();
+        let stop = run.stop_handle();
+        Ok(self.spawn_turn(
+            session,
+            turn,
+            stop,
+            admitted.lease,
+            admitted.slot,
+            move |feed| drive(run, feed),
+        ))
+    }
+
+    /// Admission: closed, the session, then the slot.
+    fn admit(&self, session: &Session, class: Class) -> Result<Admitted, AdmissionError> {
+        let mut state = self.shared.lock();
+        if state.closed {
+            return Err(AdmissionError::Closed);
+        }
+        if class == Class::Interactive
+            && self
+                .shared
+                .config
+                .max_interactive
+                .is_some_and(|max| state.interactive >= max.get())
+        {
+            return Err(AdmissionError::NoSlot);
+        }
+        let busy = session.begin().ok_or(AdmissionError::SessionBusy)?;
+        let id = state.next_id;
+        state.next_id += 1;
+        let slot = match class {
+            Class::Interactive => {
+                state.interactive += 1;
+                None
+            }
+            Class::Background => {
+                let (grant, slot) = oneshot::channel();
+                state.queue.push_back(Waiter { id, grant });
+                self.shared.dispatch(&mut state);
+                Some(slot)
+            }
+        };
+        let lease = Lease {
+            shared: Arc::clone(&self.shared),
+            id,
+            class,
+            running: class == Class::Interactive,
+        };
+        drop(state);
+        Ok(Admitted { busy, lease, slot })
+    }
+
+    /// Spawns the watching task for a turn that `make` builds from its feed.
+    fn spawn_turn<F, M>(
+        &self,
+        session: &Session,
+        turn: TurnId,
+        stop: StopHandle,
+        lease: Lease,
+        slot: Option<oneshot::Receiver<()>>,
+        make: M,
+    ) -> TurnHandle
+    where
+        M: FnOnce(Feed) -> F,
+        F: Future<Output = Result<RunOutcome, AgentError>> + Send + 'static,
+    {
+        let (tx, events) = mpsc::channel(self.shared.config.event_buffer.max(1));
+        let (done, outcome) = oneshot::channel();
+        let usage = Arc::new(Mutex::new(UsageTotals::new()));
+        self.shared.lock().live.insert(lease.id, stop.clone());
+        let feed = Feed {
+            tx: tx.clone(),
+            usage: Arc::clone(&usage),
+            shared: Arc::clone(&self.shared),
+            turn: turn.clone(),
+            detached: false,
+        };
+        let watch = Watch {
+            lease,
+            slot,
+            session: session.clone(),
+            turn: turn.clone(),
+            stop: stop.clone(),
+            tx,
+            usage,
+            done,
+        };
+        tokio::spawn(supervise(watch, make(feed)));
+        TurnHandle {
+            turn_id: turn,
+            events,
+            outcome,
+            stop,
+        }
+    }
+
+    /// Stops accepting turns and cancels every running one with `reason`.
+    pub fn stop_all(&self, reason: CancelReason) {
+        let stops: Vec<StopHandle> = {
+            let mut state = self.shared.lock();
+            state.closed = true;
+            state.live.values().cloned().collect()
+        };
+        for stop in stops {
+            stop.cancel(reason.clone());
+        }
+    }
+
+    /// Stops accepting turns and waits up to `timeout` for the running ones to finish. At the deadline the rest
+    /// are cancelled with `Shutdown`, and the report counts each kind. The call returns when every turn has
+    /// ended, which the watchdog bounds by `grace`.
+    pub async fn drain(&self, timeout: Duration) -> DrainReport {
+        let started = {
+            let mut state = self.shared.lock();
+            state.closed = true;
+            state.live.len()
+        };
+        if tokio::time::timeout(timeout, self.idle()).await.is_ok() {
+            return DrainReport {
+                finished: started,
+                aborted: 0,
+            };
+        }
+        let stops: Vec<StopHandle> = self.shared.lock().live.values().cloned().collect();
+        let remaining = stops.len();
+        for stop in stops {
+            stop.cancel(CancelReason::Shutdown);
+        }
+        self.idle().await;
+        DrainReport {
+            finished: started.saturating_sub(remaining),
+            aborted: remaining,
+        }
+    }
+
+    /// Resolves when no turn is registered.
+    async fn idle(&self) {
+        loop {
+            let notified = self.shared.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shared.lock().live.is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// A snapshot of the slots and the queue.
+    #[must_use]
+    pub fn stats(&self) -> SupervisorStats {
+        let state = self.shared.lock();
+        SupervisorStats {
+            interactive: state.interactive,
+            background: state.background,
+            queued: state.queue.len(),
+            detached: state.detached,
+        }
+    }
+}
+
+impl fmt::Debug for Supervisor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Supervisor")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A supervised turn: its events, its outcome and a way to cancel it.
+///
+/// Dropping the handle does not cancel the turn: the supervisor owns its life, and the watchdog bounds it.
+/// A handle whose event channel fills up (`event_buffer`) is detached: the events stop, the turn goes on, and
+/// `outcome` still returns its result.
+pub struct TurnHandle {
+    turn_id: TurnId,
+    events: mpsc::Receiver<AgentEvent>,
+    outcome: oneshot::Receiver<Result<RunOutcome, AgentError>>,
+    stop: StopHandle,
+}
+
+impl TurnHandle {
+    /// The turn's id.
+    #[must_use]
+    pub fn turn_id(&self) -> &TurnId {
+        &self.turn_id
+    }
+
+    /// The next event, or `None` when the turn is over or the consumer was detached.
+    pub async fn next_event(&mut self) -> Option<AgentEvent> {
+        self.events.recv().await
+    }
+
+    /// Cancels the turn. The first reason given is kept.
+    pub fn cancel(&self, reason: CancelReason) {
+        self.stop.cancel(reason);
+    }
+
+    /// Waits for the turn to end and returns its outcome. Events still queued are dropped.
+    ///
+    /// # Errors
+    ///
+    /// The turn's own `AgentError`, and `AgentError::Internal` when a panic escaped it.
+    pub async fn outcome(self) -> Result<RunOutcome, AgentError> {
+        let Self {
+            events, outcome, ..
+        } = self;
+        drop(events);
+        outcome
+            .await
+            .unwrap_or_else(|_| Err(AgentError::internal("the supervisor dropped the turn")))
+    }
+}
+
+impl fmt::Debug for TurnHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnHandle")
+            .field("turn_id", &self.turn_id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use llm_discovery_client::Message;
+    use tracing::subscriber::with_default;
+
     use super::*;
+    use crate::ids::SessionId;
+    use crate::obs::tests::tracing_subscriber_shim::Capture;
+    use crate::session::{HistoryStore, MemoryStore, Record};
 
     #[test]
     fn defaults_are_the_documented_values() {
@@ -179,5 +837,162 @@ mod tests {
         );
         assert_eq!(DrainReport::default().aborted, 0);
         assert_eq!(SupervisorStats::default().queued, 0);
+    }
+
+    fn capacity(slots: usize, reserve: usize) -> usize {
+        let config = SupervisorConfig::new()
+            .with_background_slots(NonZeroUsize::new(slots).unwrap())
+            .with_background_reserve(reserve);
+        Supervisor::new(config).shared.background_capacity()
+    }
+
+    #[test]
+    fn the_reserve_is_kept_free_but_one_background_turn_can_always_run() {
+        assert_eq!(capacity(1, 0), 1);
+        assert_eq!(capacity(2, 1), 1);
+        assert_eq!(capacity(3, 1), 2);
+        assert_eq!(capacity(1, 1), 1);
+        assert_eq!(capacity(2, 5), 1);
+    }
+
+    #[test]
+    fn a_missing_turn_timeout_is_logged_and_the_default_is_not() {
+        let quiet = Capture::default();
+        let lines = Arc::clone(&quiet.lines);
+        with_default(quiet, || {
+            let _ = Supervisor::new(SupervisorConfig::new());
+        });
+        assert!(lines.lock().unwrap().is_empty());
+
+        let loud = Capture::default();
+        let lines = Arc::clone(&loud.lines);
+        with_default(loud, || {
+            let _ = Supervisor::new(SupervisorConfig::new().with_turn_timeout(None));
+        });
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("WARN"), "{lines:?}");
+        assert!(lines[0].contains("turn_timeout"), "{lines:?}");
+    }
+
+    fn explode() -> Result<RunOutcome, AgentError> {
+        panic!("canary-7f3a9c")
+    }
+
+    /// A turn that wrote its human record, then panics in a way no seam guard caught (layer 3, D90).
+    #[test]
+    fn a_panic_that_escapes_the_turn_ends_internal_closes_the_store_and_logs_no_payload() {
+        let capture = Capture::default();
+        let lines = Arc::clone(&capture.lines);
+        let (first, result, records, supervisor) = with_default(capture, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+                let session =
+                    Session::open_or_create(Arc::clone(&store), SessionId::new("p").unwrap())
+                        .await
+                        .unwrap()
+                        .session;
+                let supervisor = Supervisor::new(SupervisorConfig::new());
+                let turn = TurnId::generate();
+                session
+                    .append(NewRecord::message(turn.clone(), Message::human("hi")))
+                    .await
+                    .unwrap();
+                let admitted = supervisor.admit(&session, Class::Interactive).unwrap();
+                let busy = admitted.busy;
+                let mut handle = supervisor.spawn_turn(
+                    &session,
+                    turn,
+                    StopHandle::new(),
+                    admitted.lease,
+                    admitted.slot,
+                    move |_feed| async move {
+                        let _busy = busy;
+                        explode()
+                    },
+                );
+                let first = handle.next_event().await;
+                let result = handle.outcome().await;
+                let records = store.load(session.id()).await.unwrap().0.records;
+                (first, result, records, supervisor)
+            })
+        });
+        assert!(matches!(
+            first,
+            Some(AgentEvent::Failed(AgentError::Internal { .. }))
+        ));
+        assert!(matches!(result, Err(AgentError::Internal { .. })));
+        let ends: Vec<_> = records
+            .iter()
+            .filter(|r| matches!(r, Record::TurnEnd { .. }))
+            .collect();
+        assert_eq!(ends.len(), 1, "{records:?}");
+        assert!(matches!(
+            ends[0],
+            Record::TurnEnd {
+                stop: StopReason::Cancelled {
+                    reason: CancelReason::Interrupted
+                },
+                recovered: true,
+                ..
+            }
+        ));
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("turn panicked")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("canary")),
+            "the payload leaked: {lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_supervisor_refuses_before_it_looks_at_the_session() {
+        let supervisor = Supervisor::new(SupervisorConfig::new());
+        supervisor.stop_all(CancelReason::Shutdown);
+        let session = Session::transient();
+        assert_eq!(
+            supervisor.admit(&session, Class::Interactive).err(),
+            Some(AdmissionError::Closed)
+        );
+        // the refused call did not take the session
+        assert!(session.begin().is_some());
+        assert_eq!(
+            supervisor.drain(Duration::from_secs(1)).await,
+            DrainReport::default()
+        );
+    }
+
+    #[test]
+    fn a_lease_dropped_while_queued_leaves_the_queue_and_frees_the_next_waiter() {
+        let supervisor = Supervisor::new(SupervisorConfig::new());
+        let (a, b) = (Session::transient(), Session::transient());
+        let first = supervisor.admit(&a, Class::Background).unwrap();
+        let second = supervisor.admit(&b, Class::Background).unwrap();
+        assert_eq!(supervisor.stats().queued, 1);
+        assert_eq!(supervisor.stats().background, 1);
+        drop(second.lease);
+        assert_eq!(supervisor.stats().queued, 0);
+        drop(first.lease);
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
+    }
+
+    #[test]
+    fn a_lease_dropped_after_its_grant_gives_the_slot_back() {
+        let supervisor = Supervisor::new(SupervisorConfig::new());
+        let session = Session::transient();
+        let granted = supervisor.admit(&session, Class::Background).unwrap();
+        assert_eq!(supervisor.stats().background, 1);
+        // the grant is already given, but the task never saw it
+        drop(granted.slot);
+        drop(granted.lease);
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
     }
 }

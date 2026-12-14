@@ -34,6 +34,8 @@ pub(crate) enum Unbounded {
     ApprovalTimeout,
     /// `budget.deadline` is `None`.
     Deadline,
+    /// `turn_timeout` of the supervisor is `None` (D91).
+    TurnTimeout,
 }
 
 /// Where a hook ran when it panicked.
@@ -123,6 +125,7 @@ fn unbounded_code(which: Unbounded) -> &'static str {
         Unbounded::MaxToolTimeout => "max_tool_timeout",
         Unbounded::ApprovalTimeout => "approval_timeout",
         Unbounded::Deadline => "deadline",
+        Unbounded::TurnTimeout => "turn_timeout",
     }
 }
 
@@ -335,8 +338,28 @@ pub(crate) fn consumer_detached(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "consumer detached");
 }
 
+/// The watchdog cancelled a turn that ran past `turn_timeout` (WARN).
+pub(crate) fn watchdog_cancelled(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn timed out; cancelled");
+}
+
+/// The watchdog aborted a turn that ignored its cancel for the whole grace period (WARN).
+pub(crate) fn watchdog_aborted(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn ignored the cancel; aborted");
+}
+
+/// A panic escaped a turn (layer 3, D90). The payload is never logged (WARN).
+pub(crate) fn turn_panicked(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn panicked");
+}
+
+/// The supervisor could not write the closing `TurnEnd` of a turn it stopped (WARN).
+pub(crate) fn close_failed(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "could not close the turn in the store");
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use tracing::subscriber::with_default;
@@ -346,7 +369,7 @@ mod tests {
     use crate::ids::ToolName;
 
     /// A minimal capturing subscriber, so the guard test does not need a dev-dependency.
-    mod tracing_subscriber_shim {
+    pub(crate) mod tracing_subscriber_shim {
         use std::fmt::Write as _;
         use std::sync::{Arc, Mutex};
 
@@ -355,8 +378,8 @@ mod tests {
         use tracing::{Event, Metadata, Subscriber};
 
         #[derive(Clone, Default)]
-        pub(super) struct Capture {
-            pub(super) lines: Arc<Mutex<Vec<String>>>,
+        pub(crate) struct Capture {
+            pub(crate) lines: Arc<Mutex<Vec<String>>>,
         }
 
         struct Fields(String);

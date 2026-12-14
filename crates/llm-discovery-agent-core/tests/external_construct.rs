@@ -7,16 +7,16 @@ use std::time::Duration;
 
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
-    AgentConfig, AgentError, AgentEvent, AgentRun, ApprovalConfig, ApprovalDecision,
-    ApprovalRequest, Budget, BudgetShare, CancelReason, CatalogueEntry, CatalogueTrim, Checkpoint,
-    ContentPart, Decision, DenyReason, FallbackPolicy, Fence, HookAction, HumanMessage,
-    IdempotencyKey, InputMessage, LoadReport, MAX_SKILL_BYTES, Message, ModelPool,
-    ModelRequirements, NewOriginTrust, NewRecord, Notices, OriginLimits, Phase, Priority,
-    PromptSection, Provenance, Redactor, RefreshPolicy, RefreshScope, RetryPolicy, RunOverrides,
-    SectionPriority, Seq, SessionId, SkillConfig, SkillName, SkillSet, SkillTrust, SlotOptions,
-    SlotTier, SlotTrust, SourceTrust, StopHandle, SupervisorConfig, Timestamp, ToolExchange,
-    ToolName, ToolProgress, ToolResult, ToolTraits, TurnId, TurnInput, UsageTotals, Verdict, View,
-    ViewItem, Warning, WindowSource,
+    AdmissionError, AgentConfig, AgentError, AgentEvent, AgentRun, ApprovalConfig,
+    ApprovalDecision, ApprovalRequest, Budget, BudgetShare, CancelReason, CatalogueEntry,
+    CatalogueTrim, Checkpoint, ContentPart, Decision, DenyReason, DrainReport, FallbackPolicy,
+    Fence, HookAction, HumanMessage, IdempotencyKey, InputMessage, LoadReport, MAX_SKILL_BYTES,
+    Message, ModelPool, ModelRequirements, NewOriginTrust, NewRecord, Notices, OriginLimits, Phase,
+    Priority, PromptSection, Provenance, Redactor, RefreshPolicy, RefreshScope, RetryPolicy,
+    RunOverrides, SectionPriority, Seq, SessionId, SkillConfig, SkillName, SkillSet, SkillTrust,
+    SlotOptions, SlotTier, SlotTrust, SourceTrust, StopHandle, Supervisor, SupervisorConfig,
+    SupervisorStats, Timestamp, ToolExchange, ToolName, ToolProgress, ToolResult, ToolTraits,
+    TurnId, TurnInput, UsageTotals, Verdict, View, ViewItem, Warning, WindowSource,
 };
 use llm_discovery_agent_core::{ToolCall, ToolError, ToolOutput, ToolSpec, Url};
 
@@ -71,6 +71,14 @@ fn config_types_construct_and_tune() {
         SupervisorConfig::new(),
         BudgetShare::new(),
     );
+    // 4.1: the supervisor and its data are built from outside; a `TurnHandle` comes only from `start`
+    let supervisor = Supervisor::new(SupervisorConfig::new().with_turn_timeout(None));
+    assert_eq!(supervisor.stats(), SupervisorStats::default());
+    assert_eq!(DrainReport::default().finished, 0);
+    assert!(matches!(
+        AdmissionError::NoSlot,
+        AdmissionError::NoSlot | AdmissionError::SessionBusy | AdmissionError::Closed
+    ));
     assert_eq!(config.budget.max_steps.get(), 3);
     assert_eq!(Priority::default(), Priority::Interactive);
     let _ = (

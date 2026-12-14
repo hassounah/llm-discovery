@@ -83,7 +83,9 @@ pub use skill::{
     SkillError, SkillName, SkillSelector, SkillSet, SkillSource, SkillTrust, ToolGating,
 };
 pub use sub::BudgetShare;
-pub use supervisor::{AdmissionError, DrainReport, SupervisorConfig, SupervisorStats};
+pub use supervisor::{
+    AdmissionError, DrainReport, Supervisor, SupervisorConfig, SupervisorStats, TurnHandle,
+};
 pub use tool::{
     FnTool, SourceTrust, Tool, ToolContext, ToolError, ToolExchange, ToolResult, ToolSet,
     ToolSource, ToolTraits,

@@ -53,6 +53,8 @@ pub(crate) struct TurnSetup<C> {
     pub(crate) priority: Priority,
     /// The session of a `run_in` turn.
     pub(crate) session: Option<Session>,
+    /// The session's busy mark when the supervisor took it at admission (D49).
+    pub(crate) busy: Option<Busy>,
 }
 
 /// A session turn after admission: the session is busy until the turn is dropped, and `state` is the window the
@@ -66,8 +68,11 @@ struct Binding {
 }
 
 /// Admission (TRD 3.7, D43, D46, D84): take the session, reload it when stale and close an open turn.
-async fn admit(session: Session) -> Result<Binding, AgentError> {
-    let busy = session.begin().ok_or(AdmissionError::SessionBusy)?;
+async fn admit(session: Session, taken: Option<Busy>) -> Result<Binding, AgentError> {
+    let busy = match taken {
+        Some(busy) => busy,
+        None => session.begin().ok_or(AdmissionError::SessionBusy)?,
+    };
     let mut state = session.refresh().await?;
     if let Some(open) = project::open_turn(&state.records) {
         obs::recovered_open_turn(&open);
@@ -167,7 +172,7 @@ pub(crate) async fn run<C: Send + Sync + 'static>(mut setup: TurnSetup<C>, emitt
     let started = Instant::now();
     let turn_id = setup.turn_id.clone();
     let binding = match setup.session.take() {
-        Some(session) => match admit(session).await {
+        Some(session) => match admit(session, setup.busy.take()).await {
             Ok(binding) => Some(binding),
             Err(error) => {
                 emitter.emit(AgentEvent::Failed(error)).await;
@@ -266,6 +271,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             stop,
             priority,
             session: _,
+            busy: _,
         } = setup;
         let refs = agent.pool.source().select(&agent.requirements);
         let Some(slot_ref) = refs.first().copied() else {

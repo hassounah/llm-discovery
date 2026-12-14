@@ -5,11 +5,12 @@
 
 use llm_discovery_agent::mock::MockChatModel;
 use llm_discovery_agent::{
-    Agent, AgentBuilder, AgentConfig, AgentError, AgentEvent, AgentRun, Approver, CancelReason,
-    CancelToken, ChatModel, ChatModelExt, ChatStream, ClientError, ContextManager, ContextOverflow,
-    DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, ErrorKind, HistoryStore, Hook,
-    MemoryStore, ModelPool, Protocol, ProviderId, RunOutcome, Session, StopReason, Tool,
-    ToolPolicy, ToolSet, Url, session_format, troubleshooting,
+    AdmissionError, Agent, AgentBuilder, AgentConfig, AgentError, AgentEvent, AgentRun, Approver,
+    CancelReason, CancelToken, ChatModel, ChatModelExt, ChatStream, ClientError, ContextManager,
+    ContextOverflow, DiscoveredEndpoint, DiscoveredModel, DrainReport, EndpointUrlError, ErrorKind,
+    HistoryStore, Hook, MemoryStore, ModelPool, Protocol, ProviderId, RunOutcome, Session,
+    StopReason, Supervisor, SupervisorConfig, SupervisorStats, Tool, ToolPolicy, ToolSet,
+    TurnHandle, Url, session_format, troubleshooting,
 };
 
 #[test]
@@ -50,6 +51,12 @@ fn agent_paths_resolve() {
     let _: Option<ModelPool> = None;
     let _: Option<Session> = None;
     let _: Option<ToolSet<()>> = None;
+    let _: Option<Supervisor> = None;
+    let _: Option<SupervisorConfig> = None;
+    let _: Option<TurnHandle> = None;
+    let _: Option<AdmissionError> = None;
+    let _: Option<DrainReport> = None;
+    let _: Option<SupervisorStats> = None;
     let _: fn(ModelPool) -> AgentBuilder<()> = llm_discovery_agent::agent::Agent::<()>::builder;
     let _ = llm_discovery_agent::testing::skill;
 }

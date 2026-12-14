@@ -22,7 +22,7 @@ use crate::pool::{ModelPool, ModelRequirements};
 use crate::redact::Redactor;
 use crate::run::turn::{self, TurnSetup};
 use crate::run::{AgentRun, StopHandle, TurnInput};
-use crate::session::Session;
+use crate::session::{Busy, Session};
 use crate::skill::{
     SelectAll, SkillName, SkillSelector, SkillSet, SkillSource, SkillTrust, ToolGating,
 };
@@ -376,7 +376,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
     ///
     /// The run needs a tokio runtime to be polled. Nothing happens until the first poll.
     pub fn run(&self, history: Vec<Message>, input: TurnInput, cx: RunContext<C>) -> AgentRun {
-        self.start(history, input, cx, None)
+        self.start(history, input, cx, None, None)
     }
 
     fn start(
@@ -385,6 +385,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
         input: TurnInput,
         cx: RunContext<C>,
         session: Option<Session>,
+        busy: Option<Busy>,
     ) -> AgentRun {
         let turn_id = TurnId::generate();
         let stop = StopHandle::with_token(cx.cancel.clone());
@@ -398,6 +399,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
             stop: stop.clone(),
             priority,
             session,
+            busy,
         };
         AgentRun::start(turn_id, stop, move |emitter| turn::run(setup, emitter))
     }
@@ -407,7 +409,18 @@ impl<C: Send + Sync + 'static> Agent<C> {
     /// A second concurrent `run_in` on the same session gives `AdmissionError::SessionBusy` at once, as the
     /// first and only event.
     pub fn run_in(&self, session: &Session, input: TurnInput, cx: RunContext<C>) -> AgentRun {
-        self.start(Vec::new(), input, cx, Some(session.clone()))
+        self.start(Vec::new(), input, cx, Some(session.clone()), None)
+    }
+
+    /// A `run_in` whose session the supervisor already took: `busy` is the mark it holds (D49).
+    pub(crate) fn run_admitted(
+        &self,
+        session: &Session,
+        busy: Busy,
+        input: TurnInput,
+        cx: RunContext<C>,
+    ) -> AgentRun {
+        self.start(Vec::new(), input, cx, Some(session.clone()), Some(busy))
     }
 
     /// The configuration.
