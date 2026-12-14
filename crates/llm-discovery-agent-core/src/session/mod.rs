@@ -219,7 +219,7 @@ impl Session {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cached(&self) -> SessionState {
+    pub(crate) fn cached(&self) -> SessionState {
         self.cache().state.clone()
     }
 

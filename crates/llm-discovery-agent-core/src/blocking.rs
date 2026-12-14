@@ -1,0 +1,471 @@
+//! A blocking mirror of the async API, behind the `blocking` feature (D51, D99).
+//!
+//! The seams stay async. This module only wraps the entry points: [`Agent`], [`Session`] and the event
+//! iterator [`RunIter`]. A closure for a tool or an approver is written with `FnTool::blocking` or
+//! `ApproverFn::blocking`, which run it on `spawn_blocking`.
+//!
+//! Every turn and every session call runs on a private two-worker runtime named `llm-discovery-agent-blocking`,
+//! with time enabled, created on first use and kept for the life of the process. The caller waits on a channel,
+//! so the calls are legal from any thread: a plain thread, a `spawn_blocking` thread, or an async worker. On an
+//! async worker the call blocks that worker, which is an anti-pattern, but it cannot deadlock, because the work
+//! never runs on the caller's runtime.
+//!
+//! A process can therefore hold two private blocking runtimes: the client's and this one (K11). They are
+//! separate and each has its own two threads.
+//!
+//! Dropping a [`RunIter`] cancels the turn at once, even while the model is silent.
+//!
+//! Deliberately absent: the supervisor, a `Stream` implementation and `next().await`.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use llm_discovery_agent_core::blocking::Agent;
+//! use llm_discovery_agent_core::{AgentEvent, ModelPool};
+//!
+//! # fn demo(pool: ModelPool) -> Result<(), Box<dyn std::error::Error>> {
+//! let agent = Agent::new(llm_discovery_agent_core::Agent::builder(pool).build()?);
+//! for event in agent.ask("hello") {
+//!     if let AgentEvent::Finished(outcome) = event {
+//!         println!("{:?}", outcome.reply);
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+use std::fmt;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, OnceLock};
+
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{Semaphore, oneshot};
+
+use crate::agent::RunContext;
+use crate::error::{AgentError, StoreError};
+use crate::event::AgentEvent;
+use crate::ids::{Seq, SessionId, TurnId};
+use crate::outcome::{CancelReason, RunOutcome};
+use crate::run::{AgentRun, StopHandle, TurnInput};
+use crate::session::{HistoryStore, LoadReport, SessionState};
+use crate::{Message, obs};
+
+/// Events that wait for the consumer before the forwarder stops asking the turn for more (D23).
+const ITER_BUFFER: usize = 64;
+
+static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+
+/// Forwarding tasks that have been started and have not ended.
+static ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn runtime() -> Result<&'static Runtime, String> {
+    RUNTIME
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("llm-discovery-agent-blocking")
+                .enable_time()
+                .build()
+                .map_err(|e| format!("failed to start the blocking runtime: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Runs `future` on the private runtime and waits for its result.
+fn run_blocking<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    let runtime = runtime()?;
+    let (tx, rx) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = tx.send(future.await);
+    });
+    rx.recv()
+        .map_err(|_| "the call ended without a result".to_owned())
+}
+
+/// The number of turn-forwarding tasks still running. A test hook: after a [`RunIter`] is dropped it reaches 0.
+#[cfg(feature = "__test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn alive_runs() -> usize {
+    ALIVE.load(Ordering::SeqCst)
+}
+
+/// Counts one forwarding task from before it is spawned until it ends.
+struct Alive;
+
+impl Alive {
+    fn new() -> Self {
+        ALIVE.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The blocking [`crate::Agent`]. Cloning is cheap.
+///
+/// # Example
+///
+/// ```no_run
+/// use llm_discovery_agent_core::blocking;
+///
+/// # fn demo(agent: llm_discovery_agent_core::Agent) {
+/// let agent = blocking::Agent::new(agent);
+/// let outcome = agent.ask("hi").outcome();
+/// # let _ = outcome;
+/// # }
+/// ```
+pub struct Agent<C = ()> {
+    inner: crate::Agent<C>,
+}
+
+impl<C> Clone for Agent<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<C> From<crate::Agent<C>> for Agent<C> {
+    fn from(inner: crate::Agent<C>) -> Self {
+        Self { inner }
+    }
+}
+
+impl<C> Agent<C> {
+    /// Wraps an async agent.
+    #[must_use]
+    pub fn new(agent: crate::Agent<C>) -> Self {
+        Self { inner: agent }
+    }
+
+    /// The async agent, for its configuration and pool.
+    #[must_use]
+    pub fn as_async(&self) -> &crate::Agent<C> {
+        &self.inner
+    }
+}
+
+impl Agent<()> {
+    /// One transient turn with `RunContext::default()` (D103).
+    pub fn ask(&self, text: impl Into<String>) -> RunIter {
+        RunIter::start(self.inner.ask(text))
+    }
+
+    /// One session turn with `RunContext::default()` (D103).
+    pub fn chat(&self, session: &Session, text: impl Into<String>) -> RunIter {
+        RunIter::start(self.inner.chat(session.as_async(), text))
+    }
+}
+
+impl<C: Send + Sync + 'static> Agent<C> {
+    /// One turn over an explicit history. Nothing is persisted.
+    pub fn run(&self, history: Vec<Message>, input: TurnInput, cx: RunContext<C>) -> RunIter {
+        RunIter::start(self.inner.run(history, input, cx))
+    }
+
+    /// One turn in a session. A second concurrent turn on the same session gives `SessionBusy` as the first
+    /// and only event.
+    pub fn run_in(&self, session: &Session, input: TurnInput, cx: RunContext<C>) -> RunIter {
+        RunIter::start(self.inner.run_in(session.as_async(), input, cx))
+    }
+}
+
+impl<C> fmt::Debug for Agent<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("blocking::Agent").finish_non_exhaustive()
+    }
+}
+
+/// The events of a turn, as an iterator. The last item is `Finished` or `Failed`. **Dropping it cancels the
+/// turn at once**, even while the model is silent.
+pub struct RunIter {
+    turn_id: TurnId,
+    events: Receiver<AgentEvent>,
+    credits: Arc<Semaphore>,
+    stop: StopHandle,
+    // Dropping the sender wakes the forwarder, which cancels the turn.
+    _drop_signal: oneshot::Sender<()>,
+}
+
+impl RunIter {
+    fn start(run: AgentRun) -> Self {
+        let turn_id = run.turn_id().clone();
+        let stop = run.stop_handle();
+        let (tx, events) = mpsc::channel();
+        let credits = Arc::new(Semaphore::new(ITER_BUFFER));
+        let (drop_signal, drop_rx) = oneshot::channel();
+        let iter = Self {
+            turn_id,
+            events,
+            credits: Arc::clone(&credits),
+            stop,
+            _drop_signal: drop_signal,
+        };
+        match runtime() {
+            Ok(runtime) => {
+                let alive = Alive::new();
+                runtime.spawn(forward(run, tx, credits, drop_rx, alive));
+            }
+            Err(reason) => {
+                let _ = tx.send(AgentEvent::Failed(AgentError::internal(&reason)));
+            }
+        }
+        iter
+    }
+
+    /// The turn's id.
+    #[must_use]
+    pub fn turn_id(&self) -> &TurnId {
+        &self.turn_id
+    }
+
+    /// Cancels the turn. The iterator then ends with the `Cancelled` outcome.
+    pub fn cancel(&self, reason: CancelReason) {
+        self.stop.cancel(reason);
+    }
+
+    /// A handle that cancels the turn from another thread.
+    #[must_use]
+    pub fn stop_handle(&self) -> StopHandle {
+        self.stop.clone()
+    }
+
+    /// Drains the iterator and returns the outcome. A `Failed` event is the `Err`.
+    ///
+    /// # Errors
+    ///
+    /// The `AgentError` of a `Failed` event.
+    pub fn outcome(self) -> Result<RunOutcome, AgentError> {
+        self.outcome_with(|_| {})
+    }
+
+    /// Like [`outcome`](Self::outcome), calling `f` with every event first.
+    ///
+    /// # Errors
+    ///
+    /// The `AgentError` of a `Failed` event.
+    pub fn outcome_with(
+        mut self,
+        mut f: impl FnMut(&AgentEvent),
+    ) -> Result<RunOutcome, AgentError> {
+        for event in &mut self {
+            f(&event);
+            match event {
+                AgentEvent::Finished(outcome) => return Ok(outcome),
+                AgentEvent::Failed(error) => return Err(error),
+                _ => {}
+            }
+        }
+        Err(AgentError::internal(
+            "the run ended without a terminal event",
+        ))
+    }
+}
+
+impl Iterator for RunIter {
+    type Item = AgentEvent;
+
+    fn next(&mut self) -> Option<AgentEvent> {
+        let event = self.events.recv().ok()?;
+        self.credits.add_permits(1);
+        Some(event)
+    }
+}
+
+impl fmt::Debug for RunIter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunIter")
+            .field("turn_id", &self.turn_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Drives the turn on the private runtime and hands its events to the iterator, at most `ITER_BUFFER` ahead of
+/// the consumer. It stops, and cancels the turn, as soon as the iterator is dropped.
+async fn forward(
+    mut run: AgentRun,
+    tx: mpsc::Sender<AgentEvent>,
+    credits: Arc<Semaphore>,
+    mut dropped: oneshot::Receiver<()>,
+    _alive: Alive,
+) {
+    loop {
+        let permit = tokio::select! {
+            biased;
+            _ = &mut dropped => break,
+            permit = credits.acquire() => permit,
+        };
+        let Ok(permit) = permit else {
+            break;
+        };
+        permit.forget();
+        let event = tokio::select! {
+            biased;
+            _ = &mut dropped => break,
+            event = run.next() => event,
+        };
+        match event {
+            Some(event) => {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+            None => return,
+        }
+    }
+    run.cancel(CancelReason::User);
+}
+
+/// The blocking [`crate::Session`]. Cloning is cheap, and a clone is the same session.
+///
+/// The two are interchangeable: [`as_async`](Self::as_async) borrows the inner session and `From` wraps one.
+#[derive(Clone)]
+pub struct Session {
+    inner: crate::Session,
+}
+
+fn store_failure(reason: String) -> StoreError {
+    StoreError::backend(reason)
+}
+
+impl Session {
+    /// Opens an existing session: takes the writer lock and loads the records. A second open of the same id
+    /// gives `StoreError::Locked` at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Session::open`].
+    pub fn open(store: Arc<dyn HistoryStore>, id: SessionId) -> Result<Opened, StoreError> {
+        run_blocking(async move { crate::Session::open(store, id).await })
+            .map_err(store_failure)?
+            .map(Opened::wrap)
+    }
+
+    /// Opens a session, creating it when it is missing.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Session::open_or_create`].
+    pub fn open_or_create(
+        store: Arc<dyn HistoryStore>,
+        id: SessionId,
+    ) -> Result<Opened, StoreError> {
+        run_blocking(async move { crate::Session::open_or_create(store, id).await })
+            .map_err(store_failure)?
+            .map(Opened::wrap)
+    }
+
+    /// Imports `history` into a session that has no records yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Session::seed`].
+    pub fn seed(
+        store: Arc<dyn HistoryStore>,
+        id: SessionId,
+        history: Vec<Message>,
+    ) -> Result<Session, StoreError> {
+        run_blocking(async move { crate::Session::seed(store, id, history).await })
+            .map_err(store_failure)?
+            .map(Session::from)
+    }
+
+    /// A multi-turn session over a fresh `MemoryStore`, with a generated id.
+    #[must_use]
+    pub fn transient() -> Session {
+        Self {
+            inner: crate::Session::transient(),
+        }
+    }
+
+    /// The session's id.
+    #[must_use]
+    pub fn id(&self) -> &SessionId {
+        self.inner.id()
+    }
+
+    /// The live window, reloaded first when it may be stale. When the private runtime cannot start, the
+    /// cached window.
+    #[must_use]
+    pub fn state(&self) -> SessionState {
+        let inner = self.inner.clone();
+        run_blocking(async move { inner.state().await }).unwrap_or_else(|_| self.inner.cached())
+    }
+
+    /// The projected live window: what the model would see next. Empty when the private runtime cannot start.
+    #[must_use]
+    pub fn history(&self) -> Vec<Message> {
+        let inner = self.inner.clone();
+        run_blocking(async move { inner.history().await }).unwrap_or_default()
+    }
+
+    /// Hides the history from the model (a new generation, D87).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Session::reset`].
+    pub fn reset(&self) -> Result<Seq, StoreError> {
+        let inner = self.inner.clone();
+        run_blocking(async move { inner.reset().await }).map_err(store_failure)?
+    }
+
+    /// The async session, for the entry points that take one.
+    #[must_use]
+    pub fn as_async(&self) -> &crate::Session {
+        &self.inner
+    }
+}
+
+impl From<crate::Session> for Session {
+    fn from(inner: crate::Session) -> Self {
+        Self { inner }
+    }
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("blocking::Session")
+            .field("id", self.inner.id())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The result of opening a session: the session and what loading it repaired. Destructure it with `..`, because
+/// it is `#[non_exhaustive]`.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct Opened {
+    /// The open session.
+    pub session: Session,
+    /// What the load skipped or repaired.
+    pub report: LoadReport,
+}
+
+impl Opened {
+    fn wrap(opened: crate::Opened) -> Self {
+        Self {
+            session: Session::from(opened.session),
+            report: opened.report,
+        }
+    }
+
+    /// The session, logging a warning when the report is not clean (D103).
+    #[must_use]
+    pub fn into_session(self) -> Session {
+        if !self.report.is_clean() {
+            obs::load_report_not_clean(&self.report);
+        }
+        self.session
+    }
+}

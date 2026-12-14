@@ -16,6 +16,9 @@ pub use llm_discovery_client::{
 };
 
 pub mod agent;
+#[cfg(feature = "blocking")]
+#[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
+pub mod blocking;
 pub mod config;
 pub mod context;
 pub mod error;

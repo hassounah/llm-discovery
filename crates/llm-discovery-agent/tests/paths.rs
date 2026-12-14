@@ -106,7 +106,17 @@ mod context_paths {
 }
 
 #[cfg(feature = "blocking")]
-mod blocking_paths {}
+mod blocking_paths {
+    use llm_discovery_agent::blocking::{Agent, Opened, RunIter, Session};
+
+    #[test]
+    fn blocking_paths_resolve() {
+        let _: Option<Agent> = None;
+        let _: Option<Opened> = None;
+        let _: Option<RunIter> = None;
+        let _: Option<Session> = None;
+    }
+}
 
 #[cfg(feature = "schemars")]
 mod schemars_paths {
