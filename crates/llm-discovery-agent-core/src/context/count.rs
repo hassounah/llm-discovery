@@ -1,9 +1,18 @@
-//! The heuristic token counter (D37, D109).
+//! The heuristic token counter, its calibration and the panic guard around a custom counter (D37, D90, D109).
 
+use futures_util::FutureExt as _;
 use llm_discovery_client::{AiMessage, ChatRequest, ContentPart, Message, ToolOutput};
 
 use super::{TokenCounter, TokenEstimate};
 use crate::ids::BoxFuture;
+use crate::pool::ModelSlot;
+
+/// The smallest learned prose ratio, in characters per token.
+const MIN_PROSE_RATIO: f64 = 2.0;
+/// The largest learned prose ratio, in characters per token.
+const MAX_PROSE_RATIO: f64 = 6.0;
+/// The share of a new sample that enters the moving average.
+const EWMA_WEIGHT: f64 = 0.3;
 
 /// Tokens each message adds for its framing.
 const MESSAGE_OVERHEAD: f64 = 4.0;
@@ -103,10 +112,20 @@ impl HeuristicCounter {
                     ToolOutput::Json { value, .. } => {
                         self.text_tokens(&value.to_string(), Class::Code)
                     }
-                    _ => 0.0,
+                    // a result kind this version does not know counts as its JSON text, never as nothing
+                    other => self.text_tokens(
+                        &serde_json::to_string(other).unwrap_or_default(),
+                        Class::Code,
+                    ),
                 },
                 _ => 0.0,
             }
+    }
+
+    /// Tokens of one text, padded; what a prompt section or a catalogue entry costs.
+    #[must_use]
+    pub(crate) fn text_estimate(&self, text: &str) -> u64 {
+        pad(self.text_tokens(text, Class::Auto), self.padding)
     }
 
     fn ai_tokens(&self, message: &AiMessage) -> f64 {
@@ -141,7 +160,9 @@ impl HeuristicCounter {
         for piece in text.split_inclusive(char::is_whitespace) {
             let word = piece.trim_end_matches(char::is_whitespace);
             let ascii_len = word.chars().filter(char::is_ascii).count();
-            let trailing = piece.len() - word.len();
+            // Only ASCII whitespace is counted here; a non-ASCII one (U+00A0, U+3000) is a scalar already
+            // counted in `non_ascii`.
+            let trailing = piece[word.len()..].chars().filter(char::is_ascii).count();
             let base64_like = word.chars().count() >= BASE64_MIN_RUN
                 && word
                     .chars()
@@ -185,6 +206,98 @@ fn pad(tokens: f64, padding: f64) -> u64 {
 impl TokenCounter for HeuristicCounter {
     fn count<'a>(&'a self, request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate> {
         Box::pin(std::future::ready(self.estimate(request)))
+    }
+}
+
+/// The prose ratio learned for one slot from the server's reported `input_tokens` (D37).
+///
+/// A moving average clamped to 2.0-6.0 characters per token. A reply the silent-truncation guard flagged never
+/// teaches it (D41): the server counted a prompt it had cut.
+///
+/// # Example
+///
+/// ```ignore
+/// let mut calibration = Calibration::new();
+/// calibration.learn(1000, 1500, 1.0, false);
+/// assert!(calibration.ratio() < 4.0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Calibration {
+    ratio: f64,
+}
+
+impl Calibration {
+    /// The starting point: 4 characters per token.
+    pub(crate) fn new() -> Self {
+        Self { ratio: 4.0 }
+    }
+
+    /// The learned prose ratio.
+    pub(crate) fn ratio(&self) -> f64 {
+        self.ratio
+    }
+
+    /// A counter that uses the learned ratio.
+    pub(crate) fn counter(&self, media_tokens: u64, padding: f64) -> HeuristicCounter {
+        HeuristicCounter::new()
+            .with_prose_ratio(self.ratio)
+            .with_media_tokens(media_tokens)
+            .with_padding(padding)
+    }
+
+    /// Learns from one reply. `estimated` is the padded estimate made with the current ratio, `reported` the
+    /// server's `input_tokens`, `padding` the factor inside `estimated`. Returns whether it learned.
+    ///
+    /// The whole prompt is treated as prose, so the learned ratio is the one that would have made the estimate
+    /// match; code and media keep their fixed costs, which makes this slightly cautious on code-heavy prompts.
+    pub(crate) fn learn(
+        &mut self,
+        estimated: u64,
+        reported: u64,
+        padding: f64,
+        flagged: bool,
+    ) -> bool {
+        if flagged || estimated == 0 || reported == 0 || !(padding.is_finite() && padding > 0.0) {
+            return false;
+        }
+        let unpadded = estimated as f64 / padding;
+        let sample = self.ratio * unpadded / reported as f64;
+        if !sample.is_finite() {
+            return false;
+        }
+        let blended = (1.0 - EWMA_WEIGHT) * self.ratio + EWMA_WEIGHT * sample;
+        self.ratio = blended.clamp(MIN_PROSE_RATIO, MAX_PROSE_RATIO);
+        true
+    }
+}
+
+impl Default for Calibration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Counts with `counter`, and with `fallback` when the counter panics (D90, SH3). The panic payload is
+/// dropped, never logged; the second value says whether the fallback answered.
+pub(crate) async fn count_with_fallback(
+    counter: &dyn TokenCounter,
+    slot: &ModelSlot,
+    request: &ChatRequest,
+    fallback: &HeuristicCounter,
+) -> (TokenEstimate, bool) {
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        counter.count_for(slot, request)
+    }));
+    let answered = match attempt {
+        Ok(future) => std::panic::AssertUnwindSafe(future)
+            .catch_unwind()
+            .await
+            .ok(),
+        Err(_) => None,
+    };
+    match answered {
+        Some(estimate) => (estimate, false),
+        None => (fallback.estimate(request), true),
     }
 }
 
@@ -313,5 +426,122 @@ mod tests {
         assert_eq!(counter.count(&request).await, counter.estimate(&request));
         let shared: std::sync::Arc<dyn TokenCounter> = std::sync::Arc::new(counter);
         assert_eq!(shared.count(&request).await, counter.estimate(&request));
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use llm_discovery_client::{ChatRequest, Message, ToolOutput};
+
+    use super::*;
+    use crate::testing::mock_slot;
+
+    struct Panics {
+        in_call: bool,
+    }
+
+    impl TokenCounter for Panics {
+        fn count<'a>(&'a self, _request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate> {
+            if self.in_call {
+                panic!("boom in count");
+            }
+            Box::pin(async { panic!("boom in the future") })
+        }
+    }
+
+    struct Fixed(u64);
+
+    impl TokenCounter for Fixed {
+        fn count<'a>(&'a self, _request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate> {
+            Box::pin(std::future::ready(TokenEstimate::new(self.0, true)))
+        }
+    }
+
+    #[test]
+    fn calibration_moves_toward_the_reported_count_and_stays_in_range() {
+        let mut c = Calibration::new();
+        assert_eq!(c.ratio(), 4.0);
+        // the server counted 1.5x the estimate: fewer characters per token
+        assert!(c.learn(1000, 1500, 1.0, false));
+        assert!(c.ratio() < 4.0 && c.ratio() > 2.0, "{}", c.ratio());
+        for _ in 0..50 {
+            c.learn(1000, 100_000, 1.0, false);
+        }
+        assert_eq!(c.ratio(), 2.0, "clamped at the floor");
+        let mut c = Calibration::new();
+        for _ in 0..50 {
+            c.learn(1000, 10, 1.0, false);
+        }
+        assert_eq!(c.ratio(), 6.0, "clamped at the ceiling");
+    }
+
+    #[test]
+    fn calibration_ignores_a_flagged_reply_and_empty_numbers() {
+        let mut c = Calibration::new();
+        assert!(
+            !c.learn(1000, 100, 1.0, true),
+            "a truncated prompt teaches nothing"
+        );
+        assert!(!c.learn(0, 100, 1.0, false));
+        assert!(!c.learn(1000, 0, 1.0, false));
+        assert!(!c.learn(1000, 100, 0.0, false));
+        assert!(!c.learn(1000, 100, f64::NAN, false));
+        assert_eq!(c, Calibration::new());
+    }
+
+    #[test]
+    fn padding_is_taken_out_before_learning() {
+        let mut padded = Calibration::new();
+        let mut plain = Calibration::new();
+        padded.learn(1150, 1000, 1.15, false);
+        plain.learn(1000, 1000, 1.0, false);
+        assert!((padded.ratio() - plain.ratio()).abs() < 1e-9);
+        assert_eq!(plain.ratio(), 4.0, "an exact estimate changes nothing");
+    }
+
+    #[test]
+    fn a_learned_ratio_changes_the_prose_count() {
+        let request = ChatRequest::new(vec![Message::human("abcd ".repeat(100))]);
+        let learned = Calibration { ratio: 2.0 };
+        let before = Calibration::new()
+            .counter(768, 1.0)
+            .estimate(&request)
+            .tokens;
+        let after = learned.counter(768, 1.0).estimate(&request).tokens;
+        assert!(after > before);
+        assert_eq!(Calibration::default(), Calibration::new());
+    }
+
+    #[tokio::test]
+    async fn a_panicking_counter_gives_the_heuristic_count() {
+        let slot = mock_slot();
+        let request = ChatRequest::new(vec![Message::human("hello there friend")]);
+        let fallback = HeuristicCounter::new();
+        for in_call in [true, false] {
+            let (estimate, fell_back) =
+                count_with_fallback(&Panics { in_call }, &slot, &request, &fallback).await;
+            assert!(fell_back);
+            assert_eq!(estimate, fallback.estimate(&request));
+        }
+        let (estimate, fell_back) =
+            count_with_fallback(&Fixed(77), &slot, &request, &fallback).await;
+        assert_eq!((estimate.tokens, fell_back), (77, false));
+    }
+
+    #[test]
+    fn non_text_results_and_non_ascii_whitespace_are_counted_once() {
+        let counter = HeuristicCounter::new().with_padding(1.0);
+        let json = ToolOutput::json(serde_json::json!({"a": 1, "b": [1, 2, 3]}));
+        let call = llm_discovery_client::ToolCall::new("1", "t", serde_json::json!({}));
+        let request = ChatRequest::new(vec![Message::tool(&call, json)]);
+        assert!(counter.estimate(&request).tokens > 4);
+        // "a" + U+3000 + "b": two ASCII letters and one non-ASCII scalar
+        let wide = ChatRequest::new(vec![Message::human("a\u{3000}b")]);
+        let plain = ChatRequest::new(vec![Message::human("a b")]);
+        let n = counter.estimate(&wide).tokens;
+        assert!(n <= counter.estimate(&plain).tokens + 1, "{n}");
+        // the non-ASCII space alone is one token, not one per byte
+        let only = ChatRequest::new(vec![Message::human("\u{3000}")]);
+        assert_eq!(counter.estimate(&only).tokens, 4 + 1);
     }
 }

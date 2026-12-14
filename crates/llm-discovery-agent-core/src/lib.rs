@@ -45,8 +45,8 @@ pub use config::{
 };
 pub use context::{
     CatalogueTrim, ContextBudgetSummary, ContextManager, ContextOverflowStop, FitInput, FitReport,
-    Origin, PromptSection, PromptSource, SectionBody, SectionPriority, SummaryOutcome,
-    TokenCounter, TokenEstimate, View, ViewItem, WindowSource,
+    Origin, PromptSection, PromptSource, ReplyObservation, SectionBody, SectionPriority,
+    SummaryOutcome, TokenCounter, TokenEstimate, View, ViewItem, WindowSource,
 };
 #[cfg(feature = "context")]
 pub use context::{
