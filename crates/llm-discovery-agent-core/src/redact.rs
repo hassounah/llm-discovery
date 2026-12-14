@@ -154,6 +154,47 @@ impl Redactor {
         hold
     }
 
+    /// The length in bytes of the longest registered literal; 0 when there is none.
+    pub(crate) fn longest_literal(&self) -> usize {
+        self.literals.iter().map(String::len).max().unwrap_or(0)
+    }
+
+    /// Where a stream that is skipping the rest of an over-long word resumes (2.2-R1). `combined` is the
+    /// literal-only `context` (the last bytes of the text that was masked) followed by new text. The skip ends at
+    /// the first break in the new text, unless a registered literal that started before that break runs past it:
+    /// then it ends at the next break after the literal. `None` means still skipping: no break yet, or a literal
+    /// that began before the break may still be completing at the end of `combined`.
+    pub(crate) fn skip_end(&self, combined: &str, context: usize) -> Option<usize> {
+        let mut from = context;
+        loop {
+            let brk = from + combined.get(from..)?.find(is_break)?;
+            let mut moved: Option<usize> = None;
+            for literal in &self.literals {
+                for (start, _) in combined.match_indices(literal.as_str()) {
+                    let end = start + literal.len();
+                    if start < brk && end > brk {
+                        moved = moved.max(Some(end));
+                    }
+                }
+                let partial = combined
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .filter(|at| *at < brk)
+                    .any(|at| {
+                        let rest = &combined[at..];
+                        rest.len() < literal.len() && literal.starts_with(rest)
+                    });
+                if partial {
+                    return None;
+                }
+            }
+            match moved {
+                Some(end) => from = end,
+                None => return Some(brk),
+            }
+        }
+    }
+
     /// The length of the longest suffix of `pending` that is a prefix of a registered literal and has 4 bytes
     /// or more; 0 when there is none. A stream that dies drops such a tail instead of showing a partial secret.
     pub(crate) fn literal_tail(&self, pending: &str) -> usize {
