@@ -35,17 +35,14 @@ pub fn check_stderr(success: bool, stderr: &str) -> Vec<String> {
 
 /// Builds the fixture and checks the message.
 ///
-/// While the fixture directory does not exist (before step 2.1 adds it) this prints a notice and reports
-/// nothing.
-///
 /// # Errors
 ///
-/// Returns a message when the lockfile cannot be copied or `cargo` cannot be run.
+/// Returns a message when the fixture directory is missing (a check that finds nothing to check must not
+/// pass), the lockfile cannot be copied or `cargo` cannot be run.
 pub fn run(root: &Path) -> Result<Vec<String>, String> {
     let fixture = root.join(FIXTURE);
     if !fixture.is_dir() {
-        println!("check-diagnostics: no fixture at {FIXTURE} yet; nothing to check");
-        return Ok(Vec::new());
+        return Err(format!("the fixture directory {FIXTURE} does not exist"));
     }
     // The workspace lockfile makes the fixture resolve the same versions as the workspace.
     fs::copy(root.join("Cargo.lock"), fixture.join("Cargo.lock"))
@@ -125,21 +122,18 @@ error: aborting due to 1 previous error
     }
 
     #[test]
-    fn with_no_fixture_the_command_reports_nothing() {
+    fn with_no_fixture_the_command_fails_closed() {
         let dir = std::env::temp_dir().join(format!("xtask-diag-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("dir");
         let result = run(&dir);
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(result, Ok(Vec::new()));
+        let error = result.expect_err("a missing fixture is an error");
+        assert!(error.contains("does not exist"), "{error}");
     }
 
     #[test]
-    fn the_real_tree_has_no_fixture_yet_or_the_command_checks_it() {
-        // While the fixture is absent this is the notice path; once it exists the other tests of
-        // the suite cover the build, so only the absent case is asserted here.
+    fn the_real_fixture_exists_in_the_tree() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        if !root.join(FIXTURE).is_dir() {
-            assert_eq!(run(&root), Ok(Vec::new()));
-        }
+        assert!(root.join(FIXTURE).join("Cargo.toml").is_file());
     }
 }

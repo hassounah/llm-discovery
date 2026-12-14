@@ -25,9 +25,9 @@ const EXPECTED_FORMAT_VERSION: u64 = 61;
 /// Whether `run` scans the client crate. It was off until step 2.1c gave the client a public surface (B-M9).
 const SCAN_CLIENT: bool = true;
 
-/// Whether `run` scans `llm-discovery-agent-core`. Off until the vocabulary of step 2.1 gives it the
-/// canary items; the MP3 review commit flips it.
-const SCAN_AGENT: bool = false;
+/// Whether `run` scans `llm-discovery-agent-core`. It was off until the vocabulary of step 2.1 gave it the
+/// canary items; the MP3 review commit turned it on.
+const SCAN_AGENT: bool = true;
 
 /// Public items of `llm-discovery` that must appear in the rustdoc JSON. If none of the usual ones
 /// is seen the document was not read correctly, and an empty result would mean nothing.
