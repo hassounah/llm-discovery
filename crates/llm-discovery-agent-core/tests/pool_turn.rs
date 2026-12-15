@@ -1068,3 +1068,62 @@ async fn m8_a_cut_off_notice_survives_a_fallback_redo() {
         "the redo on b carries the notice: {seen}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn m9_a_turn_waiting_for_another_turns_refresh_ends_at_its_own_deadline() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let failing = || {
+        let mut model = MockChatModel::new("primary");
+        for _ in 0..6 {
+            model = model.fail(MockFailure::Status(500));
+        }
+        model
+    };
+    let (_, p) = shared(failing());
+    let pool = ModelPool::builder()
+        .model(p, None)
+        .record_source(Slow {
+            calls: Arc::clone(&calls),
+            delay: Some(Duration::from_secs(30)),
+        })
+        .refresh(
+            RefreshPolicy::default()
+                .with_scope(RefreshScope::Any)
+                .with_timeout(Duration::from_secs(60)),
+        )
+        .build()
+        .unwrap();
+    let slow = AgentBuilder::new(pool.clone()).build().unwrap();
+    let config = AgentConfig::default().with_budget(
+        llm_discovery_agent_core::Budget::default().with_deadline(Duration::from_secs(3)),
+    );
+    let short = AgentBuilder::new(pool).config(config).build().unwrap();
+    let started = Instant::now();
+    let (_, b) = tokio::join!(ask(&slow, "one"), async {
+        // let the first turn reach the refresh and take the gate
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let events = ask(&short, "two").await;
+        (events, Instant::now())
+    });
+    let (events, ended) = b;
+    assert!(
+        matches!(
+            outcome(&events).stop,
+            StopReason::Budget {
+                kind: BudgetKind::Deadline,
+                ..
+            }
+        ),
+        "{:?}",
+        outcome(&events).stop
+    );
+    assert!(
+        ended.duration_since(started) < Duration::from_secs(10),
+        "ended at its own deadline, not after the other turn's refresh"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the source was called once"
+    );
+}

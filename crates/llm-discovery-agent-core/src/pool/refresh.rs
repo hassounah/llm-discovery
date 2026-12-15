@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use llm_discovery::DiscoveredModel;
 use llm_discovery_client::{ApiKey, ChatModel, ModelInfo, Url, chat_model_with};
+use tokio::time::Instant;
 
 use super::iface::{RefreshBounds, RefreshReport};
 use super::limits::origin_key;
@@ -32,10 +33,21 @@ impl PoolState {
         };
         // single flight: a turn that finds a refresh in flight waits for it, and takes its result when it answered
         let seen = self.refresh_done.load(Ordering::SeqCst);
+        // the turn's time is fixed before the wait: the wait counts against it
+        let limit = bounds.remaining.map(|left| Instant::now() + left);
         let _gate = tokio::select! {
             biased;
             () = bounds.cancel.cancelled() => {
                 obs::refresh_cut_short(true);
+                return RefreshReport::default();
+            }
+            () = async {
+                match limit {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                obs::refresh_cut_short(false);
                 return RefreshReport::default();
             }
             gate = self.refresh_gate.lock() => gate,
@@ -46,9 +58,15 @@ impl PoolState {
                 ..RefreshReport::default()
             };
         }
-        let budget = bounds
-            .remaining
-            .map_or(self.refresh.timeout, |left| left.min(self.refresh.timeout));
+        // what is left of the turn's time after the wait
+        let budget = limit.map_or(self.refresh.timeout, |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(self.refresh.timeout)
+        });
+        if budget.is_zero() {
+            obs::refresh_cut_short(false);
+            return RefreshReport::default();
+        }
         let fetched = tokio::select! {
             biased;
             () = bounds.cancel.cancelled() => {
