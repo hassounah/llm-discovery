@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
-    AgentError, ApiKey, ChatModel, ConfigError, DiscoveredModel, LoadState, ModelCard,
-    ModelFeature, ModelInfo, ModelPool, ModelRequirements, ModelSelector, ModelSlot, OriginLimits,
-    Protocol, ProviderId, ServerTraits, SlotOptions, SlotTier, Support, Url,
+    AgentError, ApiKey, ChatModel, ConfigError, DiscoveredModel, InOrder, LoadState, ModelCard,
+    ModelFeature, ModelInfo, ModelPool, ModelPoolBuilder, ModelRequirements, ModelSelector,
+    ModelSlot, OriginLimits, Protocol, ProviderId, ServerTraits, SlotOptions, SlotTier, Support,
+    Url,
 };
 
 const CANARY: &str = "sk-canary-0123456789-abcdef";
@@ -169,6 +170,53 @@ fn a_selector_replaces_the_ranking_and_a_panic_gives_the_builtin_one() {
         ["a", "b"],
         "the built-in ranking"
     );
+}
+
+#[test]
+fn in_order_keeps_builder_order_and_the_last_of_in_order_and_selector_wins() {
+    // the loaded slot with the largest context is added last: the ranking would put it first
+    let build = |builder: ModelPoolBuilder| {
+        builder
+            .model(model("a"), None)
+            .model(model("b"), Some(card(LoadState::NotLoaded, Some(4096))))
+            .model(model("c"), Some(card(LoadState::Loaded, Some(65536))))
+            .build()
+            .unwrap()
+    };
+    let need = ModelRequirements::default();
+    assert_eq!(names(&build(ModelPool::builder()), &need)[0], "c");
+    let declared = build(ModelPool::builder().in_order());
+    assert_eq!(names(&declared, &need), ["a", "b", "c"]);
+    // a known absent feature is still filtered out
+    let pool = ModelPool::builder()
+        .in_order()
+        .model(
+            Arc::new(
+                MockChatModel::new("no-tools")
+                    .with_support(ModelFeature::Tools, Support::NotReported),
+            ),
+            None,
+        )
+        .model(model("any"), None)
+        .build()
+        .unwrap();
+    let tools = ModelRequirements::default().with_feature(ModelFeature::Tools);
+    assert_eq!(names(&pool, &tools), ["any"]);
+    // `selector` after `in_order` wins, and `in_order` after `selector` wins
+    let reversed = build(ModelPool::builder().in_order().selector(Reverse));
+    assert_eq!(names(&reversed, &need), ["c", "b", "a"]);
+    let declared = build(ModelPool::builder().selector(Reverse).in_order());
+    assert_eq!(names(&declared, &need), ["a", "b", "c"]);
+    // a pool of one slot always uses that model
+    let single = ModelPool::builder()
+        .in_order()
+        .model(model("only"), None)
+        .build()
+        .unwrap();
+    assert_eq!(names(&single, &need), ["only"]);
+    // the shipped selector is public and works through `selector` too
+    let explicit = build(ModelPool::builder().selector(InOrder));
+    assert_eq!(names(&explicit, &need), ["a", "b", "c"]);
 }
 
 // 2.4-A6, A11 -----------------------------------------------------------------------------------------------

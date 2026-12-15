@@ -9,8 +9,8 @@ use llm_discovery_client::{ApiKey, ChatModel, ClientOptions, Url, chat_model_wit
 use super::limits::OriginLimits;
 use super::state::{Parts, PoolState};
 use super::{
-    ModelPool, ModelSelector, ModelSlot, NewOriginTrust, RecordSource, RefreshPolicy, RefreshScope,
-    SlotOptions,
+    InOrder, ModelPool, ModelSelector, ModelSlot, NewOriginTrust, RecordSource, RefreshPolicy,
+    RefreshScope, SlotOptions,
 };
 use crate::error::{AgentError, ConfigError};
 
@@ -200,11 +200,56 @@ impl ModelPoolBuilder {
         self
     }
 
-    /// Replaces the built-in ranking (D31). The filter still applies.
+    /// Replaces the built-in ranking (D31). The filter still applies. Whichever of `selector` and
+    /// [`in_order`](Self::in_order) is called last wins.
     #[must_use]
     pub fn selector(mut self, selector: impl ModelSelector + 'static) -> Self {
         self.selector = Some(Arc::new(selector));
         self
+    }
+
+    /// Tries the slots in the order they were added, instead of the built-in ranking (D31): the same as
+    /// `selector(InOrder)`. Whichever of this and [`selector`](Self::selector) is called last wins.
+    ///
+    /// - The filter still applies: quarantined slots, missing features and `min_context` leave a slot out.
+    /// - So does the cool-down demotion (D108): a failed slot goes after the healthy ones until its cool-down
+    ///   passes. `FallbackPolicy::with_cooldown(Duration::ZERO)` retries the first slot on every turn.
+    /// - Slots a refresh adds come after the builder's slots.
+    /// - A pool with one slot always uses that model.
+    ///
+    /// # Example
+    ///
+    /// The last slot is the loaded one with the largest context, and the built-in ranking would put it first.
+    /// In declared order it is last:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use llm_discovery_agent_core::mock::MockChatModel;
+    /// use llm_discovery_agent_core::{ChatModel, LoadState, ModelCard, ModelPool, ModelRequirements};
+    ///
+    /// # fn main() -> Result<(), llm_discovery_agent_core::AgentError> {
+    /// let model = |id: &str| Arc::new(MockChatModel::new(id)) as Arc<dyn ChatModel>;
+    /// let mut loaded = ModelCard::new("c");
+    /// loaded.load_state = LoadState::Loaded;
+    /// loaded.served_context_length = Some(65_536);
+    /// let pool = ModelPool::builder()
+    ///     .in_order()
+    ///     .model(model("a"), None)
+    ///     .model(model("b"), None)
+    ///     .model(model("c"), Some(loaded))
+    ///     .build()?;
+    /// let ids: Vec<String> = pool
+    ///     .select(&ModelRequirements::default())
+    ///     .into_iter()
+    ///     .map(|info| info.model_id)
+    ///     .collect();
+    /// assert_eq!(ids, ["a", "b", "c"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn in_order(self) -> Self {
+        self.selector(InOrder)
     }
 
     /// Sets the app's answer to "every model failed" (D6).

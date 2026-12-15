@@ -25,6 +25,20 @@ impl<T: ModelSelector + ?Sized> ModelSelector for Arc<T> {
     }
 }
 
+/// The shipped selector for declared order (D31): it keeps the order in which the slots were added and skips
+/// the ranking keys (reported features, loaded, served context). Install it with
+/// [`ModelPoolBuilder::in_order`](super::ModelPoolBuilder::in_order).
+///
+/// The filter still applies before it, and so does the cool-down demotion (D108).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InOrder;
+
+impl ModelSelector for InOrder {
+    fn rank(&self, slots: &[ModelSlot], _need: &ModelRequirements) -> Vec<usize> {
+        (0..slots.len()).collect()
+    }
+}
+
 /// The app's answer to "every model failed": fresh records it vouches for (D6). Called at most once per turn,
 /// under `RefreshPolicy`'s timeout and the turn's deadline and cancel token (D83).
 ///

@@ -49,6 +49,9 @@ fn agent_paths_resolve() {
     let _: Option<Box<dyn ContextManager>> = None;
     let _: Option<MemoryStore> = None;
     let _: Option<ModelPool> = None;
+    let _: Option<llm_discovery_agent::InOrder> = None;
+    let _: fn(llm_discovery_agent::ModelPoolBuilder) -> llm_discovery_agent::ModelPoolBuilder =
+        llm_discovery_agent::ModelPoolBuilder::in_order;
     let _: Option<Session> = None;
     let _: Option<ToolSet<()>> = None;
     let _: Option<Supervisor> = None;
