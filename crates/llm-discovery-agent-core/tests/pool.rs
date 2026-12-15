@@ -253,7 +253,7 @@ fn records_make_no_io_and_a_bad_record_is_an_error() {
         .unwrap()
         .record_with(&two, None, SlotOptions::new().with_window(4096))
         .unwrap()
-        .records([&one, &two], |_| None)
+        .records([&one, &two], |_, _| None)
         .unwrap()
         .build()
         .unwrap();
@@ -269,7 +269,7 @@ fn records_make_no_io_and_a_bad_record_is_an_error() {
         ModelPool::builder().record(&bad, None),
         Err(AgentError::Client(_))
     ));
-    assert!(ModelPool::builder().records([&bad], |_| None).is_err());
+    assert!(ModelPool::builder().records([&bad], |_, _| None).is_err());
 }
 
 #[test]
@@ -278,9 +278,9 @@ fn the_key_closure_of_records_is_asked_once_per_record_and_can_bind_to_an_origin
     let two = record(10, "m2");
     let keyed = ApiKey::new("a-test-key-0123456789").unwrap();
     let pool = ModelPool::builder()
-        .records([&one, &two], |r| {
+        .records([&one, &two], |_, origin| {
             // only the first origin gets a key
-            (r.base_url().port() == Some(9)).then(|| keyed.clone())
+            (origin.port() == Some(9)).then(|| keyed.clone())
         })
         .unwrap()
         .build()
@@ -298,7 +298,7 @@ fn the_debug_of_a_slot_and_a_pool_built_from_a_record_with_a_key_holds_no_canary
         .unwrap()
         .build()
         .unwrap();
-    let slot = pool.slots().remove(0);
+    let slot = pool.slots()[0].clone();
     let shown = format!("{slot:?} {pool:?} {:?}", ModelPool::builder());
     assert!(
         !shown.contains(CANARY) && !shown.contains("canary"),

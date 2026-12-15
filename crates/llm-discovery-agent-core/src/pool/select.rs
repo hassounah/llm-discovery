@@ -155,13 +155,17 @@ fn custom(
         }
     };
     let mut seen = BTreeSet::new();
-    Some(
-        ranked
-            .into_iter()
-            .filter(|at| seen.insert(*at))
-            .filter_map(|at| candidates.get(at).copied())
-            .collect(),
-    )
+    let ordered: Vec<usize> = ranked
+        .into_iter()
+        .filter(|at| seen.insert(*at))
+        .filter_map(|at| candidates.get(at).copied())
+        .collect();
+    if ordered.is_empty() && !candidates.is_empty() {
+        // an empty answer is the selector declining, not an order to use no model
+        obs::selector_declined();
+        return None;
+    }
+    Some(ordered)
 }
 
 #[cfg(test)]
@@ -413,6 +417,20 @@ mod tests {
         }
     }
 
+    struct Empty;
+
+    impl super::super::ModelSelector for Empty {
+        fn rank(&self, _slots: &[ModelSlot], _need: &ModelRequirements) -> Vec<usize> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn an_empty_selector_answer_gives_the_builtin_ranking() {
+        let state = with_selector(Empty, 3);
+        assert_eq!(order(&state, &ModelRequirements::default()), vec![0, 1, 2]);
+    }
+
     struct Panics;
 
     impl super::super::ModelSelector for Panics {
@@ -440,9 +458,7 @@ mod tests {
         assert_eq!(order(&state, &ModelRequirements::default()), vec![2, 1, 0]);
         // a quarantined slot is never passed in, and the indices map back to the pool's own
         let model: Arc<dyn ChatModel> = Arc::new(MockChatModel::new("q"));
-        state.append(vec![
-            ModelSlot::new(model, None).with_trust(SlotTrust::Quarantined),
-        ]);
+        state.append_if_new(ModelSlot::new(model, None).with_trust(SlotTrust::Quarantined));
         assert_eq!(order(&state, &ModelRequirements::default()), vec![2, 1, 0]);
     }
 

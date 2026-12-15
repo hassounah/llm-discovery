@@ -728,6 +728,7 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     /// missing tool) arrive with step 2.2b.
     pub fn build(self) -> Result<Agent<C>, AgentError> {
         self.config.notices.validate()?;
+        self.config.fallback.validate()?;
         check_limits(&self.config)?;
         self.check_tool_names()?;
         let mut redactor = match &self.redactor {
