@@ -693,3 +693,293 @@ async fn a2_model_switched_carries_a_scrubbed_failure_and_a_protocol_fault_moves
         .collect();
     assert_eq!(kinds, vec![llm_discovery_agent_core::ErrorKind::Protocol]);
 }
+
+// 2.4b review fixes (#352) ---------------------------------------------------------------------------------
+
+/// A record source that waits for `delay` (or for ever), counts its calls and answers with no records.
+struct Slow {
+    calls: Arc<AtomicUsize>,
+    delay: Option<Duration>,
+}
+
+impl RecordSource for Slow {
+    fn refresh<'a>(
+        &'a self,
+        _exhausted: &'a [ModelInfo],
+    ) -> BoxFuture<'a, Vec<(DiscoveredModel, Option<llm_discovery_agent_core::ApiKey>)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let delay = self.delay;
+        Box::pin(async move {
+            match delay {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+            Vec::new()
+        })
+    }
+}
+
+fn tool() -> FnTool<()> {
+    FnTool::<()>::new(
+        ToolSpec::new("t", "a tool", json!({"type": "object"})),
+        |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("ran")) },
+    )
+}
+
+#[tokio::test]
+async fn m1_a_tools_step_stays_when_the_only_tools_slot_is_in_another_tier() {
+    use llm_discovery_agent_core::{SlotOptions, SlotTier};
+    let (no_tools, a) = shared(
+        MockChatModel::new("no-tools")
+            .with_support(ModelFeature::Tools, Support::NotReported)
+            .reply(said("from no-tools")),
+    );
+    let (with_tools, b) = shared(MockChatModel::new("with-tools").reply(said("from with-tools")));
+    let pool = ModelPool::builder()
+        .model_with(a, None, SlotOptions::new().with_tier(SlotTier::new("a")))
+        .model_with(b, None, SlotOptions::new().with_tier(SlotTier::new("b")))
+        .build()
+        .unwrap();
+    let config =
+        AgentConfig::default().with_fallback(FallbackPolicy::default().with_same_tier_only(true));
+    let agent = AgentBuilder::new(pool)
+        .config(config)
+        .tool(tool())
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    assert_eq!(no_tools.requests().len(), 1, "the tier is kept");
+    assert!(with_tools.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn m2_a_cancel_or_deadline_during_the_refresh_ends_the_turn_as_that() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let build = |config: AgentConfig| {
+        let (_, p) = shared(three_failures(MockChatModel::new("primary")));
+        let pool = ModelPool::builder()
+            .model(p, None)
+            .record_source(Slow {
+                calls: Arc::clone(&calls),
+                delay: None,
+            })
+            .refresh(
+                RefreshPolicy::default()
+                    .with_scope(RefreshScope::Any)
+                    .with_timeout(Duration::from_secs(600)),
+            )
+            .build()
+            .unwrap();
+        AgentBuilder::new(pool).config(config).build().unwrap()
+    };
+
+    let agent = build(AgentConfig::default());
+    let mut run = agent.ask("go");
+    let handle = run.stop_handle();
+    let mut events = Vec::new();
+    while let Some(event) = run.next().await {
+        if matches!(event, AgentEvent::StepStarted { .. }) {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                handle.cancel(CancelReason::User);
+            });
+        }
+        events.push(event);
+    }
+    invariants::check(&events);
+    assert!(
+        matches!(
+            outcome(&events).stop,
+            StopReason::Cancelled {
+                reason: CancelReason::User,
+                ..
+            }
+        ),
+        "{:?}",
+        outcome(&events).stop
+    );
+
+    let config = AgentConfig::default().with_budget(
+        llm_discovery_agent_core::Budget::default().with_deadline(Duration::from_secs(60)),
+    );
+    let events = ask(&build(config), "go").await;
+    assert!(
+        matches!(
+            outcome(&events).stop,
+            StopReason::Budget {
+                kind: BudgetKind::Deadline,
+                ..
+            }
+        ),
+        "{:?}",
+        outcome(&events).stop
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_concurrent_turns_share_one_refresh() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (_, p) = shared(
+        MockChatModel::new("primary")
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500)),
+    );
+    let pool = ModelPool::builder()
+        .model(p, None)
+        .record_source(Slow {
+            calls: Arc::clone(&calls),
+            delay: Some(Duration::from_secs(1)),
+        })
+        .refresh(RefreshPolicy::default().with_scope(RefreshScope::Any))
+        .build()
+        .unwrap();
+    let agents: Vec<_> = (0..3)
+        .map(|_| AgentBuilder::new(pool.clone()).build().unwrap())
+        .collect();
+    let (a, b, c) = tokio::join!(
+        ask(&agents[0], "one"),
+        ask(&agents[1], "two"),
+        ask(&agents[2], "three")
+    );
+    for events in [&a, &b, &c] {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ModelPoolRefreshed { .. })),
+            "every turn saw the refresh answer"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "three turns, one call of the source"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_same_tier_only_on_a_tiered_slot_does_not_refresh() {
+    use llm_discovery_agent_core::{SlotOptions, SlotTier};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (_, p) = shared(three_failures(MockChatModel::new("primary")));
+    let pool = ModelPool::builder()
+        .model_with(p, None, SlotOptions::new().with_tier(SlotTier::new("a")))
+        .record_source(Slow {
+            calls: Arc::clone(&calls),
+            delay: Some(Duration::from_secs(1)),
+        })
+        .refresh(RefreshPolicy::default().with_scope(RefreshScope::Any))
+        .build()
+        .unwrap();
+    let config =
+        AgentConfig::default().with_fallback(FallbackPolicy::default().with_same_tier_only(true));
+    let agent = AgentBuilder::new(pool).config(config).build().unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(matches!(
+        outcome(&events).stop,
+        StopReason::ModelFailed { .. }
+    ));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "refreshed slots have no tier"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn m5_a_refit_is_per_slot_every_redo_is_counted_and_a_new_slot_warns_about_its_window() {
+    use llm_discovery_agent_core::ResetReason;
+    let overflow = || MockFailure::ContextOverflow {
+        limit: Some(8192),
+        requested: Some(9000),
+    };
+    let (_, a) = shared(
+        MockChatModel::new("a")
+            .fail(overflow())
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500)),
+    );
+    let (b, bm) = shared(MockChatModel::new("b").fail(overflow()).reply(said("ok")));
+    let agent = AgentBuilder::new(pool_of(vec![a, bm])).build().unwrap();
+    let history: Vec<_> = (0..80)
+        .flat_map(|n| {
+            [
+                llm_discovery_agent_core::Message::human(format!("q{n} {}", "word ".repeat(50))),
+                llm_discovery_agent_core::Message::ai(format!("a{n} {}", "word ".repeat(50))),
+            ]
+        })
+        .collect();
+    let events = common::drain(agent.run(
+        history,
+        llm_discovery_agent_core::TurnInput::text("and now?"),
+        llm_discovery_agent_core::RunContext::default(),
+    ))
+    .await;
+    invariants::check(&events);
+    assert!(
+        outcome(&events).stop.is_completed(),
+        "{:?}",
+        outcome(&events).stop
+    );
+    assert_eq!(b.requests().len(), 2, "b was re-fitted once on its own");
+    let steps: Vec<(u32, u32, ResetReason)> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::StepReset {
+                index,
+                attempt,
+                reason,
+                ..
+            } => Some((*index, *attempt, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            (0, 2, ResetReason::Refit),
+            (0, 3, ResetReason::Fallback),
+            (0, 4, ResetReason::Refit),
+        ]
+    );
+    let assumed = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Warning(Warning::WindowAssumed { .. })))
+        .count();
+    assert_eq!(assumed, 2, "once for each slot");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m6_max_model_calls_bounds_the_switches() {
+    let (_, a) = shared(three_failures(MockChatModel::new("a")));
+    let (_, b) = shared(three_failures(MockChatModel::new("b")));
+    let (c, cm) = shared(MockChatModel::new("c").reply(said("never")));
+    let config = AgentConfig::default()
+        .with_budget(llm_discovery_agent_core::Budget::default().with_max_model_calls(2));
+    let agent = AgentBuilder::new(pool_of(vec![a, b, cm]))
+        .config(config)
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(
+        matches!(
+            outcome(&events).stop,
+            StopReason::Budget {
+                kind: BudgetKind::ModelCalls,
+                ..
+            }
+        ),
+        "{:?}",
+        outcome(&events).stop
+    );
+    assert!(c.requests().is_empty(), "the third slot was never tried");
+}

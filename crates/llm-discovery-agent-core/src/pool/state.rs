@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use llm_discovery_client::mock::MockChatModel;
@@ -117,6 +118,10 @@ pub(crate) struct PoolState {
     cooling: Mutex<HashMap<usize, Instant>>,
     /// Origins already warned about for a key sent in clear text.
     cleartext_warned: Mutex<BTreeSet<String>>,
+    /// Serialises refreshes: a turn that finds one in flight waits for it (single flight, D6).
+    pub(super) refresh_gate: tokio::sync::Mutex<()>,
+    /// How many refreshes have answered; a waiter that sees it move takes that refresh's result.
+    pub(super) refresh_done: AtomicU64,
     pub(super) limits: OriginLimits,
     pub(super) selector: Option<Arc<dyn ModelSelector>>,
     pub(super) record_source: Option<Arc<dyn RecordSource>>,
@@ -140,6 +145,8 @@ impl PoolState {
             slots: RwLock::new(Slots::new(slots)),
             cooling: Mutex::new(HashMap::new()),
             cleartext_warned: Mutex::new(BTreeSet::new()),
+            refresh_gate: tokio::sync::Mutex::new(()),
+            refresh_done: AtomicU64::new(0),
             limits: parts.limits,
             selector: parts.selector,
             record_source: parts.record_source,

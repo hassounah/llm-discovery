@@ -207,7 +207,9 @@ impl Default for ModelRequirements {
 pub struct FallbackPolicy {
     /// Whether an auth failure moves on: false.
     pub on_auth: bool,
-    /// Whether the fallback stays in the tier: false.
+    /// Whether the fallback stays in the tier: false. A slot on a tier then never falls back to a slot of
+    /// another tier, and a refresh is not asked for either: refreshed records have no tier, so none could be
+    /// used (see [`RefreshPolicy`]).
     pub same_tier_only: bool,
     /// How long a failed slot rests: 30 s.
     #[serde(rename = "cooldown_ms", with = "ms")]
@@ -320,6 +322,10 @@ pub enum NewOriginTrust {
 }
 
 /// The pool's answer to "every model failed" (D83).
+///
+/// A refreshed record joins without a tier, so a turn on a tiered slot with
+/// [`FallbackPolicy::same_tier_only`] set does not ask for a refresh. When several turns need a refresh at once
+/// the source is called once and the others take its answer.
 ///
 /// # Example
 ///

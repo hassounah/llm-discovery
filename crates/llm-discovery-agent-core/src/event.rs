@@ -372,7 +372,8 @@ pub enum AgentEvent {
     Model(ChatEvent),
     /// The step runs again: discard what it showed so far (D108). `reason` says which of the three causes it
     /// was. A `Refit` or a `Fallback` run is a new `StepStarted` for the same index, with the model that will
-    /// be called.
+    /// be called. `attempt` counts the runs of the step (2 for the first redo). Every redo emits it, whether or
+    /// not anything was shown. `BeforeStep` hooks and `ContextFitted` run again on a redo.
     #[non_exhaustive]
     StepReset {
         /// The step.

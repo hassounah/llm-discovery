@@ -2,6 +2,7 @@
 //! `min(timeout, the turn's deadline)` and the turn's cancel token. The pool never widens trust on its own.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use llm_discovery::DiscoveredModel;
 use llm_discovery_client::{ApiKey, ChatModel, ModelInfo, Url, chat_model_with};
@@ -29,6 +30,22 @@ impl PoolState {
         let Some(source) = self.record_source.as_ref() else {
             return RefreshReport::default();
         };
+        // single flight: a turn that finds a refresh in flight waits for it, and takes its result when it answered
+        let seen = self.refresh_done.load(Ordering::SeqCst);
+        let _gate = tokio::select! {
+            biased;
+            () = bounds.cancel.cancelled() => {
+                obs::refresh_cut_short(true);
+                return RefreshReport::default();
+            }
+            gate = self.refresh_gate.lock() => gate,
+        };
+        if self.refresh_done.load(Ordering::SeqCst) != seen {
+            return RefreshReport {
+                refreshed: true,
+                ..RefreshReport::default()
+            };
+        }
         let budget = bounds
             .remaining
             .map_or(self.refresh.timeout, |left| left.min(self.refresh.timeout));
@@ -59,6 +76,7 @@ impl PoolState {
             refreshed: true,
             ..RefreshReport::default()
         };
+        self.refresh_done.fetch_add(1, Ordering::SeqCst);
         for (record, key) in records.into_iter().take(self.refresh.max_records as usize) {
             self.take_in(&record, key, &mut report);
         }

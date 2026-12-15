@@ -263,8 +263,10 @@ struct Turn<C> {
     turn_start: usize,
     /// The window of the last fit, for the silent-truncation guard (D41).
     window: u64,
-    /// The step that has used its one D40 re-fit and retry.
-    refit_used: Option<u32>,
+    /// The step and slot that has used its one D40 re-fit and retry.
+    refit_used: Option<(u32, SlotRef)>,
+    /// How many times the current step has run again (a re-fit, a switch); reset when the next step starts.
+    redo_count: u32,
     /// Set when the step must run again: after a D40 re-fit, and after a switch to another slot.
     redo_step: bool,
     /// The slots the current step has used up (D32); cleared when the next step starts.
@@ -352,6 +354,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             turn_start: 0,
             window: 0,
             refit_used: None,
+            redo_count: 0,
             redo_step: false,
             tried: Vec::new(),
             refreshed: false,
@@ -376,7 +379,22 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// retried step carries it too.
     fn redo(&mut self) {
         self.redo_step = true;
+        self.redo_count += 1;
         self.pending_cut_off = self.cut_off_taken;
+    }
+
+    /// Runs the step again and says so: every redo emits `StepReset` with the number of the run that follows (2
+    /// for the first redo), whether or not the consumer saw output of the one that is void.
+    async fn emit_redo(&mut self, index: u32, reason: ResetReason) {
+        let attempt = self.redo_count + 2;
+        self.redo();
+        self.emitter
+            .emit(AgentEvent::StepReset {
+                index,
+                attempt,
+                reason,
+            })
+            .await;
     }
 
     /// Whether the window the manager now fits `request` against differs from the one of the last fit. A
@@ -410,8 +428,21 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if self.slot.model.supports(&ModelFeature::Tools).maybe() {
             return false;
         }
+        // the scope of a fail-over: not a slot this step already tried, and with `same_tier_only` not another tier
         let need = for_step(&self.agent.requirements, true);
-        let Some(to) = self.agent.pool.source().select(&need).first().copied() else {
+        let tier = self.slot.options.tier.clone();
+        let scope = SelectScope {
+            exclude: &self.tried,
+            tier: self.agent.config.fallback.same_tier_only.then_some(&tier),
+        };
+        let Some(to) = self
+            .agent
+            .pool
+            .source()
+            .select_scoped(&need, &scope)
+            .first()
+            .copied()
+        else {
             return false;
         };
         let Some(slot) = self.agent.pool.slot(&to) else {
@@ -423,6 +454,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// Moves the turn to `to`: the slot, what is derived from it, and the re-count limit.
     fn switch_to(&mut self, to: SlotRef, slot: ModelSlot) {
+        // the new slot's window may be a guess too, and that warns once
+        self.window_warned = false;
         self.reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
         self.limit = Self::limit_for(&self.agent, &slot);
         self.info = slot.info();
@@ -433,13 +466,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// The failed slot used up its retries on an error that moves on (D32). Finds the next acceptable slot, and
     /// when none is left asks the pool for fresh records, once per turn (D6, D83). On a switch it emits
     /// `ModelSwitched`, arranges for the step to run again on the new slot and returns true.
-    async fn fall_back(
-        &mut self,
-        index: u32,
-        failure: &ModelFailure,
-        forwarded: bool,
-        tools_offered: bool,
-    ) -> bool {
+    async fn fall_back(&mut self, index: u32, failure: &ModelFailure, tools_offered: bool) -> bool {
         let policy = self.agent.config.fallback.clone();
         let source = Arc::clone(self.agent.pool.source());
         let need = for_step(&self.agent.requirements, tools_offered);
@@ -453,7 +480,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
             source.select_scoped(&need, &scope).first().copied()
         };
         let mut next = pick(&self.tried);
-        if next.is_none() && !self.refreshed {
+        // refreshed records have no tier, so with `same_tier_only` on a tiered slot none could ever be used
+        let tiered_only = policy.same_tier_only && tier.is_some();
+        if next.is_none() && !self.refreshed && !tiered_only {
             self.refreshed = true;
             let exhausted: Vec<ModelInfo> = self
                 .tried
@@ -496,18 +525,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 failure: failure.clone(),
             })
             .await;
-        if forwarded {
-            // what the consumer saw of the failed attempt is void (D27)
-            self.emitter
-                .emit(AgentEvent::StepReset {
-                    index,
-                    attempt: 2,
-                    reason: ResetReason::Fallback,
-                })
-                .await;
-        }
         self.switch_to(to, slot);
-        self.redo();
+        self.emit_redo(index, ResetReason::Fallback).await;
         true
     }
 
@@ -870,6 +889,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             if !std::mem::take(&mut self.redo_step) {
                 index += 1;
                 self.tried.clear();
+                self.redo_count = 0;
             }
         }
         Ending::Stop(StopReason::StepLimit {
@@ -1167,12 +1187,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 self.usage.add_usage(None);
                 if switch
                     && self
-                        .fall_back(
-                            index,
-                            &failure,
-                            collected.forwarded,
-                            !request.tools.is_empty(),
-                        )
+                        .fall_back(index, &failure, !request.tools.is_empty())
                         .await
                 {
                     return None;
@@ -1180,15 +1195,30 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 if let Some(ending) = self.keep_partial(index, collected, 1).await {
                     return Some(ending);
                 }
+                // a cancel or the deadline that came while the pool looked for another slot ends the turn
+                // as that, not as a model failure
+                if switch {
+                    if self.stop.is_cancelled() {
+                        return Some(Ending::Stop(StopReason::Cancelled {
+                            reason: self.cancel_reason(),
+                        }));
+                    }
+                    if self.deadline.is_some_and(|at| Instant::now() >= at) {
+                        return Some(Ending::Stop(StopReason::Budget {
+                            kind: BudgetKind::Deadline,
+                        }));
+                    }
+                }
                 Some(Ending::Stop(StopReason::ModelFailed { failure }))
             }
             ModelResult::Overflow(overflow) => {
                 self.usage.add_usage(None);
                 // D40: a limit the server named is learned, and the step is fitted and sent once more
                 if let (Some(limit), Some(manager)) = (overflow.limit, self.agent.context.clone())
-                    && self.refit_used != Some(index)
+                    && self.refit_used != Some((index, self.slot_ref))
                 {
-                    self.refit_used = Some(index);
+                    // one re-fit per step and slot: after a fail-over the new slot gets its own
+                    self.refit_used = Some((index, self.slot_ref));
                     manager.observe(
                         &self.slot,
                         &ReplyObservation::new().with_overflow_limit(limit),
@@ -1196,14 +1226,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     // a retry can only succeed against a new window: when what was learned leaves the fitted
                     // window as it was (a known window is not raised), the turn stops as if no number came
                     if self.window_changed(manager.as_ref(), &request) {
-                        self.redo();
-                        self.emitter
-                            .emit(AgentEvent::StepReset {
-                                index,
-                                attempt: 2,
-                                reason: ResetReason::Refit,
-                            })
-                            .await;
+                        self.emit_redo(index, ResetReason::Refit).await;
                         return None;
                     }
                 }
