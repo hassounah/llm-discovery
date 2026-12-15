@@ -209,9 +209,12 @@ pub struct FallbackPolicy {
     pub on_auth: bool,
     /// Whether the fallback stays in the tier: false. A slot on a tier then never falls back to a slot of
     /// another tier, and a refresh is not asked for either: refreshed records have no tier, so none could be
-    /// used (see [`RefreshPolicy`]).
+    /// used (see [`RefreshPolicy`]). With the default, the summary stage may send the conversation to a
+    /// trusted slot of another tier, or of another provider (D83).
     pub same_tier_only: bool,
-    /// How long a failed slot rests: 30 s.
+    /// How long a failed slot rests: 30 s. Any failure that moves on rests it for the full time, a malformed
+    /// reply (a protocol fault) too, so one bad reply from the only good model rests it for every turn until
+    /// the time is up; a pool whose slots are all resting still picks one of them.
     #[serde(rename = "cooldown_ms", with = "ms")]
     pub cooldown: Duration,
 }
@@ -567,9 +570,13 @@ impl ModelPool {
     /// which origin a returned key was meant for, so a source that matches on `base_url` can attach a key to a
     /// record that sends elsewhere.
     ///
+    /// The client is built with the default options (`Protocol::Auto`). A pool built with a fixed
+    /// `ClientOptions::protocol` can pick another endpoint of the record, and so another origin: for that, use
+    /// the origin the `records` closure is given, which comes from the pool's own options.
+    ///
     /// # Errors
     ///
-    /// [`AgentError::Client`] when no client can be built for the record.
+    /// [`crate::AgentError::Client`] when no client can be built for the record.
     pub fn send_origin(record: &DiscoveredModel) -> Result<Url, crate::error::AgentError> {
         let client = llm_discovery_client::chat_model_with(
             record,

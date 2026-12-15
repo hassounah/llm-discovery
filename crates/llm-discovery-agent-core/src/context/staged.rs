@@ -44,13 +44,24 @@ struct SlotState {
     heuristic: Option<u64>,
 }
 
+/// A cool-down: counted once per turn, and held for every step of a turn it covers.
+#[derive(Debug, Clone)]
+struct Cool {
+    /// Turns left after the one in `turn`.
+    left: u32,
+    /// The turn the counter was last moved in.
+    turn: String,
+    /// Whether the turn in `turn` is a cooled one: its steps do not call the summarizer.
+    held: bool,
+}
+
 /// Everything the manager remembers between fits.
 #[derive(Debug, Default)]
 struct State {
     slots: HashMap<String, SlotState>,
     elided: HashMap<String, Elided>,
-    /// Turns left before the summary stage may try again after a failure, per session (D39).
-    cooldown: HashMap<String, u32>,
+    /// The summary stage's cool-down after a failure, per session (D39).
+    cooldown: HashMap<String, Cool>,
     /// The summary committed in the turn that is running, per session, for its later steps.
     applied: HashMap<String, Applied>,
 }
@@ -249,19 +260,24 @@ impl StagedContext {
             outcome = SummaryOutcome::NotNeeded;
             let wanted =
                 fit.total() > budget.threshold || summarize_first(&budget, fit.total(), input.step);
-            let cooling = match &session_key {
-                Some(key) if input.step == 0 => {
+            // the counter moves once per turn, at the turn's first fit; every later fit of the turn (the next
+            // steps, a redo of a step) reads what that fit decided
+            let turn = input.summary_env.map(|env| env.turn);
+            let cooling = match (&session_key, turn) {
+                (Some(key), Some(turn)) => {
                     let mut state = self.state();
                     match state.cooldown.get_mut(key) {
-                        Some(left) if *left > 0 => {
-                            *left -= 1;
-                            true
+                        Some(cool) if cool.turn == turn => cool.held,
+                        Some(cool) => {
+                            cool.turn = turn.to_owned();
+                            cool.held = cool.left > 0;
+                            cool.left = cool.left.saturating_sub(1);
+                            cool.held
                         }
-                        _ => false,
+                        None => false,
                     }
                 }
-                Some(key) => self.state().cooldown.get(key).is_some_and(|left| *left > 0),
-                None => false,
+                _ => false,
             };
             if wanted && cooling {
                 outcome = SummaryOutcome::CoolingDown;
@@ -284,9 +300,17 @@ impl StagedContext {
                         state.cooldown.clear();
                     }
                     if outcome == SummaryOutcome::Failed {
-                        state
-                            .cooldown
-                            .insert(key.clone(), summary_config.cooldown_turns);
+                        // the failing turn is cooled too, for its later steps
+                        state.cooldown.insert(
+                            key.clone(),
+                            Cool {
+                                left: summary_config.cooldown_turns.max(1),
+                                turn: input
+                                    .summary_env
+                                    .map_or_else(String::new, |e| e.turn.to_owned()),
+                                held: true,
+                            },
+                        );
                     }
                     if let Some(applied) = done.applied {
                         if state.applied.len() >= MAX_TRACKED && !state.applied.contains_key(key) {
@@ -335,10 +359,6 @@ impl StagedContext {
             if let Some(stop) = budget.overflow_stop(estimate.tokens, estimate.exact) {
                 return Err(stop);
             }
-            let mut before_request = input.request.clone();
-            before_request.messages = before_items.into_iter().map(|item| item.message).collect();
-            let (before, _) =
-                count_with_fallback(custom.as_ref(), input.slot, &before_request, &counter).await;
             let did_work = report.elided > 0
                 || report.skills_elided > 0
                 || report.dropped_turns > 0
@@ -348,8 +368,18 @@ impl StagedContext {
                     report.summary,
                     SummaryOutcome::Committed | SummaryOutcome::Partial
                 );
-            // no stage work: the view is what went in, so both numbers are the custom count of it
-            report.before = if did_work { before } else { estimate };
+            // no stage work: the view is what went in, so both numbers are the custom count of it, and the
+            // extra count (a request to the server, with an exact counter) is made only when there is work
+            report.before = if did_work {
+                let mut before_request = input.request.clone();
+                before_request.messages =
+                    before_items.into_iter().map(|item| item.message).collect();
+                count_with_fallback(custom.as_ref(), input.slot, &before_request, &counter)
+                    .await
+                    .0
+            } else {
+                estimate
+            };
             report.after = estimate;
         }
 
@@ -650,7 +680,7 @@ mod tests {
                 .with_estimated_tokens(1000),
         );
         let learned = ratio(&manager).unwrap();
-        assert!(learned <= 4.0, "{learned}");
+        assert!(learned < 4.0, "{learned}");
         let flagged = StagedContext::default();
         flagged.observe(
             &slot,
@@ -660,5 +690,55 @@ mod tests {
                 .with_prompt_truncated(true),
         );
         assert_eq!(ratio(&flagged), Some(4.0));
+    }
+
+    #[tokio::test]
+    async fn a_custom_counter_does_not_skew_the_calibration() {
+        struct Fixed;
+        impl TokenCounter for Fixed {
+            fn count<'a>(&'a self, _request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate> {
+                Box::pin(std::future::ready(TokenEstimate::new(500, true)))
+            }
+        }
+        let slot = mock_slot();
+        let request = ChatRequest::new(Vec::new());
+        let notices = Notices::default();
+        let text = "word ".repeat(60);
+        let fit = |m: &StagedContext| {
+            let view = View::new(vec![human(&text, 1)]);
+            futures_util::FutureExt::now_or_never(
+                m.fit(view, FitInput::new(&slot, &request, &[], &notices)),
+            )
+            .unwrap()
+            .unwrap();
+        };
+        let custom = StagedContext::default().with_counter(Arc::new(Fixed));
+        let plain = StagedContext::default();
+        fit(&custom);
+        fit(&plain);
+        let heuristic = plain.state().slots.values().next().unwrap().heuristic;
+        assert_eq!(
+            custom.state().slots.values().next().unwrap().heuristic,
+            heuristic,
+            "the heuristic's own count is kept beside the custom one"
+        );
+        assert_ne!(heuristic, Some(500));
+        // the loop hands over the custom counter's number as its estimate; calibration must not use it
+        custom.observe(
+            &slot,
+            &ReplyObservation::new()
+                .with_input_tokens(2000)
+                .with_estimated_tokens(500),
+        );
+        plain.observe(
+            &slot,
+            &ReplyObservation::new()
+                .with_input_tokens(2000)
+                .with_estimated_tokens(heuristic.unwrap()),
+        );
+        let ratio =
+            |m: &StagedContext| m.state().slots.values().next().unwrap().calibration.ratio();
+        assert_eq!(ratio(&custom), ratio(&plain));
+        assert_ne!(ratio(&custom), 4.0, "something was learned");
     }
 }

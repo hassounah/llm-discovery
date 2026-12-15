@@ -1003,7 +1003,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     pool: &self.agent.pool,
                     requirements: &self.agent.requirements,
                     same_tier_only: config.fallback.same_tier_only,
-                    redactor: Some(&self.agent.redactor),
+                    redactor: self.agent.redact_content.then_some(&self.agent.redactor),
+                    turn: self.turn_id.as_str(),
                 });
                 // the summary call can take its own timeout, so the fit is raced like a hook (D28)
                 let fitted = tokio::select! {
@@ -1147,6 +1148,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 info: &self.info,
                 priority: self.priority,
                 index,
+                redos: self.redo_count,
                 retry: &config.retry,
                 fallback: &config.fallback,
                 buffer: config.stream_buffer,
@@ -1183,8 +1185,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 failure,
                 collected,
                 switch,
+                attempts,
             } => {
                 self.usage.add_usage(None);
+                // the retries inside the call were runs of the step too
+                self.redo_count += attempts.saturating_sub(1);
                 if switch
                     && self
                         .fall_back(index, &failure, !request.tools.is_empty())

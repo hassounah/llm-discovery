@@ -516,6 +516,8 @@ pub(crate) struct SummaryEnv<'a> {
     pub(crate) same_tier_only: bool,
     /// The agent's redactor, when `redact_content` is on: the summary is scrubbed before it is committed.
     pub(crate) redactor: Option<&'a Redactor>,
+    /// The turn's id: the cool-down counts turns, not fits, so a redo of a step does not use one up.
+    pub(crate) turn: &'a str,
 }
 
 impl<'a> FitInput<'a> {

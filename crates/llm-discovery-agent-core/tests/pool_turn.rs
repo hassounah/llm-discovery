@@ -946,9 +946,12 @@ async fn m5_a_refit_is_per_slot_every_redo_is_counted_and_a_new_slot_warns_about
     assert_eq!(
         steps,
         vec![
+            // one count for the step: the re-fit, the two retries of a, the move to b, b's own re-fit
             (0, 2, ResetReason::Refit),
-            (0, 3, ResetReason::Fallback),
-            (0, 4, ResetReason::Refit),
+            (0, 3, ResetReason::Retry),
+            (0, 4, ResetReason::Retry),
+            (0, 5, ResetReason::Fallback),
+            (0, 6, ResetReason::Refit),
         ]
     );
     let assumed = events
@@ -982,4 +985,86 @@ async fn m6_max_model_calls_bounds_the_switches() {
         outcome(&events).stop
     );
     assert!(c.requests().is_empty(), "the third slot was never tried");
+}
+
+fn reset_log(events: &[AgentEvent]) -> Vec<(u32, llm_discovery_agent_core::ResetReason)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::StepReset {
+                attempt, reason, ..
+            } => Some((*attempt, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn m7_every_redo_emits_step_reset_with_the_reason_and_the_run_number() {
+    use llm_discovery_agent_core::ResetReason;
+    // a stream retry with nothing shown yet is a redo too
+    let (_, a) = shared(
+        MockChatModel::new("a")
+            .fail(MockFailure::Status(500))
+            .reply(said("ok")),
+    );
+    let agent = AgentBuilder::new(pool_of(vec![a])).build().unwrap();
+    let events = ask(&agent, "go").await;
+    assert_eq!(reset_log(&events), vec![(2, ResetReason::Retry)]);
+
+    // A to B to C: each move is a fallback with nothing shown, and the run number goes 2 then 3
+    let one_failure = |id: &str| {
+        let (_, m) = shared(three_failures(MockChatModel::new(id)));
+        m
+    };
+    let (_, c) = shared(MockChatModel::new("c").reply(said("ok")));
+    let agent = AgentBuilder::new(pool_of(vec![one_failure("a"), one_failure("b"), c]))
+        .config(
+            AgentConfig::default().with_retry(
+                llm_discovery_agent_core::RetryPolicy::default()
+                    .with_max_attempts(std::num::NonZeroU32::new(1).unwrap()),
+            ),
+        )
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    assert_eq!(
+        reset_log(&events),
+        vec![(2, ResetReason::Fallback), (3, ResetReason::Fallback)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn m8_a_cut_off_notice_survives_a_fallback_redo() {
+    let (_, a) = shared(
+        MockChatModel::new("a")
+            .reply_with_finish(
+                "part",
+                vec![call("a", "t")],
+                llm_discovery_agent_core::FinishReason::Length,
+            )
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500)),
+    );
+    let (b, bm) = shared(MockChatModel::new("b").reply(said("ok")));
+    let agent = AgentBuilder::new(pool_of(vec![a, bm])).build().unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(
+        outcome(&events).stop.is_completed(),
+        "{:?}",
+        outcome(&events).stop
+    );
+    let notice: String = AgentConfig::default()
+        .notices
+        .reply_cut_off
+        .chars()
+        .take(12)
+        .collect();
+    let seen = format!("{:?}", b.requests()[0].messages);
+    assert!(
+        seen.contains(&notice),
+        "the redo on b carries the notice: {seen}"
+    );
 }

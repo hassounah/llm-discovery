@@ -137,6 +137,8 @@ pub(crate) enum ModelResult {
         /// Whether the pool's fallback rules (D32) say the turn moves on to another slot. A reply that only broke
         /// the protocol counts as a transient server fault and moves on too.
         switch: bool,
+        /// The attempts the call took, the first one included.
+        attempts: u32,
     },
     /// The server said the request does not fit its window.
     Overflow(ContextOverflow),
@@ -169,6 +171,8 @@ pub(crate) struct CallEnv<'a> {
     pub(crate) priority: Priority,
     /// The step's index.
     pub(crate) index: u32,
+    /// How many times the step has run again already (a re-fit, a switch), for the attempt in `StepReset`.
+    pub(crate) redos: u32,
     /// The retry policy.
     pub(crate) retry: &'a RetryPolicy,
     /// The fallback policy, which decides whether a failed slot rests and the turn moves on (D32, D108).
@@ -664,10 +668,10 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                         failure: failure_of(&error, env.info, env.redactor),
                         collected: got,
                         switch: moves,
+                        attempts: attempt,
                     };
                 }
                 let delay = retry::backoff(env.retry, attempt, Some(&error));
-                let reset = got.forwarded;
                 env.emitter
                     .emit(AgentEvent::Retrying {
                         attempt: attempt + 1,
@@ -679,15 +683,14 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                 if let Some(cut) = backoff_wait(env, delay).await {
                     return cut_result(cut, attempt);
                 }
-                if reset {
-                    env.emitter
-                        .emit(AgentEvent::StepReset {
-                            index: env.index,
-                            attempt: attempt + 1,
-                            reason: ResetReason::Retry,
-                        })
-                        .await;
-                }
+                // every run again says so, whether or not anything was shown
+                env.emitter
+                    .emit(AgentEvent::StepReset {
+                        index: env.index,
+                        attempt: env.redos + attempt + 1,
+                        reason: ResetReason::Retry,
+                    })
+                    .await;
             }
             AttemptEnd::Cut(cut, collected) => {
                 return ModelResult::Cut {
@@ -731,22 +734,21 @@ async fn redo_or_fail(
             failure,
             collected: got,
             switch: moves,
+            attempts: attempt,
         });
     }
     let delay = retry::backoff(env.retry, attempt, None);
     if let Some(cut) = backoff_wait(env, delay).await {
         return Some(cut_result(cut, attempt));
     }
-    if got.forwarded {
-        // what the consumer saw of the failed attempt is void (D27)
-        env.emitter
-            .emit(AgentEvent::StepReset {
-                index: env.index,
-                attempt: attempt + 1,
-                reason: ResetReason::Retry,
-            })
-            .await;
-    }
+    // what the consumer saw of the failed attempt is void (D27), and the step runs again
+    env.emitter
+        .emit(AgentEvent::StepReset {
+            index: env.index,
+            attempt: env.redos + attempt + 1,
+            reason: ResetReason::Retry,
+        })
+        .await;
     None
 }
 

@@ -234,7 +234,12 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
         .unwrap_or(Seq(state.last_seq.0.saturating_add(1)));
 
     // one call, no retries: the permit at background priority, and the model, under the stage's own timeout
-    let text = render(&items[..end]);
+    // each line is cut first and the whole is fenced after, so a tag chopped by a cut is stripped by the fence
+    // and the fence is never left open; the previous summary is data too
+    let fences = job.input.notices.fences();
+    let data = &job.input.notices.fence_external;
+    let text = fence(data, &fences, &render(&items[..end]));
+    let previous = strip_tags(&previous, &fences);
     let prompt = if previous.is_empty() {
         format!("Conversation to summarize:\n{text}")
     } else {
@@ -287,10 +292,12 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
     };
 
     // strip every fence tag before anything is committed (D81), scrub what the agent scrubs, and cap it
-    let mut summary = strip_tags(reply.message.text.trim(), &job.input.notices.fences());
+    // (the scrub comes first: a secret split by a tag is whole again once the tags are gone, so strip last)
+    let mut summary = reply.message.text.trim().to_owned();
     if let Some(redactor) = env.redactor {
         summary = redactor.scrub(&summary).into_owned();
     }
+    let summary = strip_tags(&summary, &job.input.notices.fences());
     let cap = usize::try_from(job.summary.max_tokens)
         .unwrap_or(usize::MAX)
         .saturating_mul(SUMMARY_CHARS_PER_TOKEN);
@@ -395,6 +402,7 @@ mod tests {
                 requirements: &requirements,
                 same_tier_only: false,
                 redactor: None,
+                turn: "t_test",
             });
         let (_, report) = manager.fit(view, input).await.unwrap();
         (report, session)

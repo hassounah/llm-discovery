@@ -214,7 +214,7 @@ async fn a3_a_known_window_is_not_raised_by_a_server_reply() {
 }
 
 #[tokio::test]
-async fn a3_a_second_overflow_ends_the_turn() {
+async fn a3_a_second_overflow_ends_the_turn_with_the_second_limit() {
     let model = MockChatModel::new("m")
         .fail(overflow(Some(8192)))
         .fail(overflow(Some(16_384)))

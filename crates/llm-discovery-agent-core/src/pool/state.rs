@@ -458,6 +458,31 @@ mod tests {
     }
 
     #[test]
+    fn a_record_refused_after_the_quarantine_check_evicts_nothing() {
+        // the builder's slots are not capped: three trusted ones and a quarantined one are live at
+        // `max_slots` 2. A quarantined newcomer is over the quarantine cap, so the old slot would go; but the
+        // total cap would still be full of trusted slots, so the newcomer is refused, and the old one stays.
+        let state = PoolState::new(
+            vec![trusted(0), trusted(1), trusted(2), quarantined(0)],
+            Parts {
+                refresh: RefreshPolicy::default()
+                    .with_max_slots(2)
+                    .with_max_quarantined(1),
+                ..Parts::default()
+            },
+        );
+        let before = state.slots();
+        let ids_before = ids(&state);
+        assert_eq!(state.append_if_new(quarantined(1)), Admit::Refused);
+        assert_eq!(
+            ids(&state),
+            ids_before,
+            "the quarantined slot is still there"
+        );
+        assert!(Arc::ptr_eq(&before, &state.slots()));
+    }
+
+    #[test]
     fn a_quarantine_cap_of_zero_refuses_quarantined_slots() {
         let state = state(RefreshPolicy::default().with_max_quarantined(0));
         assert_eq!(state.append_if_new(quarantined(0)), Admit::Refused);
