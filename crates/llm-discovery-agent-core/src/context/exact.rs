@@ -11,6 +11,7 @@ use super::count::{HeuristicCounter, MESSAGE_OVERHEAD, pad};
 use super::{TokenCounter, TokenEstimate};
 use crate::config::Priority;
 use crate::ids::BoxFuture;
+use crate::obs;
 use crate::pool::{ModelSlot, OriginLimits, SlotTrust};
 
 /// How long a slot uses the heuristic after the server's count failed.
@@ -202,16 +203,12 @@ impl TokenCounter for ExactCounter {
                     Self::estimate_of(count, request)
                 }
                 Ok(None) => {
-                    tracing::debug!(
-                        "the server cannot count tokens; using the heuristic for this slot"
-                    );
+                    obs::count_unsupported();
                     self.record(key, Some(SlotState::Disabled));
                     self.heuristic.estimate(request)
                 }
                 Err(_) => {
-                    tracing::debug!(
-                        "the server's token count failed; using the heuristic for 60 s"
-                    );
+                    obs::count_failed();
                     self.record(
                         key,
                         Some(SlotState::CoolingDown(Instant::now() + ERROR_COOLDOWN)),

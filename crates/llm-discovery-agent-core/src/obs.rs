@@ -435,6 +435,24 @@ pub(crate) fn counter_panicked() {
     tracing::warn!(target: "llm_discovery_agent::context", "token counter panicked");
 }
 
+/// The server cannot count tokens, so the slot stays on the heuristic (DEBUG).
+#[cfg(feature = "context")]
+pub(crate) fn count_unsupported() {
+    tracing::debug!(
+        target: "llm_discovery_agent::context",
+        "the server cannot count tokens; using the heuristic for this slot"
+    );
+}
+
+/// The server's token count failed, so the slot uses the heuristic for a while (DEBUG). No error text.
+#[cfg(feature = "context")]
+pub(crate) fn count_failed() {
+    tracing::debug!(
+        target: "llm_discovery_agent::context",
+        "the server's token count failed; using the heuristic for 60 s"
+    );
+}
+
 /// A limit was left off at build time (WARN).
 pub(crate) fn unbounded(which: Unbounded) {
     tracing::warn!(target: "llm_discovery_agent::turn", limit = unbounded_code(which), "no limit set");

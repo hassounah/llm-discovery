@@ -311,9 +311,10 @@ fn enables_dependency(entry: &str, name: &str) -> bool {
 /// in brackets (Decision 10). For each `llm-discovery = {` and `llm-discovery-client = {` line with a
 /// trailing marker `X`, with requirement lower bound `L` and the dependency's local version `V`:
 ///
-/// 1. `X >= L` (a marker below its requirement fails);
-/// 2. when `V >= X`, `L == X` (release-plz bumped the dependency and the requirement was not raised: the
-///    offline form of "on a release PR, local above published", §M16).
+/// 1. when `V < X` (the marked version is not reached), `X >= L`: a marker below its requirement fails;
+/// 2. when `V >= X`, `L >= X`: release-plz bumped the dependency, so the requirement must have been raised
+///    to the marker or past it (it moves to each new local version). A requirement below the marker fails
+///    (the offline form of "on a release PR, local above published", §M16).
 ///
 /// A line with no marker is skipped, and so is every other dependency, the facade's `=` pin included.
 ///
@@ -390,21 +391,38 @@ pub fn check_floor_markers(
                 continue;
             }
         };
-        if floor < lower {
-            problems.push(format!(
+        let too_high = || {
+            format!(
                 "{at}: the floor marker {floor} is below the requirement `{requirement}`; \
                  the requirement may not be higher than the addition needs"
-            ));
-        }
+            )
+        };
         match locals.get(dep) {
-            None => problems.push(format!(
-                "{at}: cannot check the marker: no local version of {dep} in `cargo metadata`"
-            )),
-            Some(local) if *local >= floor && lower != floor => problems.push(format!(
-                "{at}: {dep} is {local} here, at or above the floor marker {floor}, but the \
-                 requirement `{requirement}` was not raised to {floor}"
-            )),
-            Some(_) => {}
+            None => {
+                if floor < lower {
+                    problems.push(too_high());
+                }
+                problems.push(format!(
+                    "{at}: cannot check the marker: no local version of {dep} in `cargo metadata`"
+                ));
+            }
+            // The marked version exists locally, so a release has moved the requirement: it may sit at the
+            // marker or above it (release-plz raises it to each new local version), never below.
+            Some(local) if *local >= floor => {
+                if lower < floor {
+                    problems.push(format!(
+                        "{at}: {dep} is {local} here, at or above the floor marker {floor}, but the \
+                         requirement `{requirement}` was not raised to {floor}"
+                    ));
+                }
+            }
+            // The marked version is not reached yet: the requirement is the local version and may not
+            // exceed what the addition needs.
+            Some(_) => {
+                if floor < lower {
+                    problems.push(too_high());
+                }
+            }
         }
     }
     Ok(problems)
@@ -1201,6 +1219,32 @@ mod tests {
         // Raised: passes.
         let raised = core_line("0.1.3", " # floor: 0.1.3 (C-1, step 2.2)");
         assert!(markers(&raised, "0.1.3", "0.1.0").is_empty());
+    }
+
+    #[test]
+    fn a_requirement_above_the_marker_passes_once_the_marked_version_is_reached() {
+        // A later release: release-plz raised the requirement to the new local version, past the marker.
+        let later = core_line("0.1.4", " # floor: 0.1.3 (C-1, step 2.2)");
+        assert!(markers(&later, "0.1.4", "0.1.0").is_empty());
+        assert!(markers(&later, "0.1.3", "0.1.0").is_empty());
+        let client = "llm-discovery-client = { path = \"../llm-discovery-client\", version = \"0.1.2\" } # floor: 0.1.1 (A-1)\n";
+        assert!(markers(client, "0.1.2", "0.1.2").is_empty());
+        assert!(markers(client, "0.1.2", "0.1.1").is_empty());
+        // Below the marker still fails, whatever the local version above it.
+        let below = core_line("0.1.2", " # floor: 0.1.3 (C-1, step 2.2)");
+        for local in ["0.1.3", "0.1.4", "0.1.9"] {
+            let problems = markers(&below, local, "0.1.0");
+            assert_eq!(problems.len(), 1, "{local}: {problems:?}");
+            assert!(problems[0].contains("not raised to 0.1.3"), "{problems:?}");
+        }
+        // Before the marked version is reached, a requirement above the marker is still too high.
+        let too_high = core_line("0.1.4", " # floor: 0.1.3 (C-1, step 2.2)");
+        let problems = markers(&too_high, "0.1.2", "0.1.0");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("below the requirement"),
+            "{problems:?}"
+        );
     }
 
     #[test]
