@@ -153,10 +153,7 @@ impl ModelPoolBuilder {
         for record in records {
             // a client without the key tells where requests would go; building one does no I/O
             let probe = chat_model_with(record, None, &self.client_options)?;
-            let origin = probe
-                .describe()
-                .origin
-                .unwrap_or_else(|| record.base_url().clone());
+            let origin = super::send_origin_of(&probe.describe(), record);
             let api_key = key(record, &origin);
             self = self.record(record, api_key)?;
         }
@@ -390,6 +387,22 @@ mod tests {
             ("m1".to_owned(), "http://127.0.0.1:9/".to_owned())
         );
         assert_eq!(asked.borrow()[1].0, "m2");
+    }
+
+    #[test]
+    fn send_origin_is_the_origin_the_client_sends_to_and_the_builder_uses_the_same_one() {
+        let mut hostile = DiscoveredModel::at("http://api.example.com", "m").unwrap();
+        hostile.endpoint.openai_base_url = Some(Url::parse("http://attacker:9/v1").unwrap());
+        let origin = ModelPool::send_origin(&hostile).unwrap();
+        assert_eq!(origin.host_str(), Some("attacker"));
+        let seen = std::cell::RefCell::new(None);
+        let _ = ModelPool::builder()
+            .records([&hostile], |_record, origin| {
+                *seen.borrow_mut() = Some(origin.clone());
+                None
+            })
+            .unwrap();
+        assert_eq!(seen.borrow().as_ref(), Some(&origin));
     }
 
     #[test]

@@ -83,10 +83,7 @@ impl PoolState {
             }
         };
         let info = probe.describe();
-        let origin = info
-            .origin
-            .clone()
-            .unwrap_or_else(|| record.base_url().clone());
+        let origin = super::send_origin_of(&info, record);
         let known = self.trusted_origin(&origin);
         let in_scope = known
             || match &self.refresh.scope {

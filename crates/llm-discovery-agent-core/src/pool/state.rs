@@ -194,20 +194,21 @@ impl PoolState {
         }
         let max_quarantined = self.refresh.max_quarantined as usize;
         let max_slots = self.refresh.max_slots as usize;
-        if slot.trust == SlotTrust::Quarantined {
-            if max_quarantined == 0 {
-                return Admit::Refused;
-            }
-            if slots.quarantined() >= max_quarantined
-                && let Some(oldest) = slots.oldest_quarantined()
-            {
-                slots.evict(oldest);
-            }
+        // plan first and change nothing until the slot is sure to fit: a refused record evicts nothing
+        let is_quarantined = slot.trust == SlotTrust::Quarantined;
+        if is_quarantined && max_quarantined == 0 {
+            return Admit::Refused;
         }
-        if slots.live() >= max_slots {
-            match slots.oldest_quarantined() {
-                Some(oldest) => slots.evict(oldest),
-                None => return Admit::Refused,
+        let evict_for_quarantine = is_quarantined && slots.quarantined() >= max_quarantined;
+        let after_live = slots.live() - usize::from(evict_for_quarantine);
+        let after_quarantined = slots.quarantined() - usize::from(evict_for_quarantine);
+        let evict_for_slots = after_live >= max_slots;
+        if evict_for_slots && after_quarantined == 0 {
+            return Admit::Refused;
+        }
+        for _ in 0..usize::from(evict_for_quarantine) + usize::from(evict_for_slots) {
+            if let Some(oldest) = slots.oldest_quarantined() {
+                slots.evict(oldest);
             }
         }
         slots.place(slot);
@@ -422,6 +423,31 @@ mod tests {
         assert_eq!(state.append_if_new(trusted(3)), Admit::Refused);
         assert_eq!(state.append_if_new(quarantined(1)), Admit::Refused);
         assert_eq!(ids(&state), ["base", "t1", "t2"]);
+    }
+
+    #[test]
+    fn a_refused_record_evicts_nothing_and_leaves_the_snapshot_alone() {
+        // one quarantined slot at the quarantine cap, and the total cap full of the rest
+        let state = state(
+            RefreshPolicy::default()
+                .with_max_slots(2)
+                .with_max_quarantined(1),
+        );
+        assert_eq!(state.append_if_new(quarantined(0)), Admit::Added);
+        let before = state.slots();
+        // a trusted newcomer needs room: the quarantined slot goes, which is allowed
+        // but a second quarantined newcomer replaces the first, never growing the pool
+        assert_eq!(state.append_if_new(quarantined(1)), Admit::Added);
+        assert_eq!(state.live_slots().len(), 2);
+        assert!(
+            !Arc::ptr_eq(&before, &state.slots()),
+            "a change refreshes the snapshot"
+        );
+        // with the cap at zero nothing is touched
+        let zero = super::tests::state(RefreshPolicy::default().with_max_quarantined(0));
+        let snap = zero.slots();
+        assert_eq!(zero.append_if_new(quarantined(0)), Admit::Refused);
+        assert!(Arc::ptr_eq(&snap, &zero.slots()));
     }
 
     #[test]

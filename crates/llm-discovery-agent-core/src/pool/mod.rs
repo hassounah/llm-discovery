@@ -263,6 +263,14 @@ impl FallbackPolicy {
 /// The longest a failed slot may rest (D108): one hour.
 pub const MAX_COOLDOWN: Duration = Duration::from_secs(3600);
 
+/// The origin a record's client sends to, given what the client reports: one definition for the builder's key
+/// closure, a refresh and [`ModelPool::send_origin`].
+pub(crate) fn send_origin_of(info: &ModelInfo, record: &DiscoveredModel) -> Url {
+    info.origin
+        .clone()
+        .unwrap_or_else(|| record.base_url().clone())
+}
+
 impl Default for FallbackPolicy {
     fn default() -> Self {
         Self {
@@ -543,6 +551,26 @@ impl ModelPool {
     #[must_use]
     pub fn builder() -> ModelPoolBuilder {
         ModelPoolBuilder::new()
+    }
+
+    /// The origin the client built for `record` sends its requests to: the record's `openai_base_url`, or its
+    /// `base_url` for the native Ollama protocol. It is not always the origin of `base_url`.
+    ///
+    /// This is the origin to bind an API key to, in a `ModelPoolBuilder::records` closure (which is given it) and
+    /// in a [`RecordSource`]: compare the whole origin with the key's, never `base_url`'s. The pool cannot tell
+    /// which origin a returned key was meant for, so a source that matches on `base_url` can attach a key to a
+    /// record that sends elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Client`] when no client can be built for the record.
+    pub fn send_origin(record: &DiscoveredModel) -> Result<Url, crate::error::AgentError> {
+        let client = llm_discovery_client::chat_model_with(
+            record,
+            None,
+            &llm_discovery_client::ClientOptions::default(),
+        )?;
+        Ok(send_origin_of(&client.describe(), record))
     }
 
     /// The single-slot pool.

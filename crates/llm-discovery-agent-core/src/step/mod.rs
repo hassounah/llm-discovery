@@ -134,9 +134,9 @@ pub(crate) enum ModelResult {
         failure: ModelFailure,
         /// What the consumer saw of the last attempt before it failed.
         collected: Collected,
-        /// The client error when the pool's fallback rules (D32) say the turn moves on to another slot. A
-        /// reply that only broke the protocol has no client error, so it never moves on.
-        switch: Option<Arc<ClientError>>,
+        /// Whether the pool's fallback rules (D32) say the turn moves on to another slot. A reply that only broke
+        /// the protocol counts as a transient server fault and moves on too.
+        switch: bool,
     },
     /// The server said the request does not fit its window.
     Overflow(ContextOverflow),
@@ -663,7 +663,7 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                     return ModelResult::Failed {
                         failure: failure_of(&error, env.info, env.redactor),
                         collected: got,
-                        switch: moves.then(|| Arc::new(error)),
+                        switch: moves,
                     };
                 }
                 let delay = retry::backoff(env.retry, attempt, Some(&error));
@@ -710,16 +710,27 @@ async fn redo_or_fail(
     got: Collected,
 ) -> Option<ModelResult> {
     if attempt >= max_attempts.min(2) {
-        env.source.report(env.slot, Outcome::Failure);
         let failure = if no_done {
             no_done_failure(env.info)
         } else {
             protocol_failure(env.info)
         };
+        // a malformed reply is a transient server fault: the slot rests and the turn moves on (D32)
+        let moves = moves_on(env.fallback, failure.kind, false);
+        env.source.report(
+            env.slot,
+            if moves {
+                Outcome::Exhausted {
+                    cooldown: env.fallback.cooldown,
+                }
+            } else {
+                Outcome::Failure
+            },
+        );
         return Some(ModelResult::Failed {
             failure,
             collected: got,
-            switch: None,
+            switch: moves,
         });
     }
     let delay = retry::backoff(env.retry, attempt, None);

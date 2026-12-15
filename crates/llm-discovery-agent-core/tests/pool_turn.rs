@@ -628,3 +628,68 @@ async fn a_step_that_offers_tools_goes_to_a_slot_that_may_call_them() {
     assert_eq!(no_tools.requests().len(), 1);
     assert!(with_tools.requests().is_empty());
 }
+
+// the ModelSwitched event carries the scrubbed failure, never the raw client error ---------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a2_model_switched_carries_a_scrubbed_failure_and_a_protocol_fault_moves_on() {
+    const SECRET: &str = "sk-canary-switch-5521-ZZ";
+    // the failing server echoes the secret in its error body
+    let (_, a) = shared(
+        MockChatModel::new("a")
+            .fail_with_body(500, format!("upstream said {SECRET}"))
+            .fail_with_body(500, format!("upstream said {SECRET}"))
+            .fail_with_body(500, format!("upstream said {SECRET}")),
+    );
+    let (_, b) = shared(MockChatModel::new("b").reply(said("fine")));
+    let agent = AgentBuilder::new(pool_of(vec![a, b]))
+        .redact(SECRET)
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    let switched: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ModelSwitched { kind, failure, .. } => Some((*kind, failure.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switched.len(), 1);
+    assert_eq!(switched[0].0, llm_discovery_agent_core::ErrorKind::Server);
+    assert!(
+        switched[0].1.message.contains("[redacted]"),
+        "the echo was there and was scrubbed: {}",
+        switched[0].1.message
+    );
+    let wire = format!("{events:?}");
+    assert!(
+        !wire.contains(SECRET),
+        "the secret reached an event: {wire}"
+    );
+
+    // a reply that only breaks the protocol is a transient fault: the turn moves on
+    let broken = || {
+        llm_discovery_agent_core::ChatResponse::new(
+            llm_discovery_agent_core::AiMessage::new(""),
+            llm_discovery_agent_core::FinishReason::ToolCalls,
+        )
+    };
+    let (_, a) = shared(MockChatModel::new("a").reply(broken()).reply(broken()));
+    let (_, b) = shared(MockChatModel::new("b").reply(said("fine")));
+    let agent = AgentBuilder::new(pool_of(vec![a, b])).build().unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(
+        outcome(&events).stop.is_completed(),
+        "{:?}",
+        outcome(&events).stop
+    );
+    let kinds: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ModelSwitched { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, vec![llm_discovery_agent_core::ErrorKind::Protocol]);
+}

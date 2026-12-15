@@ -1,11 +1,10 @@
 //! Events (TRD 4.5). The one variant rule (D102): a variant whose whole payload is one `#[non_exhaustive]` type
 //! is a tuple variant; every other variant is a `#[non_exhaustive]` struct variant.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use llm_discovery::sanitize_display;
-use llm_discovery_client::{ChatEvent, ClientError, ErrorKind, ModelInfo, ToolCall};
+use llm_discovery_client::{ChatEvent, ErrorKind, ModelInfo, ToolCall};
 use serde::{Deserialize, Serialize};
 
 use crate::context::{CatalogueTrim, FitReport, TokenEstimate};
@@ -438,8 +437,10 @@ pub enum AgentEvent {
         from: ModelInfo,
         /// The new model.
         to: ModelInfo,
-        /// Why.
-        error: Arc<ClientError>,
+        /// The error class that made the turn move on.
+        kind: ErrorKind,
+        /// The failure, scrubbed with the agent's redactor (D55, D104).
+        failure: ModelFailure,
     },
     /// The pool took in fresh records.
     #[non_exhaustive]

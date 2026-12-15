@@ -765,6 +765,34 @@ async fn a7_a_tool_that_ignores_the_cancel_is_dropped_after_the_grace_period() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a7_the_cancel_grace_is_capped_by_the_turn_deadline() {
+    // a tool that ignores the cancel, a 3 s deadline, a cancel at 2 s and the default 2 s grace: the tool is
+    // dropped at the deadline (3 s), not at the end of the grace (4 s)
+    let agent = agent_builder(MockChatModel::new("m").reply(asks(vec![call("c1", "wait")])))
+        .tool(waiting_tool("wait", false))
+        .deadline(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let mut run = agent.ask("go");
+    let handle = run.stop_handle();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        handle.cancel(CancelReason::User);
+    });
+    let mut events = Vec::new();
+    while let Some(event) = run.next().await {
+        events.push(event);
+    }
+    invariants::check(&events);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_millis(3500),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a7_a_cancel_during_an_approval_wait_ends_with_cancelled() {
     let runs = Arc::new(AtomicUsize::new(0));
     let approver = llm_discovery_agent_core::ApproverFn::new(|_request, _cx| async {

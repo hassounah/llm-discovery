@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use llm_discovery::ModelFeature;
 use llm_discovery_client::{
-    AiMessage, ChatRequest, ClientError, ContentPart, FinishReason, Message, ModelInfo, ToolSpec,
+    AiMessage, ChatRequest, ContentPart, FinishReason, Message, ModelInfo, ToolSpec,
 };
 use tokio::time::Instant;
 
@@ -24,7 +24,8 @@ use crate::event::{AgentEvent, ResetReason, Warning};
 use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
 use crate::obs::{self, HookPoint, Recount};
 use crate::outcome::{
-    BudgetKind, CancelReason, InputRejection, RunOutcome, Seam, Step, StopReason, UsageTotals,
+    BudgetKind, CancelReason, InputRejection, ModelFailure, RunOutcome, Seam, Step, StopReason,
+    UsageTotals,
 };
 use crate::policy::{Checkpoint, DenyReason, Hook, HookAction};
 use crate::pool::ModelSlot;
@@ -435,7 +436,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     async fn fall_back(
         &mut self,
         index: u32,
-        error: Arc<ClientError>,
+        failure: &ModelFailure,
         forwarded: bool,
         tools_offered: bool,
     ) -> bool {
@@ -486,12 +487,13 @@ impl<C: Send + Sync + 'static> Turn<C> {
             return false;
         };
         let to_info = slot.info();
-        obs::fallback(&self.info, &to_info, error.kind());
+        obs::fallback(&self.info, &to_info, failure.kind);
         self.emitter
             .emit(AgentEvent::ModelSwitched {
                 from: self.info.clone(),
                 to: to_info,
-                error,
+                kind: failure.kind,
+                failure: failure.clone(),
             })
             .await;
         if forwarded {
@@ -1163,9 +1165,14 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 switch,
             } => {
                 self.usage.add_usage(None);
-                if let Some(error) = switch
+                if switch
                     && self
-                        .fall_back(index, error, collected.forwarded, !request.tools.is_empty())
+                        .fall_back(
+                            index,
+                            &failure,
+                            collected.forwarded,
+                            !request.tools.is_empty(),
+                        )
                         .await
                 {
                     return None;
