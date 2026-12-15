@@ -447,6 +447,12 @@ pub(crate) fn counter_panicked() {
     tracing::warn!(target: "llm_discovery_agent::context", "token counter panicked");
 }
 
+/// The summary stage was skipped because `max_model_calls` leaves no room for it (DEBUG).
+#[cfg(feature = "context")]
+pub(crate) fn summary_skipped_no_budget() {
+    tracing::debug!(target: "llm_discovery_agent::context", "summary skipped: no model call left in the budget");
+}
+
 /// The summary stage failed, and stage 3 and the cool-down follow (WARN). `cause` is a fixed code, never text
 /// from the model or the store.
 #[cfg(feature = "context")]

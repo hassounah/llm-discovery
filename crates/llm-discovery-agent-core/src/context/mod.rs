@@ -265,6 +265,9 @@ pub enum SummaryOutcome {
     Failed,
     /// A recent failure keeps the stage off.
     CoolingDown,
+    /// `max_model_calls` leaves no room for a summary call and the step after it, so the stage was skipped. This
+    /// is not a failure and starts no cool-down.
+    NoBudget,
     /// Summarizing is not configured.
     Disabled,
 }
@@ -520,6 +523,8 @@ pub(crate) struct SummaryEnv<'a> {
     pub(crate) redactor: Option<&'a Redactor>,
     /// The turn's id: the cool-down counts turns, not fits, so a redo of a step does not use one up.
     pub(crate) turn: &'a str,
+    /// The model calls the turn may still make (`max_model_calls` less the calls used); `None` for no cap.
+    pub(crate) calls_left: Option<u32>,
 }
 
 impl<'a> FitInput<'a> {

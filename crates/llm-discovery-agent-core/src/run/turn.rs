@@ -1055,6 +1055,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     same_tier_only: config.fallback.same_tier_only,
                     redactor: self.agent.redact_content.then_some(&self.agent.redactor),
                     turn: self.turn_id.as_str(),
+                    calls_left: config
+                        .budget
+                        .max_model_calls
+                        .map(|max| max.saturating_sub(self.usage.model_calls)),
                 });
                 // the summary call can take its own timeout, so the fit is raced like a hook (D28)
                 let fitted = tokio::select! {
