@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use llm_discovery_client::mock::MockChatModel;
@@ -117,6 +118,10 @@ pub(crate) struct PoolState {
     cooling: Mutex<HashMap<usize, Instant>>,
     /// Origins already warned about for a key sent in clear text.
     cleartext_warned: Mutex<BTreeSet<String>>,
+    /// Serialises refreshes: a turn that finds one in flight waits for it (single flight, D6).
+    pub(super) refresh_gate: tokio::sync::Mutex<()>,
+    /// How many refreshes have answered; a waiter that sees it move takes that refresh's result.
+    pub(super) refresh_done: AtomicU64,
     pub(super) limits: OriginLimits,
     pub(super) selector: Option<Arc<dyn ModelSelector>>,
     pub(super) record_source: Option<Arc<dyn RecordSource>>,
@@ -140,6 +145,8 @@ impl PoolState {
             slots: RwLock::new(Slots::new(slots)),
             cooling: Mutex::new(HashMap::new()),
             cleartext_warned: Mutex::new(BTreeSet::new()),
+            refresh_gate: tokio::sync::Mutex::new(()),
+            refresh_done: AtomicU64::new(0),
             limits: parts.limits,
             selector: parts.selector,
             record_source: parts.record_source,
@@ -194,20 +201,21 @@ impl PoolState {
         }
         let max_quarantined = self.refresh.max_quarantined as usize;
         let max_slots = self.refresh.max_slots as usize;
-        if slot.trust == SlotTrust::Quarantined {
-            if max_quarantined == 0 {
-                return Admit::Refused;
-            }
-            if slots.quarantined() >= max_quarantined
-                && let Some(oldest) = slots.oldest_quarantined()
-            {
-                slots.evict(oldest);
-            }
+        // plan first and change nothing until the slot is sure to fit: a refused record evicts nothing
+        let is_quarantined = slot.trust == SlotTrust::Quarantined;
+        if is_quarantined && max_quarantined == 0 {
+            return Admit::Refused;
         }
-        if slots.live() >= max_slots {
-            match slots.oldest_quarantined() {
-                Some(oldest) => slots.evict(oldest),
-                None => return Admit::Refused,
+        let evict_for_quarantine = is_quarantined && slots.quarantined() >= max_quarantined;
+        let after_live = slots.live() - usize::from(evict_for_quarantine);
+        let after_quarantined = slots.quarantined() - usize::from(evict_for_quarantine);
+        let evict_for_slots = after_live >= max_slots;
+        if evict_for_slots && after_quarantined == 0 {
+            return Admit::Refused;
+        }
+        for _ in 0..usize::from(evict_for_quarantine) + usize::from(evict_for_slots) {
+            if let Some(oldest) = slots.oldest_quarantined() {
+                slots.evict(oldest);
             }
         }
         slots.place(slot);
@@ -422,6 +430,56 @@ mod tests {
         assert_eq!(state.append_if_new(trusted(3)), Admit::Refused);
         assert_eq!(state.append_if_new(quarantined(1)), Admit::Refused);
         assert_eq!(ids(&state), ["base", "t1", "t2"]);
+    }
+
+    #[test]
+    fn a_refused_record_evicts_nothing_and_leaves_the_snapshot_alone() {
+        // one quarantined slot at the quarantine cap, and the total cap full of the rest
+        let state = state(
+            RefreshPolicy::default()
+                .with_max_slots(2)
+                .with_max_quarantined(1),
+        );
+        assert_eq!(state.append_if_new(quarantined(0)), Admit::Added);
+        let before = state.slots();
+        // a trusted newcomer needs room: the quarantined slot goes, which is allowed
+        // but a second quarantined newcomer replaces the first, never growing the pool
+        assert_eq!(state.append_if_new(quarantined(1)), Admit::Added);
+        assert_eq!(state.live_slots().len(), 2);
+        assert!(
+            !Arc::ptr_eq(&before, &state.slots()),
+            "a change refreshes the snapshot"
+        );
+        // with the cap at zero nothing is touched
+        let zero = super::tests::state(RefreshPolicy::default().with_max_quarantined(0));
+        let snap = zero.slots();
+        assert_eq!(zero.append_if_new(quarantined(0)), Admit::Refused);
+        assert!(Arc::ptr_eq(&snap, &zero.slots()));
+    }
+
+    #[test]
+    fn a_record_refused_after_the_quarantine_check_evicts_nothing() {
+        // the builder's slots are not capped: three trusted ones and a quarantined one are live at
+        // `max_slots` 2. A quarantined newcomer is over the quarantine cap, so the old slot would go; but the
+        // total cap would still be full of trusted slots, so the newcomer is refused, and the old one stays.
+        let state = PoolState::new(
+            vec![trusted(0), trusted(1), trusted(2), quarantined(0)],
+            Parts {
+                refresh: RefreshPolicy::default()
+                    .with_max_slots(2)
+                    .with_max_quarantined(1),
+                ..Parts::default()
+            },
+        );
+        let before = state.slots();
+        let ids_before = ids(&state);
+        assert_eq!(state.append_if_new(quarantined(1)), Admit::Refused);
+        assert_eq!(
+            ids(&state),
+            ids_before,
+            "the quarantined slot is still there"
+        );
+        assert!(Arc::ptr_eq(&before, &state.slots()));
     }
 
     #[test]

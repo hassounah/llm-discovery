@@ -194,7 +194,8 @@ impl Default for OutputCap {
 pub struct Budget {
     /// The most steps (model calls with their tools): 20.
     pub max_steps: NonZeroU32,
-    /// The most model calls.
+    /// The most model calls. Every call of the turn counts: retries of a step are one call, a move to another
+    /// slot is one more, and a summary call counts after it is made, so a turn can run one call over the limit.
     pub max_model_calls: Option<u32>,
     /// The most input tokens.
     pub max_input_tokens: Option<u64>,

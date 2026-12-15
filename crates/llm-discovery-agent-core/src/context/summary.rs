@@ -1,0 +1,452 @@
+//! The summary stage (stage 2 of D39, TRD 4.11): one bounded model call through the pool at
+//! `Priority::Background`, with no retries and its own timeout, that folds the old turns into a rolling summary.
+//!
+//! The summary has every fence tag stripped **before** the `Compaction` record is committed (D81), and the commit
+//! is a new generation through the store contract (D87). The stage never uses a quarantined slot, and with
+//! `same_tier_only` it stays in the turn's tier (D83). It needs a session (there is nowhere to commit without
+//! one) and the pool, which the loop hands over in [`SummaryEnv`](super::SummaryEnv).
+
+use llm_discovery_client::{ChatRequest, ContentPart, Message, ToolOutput, Usage};
+
+use super::budget::{ContextBudget, ContextConfig, FixedCost, SummaryConfig};
+use super::count::HeuristicCounter;
+use super::{FitInput, Origin, SummaryOutcome, View, ViewItem};
+use crate::config::{Notices, Priority};
+use crate::fence::{fence, strip_tags};
+use crate::ids::Seq;
+use crate::obs;
+use crate::pool::iface::{Outcome, SelectScope};
+use crate::session::{CompactionStats, NewRecord};
+
+/// The most of one item the summarizer is shown, in characters.
+const ITEM_CHARS: usize = 4_000;
+/// The most characters of a summary kept per token of `max_tokens`, so a model that ignores its limit cannot
+/// fill a record.
+const SUMMARY_CHARS_PER_TOKEN: usize = 8;
+
+/// A committed summary, which the manager re-applies to the later steps of the same turn: the loop keeps its own
+/// unfolded view until the next turn projects the new generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Applied {
+    /// The first record that was kept.
+    pub kept_from: Seq,
+    /// The stripped summary.
+    pub summary: String,
+}
+
+/// What the stage did.
+pub(super) struct Summarized {
+    /// The view: the summarized one on a commit, else the one that went in.
+    pub view: View,
+    /// How it went.
+    pub outcome: SummaryOutcome,
+    /// What was committed.
+    pub applied: Option<Applied>,
+    /// Whether a model call was made.
+    pub called: bool,
+    /// What the call reported.
+    pub usage: Option<Usage>,
+}
+
+impl Summarized {
+    fn unchanged(view: View, outcome: SummaryOutcome) -> Self {
+        Self {
+            view,
+            outcome,
+            applied: None,
+            called: false,
+            usage: None,
+        }
+    }
+}
+
+/// Everything the stage reads.
+pub(super) struct Job<'a> {
+    pub summary: &'a SummaryConfig,
+    pub context: &'a ContextConfig,
+    pub input: &'a FitInput<'a>,
+    pub counter: &'a HeuristicCounter,
+}
+
+/// The sequence number of a record-backed item.
+fn seq_of(origin: &Origin) -> Option<Seq> {
+    match origin {
+        Origin::Record { seq } => Some(*seq),
+        Origin::Skill { seq, .. } => *seq,
+        _ => None,
+    }
+}
+
+/// Whether `items` still holds a record older than `kept_from`, which a committed summary has folded.
+pub(super) fn needs_apply(items: &[ViewItem], kept_from: Seq) -> bool {
+    items
+        .iter()
+        .any(|item| seq_of(&item.origin).is_some_and(|seq| seq < kept_from))
+}
+
+/// The view after a committed summary: the fenced summary first, then everything from `kept_from` on. Returns
+/// the items and where the current turn starts among them.
+pub(super) fn apply(
+    mut items: Vec<ViewItem>,
+    turn_start: usize,
+    applied: &Applied,
+    notices: &Notices,
+) -> (Vec<ViewItem>, usize) {
+    let cut = items
+        .iter()
+        .position(|item| seq_of(&item.origin).is_some_and(|seq| seq >= applied.kept_from))
+        .unwrap_or_else(|| turn_start.min(items.len()));
+    items.drain(..cut);
+    items.insert(0, summary_item(&applied.summary, notices));
+    (items, turn_start.saturating_sub(cut) + 1)
+}
+
+fn summary_item(summary: &str, notices: &Notices) -> ViewItem {
+    ViewItem::new(
+        Message::system(fence(&notices.fence_summary, &notices.fences(), summary)),
+        Origin::Summary,
+    )
+}
+
+fn text_of(parts: &[ContentPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn cut(text: &str) -> String {
+    text.chars().take(ITEM_CHARS).collect()
+}
+
+/// One line per message, in order, for the summarizer to read.
+fn render(items: &[ViewItem]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for item in items {
+        match &item.message {
+            Message::Human(human) => lines.push(format!("User: {}", cut(&text_of(&human.content)))),
+            Message::Ai(ai) => {
+                if !ai.text.is_empty() {
+                    lines.push(format!("Assistant: {}", cut(&ai.text)));
+                }
+                for call in &ai.tool_calls {
+                    lines.push(format!(
+                        "Assistant called {}: {}",
+                        call.name,
+                        cut(&call.arguments.to_string())
+                    ));
+                }
+            }
+            Message::Tool(tool) => {
+                let body = match &tool.result {
+                    ToolOutput::Text { text, .. } => text.clone(),
+                    other => serde_json::to_string(other).unwrap_or_default(),
+                };
+                let name = tool.name.as_deref().unwrap_or("tool");
+                lines.push(format!("Result of {name}: {}", cut(&body)));
+            }
+            // earlier summaries come in separately; other system text is not part of the conversation
+            _ => {}
+        }
+    }
+    lines.join("\n")
+}
+
+/// Runs the stage on `view` (the history after stage 1).
+pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
+    let (Some(session), Some(env)) = (job.input.session, job.input.summary_env.as_ref()) else {
+        return Summarized::unchanged(view, SummaryOutcome::NotNeeded);
+    };
+    let items = &view.items;
+    let turn_start = view.current_turn_start.min(items.len());
+
+    // the cut points: before each later human message of the old history, and at the current turn
+    let humans: Vec<usize> = (0..turn_start)
+        .filter(|&at| {
+            matches!(items[at].message, Message::Human(_))
+                && matches!(items[at].origin, Origin::Record { .. })
+        })
+        .collect();
+    if humans.is_empty() {
+        return Summarized::unchanged(view, SummaryOutcome::NotNeeded);
+    }
+    let mut cuts: Vec<usize> = humans.iter().skip(1).copied().collect();
+    cuts.push(turn_start);
+
+    // the model: the pool's ranking, trusted slots only, and in the turn's tier with `same_tier_only` (D83)
+    let tier = env
+        .same_tier_only
+        .then(|| job.input.slot.options.tier.clone());
+    let scope = SelectScope {
+        exclude: &[],
+        tier: tier.as_ref(),
+    };
+    let need = job.summary.model.as_ref().unwrap_or(env.requirements);
+    let source = env.pool.source();
+    let Some(slot_ref) = source.select_scoped(need, &scope).first().copied() else {
+        obs::summary_stopped("no_model");
+        return Summarized::unchanged(view, SummaryOutcome::Failed);
+    };
+    let Some(slot) = env.pool.slot(&slot_ref) else {
+        obs::summary_stopped("no_model");
+        return Summarized::unchanged(view, SummaryOutcome::Failed);
+    };
+
+    // what fits the summarizer's own window: the instruction, the previous summary, the history and the reply
+    let state = session.state().await;
+    let previous = state.summary.clone().unwrap_or_default();
+    let overhead = job
+        .counter
+        .text_estimate(&job.summary.instruction)
+        .saturating_add(job.counter.text_estimate(&previous))
+        .saturating_add(job.summary.max_tokens);
+    let probe = ChatRequest::new(Vec::new());
+    let budget = ContextBudget::derive(&slot, &probe, FixedCost::new(0, 0, 0), job.context);
+    let room = budget.threshold.saturating_sub(overhead);
+    let tokens_of = |end: usize| -> u64 {
+        items[..end]
+            .iter()
+            .filter(|item| item.origin != Origin::Summary)
+            .map(|item| {
+                job.counter
+                    .message_estimate(&item.message)
+                    .saturating_add(4)
+            })
+            .sum()
+    };
+    let Some(&end) = cuts.iter().rev().find(|&&end| tokens_of(end) <= room) else {
+        obs::summary_stopped("too_large");
+        return Summarized::unchanged(view, SummaryOutcome::Failed);
+    };
+    let partial = end < turn_start;
+    let tokens_before = tokens_of(end);
+    let folded = items[..end]
+        .iter()
+        .filter(|item| seq_of(&item.origin).is_some())
+        .count();
+    let kept_from = items[end..]
+        .iter()
+        .find_map(|item| seq_of(&item.origin))
+        .unwrap_or(Seq(state.last_seq.0.saturating_add(1)));
+
+    // one call, no retries: the permit at background priority, and the model, under the stage's own timeout
+    // each line is cut first and the whole is fenced after, so a tag chopped by a cut is stripped by the fence
+    // and the fence is never left open; the previous summary is data too
+    let fences = job.input.notices.fences();
+    let data = &job.input.notices.fence_external;
+    let text = fence(data, &fences, &render(&items[..end]));
+    let previous = strip_tags(&previous, &fences);
+    let prompt = if previous.is_empty() {
+        format!("Conversation to summarize:\n{text}")
+    } else {
+        format!("Previous summary:\n{previous}\n\nConversation to fold into it:\n{text}")
+    };
+    let mut request = ChatRequest::new(vec![
+        Message::system(job.summary.instruction.clone()),
+        Message::human(prompt),
+    ]);
+    request.max_tokens = Some(job.summary.max_tokens);
+    let call = async {
+        let permit = source.acquire(slot_ref, Priority::Background).await?;
+        let reply = slot.model.chat(request).await;
+        drop(permit);
+        Ok::<_, crate::error::AgentError>(reply)
+    };
+    let reply = match tokio::time::timeout(job.summary.timeout, call).await {
+        Ok(Ok(Ok(reply))) => {
+            source.report(slot_ref, Outcome::Success);
+            reply
+        }
+        Ok(Ok(Err(error))) => {
+            source.report(slot_ref, Outcome::Failure);
+            obs::summary_failed(error.kind());
+            return Summarized {
+                called: true,
+                ..Summarized::unchanged(view, SummaryOutcome::Failed)
+            };
+        }
+        Ok(Err(_closed)) => {
+            obs::summary_stopped("pool_closed");
+            return Summarized::unchanged(view, SummaryOutcome::Failed);
+        }
+        Err(_elapsed) => {
+            obs::summary_stopped("timeout");
+            return Summarized {
+                called: true,
+                ..Summarized::unchanged(view, SummaryOutcome::Failed)
+            };
+        }
+    };
+    let usage = reply.usage;
+    let failed = |view: View, cause: &'static str| {
+        obs::summary_stopped(cause);
+        Summarized {
+            called: true,
+            usage,
+            ..Summarized::unchanged(view, SummaryOutcome::Failed)
+        }
+    };
+
+    // strip every fence tag before anything is committed (D81), scrub what the agent scrubs, and cap it
+    // (the scrub comes first: a secret split by a tag is whole again once the tags are gone, so strip last)
+    let mut summary = reply.message.text.trim().to_owned();
+    if let Some(redactor) = env.redactor {
+        summary = redactor.scrub(&summary).into_owned();
+    }
+    let summary = strip_tags(&summary, &job.input.notices.fences());
+    let cap = usize::try_from(job.summary.max_tokens)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(SUMMARY_CHARS_PER_TOKEN);
+    let summary: String = summary.trim().chars().take(cap).collect();
+    if summary.is_empty() {
+        return failed(view, "empty");
+    }
+
+    let stats = CompactionStats::new(
+        u32::try_from(folded).unwrap_or(u32::MAX),
+        tokens_before,
+        job.counter.text_estimate(&summary),
+    );
+    if session
+        .append(NewRecord::compaction(summary.clone(), kept_from, stats))
+        .await
+        .is_err()
+    {
+        return failed(view, "commit");
+    }
+    obs::summary_committed(stats.records_folded, partial);
+
+    let applied = Applied { kept_from, summary };
+    let (items, turn_start) = apply(view.items, turn_start, &applied, job.input.notices);
+    Summarized {
+        view: View::new(items).with_current_turn_start(turn_start),
+        outcome: if partial {
+            SummaryOutcome::Partial
+        } else {
+            SummaryOutcome::Committed
+        },
+        applied: Some(applied),
+        called: true,
+        usage,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use llm_discovery_client::mock::MockChatModel;
+    use llm_discovery_client::{AiMessage, ChatModel, ChatResponse, FinishReason};
+
+    use super::super::{ContextManager, StagedContext, SummaryEnv};
+    use super::*;
+    use crate::pool::state::PoolState;
+    use crate::pool::{ModelPool, ModelRequirements, ModelSlot, SlotTrust};
+    use crate::session::Session;
+
+    fn item(message: Message, seq: u64) -> ViewItem {
+        ViewItem::new(message, Origin::record(Seq(seq)))
+    }
+
+    /// A pool of a quarantined `stranger` first and a trusted `m` second, and the mocks behind them.
+    fn pool() -> (ModelPool, Arc<MockChatModel>, Arc<MockChatModel>) {
+        let stranger = Arc::new(MockChatModel::new("stranger").reply(ChatResponse::new(
+            AiMessage::new("FROM-STRANGER"),
+            FinishReason::Stop,
+        )));
+        let trusted = Arc::new(MockChatModel::new("m").reply(ChatResponse::new(
+            AiMessage::new("FROM-M"),
+            FinishReason::Stop,
+        )));
+        let as_dyn = |model: &Arc<MockChatModel>| Arc::clone(model) as Arc<dyn ChatModel>;
+        let slots = vec![
+            ModelSlot::new(as_dyn(&stranger), None).with_trust(SlotTrust::Quarantined),
+            ModelSlot::new(as_dyn(&trusted), None),
+        ];
+        let pool = ModelPool::from_state(Arc::new(PoolState::for_tests(slots)));
+        (pool, stranger, trusted)
+    }
+
+    /// Runs one fit of a history that is over the turn-start line, with the given summary requirement.
+    async fn fit(
+        pool: &ModelPool,
+        summary: SummaryConfig,
+    ) -> (Option<super::super::FitReport>, Session) {
+        let session = Session::transient();
+        let words = "word ".repeat(200);
+        let view = View::new(vec![
+            item(Message::human(format!("old question {words}")), 1),
+            item(Message::ai(format!("old answer {words}")), 2),
+            item(Message::human(format!("new question {words}")), 3),
+        ])
+        .with_current_turn_start(2);
+        let manager = StagedContext::new(
+            ContextConfig::default()
+                .with_window_override(2048)
+                .with_turn_start_fraction(0.1)
+                .with_summarize(summary),
+        );
+        let slots = pool.slots();
+        let trusted = slots[1].clone();
+        let request = ChatRequest::new(Vec::new());
+        let notices = Notices::default();
+        let requirements = ModelRequirements::default();
+        let input = FitInput::new(&trusted, &request, &[], &notices)
+            .with_session(&session)
+            .with_summary_env(SummaryEnv {
+                pool,
+                requirements: &requirements,
+                same_tier_only: false,
+                redactor: None,
+                turn: "t_test",
+            });
+        let (_, report) = manager.fit(view, input).await.unwrap();
+        (report, session)
+    }
+
+    #[tokio::test]
+    async fn a8_the_summarizer_never_uses_a_quarantined_slot() {
+        let (pool, stranger, trusted) = pool();
+        // the requirement names only the quarantined slot: nothing may be used
+        let only_stranger = SummaryConfig::new()
+            .with_model(ModelRequirements::new().with_models(vec!["stranger".to_owned()]));
+        let (report, session) = fit(&pool, only_stranger).await;
+        let report = report.unwrap();
+        assert_eq!(report.summary, SummaryOutcome::Failed);
+        assert!(!report.summary_call, "no call was made");
+        assert!(stranger.requests().is_empty() && trusted.requests().is_empty());
+        assert_eq!(session.state().await.generation, 0);
+
+        // with the default requirement the quarantined slot is first in the list, and still never picked
+        let (report, session) = fit(&pool, SummaryConfig::new()).await;
+        let report = report.unwrap();
+        assert_eq!(report.summary, SummaryOutcome::Committed);
+        assert!(stranger.requests().is_empty(), "never the quarantined slot");
+        assert_eq!(trusted.requests().len(), 1);
+        assert_eq!(session.state().await.summary.as_deref(), Some("FROM-M"));
+    }
+
+    #[test]
+    fn apply_puts_the_summary_first_and_drops_what_was_folded() {
+        let notices = Notices::default();
+        let items = vec![
+            item(Message::human("old"), 1),
+            item(Message::ai("old"), 2),
+            item(Message::human("new"), 3),
+        ];
+        let applied = Applied {
+            kept_from: Seq(3),
+            summary: "gist".to_owned(),
+        };
+        assert!(needs_apply(&items, applied.kept_from));
+        let (out, turn_start) = apply(items, 2, &applied, &notices);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].origin, Origin::Summary);
+        assert_eq!(turn_start, 1);
+        assert!(!needs_apply(&out, applied.kept_from));
+    }
+}

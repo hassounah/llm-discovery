@@ -57,7 +57,7 @@ pub use context::{
     SummaryConfig,
 };
 pub use error::{AgentError, AgentErrorKind, ConfigError, StoreError, StoreErrorKind};
-pub use event::{AgentEvent, Phase, SkillHiddenReason, ToolProgress, Warning};
+pub use event::{AgentEvent, Phase, ResetReason, SkillHiddenReason, ToolProgress, Warning};
 pub use fence::{Fence, fence};
 pub use ids::{
     ApprovalId, BoxFuture, IdempotencyKey, NameError, NameKind, Seq, SessionId, Timestamp,
@@ -72,9 +72,9 @@ pub use policy::{
     Decision, DenyReason, Hook, HookAction, RepeatDenied, ToolPolicy, Verdict,
 };
 pub use pool::{
-    FallbackPolicy, InOrder, ModelPool, ModelPoolBuilder, ModelRequirements, ModelSelector,
-    ModelSlot, NewOriginTrust, OriginLimits, RecordSource, RefreshPolicy, RefreshScope,
-    ServerTraits, SlotOptions, SlotTier, SlotTrust,
+    FallbackPolicy, InOrder, MAX_COOLDOWN, ModelPool, ModelPoolBuilder, ModelRequirements,
+    ModelSelector, ModelSlot, NewOriginTrust, OriginLimits, RecordSource, RefreshPolicy,
+    RefreshScope, ServerTraits, SlotOptions, SlotTier, SlotTrust,
 };
 pub use redact::Redactor;
 pub use run::{AgentRun, InputMessage, Provenance, RunOverrides, StopHandle, TurnInput};

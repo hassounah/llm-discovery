@@ -12,21 +12,25 @@ use tokio::time::Instant;
 use super::{Emitter, InputMessage, StopHandle, TurnInput};
 use crate::agent::{AgentInner, BudgetRemaining, TurnContext};
 use crate::config::{Budget, Priority};
+#[cfg(feature = "context")]
+use crate::context::{ContextBudget, FixedCost};
 use crate::context::{
-    FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody, SummaryOutcome,
-    View, ViewItem, WindowSource,
+    ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody,
+    SummaryEnv, SummaryOutcome, View, ViewItem, WindowSource,
 };
 use crate::dispatch::{ActiveSkills, Dispatched, EventSink, Offered, Prepared, TurnState};
 use crate::error::AgentError;
-use crate::event::{AgentEvent, Warning};
+use crate::event::{AgentEvent, ResetReason, Warning};
 use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
 use crate::obs::{self, HookPoint, Recount};
 use crate::outcome::{
-    BudgetKind, CancelReason, InputRejection, RunOutcome, Seam, Step, StopReason, UsageTotals,
+    BudgetKind, CancelReason, InputRejection, ModelFailure, RunOutcome, Seam, Step, StopReason,
+    UsageTotals,
 };
 use crate::policy::{Checkpoint, DenyReason, Hook, HookAction};
 use crate::pool::ModelSlot;
-use crate::pool::iface::SlotRef;
+use crate::pool::iface::{RefreshBounds, SelectScope, SlotRef};
+use crate::pool::select::for_step;
 use crate::session::project::{self, fenced_content};
 use crate::session::{Busy, NewRecord, RecordFinish, Session, SessionState};
 use crate::step::limit::{AfterPermit, Limit, NoRecheck};
@@ -277,15 +281,23 @@ struct Turn<C> {
     ids: IdRepair,
     window_warned: bool,
     pending_cut_off: bool,
+    /// Whether the step now running took the cut-off notice, so a redo can give it back.
+    cut_off_taken: bool,
     estimate: u64,
     /// The index in `view` of the current turn's first item: the stages never drop or elide from it on (D39).
     turn_start: usize,
     /// The window of the last fit, for the silent-truncation guard (D41).
     window: u64,
-    /// The step that has used its one D40 re-fit and retry.
-    refit_used: Option<u32>,
-    /// Set when the step must run again after a D40 re-fit.
+    /// The step and slot that has used its one D40 re-fit and retry.
+    refit_used: Option<(u32, SlotRef)>,
+    /// How many times the current step has run again (a re-fit, a switch); reset when the next step starts.
+    redo_count: u32,
+    /// Set when the step must run again: after a D40 re-fit, and after a switch to another slot.
     redo_step: bool,
+    /// The slots the current step has used up (D32); cleared when the next step starts.
+    tried: Vec<SlotRef>,
+    /// Whether the turn has asked the pool to refresh, which it may do once (D6, D83).
+    refreshed: bool,
     // persistence (step 3.1)
     binding: Option<Binding>,
     persist_steps: bool,
@@ -355,14 +367,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         };
         let deadline = window.map(|d| Instant::now() + d);
         let reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
-        let limit = agent.context.as_ref().map(|manager| {
-            let limit = Limit::new(slot.clone(), agent.counter.clone());
-            #[cfg(feature = "context")]
-            let limit = limit.with_config(manager.fit_config().cloned().unwrap_or_default());
-            #[cfg(not(feature = "context"))]
-            let _ = manager;
-            limit
-        });
+        let limit = Self::limit_for(&agent, &slot);
         Ok(Self {
             agent,
             emitter,
@@ -391,14 +396,185 @@ impl<C: Send + Sync + 'static> Turn<C> {
             ids: IdRepair::new(),
             window_warned: false,
             pending_cut_off: false,
+            cut_off_taken: false,
             estimate: 0,
             turn_start: 0,
             window: 0,
             refit_used: None,
+            redo_count: 0,
             redo_step: false,
+            tried: Vec::new(),
+            refreshed: false,
             binding,
             persist_steps,
         })
+    }
+
+    /// The D89 re-count limit for `slot`, when the agent manages context.
+    fn limit_for(agent: &AgentInner<C>, slot: &ModelSlot) -> Option<Limit> {
+        agent.context.as_ref().map(|manager| {
+            let limit = Limit::new(slot.clone(), agent.counter.clone());
+            #[cfg(feature = "context")]
+            let limit = limit.with_config(manager.fit_config().cloned().unwrap_or_default());
+            #[cfg(not(feature = "context"))]
+            let _ = manager;
+            limit
+        })
+    }
+
+    /// Runs the step again: the loop repeats the index, and a cut-off notice the step took goes back, so the
+    /// retried step carries it too.
+    fn redo(&mut self) {
+        self.redo_step = true;
+        self.redo_count += 1;
+        self.pending_cut_off = self.cut_off_taken;
+    }
+
+    /// Runs the step again and says so: every redo emits `StepReset` with the number of the run that follows (2
+    /// for the first redo), whether or not the consumer saw output of the one that is void.
+    async fn emit_redo(&mut self, index: u32, reason: ResetReason) {
+        let attempt = self.redo_count + 2;
+        self.redo();
+        self.emitter
+            .emit(AgentEvent::StepReset {
+                index,
+                attempt,
+                reason,
+            })
+            .await;
+    }
+
+    /// Whether the window the manager now fits `request` against differs from the one of the last fit. A
+    /// manager that does not tell what it learned (a custom one) never changes it, so there is no retry.
+    #[cfg(feature = "context")]
+    fn window_changed(&self, manager: &dyn ContextManager, request: &ChatRequest) -> bool {
+        let (Some(learned), Some(config)) =
+            (manager.learned_window(&self.slot), manager.fit_config())
+        else {
+            return false;
+        };
+        let now = ContextBudget::derive_with_learned(
+            &self.slot,
+            request,
+            FixedCost::new(0, 0, 0),
+            config,
+            Some(learned),
+        );
+        now.window != self.window
+    }
+
+    #[cfg(not(feature = "context"))]
+    #[allow(clippy::unused_self)]
+    fn window_changed(&self, _manager: &dyn ContextManager, _request: &ChatRequest) -> bool {
+        false
+    }
+
+    /// A step offers tools but the turn's slot is known not to support them: moves to the best slot that meets
+    /// the step's requirements (`for_step`), if there is one. Not a failure, so there is no `ModelSwitched`.
+    fn settle_for_tools(&mut self) -> bool {
+        if self.slot.model.supports(&ModelFeature::Tools).maybe() {
+            return false;
+        }
+        // the scope of a fail-over: not a slot this step already tried, and with `same_tier_only` not another tier
+        let need = for_step(&self.agent.requirements, true);
+        let tier = self.slot.options.tier.clone();
+        let scope = SelectScope {
+            exclude: &self.tried,
+            tier: self.agent.config.fallback.same_tier_only.then_some(&tier),
+        };
+        let Some(to) = self
+            .agent
+            .pool
+            .source()
+            .select_scoped(&need, &scope)
+            .first()
+            .copied()
+        else {
+            return false;
+        };
+        let Some(slot) = self.agent.pool.slot(&to) else {
+            return false;
+        };
+        self.switch_to(to, slot);
+        true
+    }
+
+    /// Moves the turn to `to`: the slot, what is derived from it, and the re-count limit.
+    fn switch_to(&mut self, to: SlotRef, slot: ModelSlot) {
+        // the new slot's window may be a guess too, and that warns once
+        self.window_warned = false;
+        self.reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
+        self.limit = Self::limit_for(&self.agent, &slot);
+        self.info = slot.info();
+        self.slot = slot;
+        self.slot_ref = to;
+    }
+
+    /// The failed slot used up its retries on an error that moves on (D32). Finds the next acceptable slot, and
+    /// when none is left asks the pool for fresh records, once per turn (D6, D83). On a switch it emits
+    /// `ModelSwitched`, arranges for the step to run again on the new slot and returns true.
+    async fn fall_back(&mut self, index: u32, failure: &ModelFailure, tools_offered: bool) -> bool {
+        let policy = self.agent.config.fallback.clone();
+        let source = Arc::clone(self.agent.pool.source());
+        let need = for_step(&self.agent.requirements, tools_offered);
+        let tier = self.slot.options.tier.clone();
+        self.tried.push(self.slot_ref);
+        let pick = |tried: &[SlotRef]| {
+            let scope = SelectScope {
+                exclude: tried,
+                tier: policy.same_tier_only.then_some(&tier),
+            };
+            source.select_scoped(&need, &scope).first().copied()
+        };
+        let mut next = pick(&self.tried);
+        // refreshed records have no tier, so with `same_tier_only` on a tiered slot none could ever be used
+        let tiered_only = policy.same_tier_only && tier.is_some();
+        if next.is_none() && !self.refreshed && !tiered_only {
+            self.refreshed = true;
+            let exhausted: Vec<ModelInfo> = self
+                .tried
+                .iter()
+                .filter_map(|slot| self.agent.pool.slot(slot))
+                .map(|slot| slot.info())
+                .collect();
+            let bounds = RefreshBounds {
+                remaining: self
+                    .deadline
+                    .map(|at| at.saturating_duration_since(Instant::now())),
+                cancel: self.stop.token(),
+            };
+            let report = source.refresh(&exhausted, bounds).await;
+            for warning in report.warnings {
+                self.warn(warning).await;
+            }
+            if report.refreshed {
+                self.emitter
+                    .emit(AgentEvent::ModelPoolRefreshed {
+                        added: report.added,
+                    })
+                    .await;
+                next = pick(&self.tried);
+            }
+        }
+        let Some(to) = next else {
+            return false;
+        };
+        let Some(slot) = self.agent.pool.slot(&to) else {
+            return false;
+        };
+        let to_info = slot.info();
+        obs::fallback(&self.info, &to_info, failure.kind);
+        self.emitter
+            .emit(AgentEvent::ModelSwitched {
+                from: self.info.clone(),
+                to: to_info,
+                kind: failure.kind,
+                failure: failure.clone(),
+            })
+            .await;
+        self.switch_to(to, slot);
+        self.emit_redo(index, ResetReason::Fallback).await;
+        true
     }
 
     // ---------------------------------------------------------------- persistence
@@ -759,9 +935,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
             if let Some(ending) = self.step(index).await {
                 return ending;
             }
-            // a D40 re-fit runs the same step again, once
+            // a D40 re-fit and a switch to another slot run the same step again
             if !std::mem::take(&mut self.redo_step) {
                 index += 1;
+                self.tried.clear();
+                self.redo_count = 0;
             }
         }
         Ending::Stop(StopReason::StepLimit {
@@ -810,7 +988,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// One step. `None` continues with the next; `Some` ends the turn.
     async fn step(&mut self, index: u32) -> Option<Ending> {
-        let cx = self
+        let mut cx = self
             .cx
             .clone()
             .with_step(index)
@@ -839,7 +1017,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if self.max_steps - index <= config.wrap_up_margin {
             notices_out.push(Message::system(config.notices.wrap_up.clone()));
         }
-        if std::mem::take(&mut self.pending_cut_off) {
+        // taken here, and given back by `redo` when the step runs again before it got a reply
+        self.cut_off_taken = std::mem::take(&mut self.pending_cut_off);
+        if self.cut_off_taken {
             notices_out.push(Message::system(config.notices.reply_cut_off.clone()));
         }
 
@@ -851,6 +1031,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 .dispatcher
                 .offer(&self.prepared, &ActiveSkills::default(), &cx)
         };
+        // a step that offers tools needs a slot that may call them (D31)
+        if !offered.specs.is_empty() && self.settle_for_tools() {
+            cx = cx.with_model(self.info.clone());
+        }
 
         // 3.3 fit
         let proto = self.request_with(Vec::new(), offered.specs.clone());
@@ -865,8 +1049,38 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 if let Some(binding) = &self.binding {
                     input = input.with_session(&binding.session);
                 }
-                match guarded(|| manager.fit(self.view_messages(), input)).await {
-                    Some(Ok(pair)) => pair,
+                input = input.with_summary_env(SummaryEnv {
+                    pool: &self.agent.pool,
+                    requirements: &self.agent.requirements,
+                    same_tier_only: config.fallback.same_tier_only,
+                    redactor: self.agent.redact_content.then_some(&self.agent.redactor),
+                    turn: self.turn_id.as_str(),
+                });
+                // the summary call can take its own timeout, so the fit is raced like a hook (D28)
+                let fitted = tokio::select! {
+                    biased;
+                    () = self.stop.token().cancelled() => {
+                        return Some(Ending::Stop(StopReason::Cancelled {
+                            reason: self.cancel_reason(),
+                        }));
+                    }
+                    () = until(self.deadline) => {
+                        return Some(Ending::Stop(StopReason::Budget {
+                            kind: BudgetKind::Deadline,
+                        }));
+                    }
+                    fitted = guarded(|| manager.fit(self.view_messages(), input)) => fitted,
+                };
+                match fitted {
+                    Some(Ok((view, report))) => {
+                        // the summary call is a model call of the turn (D28)
+                        if let Some(report) = &report
+                            && report.summary_call
+                        {
+                            self.usage.add_usage(report.summary_usage.as_ref());
+                        }
+                        (view, report)
+                    }
                     Some(Err(over)) => return Some(Ending::Stop(over.into_stop())),
                     None => {
                         obs::panic_caught(Seam::ContextManager);
@@ -984,7 +1198,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 info: &self.info,
                 priority: self.priority,
                 index,
+                redos: self.redo_count,
                 retry: &config.retry,
+                fallback: &config.fallback,
                 buffer: config.stream_buffer,
                 stall: config.consumer_stall_timeout,
                 cancel: self.stop.token(),
@@ -1015,29 +1231,59 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 )
                 .await
             }
-            ModelResult::Failed { failure, collected } => {
+            ModelResult::Failed {
+                failure,
+                collected,
+                switch,
+                attempts,
+            } => {
                 self.usage.add_usage(None);
+                // the retries inside the call were runs of the step too
+                self.redo_count += attempts.saturating_sub(1);
+                if switch
+                    && self
+                        .fall_back(index, &failure, !request.tools.is_empty())
+                        .await
+                {
+                    return None;
+                }
                 if let Some(ending) = self.keep_partial(index, collected, 1).await {
                     return Some(ending);
+                }
+                // a cancel or the deadline that came while the pool looked for another slot ends the turn
+                // as that, not as a model failure
+                if switch {
+                    if self.stop.is_cancelled() {
+                        return Some(Ending::Stop(StopReason::Cancelled {
+                            reason: self.cancel_reason(),
+                        }));
+                    }
+                    if self.deadline.is_some_and(|at| Instant::now() >= at) {
+                        return Some(Ending::Stop(StopReason::Budget {
+                            kind: BudgetKind::Deadline,
+                        }));
+                    }
                 }
                 Some(Ending::Stop(StopReason::ModelFailed { failure }))
             }
             ModelResult::Overflow(overflow) => {
                 self.usage.add_usage(None);
                 // D40: a limit the server named is learned, and the step is fitted and sent once more
-                if let (Some(limit), Some(manager)) = (overflow.limit, &self.agent.context)
-                    && self.refit_used != Some(index)
+                if let (Some(limit), Some(manager)) = (overflow.limit, self.agent.context.clone())
+                    && self.refit_used != Some((index, self.slot_ref))
                 {
-                    self.refit_used = Some(index);
+                    // one re-fit per step and slot: after a fail-over the new slot gets its own
+                    self.refit_used = Some((index, self.slot_ref));
                     manager.observe(
                         &self.slot,
                         &ReplyObservation::new().with_overflow_limit(limit),
                     );
-                    self.redo_step = true;
-                    self.emitter
-                        .emit(AgentEvent::StepReset { index, attempt: 2 })
-                        .await;
-                    return None;
+                    // a retry can only succeed against a new window: when what was learned leaves the fitted
+                    // window as it was (a known window is not raised), the turn stops as if no number came
+                    if self.window_changed(manager.as_ref(), &request) {
+                        self.emit_redo(index, ResetReason::Refit).await;
+                        return None;
+                    }
                 }
                 Some(Ending::Stop(StopReason::ContextOverflow {
                     tokens: overflow.requested.unwrap_or(0),

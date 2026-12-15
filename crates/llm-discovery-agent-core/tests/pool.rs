@@ -1,7 +1,7 @@
 //! T5, the pool cases of step 2.4 that the public API reaches: the builder, the ranking table, the filter, the
 //! selector, the limits handle, the server traits and the canary. The cases that need the loop (fallback,
-//! `ModelSwitched`, refresh in a turn, two agents on one origin) run in step 2.4b; the limiter, the cool-down
-//! and refresh themselves are tested in the crate (`cargo test --lib pool`).
+//! `ModelSwitched`, refresh in a turn, two agents on one origin) are in `pool_turn.rs`; the limiter, the
+//! cool-down and refresh themselves are tested in the crate (`cargo test --lib pool`).
 
 // The helper functions below are test code that clippy cannot see as tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]

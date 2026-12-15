@@ -3,7 +3,7 @@
 //!
 //! Statements that use an item that has not landed yet sit in `#[cfg(any())]` blocks, each with a comment
 //! naming the step that removes the gate. The steps are: 2.2 (`Agent::ask`, `redactor()`), 2.2b (tools,
-//! approver, `build()`), 2.4b (`record_with`), 3.1 (`Session::open_or_create`, `run_in`), 3.2
+//! approver, `build()`), 3.1 (`Session::open_or_create`, `run_in`), 3.2
 //! (`FileStore::builder(..).redactor(..)`), 4.6a (skills). Each of those steps removes its gate and keeps
 //! this file compiling. At step 4.5 no gate is left.
 
@@ -66,13 +66,9 @@ async fn quick_start() -> Result<(), AgentError> {
     let mut record = DiscoveredModel::at("http://127.0.0.1:11434", "qwen3:8b")?;
     record.endpoint = record.endpoint.with_provider(ProviderId::OLLAMA);
     // The server's num_ctx. Without it the window is assumed to be 4096 (D88).
-    // Step 2.4b removes this gate and the stand-in pool below it.
-    #[cfg(any())]
     let pool = ModelPool::builder()
         .record_with(&record, None, SlotOptions::new().with_window(32_768))?
         .build()?;
-    #[cfg(not(any()))]
-    let pool = ModelPool::single(MockChatModel::new("stand-in"));
 
     let city = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]});
     let alert = json!({"type":"object","properties":{"city":{"type":"string"},"text":{"type":"string"}},"required":["city","text"]});

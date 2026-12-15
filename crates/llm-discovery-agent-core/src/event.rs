@@ -1,11 +1,10 @@
 //! Events (TRD 4.5). The one variant rule (D102): a variant whose whole payload is one `#[non_exhaustive]` type
 //! is a tuple variant; every other variant is a `#[non_exhaustive]` struct variant.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use llm_discovery::sanitize_display;
-use llm_discovery_client::{ChatEvent, ClientError, ErrorKind, ModelInfo, ToolCall};
+use llm_discovery_client::{ChatEvent, ErrorKind, ModelInfo, ToolCall};
 use serde::{Deserialize, Serialize};
 
 use crate::context::{CatalogueTrim, FitReport, TokenEstimate};
@@ -31,6 +30,19 @@ pub enum Phase {
     WaitingForSlot,
     /// An approver has not answered yet.
     WaitingForApproval,
+}
+
+/// Why a step runs again, for [`AgentEvent::StepReset`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetReason {
+    /// The stream failed and the same model is tried again (D27, D108).
+    Retry,
+    /// The server said the request does not fit its window, so the view is fitted again (D40).
+    Refit,
+    /// The turn moved to another model after the first one used up its retries (D32).
+    Fallback,
 }
 
 /// Why a skill was not catalogued (D97).
@@ -358,13 +370,18 @@ pub enum AgentEvent {
     },
     /// A model event: text (after the think split), reasoning, tool-call deltas, or `Done`.
     Model(ChatEvent),
-    /// Discard the partial text of this step (D108).
+    /// The step runs again: discard what it showed so far (D108). `reason` says which of the three causes it
+    /// was. A `Refit` or a `Fallback` run is a new `StepStarted` for the same index, with the model that will
+    /// be called. `attempt` counts the runs of the step (2 for the first redo). Every redo emits it, whether or
+    /// not anything was shown. `BeforeStep` hooks and `ContextFitted` run again on a redo.
     #[non_exhaustive]
     StepReset {
         /// The step.
         index: u32,
         /// The attempt that begins.
         attempt: u32,
+        /// Why.
+        reason: ResetReason,
     },
     /// A step ended.
     StepFinished(Step),
@@ -421,8 +438,10 @@ pub enum AgentEvent {
         from: ModelInfo,
         /// The new model.
         to: ModelInfo,
-        /// Why.
-        error: Arc<ClientError>,
+        /// The error class that made the turn move on.
+        kind: ErrorKind,
+        /// The failure, scrubbed with the agent's redactor (D55, D104).
+        failure: ModelFailure,
     },
     /// The pool took in fresh records.
     #[non_exhaustive]

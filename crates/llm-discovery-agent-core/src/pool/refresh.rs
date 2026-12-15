@@ -2,9 +2,11 @@
 //! `min(timeout, the turn's deadline)` and the turn's cancel token. The pool never widens trust on its own.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use llm_discovery::DiscoveredModel;
 use llm_discovery_client::{ApiKey, ChatModel, ModelInfo, Url, chat_model_with};
+use tokio::time::Instant;
 
 use super::iface::{RefreshBounds, RefreshReport};
 use super::limits::origin_key;
@@ -29,9 +31,42 @@ impl PoolState {
         let Some(source) = self.record_source.as_ref() else {
             return RefreshReport::default();
         };
-        let budget = bounds
-            .remaining
-            .map_or(self.refresh.timeout, |left| left.min(self.refresh.timeout));
+        // single flight: a turn that finds a refresh in flight waits for it, and takes its result when it answered
+        let seen = self.refresh_done.load(Ordering::SeqCst);
+        // the turn's time is fixed before the wait: the wait counts against it
+        let limit = bounds.remaining.map(|left| Instant::now() + left);
+        let _gate = tokio::select! {
+            biased;
+            () = bounds.cancel.cancelled() => {
+                obs::refresh_cut_short(true);
+                return RefreshReport::default();
+            }
+            () = async {
+                match limit {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                obs::refresh_cut_short(false);
+                return RefreshReport::default();
+            }
+            gate = self.refresh_gate.lock() => gate,
+        };
+        if self.refresh_done.load(Ordering::SeqCst) != seen {
+            return RefreshReport {
+                refreshed: true,
+                ..RefreshReport::default()
+            };
+        }
+        // what is left of the turn's time after the wait
+        let budget = limit.map_or(self.refresh.timeout, |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(self.refresh.timeout)
+        });
+        if budget.is_zero() {
+            obs::refresh_cut_short(false);
+            return RefreshReport::default();
+        }
         let fetched = tokio::select! {
             biased;
             () = bounds.cancel.cancelled() => {
@@ -59,6 +94,7 @@ impl PoolState {
             refreshed: true,
             ..RefreshReport::default()
         };
+        self.refresh_done.fetch_add(1, Ordering::SeqCst);
         for (record, key) in records.into_iter().take(self.refresh.max_records as usize) {
             self.take_in(&record, key, &mut report);
         }
@@ -83,10 +119,7 @@ impl PoolState {
             }
         };
         let info = probe.describe();
-        let origin = info
-            .origin
-            .clone()
-            .unwrap_or_else(|| record.base_url().clone());
+        let origin = super::send_origin_of(&info, record);
         let known = self.trusted_origin(&origin);
         let in_scope = known
             || match &self.refresh.scope {

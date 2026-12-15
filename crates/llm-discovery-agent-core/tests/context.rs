@@ -198,18 +198,23 @@ async fn a3_a_known_window_is_not_raised_by_a_server_reply() {
     );
     let agent = AgentBuilder::new(pool).build().unwrap();
     let events = run_with(&agent, history(80), "and now?").await;
-    // the retry sent the same view, and the second overflow ends the turn
+    // the learned number leaves the fitted window as it was (the known one holds), so the same view would
+    // overflow again: the turn stops as if no number was learned, with no retry (L5)
     assert!(matches!(
         outcome(&events).stop,
         StopReason::ContextOverflow { .. }
     ));
-    let requests = model.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].messages.len(), requests[1].messages.len());
+    assert_eq!(model.requests().len(), 1);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::StepReset { .. })),
+        "no retry, so no reset"
+    );
 }
 
 #[tokio::test]
-async fn a3_a_second_overflow_ends_the_turn() {
+async fn a3_a_second_overflow_ends_the_turn_with_the_second_limit() {
     let model = MockChatModel::new("m")
         .fail(overflow(Some(8192)))
         .fail(overflow(Some(16_384)))
@@ -217,11 +222,26 @@ async fn a3_a_second_overflow_ends_the_turn() {
     let (model, b) = builder(model);
     let agent = b.build().unwrap();
     let events = run_with(&agent, history(10), "go").await;
-    assert!(matches!(
-        outcome(&events).stop,
-        StopReason::ContextOverflow { .. }
-    ));
+    let StopReason::ContextOverflow { limit, tokens, .. } = outcome(&events).stop else {
+        panic!("{:?}", outcome(&events).stop);
+    };
+    // the stop carries what the server named in its second reply (L7)
+    assert_eq!(limit, 16_384);
+    assert_eq!(tokens, 9000);
     assert_eq!(model.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a3_an_overflow_with_a_limit_and_no_manager_stops_with_that_limit() {
+    let (model, b) = builder(MockChatModel::new("m").fail(overflow(Some(8192))));
+    let agent = b.without_context_management().build().unwrap();
+    let events = run_with(&agent, history(2), "go").await;
+    let StopReason::ContextOverflow { limit, tokens, .. } = outcome(&events).stop else {
+        panic!("{:?}", outcome(&events).stop);
+    };
+    assert_eq!(limit, 8192);
+    assert_eq!(tokens, 9000);
+    assert_eq!(model.requests().len(), 1);
 }
 
 #[tokio::test]
