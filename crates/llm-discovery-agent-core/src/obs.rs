@@ -94,7 +94,15 @@ fn origin_label(info: &ModelInfo) -> String {
     info.origin.as_ref().map(origin_of).unwrap_or_default()
 }
 
-fn origin_of(url: &Url) -> String {
+/// The fixed text for an origin that is not `http` or `https`: such a URL may carry userinfo or a query.
+pub(crate) const OPAQUE_ORIGIN: &str = "(non-http origin)";
+
+/// `scheme://host:port` for an `http(s)` URL, and a fixed placeholder for anything else, so a hostile record
+/// can never put userinfo, a path or a query into a log line or an event.
+pub(crate) fn origin_of(url: &Url) -> String {
+    if !matches!(url.scheme(), "http" | "https") {
+        return OPAQUE_ORIGIN.to_owned();
+    }
     let host = url.host_str().unwrap_or("");
     match url.port_or_known_default() {
         Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
@@ -338,6 +346,27 @@ pub(crate) fn record_rejected(origin: &Url) {
 /// A refreshed record became a quarantined slot (WARN): the origin only.
 pub(crate) fn record_quarantined(origin: &Url) {
     tracing::warn!(target: "llm_discovery_agent::pool", origin = origin_of(origin).as_str(), "record quarantined");
+}
+
+/// The app's selector returned no usable index, so the built-in ranking is used (DEBUG).
+pub(crate) fn selector_declined() {
+    tracing::debug!(target: "llm_discovery_agent::pool", "selector gave no ranking, using the built-in order");
+}
+
+/// A key is attached to a non-loopback `http` origin, so it travels in clear text (WARN, once per origin):
+/// the origin only.
+pub(crate) fn key_in_clear_text(origin: &Url) {
+    tracing::warn!(target: "llm_discovery_agent::pool", origin = origin_of(origin).as_str(), "api key sent over plain http");
+}
+
+/// A refresh ended without records because it timed out or was cancelled (DEBUG).
+pub(crate) fn refresh_cut_short(cancelled: bool) {
+    tracing::debug!(target: "llm_discovery_agent::pool", cancelled, "record refresh ended early");
+}
+
+/// A record was refused because the pool is full (WARN): the origin only.
+pub(crate) fn record_refused_full(origin: &Url) {
+    tracing::warn!(target: "llm_discovery_agent::pool", origin = origin_of(origin).as_str(), "record refused, the pool is full");
 }
 
 /// A panic in app code was caught at a seam (WARN).
@@ -584,14 +613,19 @@ pub(crate) mod tests {
             fallback(&hostile, &hostile, ErrorKind::Server);
             record_rejected(&url);
             record_quarantined(&url);
+            key_in_clear_text(&url);
+            refresh_cut_short(true);
+            record_refused_full(&url);
+            record_rejected(&Url::parse("foo://u:p@h/?k=v").unwrap());
             panic_caught(Seam::PromptSource);
             unbounded(Unbounded::ToolTimeout);
             unbounded(Unbounded::ApprovalTimeout);
             unbounded(Unbounded::Deadline);
             consumer_detached(&turn);
         });
-        assert_eq!(lines.len(), 24, "{lines:#?}");
+        assert_eq!(lines.len(), 28, "{lines:#?}");
         let all = lines.join("\n");
+        assert!(!all.contains("u:p") && !all.contains("k=v"), "{all}");
         assert!(
             !all.contains('\u{1b}') && !all.contains('\u{202e}'),
             "control characters reached a log line"

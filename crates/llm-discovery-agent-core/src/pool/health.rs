@@ -8,16 +8,35 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::ModelRequirements;
 use super::iface::{
     Outcome, Permit, RefreshBounds, RefreshReport, SelectScope, SlotRef, SlotSource,
 };
 use super::select;
 use super::state::{PoolState, slot_origin};
+use super::{FallbackPolicy, MAX_COOLDOWN, ModelRequirements};
 use crate::config::Priority;
 use crate::error::AgentError;
 use crate::ids::BoxFuture;
-use llm_discovery_client::ModelInfo;
+use llm_discovery_client::{ErrorKind, ModelInfo};
+
+/// Whether a failed slot, after its retries, moves the turn on to the next ranked slot (D32).
+///
+/// By default there is no fallback on `Auth`, `Config`, `Unsupported` or a context overflow; `on_auth(true)`
+/// adds `Auth`. Every other class (connect, TLS, timeout, server, protocol, limit, output) is transient and
+/// moves on. `same_tier_only` does not change this answer: it limits which slots the next one may come from,
+/// through `SelectScope::tier`.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))] // called by the loop in step 2.4b
+pub(crate) fn moves_on(policy: &FallbackPolicy, kind: ErrorKind, overflow: bool) -> bool {
+    if overflow {
+        return false;
+    }
+    match kind {
+        ErrorKind::Auth => policy.on_auth,
+        ErrorKind::Config | ErrorKind::Unsupported => false,
+        _ => true,
+    }
+}
 
 impl PoolState {
     /// Notes how a call to `slot` went.
@@ -28,7 +47,10 @@ impl PoolState {
                 cooling.remove(&slot.index());
             }
             Outcome::Exhausted { cooldown } => {
-                cooling.insert(slot.index(), Instant::now() + cooldown);
+                // clamped, so a huge configured cool-down cannot overflow the clock
+                let now = Instant::now();
+                let until = now.checked_add(cooldown.min(MAX_COOLDOWN)).unwrap_or(now);
+                cooling.insert(slot.index(), until);
             }
             Outcome::Failure | Outcome::AuthFailure => {}
         }
@@ -112,6 +134,98 @@ mod tests {
             Arc::new(MockChatModel::new("m").with_info(info)) as Arc<dyn ChatModel>,
             None,
         )
+    }
+
+    /// Polls `future` once: whether it was ready, and the future back.
+    async fn poll_once<'a>(
+        mut future: BoxFuture<'a, Result<Permit, AgentError>>,
+    ) -> (bool, BoxFuture<'a, Result<Permit, AgentError>>) {
+        let ready =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_ready()))
+                .await;
+        (ready, future)
+    }
+
+    #[test]
+    fn moves_on_follows_the_d32_table() {
+        let default = FallbackPolicy::default();
+        let on_auth = FallbackPolicy::default().with_on_auth(true);
+        for kind in [
+            ErrorKind::Connect,
+            ErrorKind::Tls,
+            ErrorKind::Timeout,
+            ErrorKind::Server,
+            ErrorKind::Protocol,
+            ErrorKind::Limit,
+            ErrorKind::Output,
+        ] {
+            assert!(moves_on(&default, kind, false), "{kind:?} is transient");
+            assert!(moves_on(&on_auth, kind, false));
+            assert!(!moves_on(&default, kind, true), "overflow never moves on");
+        }
+        for kind in [ErrorKind::Config, ErrorKind::Unsupported] {
+            assert!(!moves_on(&default, kind, false));
+            assert!(!moves_on(&on_auth, kind, false), "on_auth adds only Auth");
+        }
+        assert!(!moves_on(&default, ErrorKind::Auth, false));
+        assert!(moves_on(&on_auth, ErrorKind::Auth, false));
+        assert!(!moves_on(&on_auth, ErrorKind::Auth, true));
+        // same_tier_only does not change the answer: it limits the scope
+        let tiered = FallbackPolicy::default().with_same_tier_only(true);
+        assert!(moves_on(&tiered, ErrorKind::Server, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_cooldown_is_clamped_and_cannot_overflow() {
+        let state = PoolState::for_tests(vec![slot_at("http://h:1/")]);
+        state.record(
+            SlotRef::new(0),
+            Outcome::Exhausted {
+                cooldown: Duration::MAX,
+            },
+        );
+        assert!(state.is_resting(SlotRef::new(0)));
+        tokio::time::advance(MAX_COOLDOWN + Duration::from_secs(1)).await;
+        assert!(!state.is_resting(SlotRef::new(0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_pools_with_one_limits_handle_serialize_and_separate_handles_do_not() {
+        let shared = crate::pool::OriginLimits::new();
+        let build = |limits: Option<&crate::pool::OriginLimits>| {
+            let mut builder = crate::pool::ModelPool::builder().model(
+                Arc::new(MockChatModel::new("m").with_info(test_info("m", Some("http://h:1/"))))
+                    as Arc<dyn ChatModel>,
+                None,
+            );
+            if let Some(limits) = limits {
+                builder = builder.origin_limits(limits.clone());
+            }
+            builder.build().unwrap()
+        };
+        let first = SlotRef::new(0);
+
+        let (a, b) = (build(Some(&shared)), build(Some(&shared)));
+        let held = a
+            .source()
+            .acquire(first, Priority::Interactive)
+            .await
+            .unwrap();
+        let (ready, waiting) = poll_once(b.source().acquire(first, Priority::Interactive)).await;
+        assert!(!ready, "one handle, one permit: the second pool waits");
+        drop(held);
+        assert!(waiting.await.is_ok());
+
+        // the control: separate handles do not block each other
+        let (c, d) = (build(None), build(None));
+        let _held = c
+            .source()
+            .acquire(first, Priority::Interactive)
+            .await
+            .unwrap();
+        let (ready, other) = poll_once(d.source().acquire(first, Priority::Interactive)).await;
+        assert!(ready, "separate handles are independent");
+        drop(other);
     }
 
     #[tokio::test(start_paused = true)]

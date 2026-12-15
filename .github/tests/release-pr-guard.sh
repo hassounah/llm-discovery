@@ -63,6 +63,53 @@ expect "tui: both requirements bumped" same "$tui" "$tui_old" \
   "$(sed -e 's|"0.1.1"|"0.1.2"|' -e 's|version = "0.1"|version = "0.2"|' <<<"$tui_old")"
 expect "tui: the client line loses optional" differ "$tui" "$tui_old" "${tui_old/optional = true/optional = false}"
 
+# The operator is part of the normalized text (SM1): an `=` added to the client's own core requirement is a
+# difference, in the existing client case too.
+expect "client: an = added to the core requirement" differ "$client" "$old" \
+  "$(sed 's|^\(llm-discovery = { path = "../llm-discovery", version = \)"\([^"]*\)"|\1"=\2"|' <<<"$bumped")"
+
+# agent-core: the package version and the requirement on both library lines, in both tables, with the
+# `# floor:` comments kept as they are.
+core=crates/llm-discovery-agent-core/Cargo.toml
+core_old=$(cat "$root/$core")
+core_bumped=$(sed -e '0,/^version = "[^"]*"/s//version = "0.1.1"/' \
+  -e 's|^\(llm-discovery = { path = "../llm-discovery", version = \)"[^"]*"|\1"0.1.3"|' \
+  -e 's|^\(llm-discovery-client = { path = "../llm-discovery-client", version = \)"[^"]*"|\1"0.1.1"|' <<<"$core_old")
+[ "$(grep -c '^llm-discovery-client = .*version = "0.1.1"' <<<"$core_bumped")" = 2 ] \
+  || { echo "fixture error: both llm-discovery-client lines should carry the bump"; exit 2; }
+expect "agent-core: package version and the requirements bumped" same "$core" "$core_old" "$core_bumped"
+expect "agent-core: a feature added" differ "$core" "$core_old" \
+  "$(sed 's|^\(llm-discovery = {.*default-features = false\) }|\1, features = ["x"] }|' <<<"$core_bumped")"
+expect "agent-core: an = added to the client requirement" differ "$core" "$core_old" \
+  "$(sed 's|^\(llm-discovery-client = { path = "../llm-discovery-client", version = \)"\([^"]*\)"|\1"=\2"|' <<<"$core_bumped")"
+expect "agent-core: a floor marker changed" differ "$core" "$core_old" \
+  "$(sed 's|# floor: 0.1.3|# floor: 0.1.4|' <<<"$core_bumped")"
+expect "agent-core: another dependency bumped" differ "$core" "$core_old" \
+  "$(sed 's|^serde_json = { version = "[^"]*"|serde_json = { version = "9.9.9"|' <<<"$core_bumped")"
+expect "agent-core: a build script added" differ "$core" "$core_old" \
+  "$(sed 's|^edition.workspace = true|edition.workspace = true\nbuild = "evil.rs"|' <<<"$core_bumped")"
+
+# The facade: the package version, its exact pin on agent-core (the `=` is kept) and the dev `llm-discovery`.
+facade=crates/llm-discovery-agent/Cargo.toml
+facade_old=$(cat "$root/$facade")
+facade_bumped=$(sed -e '0,/^version = "[^"]*"/s//version = "0.1.1"/' \
+  -e 's|^\(llm-discovery-agent-core = {.*version = \)"=0.1.0"|\1"=0.1.1"|' \
+  -e 's|^\(llm-discovery = { path = "../llm-discovery", version = \)"[^"]*"|\1"0.1.3"|' <<<"$facade_old")
+[ "$(grep -c '^llm-discovery-agent-core = .*version = "=0.1.1"' <<<"$facade_bumped")" = 1 ] \
+  || { echo "fixture error: the facade pin should carry the bump"; exit 2; }
+expect "facade: package version, the = pin and the dev requirement bumped" same "$facade" "$facade_old" "$facade_bumped"
+expect "facade: the = dropped from the pin" differ "$facade" "$facade_old" \
+  "$(sed 's|version = "=0.1.1"|version = "0.1.1"|' <<<"$facade_bumped")"
+expect "facade: the pin is already without = and stays so" same "$facade" \
+  "$(sed 's|version = "=0.1.0"|version = "0.1.0"|' <<<"$facade_old")" \
+  "$(sed 's|version = "=0.1.1"|version = "0.1.1"|' <<<"$facade_bumped")"
+expect "facade: a feature added to the pin line" differ "$facade" "$facade_old" \
+  "$(sed 's|default-features = false }|default-features = false, features = ["x"] }|' <<<"$facade_bumped")"
+expect "facade: another dev-dependency bumped" differ "$facade" "$facade_old" \
+  "$(sed 's|^serde_json = "[^"]*"|serde_json = "9.9.9"|' <<<"$facade_bumped")"
+expect "facade: a feature forwards somewhere else" differ "$facade" "$facade_old" \
+  "$(sed 's|^context = \["llm-discovery-agent-core/context"\]|context = []|' <<<"$facade_bumped")"
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures failure(s)"
   exit 1

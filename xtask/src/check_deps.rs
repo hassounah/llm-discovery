@@ -352,8 +352,15 @@ pub fn check_floor_markers(
                             | "workspace"
                 )
             });
-            // A line that is only a comment is prose about markers, not a marker.
-            let prose = text.trim_start().starts_with('#');
+            // A line that is only a comment is prose about markers, not a marker. A comment that itself
+            // starts with `# floor:` is a marker that sits on its own line, away from its dependency (L7),
+            // and is an error.
+            let lowered = text.trim_start().to_ascii_lowercase();
+            let prose = lowered.starts_with('#')
+                && !lowered
+                    .trim_start_matches('#')
+                    .trim_start()
+                    .starts_with("floor:");
             if text.to_ascii_lowercase().contains("floor:") && !others && !prose {
                 problems.push(format!(
                     "{file}:{}: a `floor:` marker that is not in the form \
@@ -1277,6 +1284,21 @@ mod tests {
         );
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("Cargo.toml:2:"), "{problems:?}");
+        // A marker on a line of its own, above its dependency, is misplaced (L7), in any case and spacing.
+        for detached in [
+            "# floor: 0.1.2",
+            "#floor: 0.1.2 (x)",
+            "  # Floor: 0.1.2",
+            "## floor: 0.1.2",
+        ] {
+            let manifest = format!("{detached}\n{}", core_line("0.1.2", ""));
+            let problems = markers(&manifest, "0.1.2", "0.1.0");
+            assert_eq!(problems.len(), 1, "{detached}: {problems:?}");
+            assert!(problems[0].contains("Cargo.toml:1:"), "{problems:?}");
+        }
+        // Prose that mentions the marker elsewhere in the comment is still prose.
+        let prose = "# a `# floor: X (addition, step)` marker goes at the end of the line\n";
+        assert!(markers(prose, "0.1.2", "0.1.0").is_empty());
         // Another crate's marker, and a plain comment about nothing, are not ours to check.
         let fine = "tokio = { version = \"1.54\" } # floor: 9.9.9\nserde.workspace = true # floor: 1.0.0\n# a comment\n";
         assert!(markers(fine, "0.1.2", "0.1.0").is_empty());

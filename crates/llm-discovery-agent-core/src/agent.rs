@@ -754,6 +754,7 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     /// nothing provides (D97).
     pub fn build(self) -> Result<Agent<C>, AgentError> {
         self.config.notices.validate()?;
+        self.config.fallback.validate()?;
         check_limits(&self.config)?;
         self.check_tool_names()?;
         let has_approval_path =

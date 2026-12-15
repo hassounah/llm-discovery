@@ -1,19 +1,21 @@
 name: Release
 
 # Publishes the crates of the tagged commit that are not on crates.io yet, in the order `llm-discovery`,
-# `llm-discovery-client`, `llm-discovery-tui`, and verifies the digest and owners of any that already
-# are. See RELEASING.md.
+# `llm-discovery-client`, `llm-discovery-tui`, `llm-discovery-agent-core`, `llm-discovery-agent`, and
+# verifies the digest and owners of any that already are. See RELEASING.md.
 #
-# Started by a `vX.Y.Z` tag (core and TUI) or an `llm-discovery-client-vX.Y.Z` tag (client) that
-# release-plz creates when a release PR is merged (an admin can still tag by hand).
+# Started by a `vX.Y.Z` tag (core and TUI), an `llm-discovery-client-vX.Y.Z` tag (client) or an
+# `llm-discovery-agent-vX.Y.Z` tag (both agent crates) that release-plz creates when a release PR is
+# merged (an admin can still tag by hand).
 #
 # Only a final version tag runs this: alpha, beta and rc tags (v0.1.0-beta, ...) do not match the
-# patterns, so they never publish. Both tag patterns are protected by a ruleset.
+# patterns, so they never publish. All three tag patterns are protected by a ruleset.
 on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "llm-discovery-client-v[0-9]+.[0-9]+.[0-9]+"
+      - "llm-discovery-agent-v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
   contents: read
@@ -176,31 +178,28 @@ jobs:
       # Default features plus `blocking`; never `unstable-provider-dsl` or the test hooks. The
       # baseline is the previous version on crates.io.
       - run: cargo semver-checks --package llm-discovery --default-features --features blocking
-      # The client has no baseline until its first release: skip only when crates.io says the crate
-      # does not exist (HTTP 404). Any other answer, or a failed request, fails the job.
-      - name: Is the client published?
-        id: client
+      # The client and the two agent crates have no baseline until their first release: skip one only
+      # when crates.io says the crate does not exist (HTTP 404). Any other answer, or a failed request,
+      # fails the job. The three use the same feature set.
+      - name: Client and agent crates (skipped while unpublished)
         run: |
-          status=$(curl -sS --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
-            -o /dev/null -w '%{http_code}' \
-            -H 'User-Agent: llm-discovery-release (github.com/hassounah/llm-discovery)' \
-            "https://crates.io/api/v1/crates/llm-discovery-client") || {
-            echo "::error::could not ask crates.io about llm-discovery-client"
-            exit 1
-          }
-          case "$status" in
-            200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
-            404)
-              echo "published=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::llm-discovery-client is not on crates.io yet; its semver check is skipped"
-              ;;
-            *)
-              echo "::error::crates.io answered HTTP $status for llm-discovery-client"
+          for crate in llm-discovery-client llm-discovery-agent-core llm-discovery-agent; do
+            status=$(curl -sS --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
+              -o /dev/null -w '%{http_code}' \
+              -H 'User-Agent: llm-discovery-release (github.com/hassounah/llm-discovery)' \
+              "https://crates.io/api/v1/crates/$crate") || {
+              echo "::error::could not ask crates.io about $crate"
               exit 1
-              ;;
-          esac
-      - if: steps.client.outputs.published == 'true'
-        run: cargo semver-checks --package llm-discovery-client --default-features --features blocking,schemars
+            }
+            case "$status" in
+              200) cargo semver-checks --package "$crate" --default-features --features blocking,schemars ;;
+              404) echo "::notice::$crate is not on crates.io yet; its semver check is skipped" ;;
+              *)
+                echo "::error::crates.io answered HTTP $status for $crate"
+                exit 1
+                ;;
+            esac
+          done
       # The candidates are built from their own tarballs, together, because one may need a sibling
       # that is not on crates.io yet.
       - name: Build the candidates from their tarballs
@@ -287,7 +286,7 @@ jobs:
         run: |
           args=()
           # Every line must be "<name>-<version> <sha256>", for a known package, once.
-          valid='^(llm-discovery|llm-discovery-client|llm-discovery-tui)-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$'
+          valid='^(llm-discovery|llm-discovery-client|llm-discovery-tui|llm-discovery-agent-core|llm-discovery-agent)-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$'
           seen=" "
           total=0
           while read -r line; do
@@ -308,7 +307,7 @@ jobs:
             echo "::error::the digest list is empty"
             exit 1
           fi
-          for name in llm-discovery llm-discovery-client llm-discovery-tui; do
+          for name in llm-discovery llm-discovery-client llm-discovery-tui llm-discovery-agent-core llm-discovery-agent; do
             if grep -Eq "^$name-[0-9]" <<<"$EXPECTED"; then
               args+=(-p "$name")
             fi
@@ -327,7 +326,7 @@ jobs:
         env:
           EXPECTED: ${{ needs.digest.outputs.sums }}
         run: |
-          for name in llm-discovery llm-discovery-client llm-discovery-tui; do
+          for name in llm-discovery llm-discovery-client llm-discovery-tui llm-discovery-agent-core llm-discovery-agent; do
             line=$(grep -E "^$name-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$" <<<"$EXPECTED" || true)
             [ -n "$line" ] || continue
             if [ "$(wc -l <<<"$line")" -ne 1 ]; then
@@ -349,7 +348,7 @@ jobs:
       # The token is handed to each `cargo publish` command and to nothing else: the commands that
       # fetch and unpack crates (`release-set.sh` runs curl and tar) run without it (S-L9). It was
       # minted by OIDC for the `release` environment (see RELEASING.md). The waits are bounded
-      # (12 tries of 10 seconds per crate), so three crates fit well inside the token's lifetime.
+      # (12 tries of 10 seconds per crate), so five crates fit well inside the token's lifetime.
       # `--no-verify`: the verify build would run dependency build scripts with the token in the
       # environment. The token-less `verify` job already built the tarballs from this commit and
       # compared them with the `digest` job's.
@@ -380,7 +379,7 @@ jobs:
           }
           # Every line must be "<name>-<version> <sha256>", for a known package, once; and every line must
           # be handled below, so a crate is never silently skipped.
-          valid='^(llm-discovery|llm-discovery-client|llm-discovery-tui)-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$'
+          valid='^(llm-discovery|llm-discovery-client|llm-discovery-tui|llm-discovery-agent-core|llm-discovery-agent)-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$'
           seen=" "
           total=0
           while read -r line; do
@@ -402,7 +401,7 @@ jobs:
             exit 1
           fi
           handled=0
-          for name in llm-discovery llm-discovery-client llm-discovery-tui; do
+          for name in llm-discovery llm-discovery-client llm-discovery-tui llm-discovery-agent-core llm-discovery-agent; do
             line=$(grep -E "^$name-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$" <<<"$EXPECTED" || true)
             [ -n "$line" ] || continue
             read -r key digest <<<"$line"

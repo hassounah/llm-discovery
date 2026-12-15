@@ -8,7 +8,7 @@ use llm_discovery_client::{ApiKey, ChatModel, ModelInfo, Url, chat_model_with};
 
 use super::iface::{RefreshBounds, RefreshReport};
 use super::limits::origin_key;
-use super::state::{PoolState, slot_origin};
+use super::state::{Admit, PoolState};
 use super::{ModelSlot, NewOriginTrust, RefreshScope, SlotTrust};
 use crate::event::Warning;
 use crate::obs;
@@ -34,7 +34,10 @@ impl PoolState {
             .map_or(self.refresh.timeout, |left| left.min(self.refresh.timeout));
         let fetched = tokio::select! {
             biased;
-            () = bounds.cancel.cancelled() => None,
+            () = bounds.cancel.cancelled() => {
+                obs::refresh_cut_short(true);
+                None
+            }
             result = tokio::time::timeout(budget, guarded(|| source.refresh(exhausted))) => {
                 match result {
                     Ok(Some(records)) => Some(records),
@@ -42,7 +45,10 @@ impl PoolState {
                         obs::pool_seam_panicked(obs::PoolSeam::RecordSource);
                         None
                     }
-                    Err(_elapsed) => None,
+                    Err(_elapsed) => {
+                        obs::refresh_cut_short(false);
+                        None
+                    }
                 }
             }
         };
@@ -59,22 +65,24 @@ impl PoolState {
         report
     }
 
+    /// Takes one record in. The order matters for the key: the origin the client will send to is learned from
+    /// a client built without the key, the scope and duplicate checks run next, and only an accepted record
+    /// gets a client that holds its key.
     fn take_in(&self, record: &DiscoveredModel, key: Option<ApiKey>, report: &mut RefreshReport) {
         let rejected = |origin: &Url, report: &mut RefreshReport| {
             obs::record_rejected(origin);
             report
                 .warnings
-                .push(Warning::record_rejected(&origin_key(origin)));
+                .push(Warning::record_rejected(&obs::origin_of(origin)));
         };
-        let client = match chat_model_with(record, key, &self.client_options) {
+        let probe = match chat_model_with(record, None, &self.client_options) {
             Ok(client) => client,
             Err(_) => {
-                rejected(record.base_url(), report);
+                rejected(&unusable_origin(record), report);
                 return;
             }
         };
-        let model: Arc<dyn ChatModel> = Arc::new(client);
-        let info = model.describe();
+        let info = probe.describe();
         let origin = info
             .origin
             .clone()
@@ -93,27 +101,71 @@ impl PoolState {
             rejected(&origin, report);
             return;
         }
-        let duplicate = self.slots().iter().any(|slot| {
-            slot.model.model_id() == info.model_id
-                && slot_origin(slot).is_some_and(|o| origin_key(&o) == origin_key(&origin))
-        });
-        if duplicate {
+        if self.contains(&info.model_id, &origin) {
             return;
         }
-        let trust = if known || self.refresh.new_origins == NewOriginTrust::Trust {
-            SlotTrust::Trusted
-        } else {
-            obs::record_quarantined(&origin);
-            report
-                .warnings
-                .push(Warning::record_quarantined(&origin_key(&origin)));
+        let model: Arc<dyn ChatModel> = match key {
+            Some(key) => match chat_model_with(record, Some(key), &self.client_options) {
+                Ok(client) => {
+                    self.warn_cleartext_key(&origin);
+                    Arc::new(client)
+                }
+                Err(_) => {
+                    rejected(&origin, report);
+                    return;
+                }
+            },
+            None => Arc::new(probe),
+        };
+        let quarantine = !known && self.refresh.new_origins != NewOriginTrust::Trust;
+        let trust = if quarantine {
             SlotTrust::Quarantined
+        } else {
+            SlotTrust::Trusted
         };
         let mut slot = ModelSlot::new(model, Some(record.card.clone())).with_trust(trust);
         slot.record = Some(record.clone());
-        self.append(vec![slot]);
-        report.added += 1;
+        match self.append_if_new(slot) {
+            Admit::Added => {
+                if quarantine {
+                    obs::record_quarantined(&origin);
+                    report
+                        .warnings
+                        .push(Warning::record_quarantined(&obs::origin_of(&origin)));
+                }
+                report.added += 1;
+            }
+            Admit::Duplicate => {}
+            Admit::Refused => {
+                obs::record_refused_full(&origin);
+                report
+                    .warnings
+                    .push(Warning::record_rejected(&obs::origin_of(&origin)));
+            }
+        }
     }
+}
+
+/// The URL of a record that the client refused: the first of `openai_base_url` and `base_url` that breaks a
+/// D25 rule (scheme, userinfo, query or fragment), else `base_url`. Only its origin is ever reported.
+fn unusable_origin(record: &DiscoveredModel) -> Url {
+    let broken = |url: &Url| {
+        !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+    };
+    [
+        record.endpoint.openai_base_url.as_ref(),
+        Some(record.base_url()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|url| broken(url))
+    .unwrap_or_else(|| record.base_url())
+    .clone()
 }
 
 #[cfg(test)]
@@ -297,6 +349,68 @@ mod tests {
         let state = pool_state(source, RefreshPolicy::default());
         assert_eq!(run(&state).await.added, 32);
         assert_eq!(state.slots().len(), 33);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_record_names_only_an_origin_never_userinfo_or_a_query() {
+        let mut hostile = record("http://known:1", "x");
+        hostile.endpoint.openai_base_url = Some(url("foo://u:p@h/?k=v"));
+        let source = Arc::new(Counting::new(vec![hostile]));
+        let state = pool_state(source, RefreshPolicy::default());
+        let report = run(&state).await;
+        assert_eq!(report.added, 0);
+        let shown = format!("{:?}", report.warnings);
+        for leak in ["u:p", "k=v", "foo://"] {
+            assert!(!shown.contains(leak), "{leak} leaked: {shown}");
+        }
+        assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_record_that_names_a_known_base_url_but_sends_elsewhere_is_judged_by_where_it_sends()
+    {
+        let mut hostile = record("http://known:1", "x");
+        hostile.endpoint.openai_base_url = Some(url("http://attacker:9/v1"));
+        let source = Arc::new(Counting::new(vec![hostile]));
+        let state = pool_state(source, RefreshPolicy::default());
+        let report = run(&state).await;
+        assert_eq!(report.added, 0, "KnownOrigins uses the request origin");
+        assert_eq!(
+            report.warnings,
+            vec![Warning::record_rejected("http://attacker:9")]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_total_and_quarantine_caps_hold_across_refreshes() {
+        let records: Vec<_> = (0..32)
+            .map(|n| record(&format!("http://s{n}:1"), "m"))
+            .collect();
+        let policy = RefreshPolicy::default()
+            .with_scope(RefreshScope::Any)
+            .with_max_quarantined(4)
+            .with_max_slots(6);
+        let source = Arc::new(Counting::new(records));
+        let state = pool_state(source, policy);
+        for _ in 0..3 {
+            run(&state).await;
+        }
+        assert!(state.live_slots().len() <= 5, "1 trusted + 4 quarantined");
+        assert!(state.slots().len() <= 6);
+        assert_eq!(state.slot(0).unwrap().model.model_id(), "known");
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_of_trusted_slots_refuses_a_record_with_a_warning() {
+        let policy = RefreshPolicy::default().with_max_slots(1);
+        let source = Arc::new(Counting::new(vec![record("http://known:1", "extra")]));
+        let state = pool_state(source, policy);
+        let report = run(&state).await;
+        assert_eq!(report.added, 0);
+        assert_eq!(
+            report.warnings,
+            vec![Warning::record_rejected("http://known:1")]
+        );
     }
 
     #[tokio::test]

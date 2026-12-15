@@ -46,7 +46,7 @@ impl Config {
     }
 }
 
-/// The key of an origin: scheme, host and port, with a default port made explicit (a path never matters).
+/// The key of an origin: scheme, host and port, with a default port left out (a path never matters).
 pub(crate) fn origin_key(url: &Url) -> String {
     let origin = url.origin();
     if origin.is_tuple() {

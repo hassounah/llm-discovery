@@ -103,7 +103,7 @@ jobs:
             echo "::error::the release PR changes no files"
             exit 1
           fi
-          bad=$(grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/llm-discovery-client/CHANGELOG\.md|crates/[^/]+/Cargo\.toml|xtask/Cargo\.toml)$' <<<"$changed" || true)
+          bad=$(grep -Ev '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/llm-discovery-client/CHANGELOG\.md|crates/llm-discovery-agent/CHANGELOG\.md|crates/llm-discovery-agent-core/CHANGELOG\.md|crates/[^/]+/Cargo\.toml|xtask/Cargo\.toml)$' <<<"$changed" || true)
           if [ -n "$bad" ]; then
             echo "::error::the release PR changes files a release must not touch:"
             echo "$bad"
@@ -113,12 +113,17 @@ jobs:
       # A manifest can run code (`build = "..."`, `[patch]`, features, profiles), so a changed
       # manifest may differ from main only in a version string: the root `[workspace.package]`
       # version; the version requirement on the `llm-discovery` dependency line in the TUI and
-      # xtask manifests, and on the TUI's `llm-discovery-client` line; and in the client manifest the
+      # xtask manifests, and on the TUI's `llm-discovery-client` line; in the client manifest the
       # `[package]` version and the version requirement on its `llm-discovery` lines (in
-      # `[dependencies]` and `[dev-dependencies]` only, the client's dev-dependency carries one too).
-      # Both sides are normalized (those version strings replaced by `X`) and must then be
-      # identical. Any other manifest must not change at all. The changelogs are not checked here:
-      # the owner reads them before merging.
+      # `[dependencies]` and `[dev-dependencies]` only, the client's dev-dependency carries one too);
+      # in the agent-core manifest the `[package]` version and the requirement on its `llm-discovery`
+      # and `llm-discovery-client` lines (in both tables); and in the facade manifest the `[package]`
+      # version, the requirement on its `llm-discovery-agent-core` line and on its dev `llm-discovery`
+      # line. The version operator stays in the normalized text (`"=X"` for an exact pin, `"X"` for any
+      # other), so a dropped or an added `=` is a difference (SM1). The trailing `# floor:` comments are
+      # not touched, so they must match on both sides. Both sides are normalized (those version strings
+      # replaced by `X`) and must then be identical. Any other manifest must not change at all. The
+      # changelogs are not checked here: the owner reads them before merging.
       - name: Cargo.toml files change only version strings
         if: ${{ startsWith(github.head_ref, 'release-plz-') }}
         env:
@@ -131,16 +136,43 @@ jobs:
                      section == "[workspace.package]" && /^version = "[0-9A-Za-z.+-]+"$/ { print "version = \"X\""; next }
                      { print }' ;;
               crates/llm-discovery-tui/Cargo.toml)
-                awk '/^llm-discovery = [{]/ || /^llm-discovery-client = [{]/ { sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"") }
+                awk '/^llm-discovery = [{]/ || /^llm-discovery-client = [{]/ {
+                       sub(/version = "=[0-9A-Za-z.+-]+"/, "version = \"=X\"")
+                       sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"")
+                     }
                      { print }' ;;
               xtask/Cargo.toml)
-                awk '/^llm-discovery = [{]/ { sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"") }
+                awk '/^llm-discovery = [{]/ {
+                       sub(/version = "=[0-9A-Za-z.+-]+"/, "version = \"=X\"")
+                       sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"")
+                     }
                      { print }' ;;
               crates/llm-discovery-client/Cargo.toml)
                 # The client manifest has `llm-discovery = {` twice, so the section decides.
                 awk '/^\[/ { section = $0 }
                      section == "[package]" && /^version = "[0-9A-Za-z.+-]+"$/ { print "version = \"X\""; next }
                      (section == "[dependencies]" || section == "[dev-dependencies]") && /^llm-discovery = [{]/ {
+                       sub(/version = "=[0-9A-Za-z.+-]+"/, "version = \"=X\"")
+                       sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"")
+                     }
+                     { print }' ;;
+              crates/llm-discovery-agent-core/Cargo.toml)
+                # `llm-discovery = {` and `llm-discovery-client = {` are in both tables, so the section decides.
+                awk '/^\[/ { section = $0 }
+                     section == "[package]" && /^version = "[0-9A-Za-z.+-]+"$/ { print "version = \"X\""; next }
+                     (section == "[dependencies]" || section == "[dev-dependencies]") &&
+                     (/^llm-discovery = [{]/ || /^llm-discovery-client = [{]/) {
+                       sub(/version = "=[0-9A-Za-z.+-]+"/, "version = \"=X\"")
+                       sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"")
+                     }
+                     { print }' ;;
+              crates/llm-discovery-agent/Cargo.toml)
+                # The facade's exact pin on agent-core keeps its `=`; the dev `llm-discovery` line is plain.
+                awk '/^\[/ { section = $0 }
+                     section == "[package]" && /^version = "[0-9A-Za-z.+-]+"$/ { print "version = \"X\""; next }
+                     (section == "[dependencies]" && /^llm-discovery-agent-core = [{]/) ||
+                     (section == "[dev-dependencies]" && /^llm-discovery = [{]/) {
+                       sub(/version = "=[0-9A-Za-z.+-]+"/, "version = \"=X\"")
                        sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"")
                      }
                      { print }' ;;
@@ -164,7 +196,7 @@ jobs:
           done < <(git diff --name-only "origin/main...$HEAD_SHA" | grep -E '(^|/)Cargo\.toml$' || true)
           exit "$failed"
 
-      - name: Cargo.lock changes only the three workspace package versions
+      - name: Cargo.lock changes only the five workspace package versions
         if: ${{ startsWith(github.head_ref, 'release-plz-') }}
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -178,11 +210,12 @@ jobs:
             /^[+-]/ {
               ok = ($0 ~ /^[+-]version = "[0-9A-Za-z.+-]+"$/) &&
                    (name == " name = \"llm-discovery\"" || name == " name = \"llm-discovery-tui\"" ||
-                    name == " name = \"llm-discovery-client\"")
+                    name == " name = \"llm-discovery-client\"" ||
+                    name == " name = \"llm-discovery-agent-core\"" || name == " name = \"llm-discovery-agent\"")
               if (!ok) print
             }')
           if [ -n "$bad" ]; then
-            echo "::error::Cargo.lock changes more than the llm-discovery, llm-discovery-tui and llm-discovery-client versions:"
+            echo "::error::Cargo.lock changes more than the llm-discovery, llm-discovery-tui, llm-discovery-client, llm-discovery-agent-core and llm-discovery-agent versions:"
             echo "$bad"
             exit 1
           fi

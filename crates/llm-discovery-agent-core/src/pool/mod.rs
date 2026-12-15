@@ -27,6 +27,7 @@ use llm_discovery_client::{ChatModel, ModelInfo, Protocol, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ms;
+use crate::error::ConfigError;
 use health::PoolSource;
 use iface::{SingleSlot, SlotSource};
 use state::{Parts, PoolState};
@@ -234,13 +235,33 @@ impl FallbackPolicy {
         self
     }
 
-    /// Sets the cool-down.
+    /// Sets the cool-down. `validate` rejects one above [`MAX_COOLDOWN`] (an hour).
     #[must_use]
     pub fn with_cooldown(mut self, d: Duration) -> Self {
         self.cooldown = d;
         self
     }
+
+    /// Checks the policy.
+    ///
+    /// # Errors
+    ///
+    /// A `ConfigError` naming `fallback.cooldown` when the cool-down is above an hour. The agent builder runs
+    /// this at `build()`; the pool also clamps the cool-down it applies, so a value that was not validated can
+    /// not overflow a clock.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.cooldown > MAX_COOLDOWN {
+            return Err(ConfigError::new(
+                "fallback.cooldown",
+                "the cool-down is longer than one hour; use a shorter one",
+            ));
+        }
+        Ok(())
+    }
 }
+
+/// The longest a failed slot may rest (D108): one hour.
+pub const MAX_COOLDOWN: Duration = Duration::from_secs(3600);
 
 impl Default for FallbackPolicy {
     fn default() -> Self {
@@ -313,6 +334,12 @@ pub struct RefreshPolicy {
     pub timeout: Duration,
     /// How new origins are treated: `Quarantine`.
     pub new_origins: NewOriginTrust,
+    /// The most slots a pool holds, builder slots included: 128. A refreshed record over the cap makes room
+    /// by evicting the oldest quarantined slot; a trusted slot is never evicted, and with no quarantined slot
+    /// left the record is refused with `Warning::RecordRejected`.
+    pub max_slots: u32,
+    /// The most quarantined slots: 32. Over it the oldest quarantined slot is evicted first.
+    pub max_quarantined: u32,
 }
 
 impl RefreshPolicy {
@@ -349,6 +376,20 @@ impl RefreshPolicy {
         self.new_origins = trust;
         self
     }
+
+    /// Sets the most slots in the pool.
+    #[must_use]
+    pub fn with_max_slots(mut self, n: u32) -> Self {
+        self.max_slots = n;
+        self
+    }
+
+    /// Sets the most quarantined slots.
+    #[must_use]
+    pub fn with_max_quarantined(mut self, n: u32) -> Self {
+        self.max_quarantined = n;
+        self
+    }
 }
 
 impl Default for RefreshPolicy {
@@ -358,6 +399,8 @@ impl Default for RefreshPolicy {
             max_records: 32,
             timeout: Duration::from_secs(30),
             new_origins: NewOriginTrust::Quarantine,
+            max_slots: 128,
+            max_quarantined: 32,
         }
     }
 }
@@ -379,6 +422,11 @@ impl ServerTraits {
     /// `OllamaNative`. The OpenAI-compatible protocol wants one leading system message, so a later one becomes
     /// a `[system notice]` human message: the protocol is `OpenAiCompatible`, or it is not known and the
     /// provider is a known one other than Ollama. A model that says nothing gets neither.
+    ///
+    /// This is a heuristic over what the client reports: a provider the library does not know that speaks the
+    /// OpenAI protocol gets the merge only when its protocol says so, and a server that truncates silently
+    /// behind another name is not detected. Set the traits yourself with [`ModelSlot::with_traits`] when you
+    /// know better.
     #[must_use]
     pub fn derive(info: &ModelInfo) -> Self {
         let ollama = info.provider.as_ref() == Some(&ProviderId::OLLAMA);
@@ -513,9 +561,12 @@ impl ModelPool {
         Self { state, source }
     }
 
-    /// The slots.
+    /// A snapshot of the slots. It does not change when the pool does; call again to see a refresh.
+    ///
+    /// An evicted quarantined slot leaves a quarantined placeholder in its position until a later record
+    /// reuses it, so positions never move.
     #[must_use]
-    pub fn slots(&self) -> Vec<ModelSlot> {
+    pub fn slots(&self) -> Arc<[ModelSlot]> {
         self.state.slots()
     }
 
@@ -563,7 +614,7 @@ impl From<Arc<dyn ChatModel>> for ModelPool {
 impl std::fmt::Debug for ModelPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModelPool")
-            .field("slots", &self.state.slots())
+            .field("slots", &self.state.live_slots())
             .finish_non_exhaustive()
     }
 }

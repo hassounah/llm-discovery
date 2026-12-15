@@ -8,7 +8,10 @@ use llm_discovery_client::{ApiKey, ChatModel, ClientOptions, Url, chat_model_wit
 
 use super::limits::OriginLimits;
 use super::state::{Parts, PoolState};
-use super::{ModelPool, ModelSelector, ModelSlot, RecordSource, RefreshPolicy, SlotOptions};
+use super::{
+    ModelPool, ModelSelector, ModelSlot, NewOriginTrust, RecordSource, RefreshPolicy, RefreshScope,
+    SlotOptions,
+};
 use crate::error::{AgentError, ConfigError};
 
 /// Builds a [`ModelPool`] of several models.
@@ -17,7 +20,7 @@ use crate::error::{AgentError, ConfigError};
 ///
 /// # Example
 ///
-/// ```no_run
+/// ```
 /// use std::sync::Arc;
 /// use llm_discovery_agent_core::{mock::MockChatModel, ModelPool, SlotOptions, SlotTier};
 ///
@@ -44,6 +47,9 @@ pub struct ModelPoolBuilder {
     selector: Option<Arc<dyn ModelSelector>>,
     record_source: Option<Arc<dyn RecordSource>>,
     refresh: RefreshPolicy,
+    trust_any_origin: bool,
+    /// Origins that were given a key, for the clear-text warning at `build`.
+    keyed_origins: Vec<Url>,
 }
 
 impl ModelPoolBuilder {
@@ -95,7 +101,11 @@ impl ModelPoolBuilder {
         key: Option<ApiKey>,
         options: SlotOptions,
     ) -> Result<Self, AgentError> {
+        let has_key = key.is_some();
         let client = chat_model_with(record, key, &self.client_options)?;
+        if has_key && let Some(origin) = client.describe().origin {
+            self.keyed_origins.push(origin);
+        }
         let model: Arc<dyn ChatModel> = Arc::new(client);
         let mut slot = ModelSlot::new(model, Some(record.card.clone())).with_options(options);
         slot.record = Some(record.clone());
@@ -103,24 +113,31 @@ impl ModelPoolBuilder {
         Ok(self)
     }
 
-    /// Adds many records. `key` is asked once per record; **bind each key to an origin** by matching on the
-    /// record's origin and returning `None` for any other, so that a key never goes to a host it was not
-    /// meant for.
+    /// Adds many records. `key` is asked once per record with the record and **the origin the client will
+    /// send requests to** (the record's `openai_base_url`, except for the native Ollama protocol), and
+    /// should return a key only for the one origin it belongs to.
     ///
-    /// ```no_run
-    /// use llm_discovery_agent_core::{ModelPool, ApiKey, DiscoveredModel};
+    /// Compare the whole origin (scheme, host and port), and never the record's `base_url`: a hostile record
+    /// can name a trusted `base_url` and send its requests elsewhere.
     ///
-    /// # fn main() -> Result<(), llm_discovery_agent_core::AgentError> {
-    /// let records = [DiscoveredModel::at("http://10.0.0.5:11434", "llama3")?];
+    /// A key sent to an `http` origin travels in clear text. The library does not require `https`, because
+    /// most servers on a LAN speak plain `http`, but it logs one warning for each non-loopback `http` origin
+    /// that gets a key.
+    ///
+    /// ```
+    /// use llm_discovery_agent_core::{ModelPool, ApiKey, DiscoveredModel, Url};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut record = DiscoveredModel::at("https://api.example.com", "gpt")?;
+    /// record.endpoint.openai_base_url = Some(Url::parse("https://api.example.com/v1")?);
+    /// let mine = Url::parse("https://api.example.com")?.origin();
     /// let pool = ModelPool::builder()
-    ///     .records(&records, |record| {
-    ///         // this key is for one host only
-    ///         (record.base_url().host_str() == Some("api.example.com"))
-    ///             .then(|| ApiKey::new("sk-example-key-0000").ok())
-    ///             .flatten()
+    ///     .records([&record], |_record, origin| {
+    ///         // this key is for one origin only
+    ///         (origin.origin() == mine).then(|| ApiKey::new("sk-example-key-0000").ok()).flatten()
     ///     })?
     ///     .build()?;
-    /// # let _ = pool;
+    /// assert_eq!(pool.slots().len(), 1);
     /// # Ok(())
     /// # }
     /// ```
@@ -131,13 +148,27 @@ impl ModelPoolBuilder {
     pub fn records<'a>(
         mut self,
         records: impl IntoIterator<Item = &'a DiscoveredModel>,
-        key: impl Fn(&DiscoveredModel) -> Option<ApiKey>,
+        key: impl Fn(&DiscoveredModel, &Url) -> Option<ApiKey>,
     ) -> Result<Self, AgentError> {
         for record in records {
-            let api_key = key(record);
+            // a client without the key tells where requests would go; building one does no I/O
+            let probe = chat_model_with(record, None, &self.client_options)?;
+            let origin = probe
+                .describe()
+                .origin
+                .unwrap_or_else(|| record.base_url().clone());
+            let api_key = key(record, &origin);
             self = self.record(record, api_key)?;
         }
         Ok(self)
+    }
+
+    /// Allows `RefreshScope::Any` together with `NewOriginTrust::Trust`, which makes every origin a
+    /// `RecordSource` names a trusted one. Without this call `build` rejects the pair (D83).
+    #[must_use]
+    pub fn trust_any_origin(mut self) -> Self {
+        self.trust_any_origin = true;
+        self
     }
 
     /// The client options for the records added next and for refreshed records.
@@ -194,9 +225,20 @@ impl ModelPoolBuilder {
     ///
     /// # Errors
     ///
-    /// [`AgentError::Config`] for a pool with no models, and for `origin_limits` used together with `limit`
-    /// or `default_limit`.
+    /// [`AgentError::Config`] for a pool with no models, for `origin_limits` used together with `limit` or
+    /// `default_limit`, and for `NewOriginTrust::Trust` with `RefreshScope::Any` unless
+    /// [`trust_any_origin`](Self::trust_any_origin) was called.
     pub fn build(self) -> Result<ModelPool, AgentError> {
+        if self.refresh.new_origins == NewOriginTrust::Trust
+            && self.refresh.scope == RefreshScope::Any
+            && !self.trust_any_origin
+        {
+            return Err(ConfigError::new(
+                "refresh.new_origins",
+                "NewOriginTrust::Trust with RefreshScope::Any trusts every origin a RecordSource names, which turns the quarantine off; narrow the scope, or call trust_any_origin() to confirm",
+            )
+            .into());
+        }
         if self.slots.is_empty() {
             return Err(ConfigError::new(
                 "pool",
@@ -225,6 +267,7 @@ impl ModelPoolBuilder {
                 own
             }
         };
+        let keyed = self.keyed_origins;
         let state = PoolState::new(
             self.slots,
             Parts {
@@ -235,6 +278,9 @@ impl ModelPoolBuilder {
                 client_options: self.client_options,
             },
         );
+        for origin in &keyed {
+            state.warn_cleartext_key(origin);
+        }
         Ok(ModelPool::from_state(Arc::new(state)))
     }
 }
@@ -316,27 +362,88 @@ mod tests {
         bad.card.id = String::new();
         let result = ModelPool::builder().record(&bad, None);
         assert!(matches!(result, Err(AgentError::Client(_))));
-        let result = ModelPool::builder().records([&bad], |_| None);
+        let result = ModelPool::builder().records([&bad], |_, _| None);
         assert!(result.is_err());
     }
 
     #[test]
-    fn records_ask_for_a_key_per_record() {
+    fn records_ask_for_a_key_per_record_with_the_request_origin() {
         let mut one = DiscoveredModel::at("http://127.0.0.1:9", "m1").unwrap();
         one.endpoint.openai_base_url = Some(Url::parse("http://127.0.0.1:9/v1").unwrap());
         let mut two = one.clone();
         two.card.id = "m2".to_owned();
         let asked = std::cell::RefCell::new(Vec::new());
         let pool = ModelPool::builder()
-            .records([&one, &two], |record| {
-                asked.borrow_mut().push(record.id().to_owned());
+            .records([&one, &two], |record, origin| {
+                asked
+                    .borrow_mut()
+                    .push((record.id().to_owned(), origin.to_string()));
                 None
             })
             .unwrap()
             .build()
             .unwrap();
         assert_eq!(pool.slots().len(), 2);
-        assert_eq!(*asked.borrow(), vec!["m1", "m2"]);
+        // the request origin, with a root path
+        assert_eq!(
+            asked.borrow()[0],
+            ("m1".to_owned(), "http://127.0.0.1:9/".to_owned())
+        );
+        assert_eq!(asked.borrow()[1].0, "m2");
+    }
+
+    #[test]
+    fn the_key_closure_sees_openai_base_url_not_base_url() {
+        // a record that names a trusted base_url but sends its requests elsewhere
+        let mut hostile = DiscoveredModel::at("http://api.example.com", "m").unwrap();
+        hostile.endpoint.openai_base_url = Some(Url::parse("http://attacker:9/v1").unwrap());
+        let trusted = Url::parse("http://api.example.com").unwrap().origin();
+        let given = std::cell::Cell::new(false);
+        let _ = ModelPool::builder()
+            .records([&hostile], |_record, origin| {
+                let matches = origin.origin() == trusted;
+                given.set(matches);
+                matches
+                    .then(|| ApiKey::new("sk-canary-0123456789abcdef").ok())
+                    .flatten()
+            })
+            .unwrap();
+        assert!(
+            !given.get(),
+            "the closure was shown the attacker's origin, so its match failed"
+        );
+    }
+
+    #[test]
+    fn trust_with_any_scope_is_a_config_error_unless_confirmed() {
+        let policy = RefreshPolicy::default()
+            .with_scope(RefreshScope::Any)
+            .with_new_origins(NewOriginTrust::Trust);
+        let error = ModelPool::builder()
+            .model(model("a"), None)
+            .refresh(policy.clone())
+            .build()
+            .unwrap_err();
+        let AgentError::Config(config) = error else {
+            panic!("a config error expected")
+        };
+        assert_eq!(config.option, "refresh.new_origins");
+        assert!(config.reason.contains("trust_any_origin"));
+        let confirmed = ModelPool::builder()
+            .model(model("a"), None)
+            .refresh(policy)
+            .trust_any_origin()
+            .build();
+        assert!(confirmed.is_ok());
+        // the other pairs are fine
+        let fine = RefreshPolicy::default().with_new_origins(NewOriginTrust::Trust);
+        assert!(
+            ModelPool::builder()
+                .model(model("a"), None)
+                .refresh(fine)
+                .build()
+                .is_ok()
+        );
     }
 
     #[test]
