@@ -7,6 +7,7 @@ use llm_discovery_client::{
 
 use super::record::{Record, RecordFinish, SessionState};
 use crate::config::Notices;
+use crate::context::{Origin, ViewItem};
 use crate::fence::fence;
 use crate::ids::{IdempotencyKey, Seq, TurnId};
 use crate::outcome::StopReason;
@@ -70,6 +71,7 @@ pub(crate) fn fenced_content(
 }
 
 struct Item {
+    seq: Seq,
     message: Message,
     provenance: Provenance,
     finish: Option<RecordFinish>,
@@ -89,6 +91,21 @@ pub(crate) fn project(
     history_turns: Option<u32>,
     before: Option<Seq>,
 ) -> Vec<Message> {
+    project_items(state, notices, history_turns, before)
+        .into_iter()
+        .map(|item| item.message)
+        .collect()
+}
+
+/// [`project`] with the origin of every message: a stored record is `Origin::Record` with its sequence number,
+/// the summary is `Origin::Summary`, and what the projection adds (the tool-pair repair, the synthetic replies)
+/// is `Origin::Synthetic`. The context stages key their sticky elision on the sequence numbers.
+pub(crate) fn project_items(
+    state: &SessionState,
+    notices: &Notices,
+    history_turns: Option<u32>,
+    before: Option<Seq>,
+) -> Vec<ViewItem> {
     let mut start = 0;
     for (at, record) in state.records.iter().enumerate() {
         if matches!(record, Record::Reset { .. }) {
@@ -102,6 +119,7 @@ pub(crate) fn project(
         }
         match record {
             Record::Message {
+                seq,
                 turn,
                 message,
                 provenance,
@@ -109,6 +127,7 @@ pub(crate) fn project(
                 ..
             } => {
                 let item = Item {
+                    seq: *seq,
                     message: message.clone(),
                     provenance: provenance.clone(),
                     finish: *finish,
@@ -141,13 +160,12 @@ pub(crate) fn project(
             turns.drain(..turns.len() - keep);
         }
     }
-    let mut out: Vec<Message> = Vec::new();
+    let mut out: Vec<ViewItem> = Vec::new();
     if let Some(summary) = &state.summary {
-        out.push(Message::system(fence(
-            &notices.fence_summary,
-            &notices.fences(),
-            summary,
-        )));
+        out.push(ViewItem::new(
+            Message::system(fence(&notices.fence_summary, &notices.fences(), summary)),
+            Origin::Summary,
+        ));
     }
     for buf in turns {
         render_turn(buf, notices, &mut out);
@@ -156,35 +174,39 @@ pub(crate) fn project(
 }
 
 /// Answers every call in `pending` with the outcome-unknown text (D84).
-fn flush(pending: &mut Vec<(String, String)>, notices: &Notices, out: &mut Vec<Message>) {
+fn flush(pending: &mut Vec<(String, String)>, notices: &Notices, out: &mut Vec<ViewItem>) {
     for (id, name) in pending.drain(..) {
-        out.push(Message::Tool(
-            ToolMessage::new(id, ToolOutput::text(notices.outcome_unknown.clone()))
-                .with_name(name)
-                .with_error(true),
+        out.push(ViewItem::new(
+            Message::Tool(
+                ToolMessage::new(id, ToolOutput::text(notices.outcome_unknown.clone()))
+                    .with_name(name)
+                    .with_error(true),
+            ),
+            Origin::Synthetic,
         ));
     }
 }
 
-fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<Message>) {
+fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<ViewItem>) {
     if buf.items.is_empty() {
         return;
     }
     let from = out.len();
     let mut pending: Vec<(String, String)> = Vec::new();
     for item in buf.items {
+        let origin = Origin::record(item.seq);
         match item.message {
             Message::Tool(tool) => {
                 if let Some(at) = pending.iter().position(|(id, _)| *id == tool.tool_call_id) {
                     pending.remove(at);
-                    out.push(Message::Tool(tool));
+                    out.push(ViewItem::new(Message::Tool(tool), origin));
                 }
                 // an orphan result (no open call) is dropped
             }
             Message::Human(human) => {
                 flush(&mut pending, notices, out);
                 let content = fenced_content(human.content, &item.provenance, notices);
-                out.push(Message::human_parts(content));
+                out.push(ViewItem::new(Message::human_parts(content), origin));
             }
             Message::Ai(ai) => {
                 flush(&mut pending, notices, out);
@@ -200,17 +222,17 @@ fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<Message>) {
                     }
                     shown.text.push_str(&notices.turn_interrupted);
                 }
-                out.push(Message::Ai(shown));
+                out.push(ViewItem::new(Message::Ai(shown), origin));
             }
             other => {
                 flush(&mut pending, notices, out);
-                out.push(other);
+                out.push(ViewItem::new(other, origin));
             }
         }
     }
     flush(&mut pending, notices, out);
     let ends_in_reply = matches!(
-        out[from..].last(),
+        out[from..].last().map(|item| &item.message),
         Some(Message::Ai(ai)) if ai.tool_calls.is_empty()
     );
     if !ends_in_reply {
@@ -218,7 +240,7 @@ fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<Message>) {
             Some(stop) => notices.stop_replies.text_for(stop),
             None => notices.turn_interrupted.clone(),
         };
-        out.push(Message::ai(text));
+        out.push(ViewItem::new(Message::ai(text), Origin::Synthetic));
     }
 }
 
@@ -287,6 +309,33 @@ mod tests {
         ]);
         let view = project(&state, &Notices::new(), None, None);
         assert_eq!(roles(&view), ["human", "ai"]);
+    }
+
+    #[test]
+    fn items_carry_the_record_sequence_numbers_and_mark_what_the_projection_adds() {
+        let state = state_of(vec![
+            msg(1, Message::human("go")),
+            msg(1, asking(&["a", "b"])),
+            msg(1, answer("a")),
+            msg(2, Message::human("again")),
+        ]);
+        let items = project_items(&state, &Notices::new(), None, None);
+        let origins: Vec<Origin> = items.iter().map(|item| item.origin.clone()).collect();
+        // the record numbers are 1-based in the order of the helper; the repair tool message, the synthetic reply
+        // and the closing reply of the open turn are the projection's own
+        assert_eq!(origins[0], Origin::record(Seq(1)));
+        assert_eq!(origins[1], Origin::record(Seq(2)));
+        assert_eq!(origins[2], Origin::record(Seq(3)));
+        assert_eq!(origins[3], Origin::Synthetic);
+        assert_eq!(origins[4], Origin::Synthetic);
+        assert_eq!(origins[5], Origin::record(Seq(4)));
+        assert_eq!(origins[6], Origin::Synthetic);
+        // and the plain projection is the same messages
+        let messages = project(&state, &Notices::new(), None, None);
+        assert_eq!(
+            messages,
+            items.into_iter().map(|i| i.message).collect::<Vec<_>>()
+        );
     }
 
     #[test]

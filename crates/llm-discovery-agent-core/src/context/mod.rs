@@ -485,6 +485,9 @@ pub struct FitInput<'a> {
     pub priority: Priority,
     /// The notices, for the fences.
     pub notices: &'a Notices,
+    /// The agent's static system text. The manager renders it with the fitted sections into the one leading
+    /// system message (D38), so it needs the two apart.
+    pub system: Option<&'a str>,
 }
 
 impl<'a> FitInput<'a> {
@@ -504,7 +507,15 @@ impl<'a> FitInput<'a> {
             step: 0,
             priority: Priority::Interactive,
             notices,
+            system: None,
         }
+    }
+
+    /// Sets the agent's static system text.
+    #[must_use]
+    pub fn with_system(mut self, system: &'a str) -> Self {
+        self.system = Some(system);
+        self
     }
 
     /// Sets the session.
@@ -608,6 +619,13 @@ pub trait ContextManager: Send + Sync {
     fn fit_config(&self) -> Option<&ContextConfig> {
         None
     }
+
+    /// The window a server named in an overflow reply for `slot`, when the manager learned one (D40). The
+    /// re-count of D89 derives its limit with it, so a window raised by the fit is not refused by the re-count.
+    #[cfg(feature = "context")]
+    fn learned_window(&self, _slot: &ModelSlot) -> Option<u64> {
+        None
+    }
 }
 
 impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
@@ -626,6 +644,11 @@ impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
     #[cfg(feature = "context")]
     fn fit_config(&self) -> Option<&ContextConfig> {
         (**self).fit_config()
+    }
+
+    #[cfg(feature = "context")]
+    fn learned_window(&self, slot: &ModelSlot) -> Option<u64> {
+        (**self).learned_window(slot)
     }
 }
 

@@ -12,6 +12,8 @@ use llm_discovery::CancelToken;
 use llm_discovery_client::{Message, ModelInfo};
 
 use crate::config::{AgentConfig, Priority, Sampling};
+#[cfg(feature = "context")]
+use crate::context::{ContextBudget, FixedCost, WindowSource};
 use crate::context::{ContextManager, PromptSource, TokenCounter};
 use crate::dispatch::Dispatcher;
 use crate::error::{AgentError, ConfigError};
@@ -28,6 +30,8 @@ use crate::skill::{
 };
 use crate::tool::dispatcher::ToolDispatcher;
 use crate::tool::{Tool, ToolSet};
+#[cfg(feature = "context")]
+use llm_discovery_client::ChatRequest;
 
 /// What a run carries for the app. `C` is never inspected (D1).
 ///
@@ -769,6 +773,8 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         let skill_selector = self.skill_selector.unwrap_or_else(|| Arc::new(SelectAll));
         let policy = self.policy.unwrap_or_else(|| Arc::new(AllowAll));
         let context = default_context(self.context, self.without_context);
+        #[cfg(feature = "context")]
+        check_windows(&self.pool, context.as_ref())?;
         warn_unbounded(&self.config);
         let redactor = Arc::new(redactor);
         let dispatcher = Arc::new(ToolDispatcher::new(
@@ -962,6 +968,43 @@ fn check_limits(config: &AgentConfig) -> Result<(), ConfigError> {
         if value.is_zero() {
             return Err(zero(option, what));
         }
+    }
+    Ok(())
+}
+
+/// A slot whose window nothing names would be fitted to a guess (D35). Each one is logged once at build (WARN),
+/// and `require_known_window` makes the first one an error that says how to set it (D88).
+#[cfg(feature = "context")]
+fn check_windows(
+    pool: &ModelPool,
+    context: Option<&Arc<dyn ContextManager>>,
+) -> Result<(), ConfigError> {
+    let Some(manager) = context else {
+        return Ok(());
+    };
+    let config = manager.fit_config().cloned().unwrap_or_default();
+    for slot in pool.slots() {
+        let budget = ContextBudget::derive(
+            &slot,
+            &ChatRequest::new(Vec::new()),
+            FixedCost::default(),
+            &config,
+        );
+        if budget.window_source != WindowSource::Assumed {
+            continue;
+        }
+        let info = slot.model.describe();
+        if config.require_known_window {
+            return Err(ConfigError::new(
+                "window",
+                format!(
+                    "the context window of the model '{}' is unknown; set it with `SlotOptions::with_window` \
+                     (or `ContextConfig::with_window_override`), or turn off `require_known_window`",
+                    crate::error::echo(&info.model_id)
+                ),
+            ));
+        }
+        obs::window_assumed(&info, budget.window);
     }
     Ok(())
 }

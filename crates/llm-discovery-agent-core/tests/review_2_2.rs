@@ -382,9 +382,14 @@ async fn a_raised_window_override_does_not_produce_a_spurious_overflow() {
 
     let big = "word ".repeat(40_000);
 
-    // the default window (4096 assumed) cannot hold this request
+    // the default window (4096 assumed) cannot hold this request; the input is not cut, so the fit fails closed
     let (model, b) = builder(MockChatModel::new("m").reply(said("x")));
-    let agent = b.build().unwrap();
+    let agent = b
+        .context(StagedContext::new(
+            ContextConfig::default().with_truncate_input(false),
+        ))
+        .build()
+        .unwrap();
     let events = drain(agent.ask(&big)).await;
     assert!(matches!(
         outcome(&events).stop,

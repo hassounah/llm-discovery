@@ -26,6 +26,9 @@ pub(crate) struct Limit {
     /// The context manager's own options: the limit is derived from the same window and reserve the fit used.
     #[cfg(feature = "context")]
     config: ContextConfig,
+    /// The window a server named in an overflow reply (D40), which the fit used too.
+    #[cfg(feature = "context")]
+    learned: Option<u64>,
 }
 
 impl Limit {
@@ -36,7 +39,16 @@ impl Limit {
             counter,
             #[cfg(feature = "context")]
             config: ContextConfig::default(),
+            #[cfg(feature = "context")]
+            learned: None,
         }
+    }
+
+    /// Derives the limit with the window the manager learned from a server (D40).
+    #[cfg(feature = "context")]
+    pub(crate) fn with_learned(mut self, learned: Option<u64>) -> Self {
+        self.learned = learned;
+        self
     }
 
     /// Derives the limit from `config` instead of the defaults (D89).
@@ -66,7 +78,13 @@ impl Limit {
             },
             None => heuristic.count(request).await,
         };
-        let budget = ContextBudget::derive(&self.slot, request, FixedCost::default(), &self.config);
+        let budget = ContextBudget::derive_with_learned(
+            &self.slot,
+            request,
+            FixedCost::default(),
+            &self.config,
+            self.learned,
+        );
         if estimate.tokens > budget.hard_limit {
             obs::request_over_limit(phase);
             return Some(ContextOverflowStop::new(

@@ -13,8 +13,8 @@ use super::{Emitter, InputMessage, StopHandle, TurnInput};
 use crate::agent::{AgentInner, BudgetRemaining, TurnContext};
 use crate::config::Priority;
 use crate::context::{
-    FitInput, FitReport, Origin, PromptSection, SectionBody, SummaryOutcome, View, ViewItem,
-    WindowSource,
+    FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody, SummaryOutcome,
+    View, ViewItem, WindowSource,
 };
 use crate::dispatch::{ActiveSkills, Dispatched, EventSink, Offered, Prepared, TurnState};
 use crate::error::AgentError;
@@ -253,6 +253,14 @@ struct Turn<C> {
     window_warned: bool,
     pending_cut_off: bool,
     estimate: u64,
+    /// The index in `view` of the current turn's first item: the stages never drop or elide from it on (D39).
+    turn_start: usize,
+    /// The window of the last fit, for the silent-truncation guard (D41).
+    window: u64,
+    /// The step that has used its one D40 re-fit and retry.
+    refit_used: Option<u32>,
+    /// Set when the step must run again after a D40 re-fit.
+    redo_step: bool,
     // persistence (step 3.1)
     binding: Option<Binding>,
     persist_steps: bool,
@@ -337,6 +345,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
             window_warned: false,
             pending_cut_off: false,
             estimate: 0,
+            turn_start: 0,
+            window: 0,
+            refit_used: None,
+            redo_step: false,
             binding,
             persist_steps,
         })
@@ -552,7 +564,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 
     fn view_messages(&self) -> View {
-        View::new(self.view.clone())
+        View::new(self.view.clone()).with_current_turn_start(self.turn_start)
     }
 
     // ---------------------------------------------------------------- setup
@@ -630,14 +642,17 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         let notices = &self.agent.config.notices;
         let content = fenced_content(human.content, &provenance, notices);
-        let history = match &self.binding {
-            Some(binding) => project::project(
+        let history: Vec<ViewItem> = match &self.binding {
+            Some(binding) => project::project_items(
                 &binding.state,
                 notices,
                 input.overrides.history_turns,
                 retry_of,
             ),
-            None => std::mem::take(&mut self.history),
+            None => std::mem::take(&mut self.history)
+                .into_iter()
+                .map(|message| ViewItem::new(message, Origin::Synthetic))
+                .collect(),
         };
 
         let mut sections: Vec<PromptSection> = Vec::new();
@@ -668,9 +683,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 Origin::Prompt,
             ));
         }
-        for message in history {
-            view.push(ViewItem::new(message, Origin::Synthetic));
-        }
+        view.extend(history);
+        self.turn_start = view.len();
         view.push(ViewItem::new(
             Message::human_parts(content),
             Origin::Synthetic,
@@ -690,9 +704,14 @@ impl<C: Send + Sync + 'static> Turn<C> {
         for warning in std::mem::take(&mut self.prepared.warnings) {
             self.warn(warning).await;
         }
-        for index in 0..self.max_steps {
+        let mut index = 0;
+        while index < self.max_steps {
             if let Some(ending) = self.step(index).await {
                 return ending;
+            }
+            // a D40 re-fit runs the same step again, once
+            if !std::mem::take(&mut self.redo_step) {
+                index += 1;
             }
         }
         Ending::Stop(StopReason::StepLimit {
@@ -731,6 +750,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
             || report.skills_elided > 0
             || report.dropped_turns > 0
             || report.input_truncated
+            || !report.sections_dropped.is_empty()
+            || report.catalogue.is_some()
             || !matches!(
                 report.summary,
                 SummaryOutcome::NotNeeded | SummaryOutcome::Disabled
@@ -785,9 +806,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let proto = self.request_with(Vec::new(), offered.specs.clone());
         let (view, report) = match self.agent.context.clone() {
             Some(manager) => {
-                let input = FitInput::new(&self.slot, &proto, &self.sections, &config.notices)
+                let mut input = FitInput::new(&self.slot, &proto, &self.sections, &config.notices)
                     .with_step(index)
                     .with_priority(self.priority);
+                if let Some(system) = self.agent.system.as_deref() {
+                    input = input.with_system(system);
+                }
+                if let Some(binding) = &self.binding {
+                    input = input.with_session(&binding.session);
+                }
                 match guarded(|| manager.fit(self.view_messages(), input)).await {
                     Some(Ok(pair)) => pair,
                     Some(Err(over)) => return Some(Ending::Stop(over.into_stop())),
@@ -801,6 +828,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }
             None => (self.view_messages(), None),
         };
+        // the re-count after the hooks uses the window the fit used, a learned one included (D40, D89)
+        #[cfg(feature = "context")]
+        if let (Some(manager), Some(limit)) = (&self.agent.context, self.limit.take()) {
+            self.limit = Some(limit.with_learned(manager.learned_window(&self.slot)));
+        }
         if self.stop.is_cancelled() {
             return Some(Ending::Stop(StopReason::Cancelled {
                 reason: self.cancel_reason(),
@@ -809,6 +841,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let context = report.as_ref().map(|r| r.after);
         if let Some(report) = &report {
             self.estimate = report.after.tokens;
+            self.window = report.budget.window;
             if Self::did_work(report) {
                 self.emitter
                     .emit(AgentEvent::ContextFitted(report.clone()))
@@ -941,6 +974,21 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }
             ModelResult::Overflow(overflow) => {
                 self.usage.add_usage(None);
+                // D40: a limit the server named is learned, and the step is fitted and sent once more
+                if let (Some(limit), Some(manager)) = (overflow.limit, &self.agent.context)
+                    && self.refit_used != Some(index)
+                {
+                    self.refit_used = Some(index);
+                    manager.observe(
+                        &self.slot,
+                        &ReplyObservation::new().with_overflow_limit(limit),
+                    );
+                    self.redo_step = true;
+                    self.emitter
+                        .emit(AgentEvent::StepReset { index, attempt: 2 })
+                        .await;
+                    return None;
+                }
                 Some(Ending::Stop(StopReason::ContextOverflow {
                     tokens: overflow.requested.unwrap_or(0),
                     limit: overflow.limit.unwrap_or(0),
@@ -1004,6 +1052,32 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
     }
 
+    /// Tells the context manager what the reply showed (D37), after the silent-truncation guard (D41): a server
+    /// that cuts the prompt silently reports fewer input tokens than were sent, or exactly its window. The guard
+    /// warns, and the manager is told so that calibration skips the reply.
+    async fn observe_reply(&mut self, reported: Option<u64>) {
+        let Some(manager) = self.agent.context.clone() else {
+            return;
+        };
+        let mut seen = ReplyObservation::new();
+        if let Some(reported) = reported
+            && self.estimate > 0
+        {
+            seen = seen
+                .with_input_tokens(reported)
+                .with_estimated_tokens(self.estimate);
+            let cut = reported.saturating_mul(2) < self.estimate
+                || (self.window > 0 && reported == self.window);
+            if self.slot.traits.silently_truncates && cut {
+                obs::prompt_truncated(self.estimate, reported);
+                self.warn(Warning::prompt_truncated(self.estimate, reported))
+                    .await;
+                seen = seen.with_prompt_truncated(true);
+            }
+        }
+        manager.observe(&self.slot, &seen);
+    }
+
     /// 3.7-3.9: collect the message, apply the caps, finish the step and run the tools.
     #[allow(clippy::too_many_arguments)]
     async fn on_reply(
@@ -1027,6 +1101,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 .estimated_input_tokens
                 .saturating_add(self.estimate);
         }
+        self.observe_reply(usage.as_ref().and_then(|u| u.input_tokens))
+            .await;
         let mut calls = response.message.tool_calls;
         self.ids.repair(index, &mut calls);
         let mut ai = AiMessage::new(text);

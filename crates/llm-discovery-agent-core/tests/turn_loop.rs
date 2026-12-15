@@ -1034,8 +1034,9 @@ async fn a_panicking_during_stream_checkpoint_stops_with_the_panic_code() {
 
 #[tokio::test]
 async fn a_server_reported_overflow_is_a_context_overflow_with_its_numbers() {
+    // with no limit named there is nothing to learn (D40): the stop carries what the server said
     let model = MockChatModel::new("m").fail(MockFailure::ContextOverflow {
-        limit: Some(100),
+        limit: None,
         requested: Some(200),
     });
     let (_, events) = run_once(model, "go").await;
@@ -1043,7 +1044,7 @@ async fn a_server_reported_overflow_is_a_context_overflow_with_its_numbers() {
         &outcome(&events).stop,
         StopReason::ContextOverflow {
             tokens: 200,
-            limit: 100,
+            limit: 0,
             ..
         }
     ));
