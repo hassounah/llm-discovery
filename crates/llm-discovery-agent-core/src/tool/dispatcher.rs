@@ -689,7 +689,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 return Admission::Done(unrun(call, DenyReason::policy(&reason)));
             }
             Verdict::Ask { reason, .. } => {
-                let Some(approver) = &self.approver else {
+                // a child turn that inherits its parent's approver asks it first (D107)
+                let Some(approver) = env.cx.inherited_approver().or(self.approver.as_ref()) else {
                     obs::no_approver();
                     return Admission::Done(unrun(call, DenyReason::NoApprover));
                 };
@@ -942,7 +943,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 update,
             });
         }));
-        if let Some(approver) = &self.approver {
+        if let Some(approver) = env.cx.inherited_approver().or(self.approver.as_ref()) {
             tcx = tcx.with_approver(Arc::clone(approver));
         }
         // a source's tool knows its own name, not the prefixed one the model uses

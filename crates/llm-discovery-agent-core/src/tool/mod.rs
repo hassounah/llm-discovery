@@ -13,6 +13,7 @@ mod typed;
 pub use fn_tool::FnTool;
 pub use set::ToolSet;
 pub use source::{SourceTrust, ToolSource};
+pub(crate) use traits::decode_arguments;
 pub use traits::{Tool, ToolContext, ToolError, ToolExchange, ToolResult, ToolTraits};
 #[cfg(feature = "schemars")]
 pub use typed::{Typed, TypedTool};

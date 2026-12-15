@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use super::{Emitter, InputMessage, StopHandle, TurnInput};
 use crate::agent::{AgentInner, BudgetRemaining, TurnContext};
-use crate::config::Priority;
+use crate::config::{Budget, Priority};
 use crate::context::{
     FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody, SummaryOutcome,
     View, ViewItem, WindowSource,
@@ -55,6 +55,29 @@ pub(crate) struct TurnSetup<C> {
     pub(crate) session: Option<Session>,
     /// The session's busy mark when the supervisor took it at admission (D49).
     pub(crate) busy: Option<Busy>,
+    /// Set for a sub-agent's turn (D107).
+    pub(crate) child: Option<ChildSetup<C>>,
+}
+
+/// What a sub-agent's turn gets from its parent (D107).
+pub(crate) struct ChildSetup<C> {
+    /// How deep the child runs: its parent's depth plus one.
+    pub(crate) depth: u32,
+    /// The parent's approver, as the child's own type, when the child inherits it.
+    pub(crate) approver: Option<Arc<dyn crate::policy::Approver<C>>>,
+    /// The parent's turn state, so the sub-agent counter is shared.
+    pub(crate) parent: Arc<TurnState>,
+    /// The limits the child may not exceed: the parent's reserved share, over the child's own.
+    pub(crate) limits: ChildLimits,
+}
+
+/// The caps a parent hands to a child; `None` leaves the child's own configuration alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ChildLimits {
+    pub(crate) model_calls: Option<u32>,
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) tool_calls: Option<u32>,
 }
 
 /// A session turn after admission: the session is busy until the turn is dropped, and `state` is the window the
@@ -234,6 +257,8 @@ struct Turn<C> {
     priority: Priority,
     turn_id: TurnId,
     max_steps: u32,
+    /// The limits of this turn: the agent's, and for a sub-agent also what its parent reserved (D107).
+    budget: Budget,
     deadline: Option<Instant>,
     history: Vec<Message>,
     input: Option<TurnInput>,
@@ -282,6 +307,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             priority,
             session: _,
             busy: _,
+            child,
         } = setup;
         let refs = agent.pool.source().select(&agent.requirements);
         let Some(slot_ref) = refs.first().copied() else {
@@ -297,7 +323,27 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .with_priority(priority)
             .with_session(binding.as_ref().map(|b| b.session.id().clone()));
         let persist_steps = input.overrides.persist_steps.unwrap_or(true);
-        let budget = &agent.config.budget;
+        let mut budget = agent.config.budget.clone();
+        let mut tool_state =
+            TurnState::new().with_sub_agent_limit(agent.config.max_subagent_calls_per_turn);
+        let mut cx = cx;
+        if let Some(child) = child {
+            fn cap<T: Ord + Copy>(own: Option<T>, parent: Option<T>) -> Option<T> {
+                match (own, parent) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
+            budget.max_model_calls = cap(budget.max_model_calls, child.limits.model_calls);
+            budget.max_input_tokens = cap(budget.max_input_tokens, child.limits.input_tokens);
+            budget.max_output_tokens = cap(budget.max_output_tokens, child.limits.output_tokens);
+            budget.max_tool_calls = cap(budget.max_tool_calls, child.limits.tool_calls);
+            tool_state = child.parent.child();
+            cx = cx
+                .with_depth(child.depth)
+                .with_inherited_approver(child.approver);
+        }
+        let budget = &budget;
         let max_steps = input
             .overrides
             .max_steps
@@ -328,6 +374,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             priority,
             turn_id,
             max_steps,
+            budget: budget.clone(),
             deadline,
             history,
             input: Some(input),
@@ -335,7 +382,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             limit,
             sections: Vec::new(),
             prepared: Prepared::default(),
-            tool_state: Arc::new(TurnState::new()),
+            tool_state: Arc::new(tool_state),
             view: Vec::new(),
             steps: Vec::new(),
             usage: UsageTotals::new(),
@@ -513,7 +560,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 
     fn budget_hit(&self) -> Option<BudgetKind> {
-        let budget = &self.agent.config.budget;
+        let budget = &self.budget;
         let usage = &self.usage;
         if self.deadline.is_some_and(|at| Instant::now() >= at) {
             return Some(BudgetKind::Deadline);
@@ -546,8 +593,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 
     fn remaining(&self, step: u32) -> BudgetRemaining {
-        let budget = &self.agent.config.budget;
+        let budget = &self.budget;
         let mut left = BudgetRemaining::new(self.max_steps.saturating_sub(step));
+        left.model_calls = budget
+            .max_model_calls
+            .map(|max| max.saturating_sub(self.usage.model_calls));
         left.input_tokens = budget
             .max_input_tokens
             .map(|max| max.saturating_sub(self.usage.input_tokens));
@@ -1254,9 +1304,17 @@ impl<C: Send + Sync + 'static> Turn<C> {
         } = if run_calls.is_empty() {
             Dispatched::default()
         } else {
+            // the snapshot a tool sees counts this step's own model call, so a sub-agent shares what is left (D107)
+            let tool_cx = cx.clone().with_remaining(self.remaining(index));
             self.agent
                 .dispatcher
-                .dispatch(run_calls.to_vec(), offered, cx, &sink, &self.tool_state)
+                .dispatch(
+                    run_calls.to_vec(),
+                    offered,
+                    &tool_cx,
+                    &sink,
+                    &self.tool_state,
+                )
                 .await
         };
         for call in extra {
@@ -1284,6 +1342,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .usage
             .tool_calls
             .saturating_add(u32::try_from(exchanges.len()).unwrap_or(u32::MAX));
+        // what a sub-agent used counts against this turn's limits (D50, D107)
+        for exchange in &exchanges {
+            if let Some(child) = &exchange.usage {
+                self.usage.add(child);
+            }
+        }
         let origin = self.step_origin();
         self.view
             .push(ViewItem::new(Message::Ai(kept), origin.clone()));

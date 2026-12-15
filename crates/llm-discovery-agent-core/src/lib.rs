@@ -88,7 +88,7 @@ pub use skill::{
     CatalogueEntry, ListedSkill, MAX_SKILL_BYTES, MatchTriggers, SelectAll, Skill, SkillConfig,
     SkillError, SkillName, SkillSelector, SkillSet, SkillSource, SkillTrust, ToolGating,
 };
-pub use sub::BudgetShare;
+pub use sub::{AgentTool, BudgetShare};
 pub use supervisor::{
     AdmissionError, DrainReport, Supervisor, SupervisorConfig, SupervisorStats, TurnHandle,
 };
