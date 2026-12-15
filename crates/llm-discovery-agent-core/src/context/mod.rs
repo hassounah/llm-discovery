@@ -32,6 +32,8 @@ pub use budget::{ContextBudget, ContextConfig, FixedCost, SummaryConfig};
 #[cfg(feature = "context")]
 pub use count::HeuristicCounter;
 #[cfg(feature = "context")]
+pub use exact::ExactCounter;
+#[cfg(feature = "context")]
 pub use staged::StagedContext;
 
 use llm_discovery_client::{ChatRequest, Message, Usage};

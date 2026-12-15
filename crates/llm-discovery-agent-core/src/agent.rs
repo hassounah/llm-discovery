@@ -22,7 +22,7 @@ use crate::obs::{self, Unbounded};
 use crate::policy::{AllowAll, Approver, Hook, ToolPolicy};
 use crate::pool::{ModelPool, ModelRequirements};
 use crate::redact::Redactor;
-use crate::run::turn::{self, TurnSetup};
+use crate::run::turn::{self, ChildSetup, TurnSetup};
 use crate::run::{AgentRun, StopHandle, TurnInput};
 use crate::session::{Busy, Session};
 use crate::skill::{
@@ -121,6 +121,8 @@ pub struct BudgetRemaining {
     pub output_tokens: Option<u64>,
     /// Tool calls left.
     pub tool_calls: Option<u32>,
+    /// Model calls left.
+    pub model_calls: Option<u32>,
     /// Time left before the deadline.
     pub time: Option<Duration>,
 }
@@ -134,6 +136,7 @@ impl BudgetRemaining {
             input_tokens: None,
             output_tokens: None,
             tool_calls: None,
+            model_calls: None,
             time: None,
         }
     }
@@ -153,6 +156,8 @@ struct TurnInner<C> {
     deadline: Option<tokio::time::Instant>,
     depth: u32,
     active_skills: Vec<(SkillName, SkillTrust)>,
+    /// The parent's approver, for a child turn that inherits it (D107).
+    inherited_approver: Option<Arc<dyn Approver<C>>>,
 }
 
 /// What the seams see. Cheap to clone (an `Arc`).
@@ -186,6 +191,7 @@ impl<C> TurnContext<C> {
                 deadline: None,
                 depth: 0,
                 active_skills: Vec::new(),
+                inherited_approver: None,
             }),
         }
     }
@@ -205,6 +211,7 @@ impl<C> TurnContext<C> {
                 deadline: shared.deadline,
                 depth: shared.depth,
                 active_skills: shared.active_skills.clone(),
+                inherited_approver: shared.inherited_approver.clone(),
             },
         };
         f(&mut inner);
@@ -259,6 +266,18 @@ impl<C> TurnContext<C> {
     #[must_use]
     pub(crate) fn with_depth(self, depth: u32) -> Self {
         self.edit(|i| i.depth = depth)
+    }
+
+    /// Sets the approver a child turn inherits from its parent (D107).
+    #[must_use]
+    pub(crate) fn with_inherited_approver(self, approver: Option<Arc<dyn Approver<C>>>) -> Self {
+        self.edit(|i| i.inherited_approver = approver)
+    }
+
+    /// The approver this turn inherits from its parent, when it is a child that does.
+    #[must_use]
+    pub(crate) fn inherited_approver(&self) -> Option<&Arc<dyn Approver<C>>> {
+        self.inner.inherited_approver.as_ref()
     }
 
     /// Sets the active skills.
@@ -398,7 +417,17 @@ impl<C: Send + Sync + 'static> Agent<C> {
     ///
     /// The run needs a tokio runtime to be polled. Nothing happens until the first poll.
     pub fn run(&self, history: Vec<Message>, input: TurnInput, cx: RunContext<C>) -> AgentRun {
-        self.start(history, input, cx, None, None)
+        self.start(history, input, cx, None, None, None)
+    }
+
+    /// A transient turn that is a sub-agent's: depth, inherited approver, shared counters and limits (D107).
+    pub(crate) fn run_child(
+        &self,
+        input: TurnInput,
+        cx: RunContext<C>,
+        child: ChildSetup<C>,
+    ) -> AgentRun {
+        self.start(Vec::new(), input, cx, None, None, Some(child))
     }
 
     fn start(
@@ -408,6 +437,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
         cx: RunContext<C>,
         session: Option<Session>,
         busy: Option<Busy>,
+        child: Option<ChildSetup<C>>,
     ) -> AgentRun {
         let turn_id = TurnId::generate();
         let stop = StopHandle::with_token(cx.cancel.clone());
@@ -422,6 +452,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
             priority,
             session,
             busy,
+            child,
         };
         AgentRun::start(turn_id, stop, move |emitter| turn::run(setup, emitter))
     }
@@ -431,7 +462,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
     /// A second concurrent `run_in` on the same session gives `AdmissionError::SessionBusy` at once, as the
     /// first and only event.
     pub fn run_in(&self, session: &Session, input: TurnInput, cx: RunContext<C>) -> AgentRun {
-        self.start(Vec::new(), input, cx, Some(session.clone()), None)
+        self.start(Vec::new(), input, cx, Some(session.clone()), None, None)
     }
 
     /// A `run_in` whose session the supervisor already took: `busy` is the mark it holds (D49).
@@ -442,7 +473,14 @@ impl<C: Send + Sync + 'static> Agent<C> {
         input: TurnInput,
         cx: RunContext<C>,
     ) -> AgentRun {
-        self.start(Vec::new(), input, cx, Some(session.clone()), Some(busy))
+        self.start(
+            Vec::new(),
+            input,
+            cx,
+            Some(session.clone()),
+            Some(busy),
+            None,
+        )
     }
 
     /// The configuration.

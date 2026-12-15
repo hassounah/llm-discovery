@@ -176,14 +176,43 @@ pub(crate) struct TurnState {
     /// Keys of calls the policy or the approver denied, so a repeat is cut short (D79). The dispatcher defines
     /// the key.
     pub(crate) denied: Mutex<HashSet<String>>,
-    /// Sub-agent calls made so far, across every `AgentTool` and depth (D107).
-    pub(crate) sub_agent_calls: AtomicU32,
+    /// Sub-agent calls made so far, across every `AgentTool` and depth (D107). A child turn shares its
+    /// parent's counter.
+    pub(crate) sub_agent_calls: Arc<AtomicU32>,
+    /// The most sub-agent calls (`max_subagent_calls_per_turn`); `None` is unlimited.
+    pub(crate) sub_agent_limit: Option<u32>,
+    /// What running children have reserved of this turn's budget (D107).
+    pub(crate) reserved: Mutex<crate::sub::Ledger>,
 }
 
 impl TurnState {
     /// A fresh state.
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the sub-agent call limit.
+    #[must_use]
+    pub(crate) fn with_sub_agent_limit(mut self, limit: Option<u32>) -> Self {
+        self.sub_agent_limit = limit;
+        self
+    }
+
+    /// The state of a child turn: it counts sub-agent calls on its parent's counter, and its own reservations
+    /// are of its own budget.
+    #[must_use]
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            sub_agent_calls: Arc::clone(&self.sub_agent_calls),
+            sub_agent_limit: self.sub_agent_limit,
+            ..Self::default()
+        }
+    }
+
+    /// Counts one sub-agent call; false when it is over the limit.
+    pub(crate) fn admit_sub_agent(&self) -> bool {
+        let n = self.count_sub_agent();
+        self.sub_agent_limit.is_none_or(|max| n <= max)
     }
 
     /// Counts one approval request and returns the new total.

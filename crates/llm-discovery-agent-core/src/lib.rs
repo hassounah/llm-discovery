@@ -53,7 +53,8 @@ pub use context::{
 };
 #[cfg(feature = "context")]
 pub use context::{
-    ContextBudget, ContextConfig, FixedCost, HeuristicCounter, StagedContext, SummaryConfig,
+    ContextBudget, ContextConfig, ExactCounter, FixedCost, HeuristicCounter, StagedContext,
+    SummaryConfig,
 };
 pub use error::{AgentError, AgentErrorKind, ConfigError, StoreError, StoreErrorKind};
 pub use event::{AgentEvent, Phase, ResetReason, SkillHiddenReason, ToolProgress, Warning};
@@ -87,7 +88,7 @@ pub use skill::{
     CatalogueEntry, ListedSkill, MAX_SKILL_BYTES, MatchTriggers, SelectAll, Skill, SkillConfig,
     SkillError, SkillName, SkillSelector, SkillSet, SkillSource, SkillTrust, ToolGating,
 };
-pub use sub::BudgetShare;
+pub use sub::{AgentTool, BudgetShare};
 pub use supervisor::{
     AdmissionError, DrainReport, Supervisor, SupervisorConfig, SupervisorStats, TurnHandle,
 };

@@ -1,10 +1,41 @@
-//! Sub-agents (TRD 4.14). Step 2.1 declares `BudgetShare`; `AgentTool` is step 4.2.
+//! Sub-agents (TRD 4.14, D50, D107): `BudgetShare` and `AgentTool`.
+//!
+//! An [`AgentTool`] is a [`Tool`] around a child [`Agent`]. A call runs one transient child turn:
+//!
+//! - the task is fenced as `External { producer: "agent:<tool-name>" }` (D56);
+//! - the child's cancel token is a child of the call's, so cancelling the parent cancels the tree;
+//! - the child's limits are the minimum of its own and a **reserved** share of what the parent has left; the
+//!   reservation is released when the child ends (D107);
+//! - the child's events reach the parent as `ToolProgress::SubAgent`, and its usage is added to the parent's
+//!   totals and to `ToolExchange.usage` (D50);
+//! - with `inherit_approver(true)`, the child's `Ask` verdicts go to the parent's approver.
 
 use std::num::NonZeroU32;
+use std::sync::{Arc, PoisonError};
 
+use llm_discovery_client::{ContentPart, HumanMessage, ToolCall, ToolOutput, ToolSpec};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
+use crate::agent::{Agent, BudgetRemaining, RunContext, TurnContext};
+use crate::dispatch::TurnState;
 use crate::error::ConfigError;
+use crate::event::{AgentEvent, ToolProgress};
+use crate::ids::BoxFuture;
+use crate::outcome::UsageTotals;
+use crate::policy::{ApprovalDecision, ApprovalRequest, Approver, DenyReason};
+use crate::run::turn::{ChildLimits, ChildSetup};
+use crate::run::{RunOverrides, TurnInput};
+use crate::tool::{Tool, ToolContext, ToolError, ToolTraits};
+
+/// The text the model sees when a child did not complete. It never carries the child's own error.
+const CHILD_FAILED: &str = "the sub-agent did not finish its task";
+
+/// The depth limit's text.
+const TOO_DEEP: &str = "sub-agents are nested too deeply";
+
+/// The default nesting depth of sub-agents (D50).
+const DEFAULT_MAX_DEPTH: u32 = 3;
 
 /// What a child agent may use of its parent's remaining budget. Reserved at child start; unused parts are
 /// refunded at the end (D107).
@@ -90,6 +121,370 @@ impl Default for BudgetShare {
     }
 }
 
+// ---------------------------------------------------------------------------------------------- the ledger
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    input: u64,
+    output: u64,
+    tool_calls: u32,
+    model_calls: u32,
+}
+
+/// What children of one parent turn hold of its budget (D107). `BudgetRemaining` is a snapshot taken at the start
+/// of a step, so the ledger remembers, for that step, what running children have reserved (`held`) and what the
+/// finished ones used (`used`). It starts afresh when the step changes: the next snapshot has the usage in it.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Ledger {
+    step: u32,
+    held: Counts,
+    used: Counts,
+}
+
+/// What one child holds, to give back when it ends.
+#[derive(Debug, Clone, Copy)]
+struct Grant {
+    step: u32,
+    held: Counts,
+    limits: ChildLimits,
+}
+
+/// `fraction` of `available`, rounded up.
+fn share_of(available: u64, fraction: f32) -> u64 {
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let part = (available as f64 * f64::from(fraction)).ceil() as u64;
+    part.min(available)
+}
+
+impl Ledger {
+    /// Reserves a child's share of what is left: `fraction` of the remainder after what other children hold or
+    /// used in this step. A limit the parent does not have stays `None`.
+    fn reserve(&mut self, step: u32, left: &BudgetRemaining, share: &BudgetShare) -> Grant {
+        if self.step != step {
+            *self = Self {
+                step,
+                ..Self::default()
+            };
+        }
+        let taken_in = self.held.input.saturating_add(self.used.input);
+        let taken_out = self.held.output.saturating_add(self.used.output);
+        let taken_tools = u64::from(self.held.tool_calls) + u64::from(self.used.tool_calls);
+        let input = left
+            .input_tokens
+            .map(|n| share_of(n.saturating_sub(taken_in), share.token_fraction));
+        let output = left
+            .output_tokens
+            .map(|n| share_of(n.saturating_sub(taken_out), share.token_fraction));
+        let tools = left.tool_calls.map(|n| {
+            let part = share_of(
+                u64::from(n).saturating_sub(taken_tools),
+                share.tool_call_fraction,
+            );
+            u32::try_from(part).unwrap_or(u32::MAX)
+        });
+        // model calls are not shared by fraction: the child may use what is left, less what finished children used
+        let models = left
+            .model_calls
+            .map(|n| n.saturating_sub(self.used.model_calls));
+        self.held.input = self.held.input.saturating_add(input.unwrap_or(0));
+        self.held.output = self.held.output.saturating_add(output.unwrap_or(0));
+        self.held.tool_calls = self.held.tool_calls.saturating_add(tools.unwrap_or(0));
+        Grant {
+            step,
+            held: Counts {
+                input: input.unwrap_or(0),
+                output: output.unwrap_or(0),
+                tool_calls: tools.unwrap_or(0),
+                model_calls: 0,
+            },
+            limits: ChildLimits {
+                model_calls: models,
+                input_tokens: input,
+                output_tokens: output,
+                tool_calls: tools,
+            },
+        }
+    }
+
+    /// Gives a grant back and records what the child used.
+    fn release(&mut self, grant: &Grant, usage: Option<&UsageTotals>) {
+        if self.step != grant.step {
+            return;
+        }
+        self.held.input = self.held.input.saturating_sub(grant.held.input);
+        self.held.output = self.held.output.saturating_sub(grant.held.output);
+        self.held.tool_calls = self.held.tool_calls.saturating_sub(grant.held.tool_calls);
+        if let Some(usage) = usage {
+            self.used.input = self.used.input.saturating_add(
+                usage
+                    .input_tokens
+                    .saturating_add(usage.estimated_input_tokens),
+            );
+            self.used.output = self.used.output.saturating_add(usage.output_tokens);
+            self.used.tool_calls = self.used.tool_calls.saturating_add(usage.tool_calls);
+            self.used.model_calls = self.used.model_calls.saturating_add(usage.model_calls);
+        }
+    }
+}
+
+/// A grant that is given back when it is dropped, with what the child used when `finish` was called.
+struct Reservation {
+    state: Arc<TurnState>,
+    grant: Grant,
+    usage: Option<UsageTotals>,
+}
+
+impl Reservation {
+    fn take(
+        state: &Arc<TurnState>,
+        step: u32,
+        left: &BudgetRemaining,
+        share: &BudgetShare,
+    ) -> Self {
+        let grant = state
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reserve(step, left, share);
+        Self {
+            state: Arc::clone(state),
+            grant,
+            usage: None,
+        }
+    }
+
+    fn limits(&self) -> ChildLimits {
+        self.grant.limits
+    }
+
+    fn finish(&mut self, usage: UsageTotals) {
+        self.usage = Some(usage);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.state
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(&self.grant, self.usage.as_ref());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- the approver
+
+/// The parent's approver as the child's: a request from the child is decided by the parent's approver, in the
+/// parent's turn context (D107).
+struct ParentApprover<P> {
+    approver: Arc<dyn Approver<P>>,
+    turn: TurnContext<P>,
+}
+
+impl<P: Send + Sync + 'static, C: Send + Sync + 'static> Approver<C> for ParentApprover<P> {
+    fn decide<'a>(
+        &'a self,
+        request: ApprovalRequest,
+        _cx: &'a TurnContext<C>,
+    ) -> BoxFuture<'a, ApprovalDecision> {
+        self.approver.decide(request, &self.turn)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- the tool
+
+type ContextMap<P, C> = dyn Fn(&P) -> C + Send + Sync;
+
+/// A child [`Agent`] as a tool (D50, D107). The model calls it with `{"task": "..."}`.
+///
+/// **The `context` mapping is where you narrow the child's authority:** it builds the child's `C` from the
+/// parent's `P`, so give the child only what it needs. A child with its own pool should be built over the parent
+/// pool's [`OriginLimits`](crate::OriginLimits), so the two take turns on one origin (D94).
+///
+/// The child's reply is returned as the tool's output, fenced as untrusted (D82). A child that stops for any
+/// other reason than `Completed` is a [`ToolError::Failed`] with a fixed text.
+///
+/// Limits:
+/// - `max_depth` (default 3): the most nested sub-agent levels; a call at that depth is refused and no child
+///   turn runs;
+/// - `max_subagent_calls_per_turn` of the parent's `AgentConfig` (default 8), counted across every `AgentTool`
+///   and every depth of the turn: the call over it is `Denied { SubAgentLimit }`;
+/// - the child's model calls, tool calls and tokens count against the parent's limits.
+///
+/// Skills are never inherited: the child has its own skills, selector and gating.
+pub struct AgentTool<P, C> {
+    agent: Agent<C>,
+    spec: ToolSpec,
+    context: Arc<ContextMap<P, C>>,
+    share: BudgetShare,
+    max_depth: u32,
+    inherit_approver: bool,
+    traits: ToolTraits,
+}
+
+impl<P: Send + Sync + 'static, C: Send + Sync + 'static> AgentTool<P, C> {
+    /// A tool that runs `agent` on the task. `spec` gives the name and description (see
+    /// [`task_spec`](Self::task_spec)); `context` builds the child's context from the parent's.
+    #[must_use]
+    pub fn new(
+        agent: Agent<C>,
+        spec: ToolSpec,
+        context: impl Fn(&P) -> C + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            agent,
+            spec,
+            context: Arc::new(context),
+            share: BudgetShare::default(),
+            max_depth: DEFAULT_MAX_DEPTH,
+            inherit_approver: true,
+            traits: ToolTraits::new().with_untrusted_output(true),
+        }
+    }
+
+    /// The spec of a tool that takes `{"task": string}`.
+    #[must_use]
+    pub fn task_spec(name: &str, description: &str) -> ToolSpec {
+        ToolSpec::new(
+            name,
+            description,
+            json!({
+                "type": "object",
+                "properties": {"task": {"type": "string", "description": "What the sub-agent should do."}},
+                "required": ["task"],
+                "additionalProperties": false
+            }),
+        )
+    }
+
+    /// Sets the share of the parent's budget the child may use.
+    #[must_use]
+    pub fn with_budget(mut self, share: BudgetShare) -> Self {
+        self.share = share;
+        self
+    }
+
+    /// Sets the most nested sub-agent levels. The default is 3.
+    #[must_use]
+    pub fn with_max_depth(mut self, depth: u32) -> Self {
+        self.max_depth = depth;
+        self
+    }
+
+    /// Whether the child's `Ask` verdicts go to the parent's approver. The default is `true` (D107). With
+    /// `false` the child uses its own approver, or is denied with `NoApprover`.
+    #[must_use]
+    pub fn inherit_approver(mut self, yes: bool) -> Self {
+        self.inherit_approver = yes;
+        self
+    }
+
+    /// Sets what the loop may assume about the tool, such as `requires_approval` (D78). The default is
+    /// `untrusted_output`: the child's reply is fenced.
+    #[must_use]
+    pub fn with_traits(mut self, traits: ToolTraits) -> Self {
+        self.traits = traits;
+        self
+    }
+
+    fn producer(&self) -> String {
+        format!("agent:{}", self.spec.name)
+    }
+
+    async fn run(&self, call: ToolCall, cx: ToolContext<P>) -> Result<ToolOutput, ToolError> {
+        let task = crate::tool::decode_arguments::<TaskArgs>(&call)?.task;
+        let turn = cx.turn();
+        let depth = turn.depth();
+        if depth >= self.max_depth {
+            return Err(ToolError::failed(TOO_DEEP));
+        }
+        let state = cx
+            .turn_state()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(TurnState::new()));
+        if !state.admit_sub_agent() {
+            return Err(ToolError::denied(DenyReason::SubAgentLimit));
+        }
+        let left = turn.remaining();
+        let mut reservation = Reservation::take(&state, turn.step(), &left, &self.share);
+        let approver: Option<Arc<dyn Approver<C>>> = match cx.parent_approver() {
+            Some(parent) if self.inherit_approver => Some(Arc::new(ParentApprover {
+                approver: Arc::clone(parent),
+                turn: turn.clone(),
+            })),
+            _ => None,
+        };
+        let child = ChildSetup {
+            depth: depth + 1,
+            approver,
+            parent: Arc::clone(&state),
+            limits: reservation.limits(),
+        };
+        let mut overrides = RunOverrides::new();
+        if let Some(steps) = self.share.max_steps {
+            overrides = overrides.with_max_steps(steps);
+        }
+        if let Some(time) = left.time {
+            overrides = overrides.with_deadline(time);
+        }
+        let input = TurnInput::from_untrusted(
+            HumanMessage::new(vec![ContentPart::text(task)]),
+            self.producer(),
+        )
+        .with_overrides(overrides);
+        let app = (self.context)(cx.app());
+        let rcx = RunContext::new(app)
+            .with_cancel(cx.cancel().clone())
+            .with_priority(turn.priority());
+        let mut run = self.agent.run_child(input, rcx, child);
+        let mut outcome = None;
+        while let Some(event) = run.next().await {
+            if let AgentEvent::Finished(done) = &event {
+                outcome = Some(done.clone());
+            }
+            cx.progress(ToolProgress::sub_agent(depth + 1, event));
+        }
+        drop(run);
+        let Some(outcome) = outcome else {
+            return Err(ToolError::failed(CHILD_FAILED));
+        };
+        cx.report_usage(outcome.usage);
+        reservation.finish(outcome.usage);
+        if !outcome.stop.is_completed() {
+            return Err(ToolError::failed(CHILD_FAILED));
+        }
+        let text = outcome.reply_text().unwrap_or_default();
+        Ok(ToolOutput::text(text))
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskArgs {
+    task: String,
+}
+
+impl<P: Send + Sync + 'static, C: Send + Sync + 'static> Tool<P> for AgentTool<P, C> {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn traits(&self) -> ToolTraits {
+        self.traits.clone()
+    }
+
+    fn call(
+        &self,
+        call: ToolCall,
+        cx: ToolContext<P>,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        Box::pin(self.run(call, cx))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +530,59 @@ mod tests {
             let calls = BudgetShare::new().with_tool_call_fraction(bad).validate();
             assert_eq!(calls.unwrap_err().option, "budget_share.tool_call_fraction");
         }
+    }
+
+    fn left(input: Option<u64>, tools: Option<u32>, models: Option<u32>) -> BudgetRemaining {
+        let mut left = BudgetRemaining::new(10);
+        left.input_tokens = input;
+        left.output_tokens = input;
+        left.tool_calls = tools;
+        left.model_calls = models;
+        left
+    }
+
+    #[test]
+    fn two_children_cannot_both_claim_the_full_share() {
+        let mut ledger = Ledger::default();
+        let share = BudgetShare::default();
+        let remaining = left(Some(1000), Some(10), Some(5));
+        let first = ledger.reserve(1, &remaining, &share);
+        let second = ledger.reserve(1, &remaining, &share);
+        assert_eq!(first.limits.input_tokens, Some(500));
+        assert_eq!(second.limits.input_tokens, Some(250));
+        assert_eq!(first.limits.tool_calls, Some(5));
+        assert_eq!(second.limits.tool_calls, Some(3));
+        assert_eq!(first.limits.model_calls, Some(5));
+    }
+
+    #[test]
+    fn a_release_gives_the_reservation_back_and_remembers_the_use_within_the_step() {
+        let mut ledger = Ledger::default();
+        let share = BudgetShare::default();
+        let remaining = left(Some(1000), None, Some(5));
+        let first = ledger.reserve(1, &remaining, &share);
+        let mut used = UsageTotals::new();
+        used.input_tokens = 100;
+        used.model_calls = 2;
+        ledger.release(&first, Some(&used));
+        let second = ledger.reserve(1, &remaining, &share);
+        // 0.5 of (1000 - 100 used); the first's reservation is gone
+        assert_eq!(second.limits.input_tokens, Some(450));
+        assert_eq!(second.limits.model_calls, Some(3));
+        assert_eq!(second.limits.tool_calls, None, "no limit stays no limit");
+        // a new step starts from its own snapshot
+        let third = ledger.reserve(2, &remaining, &share);
+        assert_eq!(third.limits.input_tokens, Some(500));
+    }
+
+    #[test]
+    fn a_grant_that_was_never_finished_is_given_back_whole() {
+        let mut ledger = Ledger::default();
+        let remaining = left(Some(100), None, None);
+        let grant = ledger.reserve(1, &remaining, &BudgetShare::default());
+        assert_eq!(ledger.held.input, 50);
+        ledger.release(&grant, None);
+        assert_eq!(ledger.held, Counts::default());
+        assert_eq!(ledger.used, Counts::default());
     }
 }
