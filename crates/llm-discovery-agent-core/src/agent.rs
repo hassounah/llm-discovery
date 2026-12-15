@@ -984,9 +984,9 @@ fn check_windows(
         return Ok(());
     };
     let config = manager.fit_config().cloned().unwrap_or_default();
-    for slot in pool.slots() {
+    for slot in pool.slots().iter() {
         let budget = ContextBudget::derive(
-            &slot,
+            slot,
             &ChatRequest::new(Vec::new()),
             FixedCost::default(),
             &config,
