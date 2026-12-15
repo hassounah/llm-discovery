@@ -144,6 +144,9 @@ struct TurnInner<C> {
     priority: Priority,
     cancel: CancelToken,
     remaining: BudgetRemaining,
+    /// The turn's absolute deadline. `remaining.time` is a snapshot taken at the start of a step; a tool or an
+    /// approval wait that starts later must race this instant instead (D84).
+    deadline: Option<tokio::time::Instant>,
     depth: u32,
     active_skills: Vec<(SkillName, SkillTrust)>,
 }
@@ -176,6 +179,7 @@ impl<C> TurnContext<C> {
                 priority: Priority::default(),
                 cancel,
                 remaining: BudgetRemaining::default(),
+                deadline: None,
                 depth: 0,
                 active_skills: Vec::new(),
             }),
@@ -194,6 +198,7 @@ impl<C> TurnContext<C> {
                 priority: shared.priority,
                 cancel: shared.cancel.clone(),
                 remaining: shared.remaining,
+                deadline: shared.deadline,
                 depth: shared.depth,
                 active_skills: shared.active_skills.clone(),
             },
@@ -232,6 +237,18 @@ impl<C> TurnContext<C> {
     #[must_use]
     pub(crate) fn with_remaining(self, remaining: BudgetRemaining) -> Self {
         self.edit(|i| i.remaining = remaining)
+    }
+
+    /// Sets the turn's absolute deadline.
+    #[must_use]
+    pub(crate) fn with_deadline(self, deadline: Option<tokio::time::Instant>) -> Self {
+        self.edit(|i| i.deadline = deadline)
+    }
+
+    /// The turn's absolute deadline, when it has one.
+    #[must_use]
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.inner.deadline
     }
 
     /// Sets the depth.
@@ -588,6 +605,9 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     }
 
     /// Uses the parent's approver; for a child agent behind `AgentTool` (D107).
+    ///
+    /// `build()` cannot tell a child from a top-level agent, so it accepts this as an approval path. A top-level
+    /// run with no parent approver fails closed: every call that needs approval is denied with `NoApprover`.
     #[must_use]
     pub fn inherit_approver(mut self) -> Self {
         self.inherit_approver = true;

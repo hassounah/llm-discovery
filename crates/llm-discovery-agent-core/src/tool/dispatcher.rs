@@ -168,6 +168,15 @@ async fn sleep_or_never(after: Option<Duration>) {
     }
 }
 
+/// The time left before the turn's deadline, read now. The absolute deadline wins over the per-step snapshot in
+/// `remaining().time`, which is stale for a tool that starts late in a step (D84).
+fn time_left<C>(cx: &TurnContext<C>) -> Option<Duration> {
+    match cx.deadline() {
+        Some(at) => Some(at.saturating_duration_since(Instant::now())),
+        None => cx.remaining().time,
+    }
+}
+
 /// The shorter of two optional limits; `None` is no limit.
 fn shorter(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
     match (a, b) {
@@ -422,7 +431,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         }
         for binding in &self.sources {
             // a source that hangs must not hold the turn: `list` is bounded by the cap, the deadline and cancel
-            let wait = shorter(Some(SOURCE_LIST_TIMEOUT), cx.remaining().time);
+            let wait = shorter(Some(SOURCE_LIST_TIMEOUT), time_left(cx));
             let listed = tokio::select! {
                 out = guard_async(ToolSeam::SourceList, || binding.source.list()) => out,
                 () = sleep_or_never(wait) => None,
@@ -498,6 +507,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 for loaded in &active.skills {
                     for required in &loaded.skill.required_tools {
                         let Some(entry) = prepared.entries.get(required.as_str()) else {
+                            obs::skill_tool_missing(&crate::error::echo(required.as_str()));
                             continue;
                         };
                         let unlocked = match loaded.trust {
@@ -614,7 +624,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         );
         env.sink
             .emit(AgentEvent::ApprovalRequested(request.clone()));
-        let wait = shorter(approval.timeout, env.cx.remaining().time);
+        let wait = shorter(approval.timeout, time_left(env.cx));
         let cancel = env.cx.cancel();
         let raced = tokio::select! {
             answer = guard_async(ToolSeam::Approver, || approver.decide(request, env.cx)) => Raced::Done(answer),
@@ -680,6 +690,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             }
             Verdict::Ask { reason, .. } => {
                 let Some(approver) = &self.approver else {
+                    obs::no_approver();
                     return Admission::Done(unrun(call, DenyReason::NoApprover));
                 };
                 match self.ask(approver, &call, &reason, entry, env).await {
@@ -740,7 +751,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         cancel: &CancelToken,
     ) -> Result<ToolOutput, ToolError> {
         let timeout = entry.traits.timeout;
-        let remaining = tcx.turn().remaining().time;
+        let remaining = time_left(tcx.turn());
+        let started = Instant::now();
         let tool = &entry.tool;
         let fut = async {
             guard_async(ToolSeam::ToolCall, || tool.call(call, tcx))
@@ -771,7 +783,13 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             }
             Raced::Cancelled => {
                 // the tool sees the cancel through its token; it may finish by itself within the grace
-                match tokio::time::timeout(self.config.cancel_grace, &mut fut).await {
+                // the grace never runs past the turn's deadline (D84)
+                let grace = shorter(
+                    Some(self.config.cancel_grace),
+                    remaining.map(|left| left.saturating_sub(started.elapsed())),
+                )
+                .unwrap_or(self.config.cancel_grace);
+                match tokio::time::timeout(grace, &mut fut).await {
                     Ok(out) => out,
                     Err(_) => Err(ToolError::Cancelled),
                 }

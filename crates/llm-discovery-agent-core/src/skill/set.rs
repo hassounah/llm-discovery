@@ -162,7 +162,10 @@ impl SkillSource for SkillSet {
 
 #[cfg(test)]
 mod tests {
+    use llm_discovery_client::{ToolOutput, ToolSpec};
+
     use super::*;
+    use crate::tool::FnTool;
 
     fn skill(name: &str) -> Skill {
         Skill::new(
@@ -233,6 +236,33 @@ mod tests {
             .with(skill("t"))
             .unwrap();
         assert_eq!(a.merge(trusted).unwrap_err(), SkillError::TrustMismatch);
+    }
+
+    #[test]
+    fn validate_against_names_the_first_missing_pair_in_skill_then_requirement_order() {
+        let tool = |name: &str| {
+            FnTool::<()>::new(
+                ToolSpec::new(name, "d", serde_json::json!({"type": "object"})),
+                |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("ok")) },
+            )
+        };
+        let needing = |name: &str, tools: &[&str]| {
+            skill(name)
+                .with_required_tools(tools.iter().map(|t| ToolName::new(*t).unwrap()).collect())
+        };
+        let set = SkillSet::new()
+            .with(needing("b-skill", &["q"]))
+            .unwrap()
+            .with(needing("a-skill", &["z", "m"]))
+            .unwrap();
+        let only_m = ToolSet::<()>::new().with(tool("m"));
+        let (skill_name, tool_name) = set.validate_against(&only_m).unwrap_err();
+        assert_eq!((skill_name.as_str(), tool_name.as_str()), ("a-skill", "z"));
+        let m_and_z = ToolSet::<()>::new().with(tool("m")).with(tool("z"));
+        let (skill_name, tool_name) = set.validate_against(&m_and_z).unwrap_err();
+        assert_eq!((skill_name.as_str(), tool_name.as_str()), ("b-skill", "q"));
+        let all = m_and_z.with(tool("q"));
+        assert!(set.validate_against(&all).is_ok());
     }
 
     #[test]

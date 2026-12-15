@@ -257,7 +257,8 @@ impl<C> ToolSet<C> {
         self.tools.iter().any(|t| t.spec().name == name)
             || self.sources.iter().any(|s| {
                 name.strip_prefix(s.prefix.as_str())
-                    .is_some_and(|rest| rest.starts_with("__"))
+                    .and_then(|rest| rest.strip_prefix("__"))
+                    .is_some_and(|base| !base.is_empty())
             })
     }
 

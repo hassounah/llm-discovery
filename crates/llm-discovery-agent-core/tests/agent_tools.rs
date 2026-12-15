@@ -472,9 +472,107 @@ fn a5_d97_required_tools_lists_the_union_and_validate_names_the_first_missing_pa
     );
 }
 
+// A5 messages are pinned by snapshots, and a hostile name is echoed sanitized and capped (2.1-A4) ---------
+
+#[test]
+fn a5_the_build_error_messages_are_pinned() {
+    let marked = || counting("danger", true, &Arc::new(AtomicUsize::new(0)));
+    let mut seen = Vec::new();
+    let mut note = |label: &str, error: llm_discovery_agent_core::ConfigError| {
+        seen.push(format!("{label}: [{}] {}", error.option, error.reason));
+    };
+    note(
+        "d78",
+        build_error(agent_builder(MockChatModel::new("m")).tool(marked())),
+    );
+    note(
+        "d80 prefix",
+        build_error(
+            agent_builder(MockChatModel::new("m")).tools(ToolSet::new().with_source(
+                "a__b",
+                NoSource,
+                SourceTrust::Untrusted,
+            )),
+        ),
+    );
+    note(
+        "d80 twice",
+        build_error(
+            agent_builder(MockChatModel::new("m")).tools(
+                ToolSet::new()
+                    .with_source("mcp", NoSource, SourceTrust::Untrusted)
+                    .with_source("mcp", NoSource, SourceTrust::Untrusted),
+            ),
+        ),
+    );
+    note(
+        "d80 collision",
+        build_error(
+            agent_builder(MockChatModel::new("m"))
+                .tool(plain("mcp__read"))
+                .tools(ToolSet::new().with_source("mcp", NoSource, SourceTrust::Untrusted)),
+        ),
+    );
+    note(
+        "d80 loader",
+        build_error(agent_builder(MockChatModel::new("m")).tool(plain("load_skill"))),
+    );
+    note(
+        "d97",
+        build_error(agent_builder(MockChatModel::new("m")).skills(skill_needing("weather"))),
+    );
+    let scoped = AgentConfig::default().with_skills(
+        llm_discovery_agent_core::SkillConfig::new().with_gating(
+            llm_discovery_agent_core::ToolGating::skill_scoped(vec![
+                ToolName::new("typo").unwrap(),
+            ]),
+        ),
+    );
+    note(
+        "skill scoped base",
+        build_error(
+            agent_builder(MockChatModel::new("m"))
+                .tool(plain("read"))
+                .config(scoped),
+        ),
+    );
+    insta::assert_snapshot!(seen.join("\n"));
+}
+
+#[test]
+fn a5_a_hostile_name_is_echoed_sanitized_and_capped() {
+    let hostile = format!("a\u{1b}[31m\u{202e}b{}", "x".repeat(100));
+    // a source prefix
+    let error = build_error(
+        agent_builder(MockChatModel::new("m")).tools(ToolSet::new().with_source(
+            hostile.as_str(),
+            NoSource,
+            SourceTrust::Untrusted,
+        )),
+    );
+    let shown = format!("{error} {error:?}");
+    assert!(
+        !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+        "{shown}"
+    );
+    assert!(!shown.contains(&"x".repeat(80)), "{shown}");
+    // a tool name
+    let name_error = agent_builder(MockChatModel::new("m"))
+        .tool(plain(&hostile))
+        .build()
+        .map(drop)
+        .unwrap_err();
+    let shown = format!("{name_error} {name_error:?}");
+    assert!(
+        !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+        "{shown}"
+    );
+    assert!(!shown.contains(&"x".repeat(80)), "{shown}");
+}
+
 // 2.2b-A6 (T4 D79) ----------------------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a6_an_approval_does_not_carry_to_a_later_step_or_turn_and_ids_are_unique() {
     let runs = Arc::new(AtomicUsize::new(0));
     let approver = Arc::new(ScriptedApprover::new(vec![
@@ -482,23 +580,45 @@ async fn a6_an_approval_does_not_carry_to_a_later_step_or_turn_and_ids_are_uniqu
         ApprovalDecision::approve(),
         ApprovalDecision::approve(),
     ]));
-    let agent = agent_builder(
-        MockChatModel::new("m")
-            .reply(asks(vec![call("c1", "danger")]))
-            // a transient model error, then the same tool again with a new id
-            .fail(MockFailure::Status(500))
-            .reply(asks(vec![call("c2", "danger")]))
-            .reply(said("one"))
-            .reply(asks(vec![call("c3", "danger")]))
-            .reply(said("two")),
-    )
-    .tool(counting("danger", true, &runs))
-    .approver(Arc::clone(&approver))
-    .build()
-    .unwrap();
-    drain(agent.ask("first")).await;
+    let agent =
+        agent_builder(
+            MockChatModel::new("m")
+                .reply(asks(vec![call("c1", "danger")]))
+                // step 2 fails mid-stream and is retried (StepReset); the model re-issues the same call id c1
+                .reply_stream_then_fail(
+                    vec![llm_discovery_agent_core::ChatEvent::TextDelta(
+                        "half".into(),
+                    )],
+                    MockFailure::Status(500),
+                )
+                .reply(asks(vec![call("c1", "danger")]))
+                .reply(said("one"))
+                // a later turn reuses c1 too
+                .reply(asks(vec![call("c1", "danger")]))
+                .reply(said("two")),
+        )
+        .config(AgentConfig::default().with_retry(
+            llm_discovery_agent_core::RetryPolicy::default().with_retry_mid_stream(true),
+        ))
+        .tool(counting("danger", true, &runs))
+        .approver(Arc::clone(&approver))
+        .build()
+        .unwrap();
+    let first = drain(agent.ask("first")).await;
+    assert!(
+        first
+            .iter()
+            .any(|e| matches!(e, AgentEvent::StepReset { .. })),
+        "the step was retried: {:?}",
+        labels(&first)
+    );
     drain(agent.ask("second")).await;
     let requests = approver.requests();
+    // c1 is re-issued in the same turn (the loop gives the repeat a fresh id) and again in the second turn
+    let call_ids: Vec<&str> = requests.iter().map(|r| r.call.id.as_str()).collect();
+    assert_eq!(call_ids[0], "c1", "{call_ids:?}");
+    assert_ne!(call_ids[1], "c1", "{call_ids:?}");
+    assert_eq!(call_ids[2], "c1", "{call_ids:?}");
     assert_eq!(
         requests.len(),
         3,
@@ -702,6 +822,122 @@ async fn a8_a_deadline_during_a_tool_drops_it_and_the_model_sees_outcome_unknown
         serde_json::to_string(&exchange.result.to_message(&exchange.call, &notices)).unwrap();
     assert!(text.contains("may have taken effect"), "{text}");
     assert!(!text.contains("unavailable"), "{text}");
+}
+
+// The deadline is absolute (security M1): a tool that starts late in a step is dropped at the turn's deadline,
+// not at the deadline counted from the start of the step. With the per-step snapshot each case ends at 8 s.
+
+/// A tool that waits for ever and is safe to run in a batch.
+fn parallel_waiting_tool(name: &str) -> FnTool<()> {
+    FnTool::<()>::new(spec(name), |_: serde_json::Value, _cx| async move {
+        std::future::pending::<()>().await;
+        Ok(ToolOutput::text("unreachable"))
+    })
+    .with_traits(ToolTraits::new().with_parallel_safe(true))
+}
+
+/// An approver that takes `delay` to approve.
+struct SlowApprover {
+    delay: Duration,
+}
+
+impl llm_discovery_agent_core::Approver<()> for SlowApprover {
+    fn decide<'a>(
+        &'a self,
+        _request: llm_discovery_agent_core::ApprovalRequest,
+        _cx: &'a TurnContext<()>,
+    ) -> BoxFuture<'a, ApprovalDecision> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            ApprovalDecision::approve()
+        })
+    }
+}
+
+/// Asserts that the last tool was dropped as `Cancelled` and that the turn ended at the 5 s deadline.
+fn assert_dropped_at_the_deadline(events: &[AgentEvent], started: tokio::time::Instant) {
+    invariants::check(events);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(6),
+        "the turn ended after {elapsed:?}, not at the 5 s deadline"
+    );
+    assert!(matches!(
+        &outcome(events).stop,
+        StopReason::Budget {
+            kind: BudgetKind::Deadline,
+            ..
+        }
+    ));
+    let last = tools_of(events).into_iter().last().unwrap();
+    assert!(
+        matches!(
+            &last.result,
+            ToolResult::Error {
+                error: ToolError::Cancelled,
+                ..
+            }
+        ),
+        "{:?}",
+        last.result
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a8_the_deadline_holds_for_a_later_tool_of_a_sequential_batch() {
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let agent = agent_builder(
+        MockChatModel::new("m").reply(asks(vec![call("c1", "slow"), call("c2", "wait")])),
+    )
+    .config(AgentConfig::default().with_tool_execution(ToolExecution::Sequential))
+    .tool(sleeping_tool("slow", 3000, false, &order))
+    .tool(waiting_tool("wait", false))
+    .deadline(Duration::from_secs(5))
+    .build()
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let events = drain(agent.ask("go")).await;
+    assert_dropped_at_the_deadline(&events, started);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a8_the_deadline_holds_for_a_tool_that_starts_after_an_approval_wait() {
+    let marked = FnTool::<()>::new(spec("wait"), |_: serde_json::Value, _cx| async move {
+        std::future::pending::<()>().await;
+        Ok(ToolOutput::text("unreachable"))
+    })
+    .with_traits(ToolTraits::new().with_requires_approval(true));
+    let agent = agent_builder(MockChatModel::new("m").reply(asks(vec![call("c1", "wait")])))
+        .tool(marked)
+        .approver(SlowApprover {
+            delay: Duration::from_secs(3),
+        })
+        .deadline(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let events = drain(agent.ask("go")).await;
+    assert_dropped_at_the_deadline(&events, started);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a8_the_deadline_holds_for_a_tool_that_waited_for_a_concurrency_permit() {
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let config = AgentConfig::default().with_tool_execution(ToolExecution::parallel(
+        std::num::NonZeroUsize::new(1).unwrap(),
+    ));
+    let agent = agent_builder(
+        MockChatModel::new("m").reply(asks(vec![call("c1", "slow"), call("c2", "wait")])),
+    )
+    .config(config)
+    .tool(sleeping_tool("slow", 3000, false, &order))
+    .tool(parallel_waiting_tool("wait"))
+    .deadline(Duration::from_secs(5))
+    .build()
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let events = drain(agent.ask("go")).await;
+    assert_dropped_at_the_deadline(&events, started);
 }
 
 // 2.2b-A9 (D4) --------------------------------------------------------------------------------------------

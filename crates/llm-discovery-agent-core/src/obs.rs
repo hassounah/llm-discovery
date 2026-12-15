@@ -419,6 +419,25 @@ pub(crate) fn tool_hints_untrusted() {
     );
 }
 
+/// A loaded skill requires a tool that is not offered this step: a typo, or a source tool that is not listed
+/// (DEBUG). `tool` is the echoed name.
+pub(crate) fn skill_tool_missing(tool: &str) {
+    tracing::debug!(
+        target: "llm_discovery_agent::tool",
+        tool,
+        "a loaded skill requires a tool that is not available"
+    );
+}
+
+/// A call needed approval and the agent has no approver (DEBUG). An agent built with `inherit_approver` that runs
+/// at the top level has no parent to inherit from, which is the usual cause.
+pub(crate) fn no_approver() {
+    tracing::debug!(
+        target: "llm_discovery_agent::tool",
+        "a call needs approval and no approver is set; with inherit_approver, a top-level run has no parent approver"
+    );
+}
+
 /// A supervised turn was detached because its consumer stalled (WARN).
 pub(crate) fn consumer_detached(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "consumer detached");

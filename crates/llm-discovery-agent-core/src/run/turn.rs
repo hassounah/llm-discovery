@@ -744,7 +744,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .clone()
             .with_step(index)
             .with_model(self.info.clone())
-            .with_remaining(self.remaining(index));
+            .with_remaining(self.remaining(index))
+            .with_deadline(self.deadline);
         let config = self.agent.config.clone();
 
         // 3.1 checkpoint, cancel, budget

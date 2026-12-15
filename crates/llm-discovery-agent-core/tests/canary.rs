@@ -110,7 +110,7 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
             serde_json::json!({ "q": CANARY, CANARY: [CANARY] }),
         )
     };
-    let (_, b) = builder(
+    let (tool_model, b) = builder(
         MockChatModel::new("m")
             .reply(asks(vec![
                 with_canary("a", "loud"),
@@ -149,6 +149,29 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
             .any(|e| matches!(e, AgentEvent::ApprovalRequested(_))),
         "the approval was asked"
     );
+    // what the model sees on the next request: the tool results, the error text and the deny reason
+    let requests = tool_model.requests();
+    assert_eq!(requests.len(), 2, "one tool round, then the answer");
+    // the model's own call arguments are echoed back in its history; only what the tools and the approver
+    // produced is checked
+    let follow_up: String = requests[1]
+        .messages
+        .iter()
+        .filter(|m| matches!(m, llm_discovery_agent_core::Message::Tool(_)))
+        .map(|m| format!("{m:?}"))
+        .collect();
+    assert!(
+        !follow_up.contains(CANARY),
+        "the follow-up request leaked the canary: {follow_up}"
+    );
+    assert!(follow_up.contains("out "), "the output reached the model");
+    // the fixed texts of a cancelled and a timed-out call carry no content
+    for error in [
+        ToolError::Cancelled,
+        ToolError::timeout(std::time::Duration::from_secs(1)),
+    ] {
+        assert!(!error.to_string().contains(CANARY));
+    }
 
     // trust_tool_hints(false) is logged at build
     let (_, b) = builder(MockChatModel::new("m"));
