@@ -36,6 +36,8 @@ use crate::event::{AgentEvent, Phase, ToolProgress};
 use crate::ids::BoxFuture;
 use crate::outcome::ModelFailure;
 use crate::policy::Decision;
+use crate::pool::FallbackPolicy;
+use crate::pool::health::moves_on;
 use crate::pool::iface::{Outcome, SlotRef, SlotSource};
 use crate::redact::{MASK, Redactor};
 use crate::run::Emitter;
@@ -132,6 +134,9 @@ pub(crate) enum ModelResult {
         failure: ModelFailure,
         /// What the consumer saw of the last attempt before it failed.
         collected: Collected,
+        /// The client error when the pool's fallback rules (D32) say the turn moves on to another slot. A
+        /// reply that only broke the protocol has no client error, so it never moves on.
+        switch: Option<Arc<ClientError>>,
     },
     /// The server said the request does not fit its window.
     Overflow(ContextOverflow),
@@ -166,6 +171,8 @@ pub(crate) struct CallEnv<'a> {
     pub(crate) index: u32,
     /// The retry policy.
     pub(crate) retry: &'a RetryPolicy,
+    /// The fallback policy, which decides whether a failed slot rests and the turn moves on (D32, D108).
+    pub(crate) fallback: &'a FallbackPolicy,
     /// The pump's buffer limits.
     pub(crate) buffer: StreamBuffer,
     /// How long a full buffer may stay full.
@@ -642,7 +649,12 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                     && attempt < max_attempts
                     && (!got.forwarded || env.retry.retry_mid_stream);
                 if !may_retry {
-                    let outcome = if error.kind() == ErrorKind::Auth {
+                    let moves = moves_on(env.fallback, error.kind(), false);
+                    let outcome = if moves {
+                        Outcome::Exhausted {
+                            cooldown: env.fallback.cooldown,
+                        }
+                    } else if error.kind() == ErrorKind::Auth {
                         Outcome::AuthFailure
                     } else {
                         Outcome::Failure
@@ -651,6 +663,7 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                     return ModelResult::Failed {
                         failure: failure_of(&error, env.info, env.redactor),
                         collected: got,
+                        switch: moves.then(|| Arc::new(error)),
                     };
                 }
                 let delay = retry::backoff(env.retry, attempt, Some(&error));
@@ -705,6 +718,7 @@ async fn redo_or_fail(
         return Some(ModelResult::Failed {
             failure,
             collected: got,
+            switch: None,
         });
     }
     let delay = retry::backoff(env.retry, attempt, None);

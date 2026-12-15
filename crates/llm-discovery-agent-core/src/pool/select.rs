@@ -13,7 +13,6 @@ use super::{ModelRequirements, ModelSlot, SlotTrust};
 use crate::obs;
 
 /// The requirements of a step: `need`, and `ModelFeature::Tools` when the step offers tools (D31).
-#[cfg_attr(not(test), allow(dead_code))] // used by the loop in step 2.4b
 pub(crate) fn for_step(need: &ModelRequirements, tools_offered: bool) -> ModelRequirements {
     let mut need = need.clone();
     if tools_offered {

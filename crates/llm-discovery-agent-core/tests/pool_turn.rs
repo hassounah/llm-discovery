@@ -1,0 +1,618 @@
+//! Step 2.4b: the real pool in a turn. Fallback (D32), the cool-down (D108), approvals across a switch (D79),
+//! refresh (D6, D83), the origin permit (D93, D94) and the no-model case (D110). `ModelPool::single` and
+//! `From<Arc<dyn ChatModel>>` run through the real pool in every other loop test, which is 2.4b-A1.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use llm_discovery_agent_core::mock::{MockChatModel, MockFailure};
+use llm_discovery_agent_core::testing::ScriptedApprover;
+use llm_discovery_agent_core::{
+    AgentBuilder, AgentConfig, AgentError, AgentEvent, ApprovalDecision, BoxFuture, BudgetKind,
+    CancelReason, ChatEvent, ChatModel, DiscoveredModel, FallbackPolicy, FnTool, LoadState,
+    ModelCard, ModelFeature, ModelInfo, ModelPool, ModelRequirements, OriginLimits, Phase,
+    RecordSource, RefreshPolicy, RefreshScope, StopReason, Support, ToolOutput, ToolSpec,
+    ToolTraits, Url, Warning,
+};
+use serde_json::json;
+use tokio::time::Instant;
+
+use common::{asks, call, drain, invariants, outcome, said};
+
+/// A mock that tests keep a handle to.
+fn shared(model: MockChatModel) -> (Arc<MockChatModel>, Arc<dyn ChatModel>) {
+    let model = Arc::new(model);
+    let dynamic: Arc<dyn ChatModel> = Arc::clone(&model) as Arc<dyn ChatModel>;
+    (model, dynamic)
+}
+
+fn info_at(id: &str, origin: &str) -> ModelInfo {
+    let mut info = ModelInfo::new(id);
+    info.origin = Some(Url::parse(origin).unwrap());
+    info
+}
+
+fn pool_of(models: Vec<Arc<dyn ChatModel>>) -> ModelPool {
+    let mut builder = ModelPool::builder();
+    for model in models {
+        builder = builder.model(model, None);
+    }
+    builder.build().unwrap()
+}
+
+fn switched(events: &[AgentEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ModelSwitched { from, to, .. } => {
+                Some((from.model_id.clone(), to.model_id.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn resets(events: &[AgentEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::StepReset { .. }))
+        .count()
+}
+
+fn three_failures(model: MockChatModel) -> MockChatModel {
+    model
+        .fail(MockFailure::Status(500))
+        .fail(MockFailure::Status(500))
+        .fail(MockFailure::Status(500))
+}
+
+async fn ask(agent: &llm_discovery_agent_core::Agent<()>, text: &str) -> Vec<AgentEvent> {
+    let events = drain(agent.ask(text)).await;
+    invariants::check(&events);
+    events
+}
+
+// 2.4b-A2 -------------------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a2_the_turn_moves_to_the_secondary_the_primary_rests_and_is_preferred_again_after() {
+    let (primary, p) = shared(three_failures(MockChatModel::new("primary")).reply(said("back")));
+    let (secondary, s) = shared(
+        MockChatModel::new("secondary")
+            .reply(said("one"))
+            .reply(said("two")),
+    );
+    let agent = AgentBuilder::new(pool_of(vec![p, s])).build().unwrap();
+
+    let first = ask(&agent, "go").await;
+    assert_eq!(
+        switched(&first),
+        vec![("primary".to_owned(), "secondary".to_owned())]
+    );
+    let done = outcome(&first);
+    assert!(done.stop.is_completed());
+    assert_eq!(done.model.as_ref().unwrap().model_id, "secondary");
+    assert_eq!(primary.requests().len(), 3, "every retry was used");
+
+    // the next turn: the primary is in its cool-down and ranks last
+    let second = ask(&agent, "again").await;
+    assert!(switched(&second).is_empty());
+    assert_eq!(outcome(&second).model.as_ref().unwrap().model_id, "secondary");
+    assert_eq!(primary.requests().len(), 3, "the resting primary was not asked");
+
+    // after the cool-down (30 s) the primary is preferred again
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let third = ask(&agent, "later").await;
+    assert_eq!(outcome(&third).model.as_ref().unwrap().model_id, "primary");
+    assert_eq!(secondary.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a2_auth_overflow_and_config_errors_do_not_move_on_and_on_auth_adds_auth_only() {
+    for failure in [
+        MockFailure::Unauthorized,
+        MockFailure::ContextOverflow {
+            limit: None,
+            requested: None,
+        },
+    ] {
+        let (_, p) = shared(MockChatModel::new("primary").fail(failure));
+        let (secondary, s) = shared(MockChatModel::new("secondary").reply(said("x")));
+        let agent = AgentBuilder::new(pool_of(vec![p, s])).build().unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(switched(&events).is_empty());
+        assert!(!outcome(&events).stop.is_completed());
+        assert!(secondary.requests().is_empty(), "no fallback");
+    }
+
+    // on_auth(true): Auth moves on
+    let (_, p) = shared(MockChatModel::new("primary").fail(MockFailure::Unauthorized));
+    let (_, s) = shared(MockChatModel::new("secondary").reply(said("x")));
+    let config = AgentConfig::default().with_fallback(FallbackPolicy::default().with_on_auth(true));
+    let agent = AgentBuilder::new(pool_of(vec![p, s]))
+        .config(config.clone())
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert_eq!(switched(&events).len(), 1);
+    assert!(outcome(&events).stop.is_completed());
+
+    // on_auth does not add the overflow
+    let (_, p) = shared(MockChatModel::new("primary").fail(MockFailure::ContextOverflow {
+        limit: None,
+        requested: None,
+    }));
+    let (secondary, s) = shared(MockChatModel::new("secondary").reply(said("x")));
+    let agent = AgentBuilder::new(pool_of(vec![p, s]))
+        .config(config)
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(switched(&events).is_empty());
+    assert!(secondary.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a2_same_tier_only_keeps_the_fallback_inside_the_tier() {
+    use llm_discovery_agent_core::{SlotOptions, SlotTier};
+    let (_, p) = shared(three_failures(MockChatModel::new("primary")));
+    let (other, o) = shared(MockChatModel::new("other").reply(said("x")));
+    let (same, s) = shared(MockChatModel::new("same").reply(said("y")));
+    let pool = ModelPool::builder()
+        .model_with(p, None, SlotOptions::new().with_tier(SlotTier::new("a")))
+        .model_with(o, None, SlotOptions::new().with_tier(SlotTier::new("b")))
+        .model_with(s, None, SlotOptions::new().with_tier(SlotTier::new("a")))
+        .build()
+        .unwrap();
+    let config = AgentConfig::default()
+        .with_fallback(FallbackPolicy::default().with_same_tier_only(true));
+    let agent = AgentBuilder::new(pool).config(config).build().unwrap();
+    let events = ask(&agent, "go").await;
+    assert_eq!(
+        switched(&events),
+        vec![("primary".to_owned(), "same".to_owned())]
+    );
+    assert!(other.requests().is_empty());
+    assert_eq!(same.requests().len(), 1);
+}
+
+#[test]
+fn a2_a_cooldown_over_an_hour_is_a_build_error_naming_the_option() {
+    let (_, p) = shared(MockChatModel::new("m"));
+    let config = AgentConfig::default().with_fallback(
+        FallbackPolicy::default().with_cooldown(Duration::from_secs(2 * 3600)),
+    );
+    let error = AgentBuilder::<()>::new(pool_of(vec![p]))
+        .config(config)
+        .build()
+        .map(drop)
+        .unwrap_err();
+    let AgentError::Config(config) = error else {
+        panic!("a config error expected")
+    };
+    assert_eq!(config.option, "fallback.cooldown");
+}
+
+// 2.4b-A3 -------------------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a3_mid_stream_failures_reset_the_step_then_exhaust_into_the_cooldown() {
+    let half = || vec![ChatEvent::TextDelta("half".into())];
+    let (primary, p) = shared(
+        MockChatModel::new("primary")
+            .reply_stream_then_fail(half(), MockFailure::Status(500))
+            .reply_stream_then_fail(half(), MockFailure::Status(500))
+            .reply_stream_then_fail(half(), MockFailure::Status(500)),
+    );
+    let (_, s) = shared(
+        MockChatModel::new("secondary")
+            .reply(said("one"))
+            .reply(said("two")),
+    );
+    let config = AgentConfig::default().with_retry(
+        llm_discovery_agent_core::RetryPolicy::default().with_retry_mid_stream(true),
+    );
+    let agent = AgentBuilder::new(pool_of(vec![p, s]))
+        .config(config)
+        .build()
+        .unwrap();
+    let first = ask(&agent, "go").await;
+    // two retries, then the move to the secondary voids the third partial reply too
+    assert_eq!(resets(&first), 3);
+    assert_eq!(switched(&first).len(), 1);
+    assert!(outcome(&first).stop.is_completed());
+    assert_eq!(primary.requests().len(), 3);
+    // exhausting the retries put the slot in its cool-down: the next turn starts on the secondary
+    let second = ask(&agent, "again").await;
+    assert!(switched(&second).is_empty());
+    assert_eq!(primary.requests().len(), 3);
+}
+
+// 2.4b-A4 -------------------------------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a4_an_approval_given_on_one_slot_is_asked_again_on_the_fallback() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&runs);
+    let danger = FnTool::<()>::new(
+        ToolSpec::new("danger", "a tool", json!({"type": "object"})),
+        move |_: serde_json::Value, _cx| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::text("ran"))
+            }
+        },
+    )
+    .with_traits(ToolTraits::new().with_requires_approval(true));
+    let approver = Arc::new(ScriptedApprover::new(vec![
+        ApprovalDecision::approve(),
+        ApprovalDecision::approve(),
+    ]));
+    // slot A asks for the call and then fails; slot B is asked to continue and issues the same call again
+    let (_, a) = shared(
+        three_failures(MockChatModel::new("a").reply(asks(vec![call("c1", "danger")]))),
+    );
+    let (_, b) = shared(
+        MockChatModel::new("b")
+            .reply(asks(vec![call("c1", "danger")]))
+            .reply(said("done")),
+    );
+    let agent = AgentBuilder::new(pool_of(vec![a, b]))
+        .tool(danger)
+        .approver(Arc::clone(&approver))
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert_eq!(switched(&events).len(), 1);
+    assert!(outcome(&events).stop.is_completed());
+    let requests = approver.requests();
+    assert_eq!(requests.len(), 2, "asked again on the fallback slot");
+    assert_ne!(requests[0].approval_id, requests[1].approval_id);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+// 2.4b-A5 -------------------------------------------------------------------------------------------------
+
+/// A record source that answers with fixed records and counts its calls.
+struct Counting {
+    calls: AtomicUsize,
+    records: Vec<DiscoveredModel>,
+}
+
+impl RecordSource for Counting {
+    fn refresh<'a>(
+        &'a self,
+        _exhausted: &'a [ModelInfo],
+    ) -> BoxFuture<'a, Vec<(DiscoveredModel, Option<llm_discovery_agent_core::ApiKey>)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let records = self.records.iter().map(|r| (r.clone(), None)).collect();
+        Box::pin(std::future::ready(records))
+    }
+}
+
+/// A port nothing listens on.
+fn dead_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn record_at(port: u16, id: &str) -> DiscoveredModel {
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut record = DiscoveredModel::at(&origin, id).unwrap();
+    record.endpoint.openai_base_url = Some(Url::parse(&format!("{origin}/v1")).unwrap());
+    record
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_when_every_slot_fails_the_source_is_asked_once_and_a_quarantined_record_is_never_used() {
+    let (known, other) = (dead_port(), dead_port());
+    let origin = format!("http://127.0.0.1:{known}/");
+    let (_, primary) = shared(
+        three_failures(MockChatModel::new("primary").with_info(info_at("primary", &origin))),
+    );
+    let source = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        records: vec![
+            // at a known origin: joins as trusted, and is tried (it fails too: nothing listens)
+            record_at(known, "fresh"),
+            // at a new origin: quarantined, and never used
+            record_at(other, "stranger"),
+        ],
+    });
+    struct Shared(Arc<Counting>);
+    impl RecordSource for Shared {
+        fn refresh<'a>(
+            &'a self,
+            exhausted: &'a [ModelInfo],
+        ) -> BoxFuture<
+            'a,
+            Vec<(DiscoveredModel, Option<llm_discovery_agent_core::ApiKey>)>,
+        > {
+            self.0.refresh(exhausted)
+        }
+    }
+    let pool = ModelPool::builder()
+        .model(primary, None)
+        .record_source(Shared(Arc::clone(&source)))
+        .refresh(RefreshPolicy::default().with_scope(RefreshScope::Any))
+        .build()
+        .unwrap();
+    let agent = AgentBuilder::new(pool.clone()).build().unwrap();
+    let events = ask(&agent, "go").await;
+
+    assert_eq!(source.calls.load(Ordering::SeqCst), 1, "once per turn, though two slots failed after it");
+    let refreshed: Vec<u32> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ModelPoolRefreshed { added, .. } => Some(*added),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refreshed, vec![2]);
+    // the step was retried on the fresh trusted slot, and on no other
+    assert_eq!(
+        switched(&events),
+        vec![("primary".to_owned(), "fresh".to_owned())]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Warning(Warning::RecordQuarantined { .. })
+    )));
+    assert!(matches!(
+        outcome(&events).stop,
+        StopReason::ModelFailed { .. }
+    ));
+    let used: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::StepStarted { model, .. } => Some(model.model_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!used.iter().any(|m| m == "stranger"), "{used:?}");
+    // a later turn asks again: one refresh per turn, not per pool
+    let _ = ask(&agent, "again").await;
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+}
+
+// 2.4b-A6 -------------------------------------------------------------------------------------------------
+
+fn same_origin_agent(
+    model: MockChatModel,
+    limits: &OriginLimits,
+    tool: Option<FnTool<()>>,
+    config: AgentConfig,
+) -> (Arc<MockChatModel>, llm_discovery_agent_core::Agent<()>) {
+    let info = info_at("m", "http://127.0.0.1:5/");
+    let (handle, model) = shared(model.with_info(info));
+    let pool = ModelPool::builder()
+        .model(model, None)
+        .origin_limits(limits.clone())
+        .build()
+        .unwrap();
+    let mut builder = AgentBuilder::new(pool).config(config);
+    if let Some(tool) = tool {
+        builder = builder.tool(tool);
+    }
+    (handle, builder.build().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a6_a_second_agent_on_the_origin_waits_and_the_wait_ends_on_cancel_or_deadline() {
+    let limits = OriginLimits::new();
+    let (_, holder) = same_origin_agent(
+        MockChatModel::new("m").hang(),
+        &limits,
+        None,
+        AgentConfig::default(),
+    );
+    let mut first = holder.ask("hold the permit");
+    // the first agent's call is under way
+    while let Some(event) = first.next().await {
+        if matches!(event, AgentEvent::StepStarted { .. }) {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // cancel while waiting
+    let (_, waiter) = same_origin_agent(
+        MockChatModel::new("m").reply(said("never")),
+        &limits,
+        None,
+        AgentConfig::default(),
+    );
+    let mut run = waiter.ask("wait");
+    let handle = run.stop_handle();
+    let mut events = Vec::new();
+    while let Some(event) = run.next().await {
+        if matches!(event, AgentEvent::Status(Phase::WaitingForSlot)) {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                handle.cancel(CancelReason::User);
+            });
+        }
+        events.push(event);
+    }
+    invariants::check(&events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Status(Phase::WaitingForSlot))),
+        "the wait is announced"
+    );
+    assert!(matches!(
+        outcome(&events).stop,
+        StopReason::Cancelled {
+            reason: CancelReason::User,
+            ..
+        }
+    ));
+
+    // a deadline while waiting
+    let config = AgentConfig::default().with_budget(
+        llm_discovery_agent_core::Budget::default().with_deadline(Duration::from_secs(3)),
+    );
+    let (model, deadline) = same_origin_agent(
+        MockChatModel::new("m").reply(said("never")),
+        &limits,
+        None,
+        config,
+    );
+    let started = Instant::now();
+    let events = ask(&deadline, "wait").await;
+    assert!(matches!(
+        outcome(&events).stop,
+        StopReason::Budget {
+            kind: BudgetKind::Deadline,
+            ..
+        }
+    ));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(model.requests().is_empty(), "nothing was sent");
+    drop(first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a6_no_permit_is_held_across_a_slow_tool_or_a_backoff() {
+    let limits = OriginLimits::new();
+    let slow = FnTool::<()>::new(
+        ToolSpec::new("slow", "a tool", json!({"type": "object"})),
+        |_: serde_json::Value, _cx| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(ToolOutput::text("ran"))
+        },
+    );
+    let (_, a) = same_origin_agent(
+        MockChatModel::new("m")
+            .reply(asks(vec![call("c1", "slow")]))
+            .reply(said("a done")),
+        &limits,
+        Some(slow),
+        AgentConfig::default(),
+    );
+    let (_, b) = same_origin_agent(
+        MockChatModel::new("m").reply(said("b done")),
+        &limits,
+        None,
+        AgentConfig::default(),
+    );
+    let start = Instant::now();
+    let running = tokio::spawn(async move { drain(a.ask("a")).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // the first agent is inside its tool; the second one's model call goes through
+    let events = ask(&b, "b").await;
+    assert!(outcome(&events).stop.is_completed());
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "waited for the tool: {:?}",
+        start.elapsed()
+    );
+    assert!(outcome(&running.await.unwrap()).stop.is_completed());
+
+    // across a backoff: the first agent's call fails once and waits about a second to retry
+    let limits = OriginLimits::new();
+    let (_, a) = same_origin_agent(
+        MockChatModel::new("m")
+            .fail(MockFailure::Status(500))
+            .reply(said("a done")),
+        &limits,
+        None,
+        AgentConfig::default(),
+    );
+    let (_, b) = same_origin_agent(
+        MockChatModel::new("m").reply(said("b done")),
+        &limits,
+        None,
+        AgentConfig::default(),
+    );
+    let start = Instant::now();
+    let running = tokio::spawn(async move { drain(a.ask("a")).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let events = ask(&b, "b").await;
+    assert!(outcome(&events).stop.is_completed());
+    assert!(
+        start.elapsed() < Duration::from_millis(900),
+        "waited for the backoff: {:?}",
+        start.elapsed()
+    );
+    assert!(outcome(&running.await.unwrap()).stop.is_completed());
+}
+
+// 2.4b-A7 -------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a7_requirements_no_slot_meets_give_one_failed_event_and_nothing_else() {
+    let mut card = ModelCard::new("small");
+    card.load_state = LoadState::Unknown;
+    card.served_context_length = Some(1000);
+    let pool = ModelPool::builder()
+        .model(Arc::new(MockChatModel::new("small")), Some(card))
+        .build()
+        .unwrap();
+    let agent = AgentBuilder::<()>::new(pool)
+        .requirements(ModelRequirements::default().with_min_context(100_000))
+        .build()
+        .unwrap();
+    let events = drain(agent.ask("go")).await;
+    invariants::check(&events);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(
+        &events[0],
+        AgentEvent::Failed(AgentError::NoSuitableModel { .. })
+    ));
+}
+
+// for_step (M2) ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_step_that_offers_tools_goes_to_a_slot_that_may_call_them() {
+    let tool = || {
+        FnTool::<()>::new(
+            ToolSpec::new("t", "a tool", json!({"type": "object"})),
+            |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("ran")) },
+        )
+    };
+    let build = |tools: bool| {
+        let (no_tools, a) = shared(
+            MockChatModel::new("no-tools")
+                .with_support(ModelFeature::Tools, Support::NotReported)
+                .reply(said("from no-tools")),
+        );
+        let (with_tools, b) = shared(MockChatModel::new("with-tools").reply(said("from with-tools")));
+        let mut builder = AgentBuilder::new(pool_of(vec![a, b]));
+        if tools {
+            builder = builder.tool(tool());
+        }
+        (no_tools, with_tools, builder.build().unwrap())
+    };
+
+    // with a tool offered, the slot that is known not to support tools is skipped
+    let (no_tools, with_tools, agent) = build(true);
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    assert!(no_tools.requests().is_empty());
+    assert_eq!(with_tools.requests().len(), 1);
+    assert_eq!(
+        outcome(&events).model.as_ref().unwrap().model_id,
+        "with-tools"
+    );
+
+    // with no tool offered, the first slot serves
+    let (no_tools, with_tools, agent) = build(false);
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    assert_eq!(no_tools.requests().len(), 1);
+    assert!(with_tools.requests().is_empty());
+}

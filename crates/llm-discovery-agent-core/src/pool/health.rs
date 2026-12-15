@@ -26,7 +26,6 @@ use llm_discovery_client::{ErrorKind, ModelInfo};
 /// moves on. `same_tier_only` does not change this answer: it limits which slots the next one may come from,
 /// through `SelectScope::tier`.
 #[must_use]
-#[cfg_attr(not(test), allow(dead_code))] // called by the loop in step 2.4b
 pub(crate) fn moves_on(policy: &FallbackPolicy, kind: ErrorKind, overflow: bool) -> bool {
     if overflow {
         return false;
@@ -66,7 +65,7 @@ impl PoolState {
     }
 }
 
-/// The real source behind a built pool (step 2.4b swaps it in for the single-slot stub).
+/// The source behind every pool.
 pub(crate) struct PoolSource {
     state: Arc<PoolState>,
 }

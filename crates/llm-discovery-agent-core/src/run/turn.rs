@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use llm_discovery::ModelFeature;
 use llm_discovery_client::{
-    AiMessage, ChatRequest, ContentPart, FinishReason, Message, ModelInfo, ToolSpec,
+    AiMessage, ChatRequest, ClientError, ContentPart, FinishReason, Message, ModelInfo, ToolSpec,
 };
 use tokio::time::Instant;
 
@@ -26,7 +26,8 @@ use crate::outcome::{
 };
 use crate::policy::{Checkpoint, DenyReason, Hook, HookAction};
 use crate::pool::ModelSlot;
-use crate::pool::iface::SlotRef;
+use crate::pool::iface::{RefreshBounds, SelectScope, SlotRef};
+use crate::pool::select::for_step;
 use crate::session::project::{self, fenced_content};
 use crate::session::{Busy, NewRecord, RecordFinish, Session, SessionState};
 use crate::step::limit::{AfterPermit, Limit, NoRecheck};
@@ -259,8 +260,12 @@ struct Turn<C> {
     window: u64,
     /// The step that has used its one D40 re-fit and retry.
     refit_used: Option<u32>,
-    /// Set when the step must run again after a D40 re-fit.
+    /// Set when the step must run again: after a D40 re-fit, and after a switch to another slot.
     redo_step: bool,
+    /// The slots the current step has used up (D32); cleared when the next step starts.
+    tried: Vec<SlotRef>,
+    /// Whether the turn has asked the pool to refresh, which it may do once (D6, D83).
+    refreshed: bool,
     // persistence (step 3.1)
     binding: Option<Binding>,
     persist_steps: bool,
@@ -309,14 +314,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         };
         let deadline = window.map(|d| Instant::now() + d);
         let reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
-        let limit = agent.context.as_ref().map(|manager| {
-            let limit = Limit::new(slot.clone(), agent.counter.clone());
-            #[cfg(feature = "context")]
-            let limit = limit.with_config(manager.fit_config().cloned().unwrap_or_default());
-            #[cfg(not(feature = "context"))]
-            let _ = manager;
-            limit
-        });
+        let limit = Self::limit_for(&agent, &slot);
         Ok(Self {
             agent,
             emitter,
@@ -349,9 +347,128 @@ impl<C: Send + Sync + 'static> Turn<C> {
             window: 0,
             refit_used: None,
             redo_step: false,
+            tried: Vec::new(),
+            refreshed: false,
             binding,
             persist_steps,
         })
+    }
+
+    /// The D89 re-count limit for `slot`, when the agent manages context.
+    fn limit_for(agent: &AgentInner<C>, slot: &ModelSlot) -> Option<Limit> {
+        agent.context.as_ref().map(|manager| {
+            let limit = Limit::new(slot.clone(), agent.counter.clone());
+            #[cfg(feature = "context")]
+            let limit = limit.with_config(manager.fit_config().cloned().unwrap_or_default());
+            #[cfg(not(feature = "context"))]
+            let _ = manager;
+            limit
+        })
+    }
+
+    /// A step offers tools but the turn's slot is known not to support them: moves to the best slot that meets
+    /// the step's requirements (`for_step`), if there is one. Not a failure, so there is no `ModelSwitched`.
+    fn settle_for_tools(&mut self) -> bool {
+        if self
+            .slot
+            .model
+            .supports(&ModelFeature::Tools)
+            .maybe()
+        {
+            return false;
+        }
+        let need = for_step(&self.agent.requirements, true);
+        let Some(to) = self.agent.pool.source().select(&need).first().copied() else {
+            return false;
+        };
+        let Some(slot) = self.agent.pool.slot(&to) else {
+            return false;
+        };
+        self.switch_to(to, slot);
+        true
+    }
+
+    /// Moves the turn to `to`: the slot, what is derived from it, and the re-count limit.
+    fn switch_to(&mut self, to: SlotRef, slot: ModelSlot) {
+        self.reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
+        self.limit = Self::limit_for(&self.agent, &slot);
+        self.info = slot.info();
+        self.slot = slot;
+        self.slot_ref = to;
+    }
+
+    /// The failed slot used up its retries on an error that moves on (D32). Finds the next acceptable slot, and
+    /// when none is left asks the pool for fresh records, once per turn (D6, D83). On a switch it emits
+    /// `ModelSwitched`, arranges for the step to run again on the new slot and returns true.
+    async fn fall_back(
+        &mut self,
+        index: u32,
+        error: Arc<ClientError>,
+        forwarded: bool,
+        tools_offered: bool,
+    ) -> bool {
+        let policy = self.agent.config.fallback.clone();
+        let source = Arc::clone(self.agent.pool.source());
+        let need = for_step(&self.agent.requirements, tools_offered);
+        let tier = self.slot.options.tier.clone();
+        self.tried.push(self.slot_ref);
+        let pick = |tried: &[SlotRef]| {
+            let scope = SelectScope {
+                exclude: tried,
+                tier: policy.same_tier_only.then_some(&tier),
+            };
+            source.select_scoped(&need, &scope).first().copied()
+        };
+        let mut next = pick(&self.tried);
+        if next.is_none() && !self.refreshed {
+            self.refreshed = true;
+            let exhausted: Vec<ModelInfo> = self
+                .tried
+                .iter()
+                .filter_map(|slot| self.agent.pool.slot(slot))
+                .map(|slot| slot.info())
+                .collect();
+            let bounds = RefreshBounds {
+                remaining: self
+                    .deadline
+                    .map(|at| at.saturating_duration_since(Instant::now())),
+                cancel: self.stop.token(),
+            };
+            let report = source.refresh(&exhausted, bounds).await;
+            for warning in report.warnings {
+                self.warn(warning).await;
+            }
+            if report.refreshed {
+                self.emitter
+                    .emit(AgentEvent::ModelPoolRefreshed { added: report.added })
+                    .await;
+                next = pick(&self.tried);
+            }
+        }
+        let Some(to) = next else {
+            return false;
+        };
+        let Some(slot) = self.agent.pool.slot(&to) else {
+            return false;
+        };
+        let to_info = slot.info();
+        obs::fallback(&self.info, &to_info, error.kind());
+        self.emitter
+            .emit(AgentEvent::ModelSwitched {
+                from: self.info.clone(),
+                to: to_info,
+                error,
+            })
+            .await;
+        if forwarded {
+            // what the consumer saw of the failed attempt is void (D27)
+            self.emitter
+                .emit(AgentEvent::StepReset { index, attempt: 2 })
+                .await;
+        }
+        self.switch_to(to, slot);
+        self.redo_step = true;
+        true
     }
 
     // ---------------------------------------------------------------- persistence
@@ -709,9 +826,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
             if let Some(ending) = self.step(index).await {
                 return ending;
             }
-            // a D40 re-fit runs the same step again, once
+            // a D40 re-fit and a switch to another slot run the same step again
             if !std::mem::take(&mut self.redo_step) {
                 index += 1;
+                self.tried.clear();
             }
         }
         Ending::Stop(StopReason::StepLimit {
@@ -760,7 +878,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// One step. `None` continues with the next; `Some` ends the turn.
     async fn step(&mut self, index: u32) -> Option<Ending> {
-        let cx = self
+        let mut cx = self
             .cx
             .clone()
             .with_step(index)
@@ -801,6 +919,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 .dispatcher
                 .offer(&self.prepared, &ActiveSkills::default(), &cx)
         };
+        // a step that offers tools needs a slot that may call them (D31)
+        if !offered.specs.is_empty() && self.settle_for_tools() {
+            cx = cx.with_model(self.info.clone());
+        }
 
         // 3.3 fit
         let proto = self.request_with(Vec::new(), offered.specs.clone());
@@ -935,6 +1057,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 priority: self.priority,
                 index,
                 retry: &config.retry,
+                fallback: &config.fallback,
                 buffer: config.stream_buffer,
                 stall: config.consumer_stall_timeout,
                 cancel: self.stop.token(),
@@ -965,8 +1088,19 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 )
                 .await
             }
-            ModelResult::Failed { failure, collected } => {
+            ModelResult::Failed {
+                failure,
+                collected,
+                switch,
+            } => {
                 self.usage.add_usage(None);
+                if let Some(error) = switch
+                    && self
+                        .fall_back(index, error, collected.forwarded, !request.tools.is_empty())
+                        .await
+                {
+                    return None;
+                }
                 if let Some(ending) = self.keep_partial(index, collected, 1).await {
                     return Some(ending);
                 }

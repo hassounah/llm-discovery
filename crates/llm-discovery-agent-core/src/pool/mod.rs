@@ -2,8 +2,8 @@
 //!
 //! Step 2.1 declared the data, the two selection traits and the pool handle over a single slot. Step 2.4 adds
 //! the builder, the filter and ranking (`select`), the origin limiters (`limits`), the cool-down and the real
-//! `SlotSource` (`health`) and record refresh (`refresh`). `ModelPool::single` and `From<Arc<dyn ChatModel>>`
-//! still serve the loop through the single-slot stub until step 2.4b swaps in the real source.
+//! `SlotSource` (`health`) and record refresh (`refresh`). Every pool, `ModelPool::single` and
+//! `From<Arc<dyn ChatModel>>` included, serves the loop through that real source.
 
 mod builder;
 pub(crate) mod health;
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::ms;
 use crate::error::ConfigError;
 use health::PoolSource;
-use iface::{SingleSlot, SlotSource};
+use iface::SlotSource;
 use state::{Parts, PoolState};
 
 /// Per-slot options.
@@ -545,14 +545,13 @@ impl ModelPool {
         ModelPoolBuilder::new()
     }
 
-    /// The single-slot pool: step 2.4b swaps the stub source for [`PoolSource`] here.
+    /// The single-slot pool.
     fn from_model(model: Arc<dyn ChatModel>) -> Self {
         let state = Arc::new(PoolState::new(
             vec![ModelSlot::new(model, None)],
             Parts::default(),
         ));
-        let source: Arc<dyn SlotSource> = Arc::new(SingleSlot::new(Arc::clone(&state)));
-        Self { state, source }
+        Self::from_state(state)
     }
 
     /// A pool over built state, served by the real source.
@@ -592,14 +591,12 @@ impl ModelPool {
         &self.state.limits
     }
 
-    /// The slot source the loop reads (crate-private until step 2.4b).
-    #[cfg_attr(not(test), allow(dead_code))] // read by the loop in step 2.2
+    /// The slot source the loop reads.
     pub(crate) fn source(&self) -> &Arc<dyn SlotSource> {
         &self.source
     }
 
     /// The slot behind `slot`.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the loop in step 2.2
     pub(crate) fn slot(&self, slot: &iface::SlotRef) -> Option<ModelSlot> {
         self.state.slot(slot.index())
     }

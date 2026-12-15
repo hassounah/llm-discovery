@@ -1,15 +1,13 @@
 //! The crate-private seam between the loop and the pool (D111, plan 2.1b, extended in 2.4). The loop calls
-//! `SlotSource`; the single-slot stub below serves it until step 2.4b swaps in the real pool (`health.rs`).
+//! `SlotSource`; the real source is `health::PoolSource`, which serves every pool, `ModelPool::single` included.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use llm_discovery::CancelToken;
 use llm_discovery_client::ModelInfo;
 
 use super::limits::LimitPermit;
-use super::state::PoolState;
-use super::{ModelRequirements, ModelSlot, SlotTier, SlotTrust};
+use super::{ModelRequirements, SlotTier};
 use crate::config::Priority;
 use crate::error::AgentError;
 use crate::event::Warning;
@@ -49,7 +47,6 @@ pub(crate) enum Outcome {
 
 /// What a turn may not use: slots it already tried, and, with `same_tier_only`, other tiers (D32, D83).
 #[derive(Debug, Clone, Copy, Default)]
-#[cfg_attr(not(test), allow(dead_code))] // used by the loop in step 2.4b
 pub(crate) struct SelectScope<'a> {
     /// Slots the turn has already tried.
     pub(crate) exclude: &'a [SlotRef],
@@ -59,7 +56,6 @@ pub(crate) struct SelectScope<'a> {
 
 /// How long a refresh may take and what ends it (D83).
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(test), allow(dead_code))] // used by the loop in step 2.4b
 pub(crate) struct RefreshBounds<'a> {
     /// What is left of the turn's deadline.
     pub(crate) remaining: Option<Duration>,
@@ -69,7 +65,6 @@ pub(crate) struct RefreshBounds<'a> {
 
 /// What a refresh did.
 #[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))] // used by the loop in step 2.4b
 pub(crate) struct RefreshReport {
     /// The source answered (the loop emits `ModelPoolRefreshed` and retries the step once).
     pub(crate) refreshed: bool,
@@ -160,48 +155,19 @@ pub(crate) trait SlotSource: Send + Sync {
     }
 }
 
-/// The stub: every trusted slot is acceptable in order, permits are unlimited, reports are ignored.
-pub(crate) struct SingleSlot {
-    state: Arc<PoolState>,
-}
-
-impl SingleSlot {
-    pub(crate) fn new(state: Arc<PoolState>) -> Self {
-        Self { state }
-    }
-}
-
-impl SlotSource for SingleSlot {
-    fn select(&self, _need: &ModelRequirements) -> Vec<SlotRef> {
-        self.state
-            .slots()
-            .iter()
-            .enumerate()
-            .filter(|(_, slot): &(usize, &ModelSlot)| slot.trust == SlotTrust::Trusted)
-            .map(|(index, _)| SlotRef::new(index))
-            .collect()
-    }
-
-    fn acquire<'a>(
-        &'a self,
-        _slot: SlotRef,
-        _priority: Priority,
-    ) -> BoxFuture<'a, Result<Permit, AgentError>> {
-        Box::pin(std::future::ready(Ok(Permit::unlimited())))
-    }
-
-    fn report(&self, _slot: SlotRef, _outcome: Outcome) {}
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use llm_discovery_client::mock::MockChatModel;
 
     use super::*;
-    use crate::pool::ModelPool;
+    use crate::pool::health::PoolSource;
+    use crate::pool::state::PoolState;
+    use crate::pool::{ModelPool, ModelSlot, SlotTrust};
 
     #[tokio::test]
-    async fn the_stub_selects_trusted_slots_and_never_blocks() {
+    async fn a_single_pool_selects_its_slot_and_never_blocks() {
         let pool = ModelPool::single(MockChatModel::new("m"));
         let source = pool.source();
         let ranked = source.select(&ModelRequirements::default());
@@ -221,7 +187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_default_scope_and_refresh_of_the_seam_do_nothing() {
+    async fn scope_and_refresh_work_on_a_single_pool() {
         let pool = ModelPool::single(MockChatModel::new("m"));
         let source = pool.source();
         let need = ModelRequirements::default();
@@ -236,6 +202,7 @@ mod tests {
             vec![first]
         );
         let cancel = CancelToken::new();
+        // no RecordSource: the refresh does nothing
         let report = source
             .refresh(
                 &[],
@@ -259,7 +226,7 @@ mod tests {
             ModelSlot::new(model, None).with_trust(SlotTrust::Quarantined),
         ]));
         assert!(
-            SingleSlot::new(state)
+            PoolSource::new(state)
                 .select(&ModelRequirements::default())
                 .is_empty()
         );
