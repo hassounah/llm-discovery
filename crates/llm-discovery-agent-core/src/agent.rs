@@ -984,7 +984,11 @@ fn check_windows(
         return Ok(());
     };
     let config = manager.fit_config().cloned().unwrap_or_default();
-    for slot in pool.slots().iter() {
+    for (index, slot) in pool.slots().iter().enumerate() {
+        // a quarantined slot is never selected, so its window is nobody's guess (D83)
+        if slot.trust != crate::pool::SlotTrust::Trusted {
+            continue;
+        }
         let budget = ContextBudget::derive(
             slot,
             &ChatRequest::new(Vec::new()),
@@ -999,8 +1003,9 @@ fn check_windows(
             return Err(ConfigError::new(
                 "window",
                 format!(
-                    "the context window of the model '{}' is unknown; set it with `SlotOptions::with_window` \
-                     (or `ContextConfig::with_window_override`), or turn off `require_known_window`",
+                    "the context window of the model '{}' (slot {index}) is unknown; set it with \
+                     `SlotOptions::with_window` (or `ContextConfig::with_window_override`), or turn off \
+                     `require_known_window`",
                     crate::error::echo(&info.model_id)
                 ),
             ));
@@ -1358,5 +1363,30 @@ mod tests {
         assert_eq!(edited.turn_id(), shared.turn_id());
         assert!(format!("{edited:?}").contains("TurnContext"));
         let _ = (MockChatModel::new("x"), ToolOutput::text("x"));
+    }
+
+    /// L9: a quarantined slot is never selected, so its unknown window is no reason to refuse the build.
+    #[cfg(feature = "context")]
+    #[test]
+    fn l9_a_quarantined_slot_without_a_window_does_not_fail_require_known_window() {
+        use crate::context::{ContextConfig, StagedContext};
+        use crate::pool::state::PoolState;
+        use crate::pool::{ModelSlot, SlotOptions};
+        use llm_discovery_client::ChatModel;
+
+        let known: Arc<dyn ChatModel> = Arc::new(MockChatModel::new("known"));
+        let stranger: Arc<dyn ChatModel> = Arc::new(MockChatModel::new("stranger"));
+        let slots = vec![
+            ModelSlot::new(known, None).with_options(SlotOptions::new().with_window(8192)),
+            ModelSlot::new(stranger, None).with_trust(crate::pool::SlotTrust::Quarantined),
+        ];
+        let pool = ModelPool::from_state(Arc::new(PoolState::for_tests(slots)));
+        let config = ContextConfig::default().with_require_known_window(true);
+        assert!(
+            Agent::<()>::builder(pool)
+                .context(StagedContext::new(config))
+                .build()
+                .is_ok()
+        );
     }
 }

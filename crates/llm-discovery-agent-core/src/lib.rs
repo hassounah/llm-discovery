@@ -56,7 +56,7 @@ pub use context::{
     ContextBudget, ContextConfig, FixedCost, HeuristicCounter, StagedContext, SummaryConfig,
 };
 pub use error::{AgentError, AgentErrorKind, ConfigError, StoreError, StoreErrorKind};
-pub use event::{AgentEvent, Phase, SkillHiddenReason, ToolProgress, Warning};
+pub use event::{AgentEvent, Phase, ResetReason, SkillHiddenReason, ToolProgress, Warning};
 pub use fence::{Fence, fence};
 pub use ids::{
     ApprovalId, BoxFuture, IdempotencyKey, NameError, NameKind, Seq, SessionId, Timestamp,

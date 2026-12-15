@@ -103,8 +103,15 @@ async fn a2_the_turn_moves_to_the_secondary_the_primary_rests_and_is_preferred_a
     // the next turn: the primary is in its cool-down and ranks last
     let second = ask(&agent, "again").await;
     assert!(switched(&second).is_empty());
-    assert_eq!(outcome(&second).model.as_ref().unwrap().model_id, "secondary");
-    assert_eq!(primary.requests().len(), 3, "the resting primary was not asked");
+    assert_eq!(
+        outcome(&second).model.as_ref().unwrap().model_id,
+        "secondary"
+    );
+    assert_eq!(
+        primary.requests().len(),
+        3,
+        "the resting primary was not asked"
+    );
 
     // after the cool-down (30 s) the primary is preferred again
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -144,10 +151,12 @@ async fn a2_auth_overflow_and_config_errors_do_not_move_on_and_on_auth_adds_auth
     assert!(outcome(&events).stop.is_completed());
 
     // on_auth does not add the overflow
-    let (_, p) = shared(MockChatModel::new("primary").fail(MockFailure::ContextOverflow {
-        limit: None,
-        requested: None,
-    }));
+    let (_, p) = shared(
+        MockChatModel::new("primary").fail(MockFailure::ContextOverflow {
+            limit: None,
+            requested: None,
+        }),
+    );
     let (secondary, s) = shared(MockChatModel::new("secondary").reply(said("x")));
     let agent = AgentBuilder::new(pool_of(vec![p, s]))
         .config(config)
@@ -170,8 +179,8 @@ async fn a2_same_tier_only_keeps_the_fallback_inside_the_tier() {
         .model_with(s, None, SlotOptions::new().with_tier(SlotTier::new("a")))
         .build()
         .unwrap();
-    let config = AgentConfig::default()
-        .with_fallback(FallbackPolicy::default().with_same_tier_only(true));
+    let config =
+        AgentConfig::default().with_fallback(FallbackPolicy::default().with_same_tier_only(true));
     let agent = AgentBuilder::new(pool).config(config).build().unwrap();
     let events = ask(&agent, "go").await;
     assert_eq!(
@@ -185,9 +194,8 @@ async fn a2_same_tier_only_keeps_the_fallback_inside_the_tier() {
 #[test]
 fn a2_a_cooldown_over_an_hour_is_a_build_error_naming_the_option() {
     let (_, p) = shared(MockChatModel::new("m"));
-    let config = AgentConfig::default().with_fallback(
-        FallbackPolicy::default().with_cooldown(Duration::from_secs(2 * 3600)),
-    );
+    let config = AgentConfig::default()
+        .with_fallback(FallbackPolicy::default().with_cooldown(Duration::from_secs(2 * 3600)));
     let error = AgentBuilder::<()>::new(pool_of(vec![p]))
         .config(config)
         .build()
@@ -215,9 +223,8 @@ async fn a3_mid_stream_failures_reset_the_step_then_exhaust_into_the_cooldown() 
             .reply(said("one"))
             .reply(said("two")),
     );
-    let config = AgentConfig::default().with_retry(
-        llm_discovery_agent_core::RetryPolicy::default().with_retry_mid_stream(true),
-    );
+    let config = AgentConfig::default()
+        .with_retry(llm_discovery_agent_core::RetryPolicy::default().with_retry_mid_stream(true));
     let agent = AgentBuilder::new(pool_of(vec![p, s]))
         .config(config)
         .build()
@@ -256,9 +263,9 @@ async fn a4_an_approval_given_on_one_slot_is_asked_again_on_the_fallback() {
         ApprovalDecision::approve(),
     ]));
     // slot A asks for the call and then fails; slot B is asked to continue and issues the same call again
-    let (_, a) = shared(
-        three_failures(MockChatModel::new("a").reply(asks(vec![call("c1", "danger")]))),
-    );
+    let (_, a) = shared(three_failures(
+        MockChatModel::new("a").reply(asks(vec![call("c1", "danger")])),
+    ));
     let (_, b) = shared(
         MockChatModel::new("b")
             .reply(asks(vec![call("c1", "danger")]))
@@ -314,12 +321,13 @@ fn record_at(port: u16, id: &str) -> DiscoveredModel {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a5_when_every_slot_fails_the_source_is_asked_once_and_a_quarantined_record_is_never_used() {
+async fn a5_when_every_slot_fails_the_source_is_asked_once_and_a_quarantined_record_is_never_used()
+{
     let (known, other) = (dead_port(), dead_port());
     let origin = format!("http://127.0.0.1:{known}/");
-    let (_, primary) = shared(
-        three_failures(MockChatModel::new("primary").with_info(info_at("primary", &origin))),
-    );
+    let (_, primary) = shared(three_failures(
+        MockChatModel::new("primary").with_info(info_at("primary", &origin)),
+    ));
     let source = Arc::new(Counting {
         calls: AtomicUsize::new(0),
         records: vec![
@@ -334,10 +342,8 @@ async fn a5_when_every_slot_fails_the_source_is_asked_once_and_a_quarantined_rec
         fn refresh<'a>(
             &'a self,
             exhausted: &'a [ModelInfo],
-        ) -> BoxFuture<
-            'a,
-            Vec<(DiscoveredModel, Option<llm_discovery_agent_core::ApiKey>)>,
-        > {
+        ) -> BoxFuture<'a, Vec<(DiscoveredModel, Option<llm_discovery_agent_core::ApiKey>)>>
+        {
             self.0.refresh(exhausted)
         }
     }
@@ -350,7 +356,11 @@ async fn a5_when_every_slot_fails_the_source_is_asked_once_and_a_quarantined_rec
     let agent = AgentBuilder::new(pool.clone()).build().unwrap();
     let events = ask(&agent, "go").await;
 
-    assert_eq!(source.calls.load(Ordering::SeqCst), 1, "once per turn, though two slots failed after it");
+    assert_eq!(
+        source.calls.load(Ordering::SeqCst),
+        1,
+        "once per turn, though two slots failed after it"
+    );
     let refreshed: Vec<u32> = events
         .iter()
         .filter_map(|e| match e {
@@ -364,10 +374,11 @@ async fn a5_when_every_slot_fails_the_source_is_asked_once_and_a_quarantined_rec
         switched(&events),
         vec![("primary".to_owned(), "fresh".to_owned())]
     );
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::Warning(Warning::RecordQuarantined { .. })
-    )));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Warning(Warning::RecordQuarantined { .. })))
+    );
     assert!(matches!(
         outcome(&events).stop,
         StopReason::ModelFailed { .. }
@@ -590,7 +601,8 @@ async fn a_step_that_offers_tools_goes_to_a_slot_that_may_call_them() {
                 .with_support(ModelFeature::Tools, Support::NotReported)
                 .reply(said("from no-tools")),
         );
-        let (with_tools, b) = shared(MockChatModel::new("with-tools").reply(said("from with-tools")));
+        let (with_tools, b) =
+            shared(MockChatModel::new("with-tools").reply(said("from with-tools")));
         let mut builder = AgentBuilder::new(pool_of(vec![a, b]));
         if tools {
             builder = builder.tool(tool());

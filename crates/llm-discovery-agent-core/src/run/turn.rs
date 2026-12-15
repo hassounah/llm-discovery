@@ -12,13 +12,15 @@ use tokio::time::Instant;
 use super::{Emitter, InputMessage, StopHandle, TurnInput};
 use crate::agent::{AgentInner, BudgetRemaining, TurnContext};
 use crate::config::Priority;
+#[cfg(feature = "context")]
+use crate::context::{ContextBudget, FixedCost};
 use crate::context::{
-    FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody, SummaryOutcome,
-    View, ViewItem, WindowSource,
+    ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody,
+    SummaryEnv, SummaryOutcome, View, ViewItem, WindowSource,
 };
 use crate::dispatch::{ActiveSkills, Dispatched, EventSink, Offered, Prepared, TurnState};
 use crate::error::AgentError;
-use crate::event::{AgentEvent, Warning};
+use crate::event::{AgentEvent, ResetReason, Warning};
 use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
 use crate::obs::{self, HookPoint, Recount};
 use crate::outcome::{
@@ -253,6 +255,8 @@ struct Turn<C> {
     ids: IdRepair,
     window_warned: bool,
     pending_cut_off: bool,
+    /// Whether the step now running took the cut-off notice, so a redo can give it back.
+    cut_off_taken: bool,
     estimate: u64,
     /// The index in `view` of the current turn's first item: the stages never drop or elide from it on (D39).
     turn_start: usize,
@@ -342,6 +346,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             ids: IdRepair::new(),
             window_warned: false,
             pending_cut_off: false,
+            cut_off_taken: false,
             estimate: 0,
             turn_start: 0,
             window: 0,
@@ -366,15 +371,42 @@ impl<C: Send + Sync + 'static> Turn<C> {
         })
     }
 
+    /// Runs the step again: the loop repeats the index, and a cut-off notice the step took goes back, so the
+    /// retried step carries it too.
+    fn redo(&mut self) {
+        self.redo_step = true;
+        self.pending_cut_off = self.cut_off_taken;
+    }
+
+    /// Whether the window the manager now fits `request` against differs from the one of the last fit. A
+    /// manager that does not tell what it learned (a custom one) never changes it, so there is no retry.
+    #[cfg(feature = "context")]
+    fn window_changed(&self, manager: &dyn ContextManager, request: &ChatRequest) -> bool {
+        let (Some(learned), Some(config)) =
+            (manager.learned_window(&self.slot), manager.fit_config())
+        else {
+            return false;
+        };
+        let now = ContextBudget::derive_with_learned(
+            &self.slot,
+            request,
+            FixedCost::new(0, 0, 0),
+            config,
+            Some(learned),
+        );
+        now.window != self.window
+    }
+
+    #[cfg(not(feature = "context"))]
+    #[allow(clippy::unused_self)]
+    fn window_changed(&self, _manager: &dyn ContextManager, _request: &ChatRequest) -> bool {
+        false
+    }
+
     /// A step offers tools but the turn's slot is known not to support them: moves to the best slot that meets
     /// the step's requirements (`for_step`), if there is one. Not a failure, so there is no `ModelSwitched`.
     fn settle_for_tools(&mut self) -> bool {
-        if self
-            .slot
-            .model
-            .supports(&ModelFeature::Tools)
-            .maybe()
-        {
+        if self.slot.model.supports(&ModelFeature::Tools).maybe() {
             return false;
         }
         let need = for_step(&self.agent.requirements, true);
@@ -440,7 +472,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }
             if report.refreshed {
                 self.emitter
-                    .emit(AgentEvent::ModelPoolRefreshed { added: report.added })
+                    .emit(AgentEvent::ModelPoolRefreshed {
+                        added: report.added,
+                    })
                     .await;
                 next = pick(&self.tried);
             }
@@ -463,11 +497,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if forwarded {
             // what the consumer saw of the failed attempt is void (D27)
             self.emitter
-                .emit(AgentEvent::StepReset { index, attempt: 2 })
+                .emit(AgentEvent::StepReset {
+                    index,
+                    attempt: 2,
+                    reason: ResetReason::Fallback,
+                })
                 .await;
         }
         self.switch_to(to, slot);
-        self.redo_step = true;
+        self.redo();
         true
     }
 
@@ -907,7 +945,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if self.max_steps - index <= config.wrap_up_margin {
             notices_out.push(Message::system(config.notices.wrap_up.clone()));
         }
-        if std::mem::take(&mut self.pending_cut_off) {
+        // taken here, and given back by `redo` when the step runs again before it got a reply
+        self.cut_off_taken = std::mem::take(&mut self.pending_cut_off);
+        if self.cut_off_taken {
             notices_out.push(Message::system(config.notices.reply_cut_off.clone()));
         }
 
@@ -937,8 +977,37 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 if let Some(binding) = &self.binding {
                     input = input.with_session(&binding.session);
                 }
-                match guarded(|| manager.fit(self.view_messages(), input)).await {
-                    Some(Ok(pair)) => pair,
+                input = input.with_summary_env(SummaryEnv {
+                    pool: &self.agent.pool,
+                    requirements: &self.agent.requirements,
+                    same_tier_only: config.fallback.same_tier_only,
+                    redactor: Some(&self.agent.redactor),
+                });
+                // the summary call can take its own timeout, so the fit is raced like a hook (D28)
+                let fitted = tokio::select! {
+                    biased;
+                    () = self.stop.token().cancelled() => {
+                        return Some(Ending::Stop(StopReason::Cancelled {
+                            reason: self.cancel_reason(),
+                        }));
+                    }
+                    () = until(self.deadline) => {
+                        return Some(Ending::Stop(StopReason::Budget {
+                            kind: BudgetKind::Deadline,
+                        }));
+                    }
+                    fitted = guarded(|| manager.fit(self.view_messages(), input)) => fitted,
+                };
+                match fitted {
+                    Some(Ok((view, report))) => {
+                        // the summary call is a model call of the turn (D28)
+                        if let Some(report) = &report
+                            && report.summary_call
+                        {
+                            self.usage.add_usage(report.summary_usage.as_ref());
+                        }
+                        (view, report)
+                    }
                     Some(Err(over)) => return Some(Ending::Stop(over.into_stop())),
                     None => {
                         obs::panic_caught(Seam::ContextManager);
@@ -1109,7 +1178,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             ModelResult::Overflow(overflow) => {
                 self.usage.add_usage(None);
                 // D40: a limit the server named is learned, and the step is fitted and sent once more
-                if let (Some(limit), Some(manager)) = (overflow.limit, &self.agent.context)
+                if let (Some(limit), Some(manager)) = (overflow.limit, self.agent.context.clone())
                     && self.refit_used != Some(index)
                 {
                     self.refit_used = Some(index);
@@ -1117,11 +1186,19 @@ impl<C: Send + Sync + 'static> Turn<C> {
                         &self.slot,
                         &ReplyObservation::new().with_overflow_limit(limit),
                     );
-                    self.redo_step = true;
-                    self.emitter
-                        .emit(AgentEvent::StepReset { index, attempt: 2 })
-                        .await;
-                    return None;
+                    // a retry can only succeed against a new window: when what was learned leaves the fitted
+                    // window as it was (a known window is not raised), the turn stops as if no number came
+                    if self.window_changed(manager.as_ref(), &request) {
+                        self.redo();
+                        self.emitter
+                            .emit(AgentEvent::StepReset {
+                                index,
+                                attempt: 2,
+                                reason: ResetReason::Refit,
+                            })
+                            .await;
+                        return None;
+                    }
                 }
                 Some(Ending::Stop(StopReason::ContextOverflow {
                     tokens: overflow.requested.unwrap_or(0),

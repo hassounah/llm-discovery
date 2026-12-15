@@ -435,6 +435,19 @@ pub(crate) fn counter_panicked() {
     tracing::warn!(target: "llm_discovery_agent::context", "token counter panicked");
 }
 
+/// The summary stage failed, and stage 3 and the cool-down follow (WARN). `cause` is a fixed code, never text
+/// from the model or the store.
+#[cfg(feature = "context")]
+pub(crate) fn summary_stopped(cause: &'static str) {
+    tracing::warn!(target: "llm_discovery_agent::context", cause, "summary failed");
+}
+
+/// A summary was committed (INFO): sizes only.
+#[cfg(feature = "context")]
+pub(crate) fn summary_committed(folded: u32, partial: bool) {
+    tracing::info!(target: "llm_discovery_agent::context", folded, partial, "summary committed");
+}
+
 /// A limit was left off at build time (WARN).
 pub(crate) fn unbounded(which: Unbounded) {
     tracing::warn!(target: "llm_discovery_agent::turn", limit = unbounded_code(which), "no limit set");

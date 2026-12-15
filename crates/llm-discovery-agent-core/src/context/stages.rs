@@ -89,13 +89,19 @@ pub(crate) struct Counts {
     pub skills_elided: u32,
     /// Whole turns dropped.
     pub dropped_turns: u32,
+    /// Whether the summary stage replaced the history.
+    pub summarized: bool,
     /// Whether the new input was cut.
     pub input_truncated: bool,
 }
 
 impl Counts {
     fn any(&self) -> bool {
-        self.elided > 0 || self.skills_elided > 0 || self.dropped_turns > 0 || self.input_truncated
+        self.elided > 0
+            || self.skills_elided > 0
+            || self.dropped_turns > 0
+            || self.input_truncated
+            || self.summarized
     }
 }
 
@@ -197,38 +203,99 @@ pub(crate) fn prompt_limit(threshold: u64, prompt_fraction: f64) -> u64 {
 /// # Errors
 ///
 /// A [`ContextOverflowStop`] when the fixed overhead or the view does not fit.
+#[cfg_attr(not(test), allow(dead_code))] // the manager drives `Fit` itself, to run the summary stage between
 pub(crate) fn fit_pure(
-    mut view: View,
+    view: View,
     budget: &ContextBudget,
     params: &StageParams<'_>,
     elided: &mut Elided,
     meter: impl Meter,
 ) -> Result<PureFit, ContextOverflowStop> {
-    check_fixed(budget)?;
-    let mut run = Run {
-        budget,
-        params,
-        elided,
-        meter,
-        total: 0,
-        counts: Counts::default(),
-    };
-    run.total = view_tokens(&mut run.meter, &view);
-    let before = run.total;
-    run.apply_sticky(&mut view);
-    if run.total > budget.threshold {
-        run.stage1(&mut view);
+    let mut fit = Fit::start(view, budget, params, elided, meter)?;
+    fit.elide();
+    fit.finish()
+}
+
+/// A fit in progress, so that the summary stage (stage 2, which needs the pool and the store) can run between
+/// stage 1 and stage 3: `start` (the fail-closed check on the fixed overhead, stage 0), `elide` (stage 1),
+/// optionally `replace_view` with a summarized view, then `finish` (stage 3, the hard-limit check).
+pub(crate) struct Fit<'a, 'p, M: Meter> {
+    run: Run<'a, 'p, M>,
+    view: View,
+    before: u64,
+}
+
+impl<'a, 'p, M: Meter> Fit<'a, 'p, M> {
+    /// Checks the fixed overhead and applies the sticky elisions (stage 0).
+    ///
+    /// # Errors
+    ///
+    /// A [`ContextOverflowStop`] when the fixed overhead alone leaves no room.
+    pub(crate) fn start(
+        mut view: View,
+        budget: &'a ContextBudget,
+        params: &'a StageParams<'p>,
+        elided: &'a mut Elided,
+        meter: M,
+    ) -> Result<Self, ContextOverflowStop> {
+        check_fixed(budget)?;
+        let mut run = Run {
+            budget,
+            params,
+            elided,
+            meter,
+            total: 0,
+            counts: Counts::default(),
+        };
+        run.total = view_tokens(&mut run.meter, &view);
+        let before = run.total;
+        run.apply_sticky(&mut view);
+        Ok(Self { run, view, before })
     }
-    if run.total > budget.threshold {
-        run.stage3(&mut view);
+
+    /// Stage 1, when the view is over the threshold.
+    pub(crate) fn elide(&mut self) {
+        if self.run.total > self.run.budget.threshold {
+            self.run.stage1(&mut self.view);
+        }
     }
-    let after = view_tokens(&mut run.meter, &view);
-    debug_assert_eq!(after, run.total, "the running total drifted");
-    check_hard_limit(budget, after)?;
-    Ok(PureFit {
-        report: report(budget, before, after, run.counts),
-        view,
-    })
+
+    /// The tokens of the view now, with the fixed cost.
+    pub(crate) fn total(&self) -> u64 {
+        self.run.total
+    }
+
+    /// Takes the view out of the fit for the summary stage, which hands back a new one with `replace_view`.
+    pub(crate) fn take_view(&mut self) -> View {
+        std::mem::replace(&mut self.view, View::new(Vec::new()))
+    }
+
+    /// Puts a view back. `summarized` says the view is a summary's, which makes the fit report its work.
+    pub(crate) fn replace_view(&mut self, view: View, summarized: bool) {
+        self.run.total = view_tokens(&mut self.run.meter, &view);
+        self.view = view;
+        if summarized {
+            self.run.counts.summarized = true;
+        }
+    }
+
+    /// Stage 3 when still over the threshold, then the hard-limit check.
+    ///
+    /// # Errors
+    ///
+    /// A [`ContextOverflowStop`] when the view is still over the hard limit.
+    pub(crate) fn finish(mut self) -> Result<PureFit, ContextOverflowStop> {
+        if self.run.total > self.run.budget.threshold {
+            self.run.stage3(&mut self.view);
+        }
+        let after = view_tokens(&mut self.run.meter, &self.view);
+        debug_assert_eq!(after, self.run.total, "the running total drifted");
+        check_hard_limit(self.run.budget, after)?;
+        Ok(PureFit {
+            report: report(self.run.budget, self.before, after, self.run.counts),
+            view: self.view,
+        })
+    }
 }
 
 /// The report of a fit, or `None` when no stage did work (stage 0).

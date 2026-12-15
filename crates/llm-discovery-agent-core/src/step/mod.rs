@@ -32,7 +32,7 @@ use llm_discovery_client::{
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::{Priority, RetryPolicy, StreamBuffer, ThinkTags};
-use crate::event::{AgentEvent, Phase, ToolProgress};
+use crate::event::{AgentEvent, Phase, ResetReason, ToolProgress};
 use crate::ids::BoxFuture;
 use crate::outcome::ModelFailure;
 use crate::policy::Decision;
@@ -684,6 +684,7 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                         .emit(AgentEvent::StepReset {
                             index: env.index,
                             attempt: attempt + 1,
+                            reason: ResetReason::Retry,
                         })
                         .await;
                 }
@@ -731,6 +732,7 @@ async fn redo_or_fail(
             .emit(AgentEvent::StepReset {
                 index: env.index,
                 attempt: attempt + 1,
+                reason: ResetReason::Retry,
             })
             .await;
     }

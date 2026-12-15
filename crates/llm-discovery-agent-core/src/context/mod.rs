@@ -22,6 +22,8 @@ mod staged;
 #[cfg(feature = "context")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod stages;
+#[cfg(feature = "context")]
+mod summary;
 
 use std::sync::Arc;
 
@@ -32,14 +34,15 @@ pub use count::HeuristicCounter;
 #[cfg(feature = "context")]
 pub use staged::StagedContext;
 
-use llm_discovery_client::{ChatRequest, Message};
+use llm_discovery_client::{ChatRequest, Message, Usage};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::TurnContext;
 use crate::config::{Notices, Priority};
 use crate::ids::{BoxFuture, Seq};
 use crate::outcome::StopReason;
-use crate::pool::ModelSlot;
+use crate::pool::{ModelPool, ModelRequirements, ModelSlot};
+use crate::redact::Redactor;
 use crate::session::Session;
 use crate::skill::{CatalogueEntry, SkillName};
 
@@ -302,6 +305,12 @@ pub struct FitReport {
     /// Prompt sections dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections_dropped: Vec<String>,
+    /// Whether the summary stage made a model call. The loop counts it as a model call of the turn (D28).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_call: bool,
+    /// What that call reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_usage: Option<Usage>,
 }
 
 impl FitReport {
@@ -319,6 +328,8 @@ impl FitReport {
             input_truncated: false,
             catalogue: None,
             sections_dropped: Vec::new(),
+            summary_call: false,
+            summary_usage: None,
         }
     }
 }
@@ -488,6 +499,23 @@ pub struct FitInput<'a> {
     /// The agent's static system text. The manager renders it with the fitted sections into the one leading
     /// system message (D38), so it needs the two apart.
     pub system: Option<&'a str>,
+    /// What the summary stage needs from the loop: the pool, the requirements, the tier rule and the redactor.
+    pub(crate) summary_env: Option<SummaryEnv<'a>>,
+}
+
+/// What the built-in summary stage reads from the loop (D83): where to find a model, which ones it may use and
+/// what to scrub.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "context"), allow(dead_code))] // only the built-in manager reads it
+pub(crate) struct SummaryEnv<'a> {
+    /// The pool the summarizer's call goes through.
+    pub(crate) pool: &'a ModelPool,
+    /// The turn's requirements, used when `SummaryConfig.model` is `None`.
+    pub(crate) requirements: &'a ModelRequirements,
+    /// With `FallbackPolicy::same_tier_only`, the summarizer stays in the turn's tier.
+    pub(crate) same_tier_only: bool,
+    /// The agent's redactor, when `redact_content` is on: the summary is scrubbed before it is committed.
+    pub(crate) redactor: Option<&'a Redactor>,
 }
 
 impl<'a> FitInput<'a> {
@@ -508,7 +536,15 @@ impl<'a> FitInput<'a> {
             priority: Priority::Interactive,
             notices,
             system: None,
+            summary_env: None,
         }
+    }
+
+    /// Gives the summary stage its pool and rules.
+    #[must_use]
+    pub(crate) fn with_summary_env(mut self, env: SummaryEnv<'a>) -> Self {
+        self.summary_env = Some(env);
+        self
     }
 
     /// Sets the agent's static system text.

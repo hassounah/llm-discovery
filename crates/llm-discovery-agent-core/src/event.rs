@@ -33,6 +33,19 @@ pub enum Phase {
     WaitingForApproval,
 }
 
+/// Why a step runs again, for [`AgentEvent::StepReset`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetReason {
+    /// The stream failed and the same model is tried again (D27, D108).
+    Retry,
+    /// The server said the request does not fit its window, so the view is fitted again (D40).
+    Refit,
+    /// The turn moved to another model after the first one used up its retries (D32).
+    Fallback,
+}
+
 /// Why a skill was not catalogued (D97).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -358,13 +371,17 @@ pub enum AgentEvent {
     },
     /// A model event: text (after the think split), reasoning, tool-call deltas, or `Done`.
     Model(ChatEvent),
-    /// Discard the partial text of this step (D108).
+    /// The step runs again: discard what it showed so far (D108). `reason` says which of the three causes it
+    /// was. A `Refit` or a `Fallback` run is a new `StepStarted` for the same index, with the model that will
+    /// be called.
     #[non_exhaustive]
     StepReset {
         /// The step.
         index: u32,
         /// The attempt that begins.
         attempt: u32,
+        /// Why.
+        reason: ResetReason,
     },
     /// A step ended.
     StepFinished(Step),
