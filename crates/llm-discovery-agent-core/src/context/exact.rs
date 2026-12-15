@@ -46,6 +46,11 @@ enum SlotState {
 /// It only ever asks the slot it is given, so a `same_tier_only` fallback policy cannot make it reach a slot of
 /// another tier.
 ///
+/// **Where to put it:** hand it to [`StagedContext::with_counter`](crate::StagedContext::with_counter). That is
+/// the only place the server's count is used, because only the manager knows the slot of the step.
+/// [`AgentBuilder::token_counter`](crate::AgentBuilder::token_counter) feeds the re-count after hooks (D89),
+/// which has no slot, so an `ExactCounter` given there counts with the heuristic.
+///
 /// **Privacy:** the counter sends the whole flattened conversation (messages, tool calls, results and tool
 /// schemas) to the server's tokenize endpoint. Some servers log those requests more completely than chat.
 ///
@@ -61,7 +66,14 @@ pub struct ExactCounter {
     limits: OriginLimits,
     priority: Priority,
     heuristic: HeuristicCounter,
-    states: Mutex<HashMap<String, SlotState>>,
+    states: Mutex<Table>,
+}
+
+/// The remembered states, each with the tick it was written at, so the oldest can be evicted.
+#[derive(Default)]
+struct Table {
+    entries: HashMap<String, (SlotState, u64)>,
+    tick: u64,
 }
 
 impl std::fmt::Debug for ExactCounter {
@@ -80,7 +92,7 @@ impl ExactCounter {
             limits,
             priority: Priority::Interactive,
             heuristic: HeuristicCounter::new(),
-            states: Mutex::new(HashMap::new()),
+            states: Mutex::new(Table::default()),
         }
     }
 
@@ -111,31 +123,45 @@ impl ExactCounter {
 
     /// Whether the slot should be asked now.
     fn usable(&self, key: &str) -> bool {
-        let states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
-        match states.get(key) {
+        let table = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        match table.entries.get(key) {
             None => true,
-            Some(SlotState::Disabled) => false,
-            Some(SlotState::CoolingDown(until)) => Instant::now() >= *until,
+            Some((SlotState::Disabled, _)) => false,
+            Some((SlotState::CoolingDown(until), _)) => Instant::now() >= *until,
         }
     }
 
+    /// Remembers `state` for `key`. When the table is full, expired cool-downs go first, then the oldest entry,
+    /// so the newest state is always kept and the table stays within `MAX_TRACKED`.
     fn record(&self, key: String, state: Option<SlotState>) {
-        let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut table = self.states.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(state) = state else {
-            states.remove(&key);
+            table.entries.remove(&key);
             return;
         };
-        if states.len() >= MAX_TRACKED && !states.contains_key(&key) {
+        if table.entries.len() >= MAX_TRACKED && !table.entries.contains_key(&key) {
             let now = Instant::now();
-            states.retain(|_, s| {
+            table.entries.retain(|_, (s, _)| {
                 matches!(s, SlotState::Disabled)
                     || matches!(s, SlotState::CoolingDown(t) if *t > now)
             });
-            if states.len() >= MAX_TRACKED {
-                return;
+            while table.entries.len() >= MAX_TRACKED {
+                let oldest = table
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(oldest) => {
+                        table.entries.remove(&oldest);
+                    }
+                    None => break,
+                }
             }
         }
-        states.insert(key, state);
+        table.tick = table.tick.wrapping_add(1);
+        let at = table.tick;
+        table.entries.insert(key, (state, at));
     }
 
     /// The server's count as an estimate (D109).
@@ -402,9 +428,31 @@ mod tests {
             .states
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .len();
         assert_eq!(len, MAX_TRACKED);
-        c.record("k0".to_owned(), None);
-        assert!(c.usable("k0"));
+        // the oldest ten were evicted, and the newest is kept (L-3)
+        assert!(c.usable("k0"), "k0 was the oldest and is gone");
+        assert!(
+            !c.usable(&format!("k{}", MAX_TRACKED + 9)),
+            "the newest stays"
+        );
+        c.record("k20".to_owned(), None);
+        assert!(c.usable("k20"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_slot_keeps_its_cool_down_when_the_table_is_full() {
+        let c = counter();
+        // a full table of long-lived disabled slots, then a slot whose count fails
+        for n in 0..MAX_TRACKED {
+            c.record(format!("k{n}"), Some(SlotState::Disabled));
+        }
+        let until = Instant::now() + ERROR_COOLDOWN;
+        c.record("failing".to_owned(), Some(SlotState::CoolingDown(until)));
+        assert!(!c.usable("failing"), "the new state was kept, not dropped");
+        assert!(c.usable("k0"), "the oldest entry made room");
+        tokio::time::advance(ERROR_COOLDOWN + Duration::from_secs(1)).await;
+        assert!(c.usable("failing"));
     }
 }

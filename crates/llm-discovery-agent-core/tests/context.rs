@@ -436,3 +436,38 @@ async fn a13_a_panicking_counter_in_the_manager_gives_the_heuristic_count_and_th
     );
     assert_eq!(model.requests().len(), 1);
 }
+
+// 3.4 L-2: the server's count through `StagedContext::with_counter` ------------------------------------------
+
+#[tokio::test]
+async fn an_exact_counter_gives_the_report_the_servers_count() {
+    use llm_discovery_agent_core::{ExactCounter, OriginLimits};
+
+    let model = Arc::new(
+        MockChatModel::new("m")
+            .with_token_count(Some(1000))
+            .reply(said("ok")),
+    );
+    let as_dyn: Arc<dyn ChatModel> = model.clone();
+    let pool = ModelPool::from(as_dyn);
+    let manager = StagedContext::new(ContextConfig::default().with_window_override(2048))
+        .with_counter(Arc::new(ExactCounter::new(OriginLimits::new())));
+    let agent = AgentBuilder::new(pool).context(manager).build().unwrap();
+    let events = run_with(&agent, history(40), "and now?").await;
+    assert!(
+        outcome(&events).stop.is_completed(),
+        "{:?}",
+        outcome(&events).stop
+    );
+    let reports = fitted(&events);
+    assert_eq!(reports.len(), 1);
+    let report = reports[0];
+    assert!(report.after.exact, "the server counted it");
+    // the mock's 1000 is a plain count: padded by 1.05 with 4 tokens of overhead per message sent
+    let sent = model.requests()[0].messages.len() as f64;
+    let expected = ((1000.0 + 4.0 * sent) * 1.05).ceil() as u64;
+    assert_eq!(report.after.tokens, expected);
+    // the heuristic would have said something else for this view
+    assert!(report.after.tokens > 1000);
+    assert!(model.requests().len() == 1, "a count is not a chat request");
+}
