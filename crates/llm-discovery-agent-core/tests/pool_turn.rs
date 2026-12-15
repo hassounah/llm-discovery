@@ -894,6 +894,7 @@ async fn m4_same_tier_only_on_a_tiered_slot_does_not_refresh() {
     );
 }
 
+#[cfg(feature = "context")] // the re-fit and the window warning belong to the context manager
 #[tokio::test(start_paused = true)]
 async fn m5_a_refit_is_per_slot_every_redo_is_counted_and_a_new_slot_warns_about_its_window() {
     use llm_discovery_agent_core::ResetReason;
