@@ -53,7 +53,8 @@ pub use context::{
 };
 #[cfg(feature = "context")]
 pub use context::{
-    ContextBudget, ContextConfig, FixedCost, HeuristicCounter, StagedContext, SummaryConfig,
+    ContextBudget, ContextConfig, ExactCounter, FixedCost, HeuristicCounter, StagedContext,
+    SummaryConfig,
 };
 pub use error::{AgentError, AgentErrorKind, ConfigError, StoreError, StoreErrorKind};
 pub use event::{AgentEvent, Phase, SkillHiddenReason, ToolProgress, Warning};

@@ -15,7 +15,7 @@ const MAX_PROSE_RATIO: f64 = 6.0;
 const EWMA_WEIGHT: f64 = 0.3;
 
 /// Tokens each message adds for its framing.
-const MESSAGE_OVERHEAD: f64 = 4.0;
+pub(super) const MESSAGE_OVERHEAD: f64 = 4.0;
 /// A whitespace-free run of this many base64-alphabet characters is base64-like.
 const BASE64_MIN_RUN: usize = 32;
 /// Characters per token of a base64-like run.
@@ -246,7 +246,7 @@ fn is_media(part: &ContentPart) -> bool {
     !matches!(part, ContentPart::Text { .. })
 }
 
-fn pad(tokens: f64, padding: f64) -> u64 {
+pub(super) fn pad(tokens: f64, padding: f64) -> u64 {
     // Token counts are far below `u64::MAX`, so the cast cannot overflow.
     (tokens * padding).ceil().max(0.0) as u64
 }

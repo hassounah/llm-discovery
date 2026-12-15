@@ -65,7 +65,7 @@ mod transport;
 
 pub use chat::{
     ChatClient, ChatEvent, ChatModel, ChatModelExt, ChatRequest, ChatResponse, ChatStream,
-    FinishReason, JsonSchemaFormat, ModelInfo, ReasoningEffort, ResponseFormat, Usage,
+    FinishReason, JsonSchemaFormat, ModelInfo, ReasoningEffort, ResponseFormat, TokenCount, Usage,
 };
 pub use embed::{EmbeddingClient, EmbeddingModel, EmbeddingModelExt, EmbeddingRequest, Embeddings};
 pub use endpoint::EndpointClient;

@@ -603,8 +603,8 @@ fn parse_origin(text: &str) -> Result<Url, &'static str> {
 ///
 /// # Wrapping a client
 ///
-/// A wrapper that holds a [`ChatClient`] (a logging layer, say) must forward `scrub_server_text` and
-/// `describe` as well as the three calls. `scrub_server_text` is a hidden method: it is how errors raised
+/// A wrapper that holds a [`ChatClient`] (a logging layer, say) must forward `scrub_server_text`,
+/// `describe` and `count_tokens` as well as the three calls. `scrub_server_text` is a hidden method: it is how errors raised
 /// from a reply (`structured`, `tool_arguments`) remove the client's API key from server text. A wrapper
 /// that keeps the default one loses that scrub, and a key a server echoed into a reply can then reach
 /// those errors.
@@ -635,6 +635,89 @@ pub trait ChatModel: Send + Sync {
     #[doc(hidden)]
     fn scrub_server_text(&self, text: &str, cap: usize) -> String {
         Scrubber::none().clean(text, cap)
+    }
+
+    /// How many tokens the server counts in `request`, when it can say. The count is **advisory**: it is
+    /// taken over the request flattened to text (the messages, the tool calls and results, and the tool
+    /// schemas), not over the server's chat template; [`TokenCount::templated`] says whether the server
+    /// applied its template. Media parts are not counted.
+    ///
+    /// The default is `Ok(None)`, which means "this model cannot count". A [`ChatClient`] counts on
+    /// llama.cpp, vLLM and SGLang, through the server's `/tokenize` route at the bound origin, and
+    /// answers `Ok(None)` for every other provider and for the native Ollama protocol. A server that has no
+    /// such route (a 404) gives `Ok(None)` too.
+    ///
+    /// # Errors
+    ///
+    /// Any other failure of the call, with the same scrubbing as a chat call.
+    fn count_tokens(
+        &self,
+        request: &ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_>> {
+        let _ = request;
+        Box::pin(std::future::ready(Ok(None)))
+    }
+}
+
+/// A token count from a server (`ChatModel::count_tokens`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenCount {
+    /// How many tokens the server counted.
+    pub tokens: u64,
+    /// Whether the count includes the server's chat template. When it does not, the real prompt is longer by
+    /// the template's own tokens.
+    pub templated: bool,
+}
+
+impl TokenCount {
+    /// A count.
+    #[must_use]
+    pub fn new(tokens: u64, templated: bool) -> Self {
+        Self { tokens, templated }
+    }
+}
+
+impl ChatRequest {
+    /// The request as plain text, for a server that counts tokens over text: every text part, tool call
+    /// (name and arguments), tool result and tool schema, one per line. Media parts are left out.
+    pub(crate) fn flattened_text(&self) -> String {
+        use crate::message::{ContentPart, ToolOutput};
+        let mut out = String::new();
+        let mut line = |text: &str| {
+            out.push_str(text);
+            out.push('\n');
+        };
+        let parts = |content: &[ContentPart], line: &mut dyn FnMut(&str)| {
+            for part in content {
+                if let ContentPart::Text { text } = part {
+                    line(text);
+                }
+            }
+        };
+        for message in &self.messages {
+            match message {
+                Message::System(m) => parts(&m.content, &mut line),
+                Message::Human(m) => parts(&m.content, &mut line),
+                Message::Ai(m) => {
+                    line(&m.text);
+                    for call in &m.tool_calls {
+                        line(&call.name);
+                        line(&call.arguments.to_string());
+                    }
+                }
+                Message::Tool(m) => match &m.result {
+                    ToolOutput::Text { text } => line(text),
+                    ToolOutput::Json { value } => line(&value.to_string()),
+                },
+            }
+        }
+        for tool in &self.tools {
+            line(&tool.name);
+            line(&tool.description);
+            line(&tool.parameters.to_string());
+        }
+        out
     }
 }
 
@@ -872,6 +955,24 @@ impl ChatClient {
         }
     }
 
+    /// How many tokens the server counts in `request`; see [`ChatModel::count_tokens`]. The request is
+    /// validated first, as a chat call's is.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InvalidRequest`] for a request that cannot be sent, otherwise whatever the call
+    /// returns.
+    pub fn count_tokens(
+        &self,
+        request: impl Into<ChatRequest>,
+    ) -> impl Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_ {
+        let request = request.into();
+        async move {
+            request.validate()?;
+            self.inner.backend.count_tokens(&request).await
+        }
+    }
+
     /// The provider, when the record named one.
     #[must_use]
     pub fn provider(&self) -> Option<&ProviderId> {
@@ -935,10 +1036,18 @@ impl ChatModel for ChatClient {
     fn scrub_server_text(&self, text: &str, cap: usize) -> String {
         Scrubber::new(self.inner.key.as_ref()).clean(text, cap)
     }
+
+    fn count_tokens(
+        &self,
+        request: &ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_>> {
+        Box::pin(ChatClient::count_tokens(self, request.clone()))
+    }
 }
 
-/// Forwards every method, including the hidden `scrub_server_text`, so a wrapper never loses the key
-/// scrub. A hand-written wrapper of a [`ChatModel`] must forward `scrub_server_text` and `describe` too.
+/// Forwards every method, including the hidden `scrub_server_text` and `count_tokens`, so a wrapper never
+/// loses the key scrub or the count. A hand-written wrapper of a [`ChatModel`] must forward
+/// `scrub_server_text`, `describe` and `count_tokens` too.
 macro_rules! forward_chat_model {
     ($($ty:ty),+) => {$(
         impl<M: ChatModel + ?Sized> ChatModel for $ty {
@@ -967,6 +1076,13 @@ macro_rules! forward_chat_model {
 
             fn scrub_server_text(&self, text: &str, cap: usize) -> String {
                 (**self).scrub_server_text(text, cap)
+            }
+
+            fn count_tokens(
+                &self,
+                request: &ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_>> {
+                (**self).count_tokens(request)
             }
         }
     )+};

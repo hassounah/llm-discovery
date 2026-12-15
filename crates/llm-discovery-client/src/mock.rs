@@ -17,6 +17,7 @@ use llm_discovery::ModelFeature;
 
 use crate::chat::{
     ChatEvent, ChatModel, ChatRequest, ChatResponse, ChatStream, FinishReason, ModelInfo,
+    TokenCount,
 };
 use crate::embed::{EmbeddingModel, EmbeddingRequest, Embeddings};
 use crate::error::{ClientError, Scrubber};
@@ -145,6 +146,8 @@ pub struct MockChatModel {
     info: ModelInfo,
     support: Vec<(ModelFeature, Support)>,
     state: Arc<Mutex<ChatState>>,
+    /// What `count_tokens` answers; `None` means "cannot count".
+    token_count: Option<u64>,
 }
 
 impl MockChatModel {
@@ -158,11 +161,21 @@ impl MockChatModel {
                 steps: VecDeque::new(),
                 requests: Vec::new(),
             })),
+            token_count: None,
         }
     }
 
     fn push(self, step: ChatStep) -> Self {
         lock(&self.state).steps.push_back(step);
+        self
+    }
+
+    /// Sets what `count_tokens` answers: `Some(n)` is `Ok(Some(TokenCount { tokens: n, templated: false }))`,
+    /// and `None` (the default) is `Ok(None)`, "cannot count". A count is not a request: it is not recorded
+    /// by [`requests`](Self::requests) and uses no scripted step.
+    #[must_use]
+    pub fn with_token_count(mut self, tokens: Option<u64>) -> Self {
+        self.token_count = tokens;
         self
     }
 
@@ -289,6 +302,16 @@ impl ChatModel for MockChatModel {
 
     fn supports(&self, feature: &ModelFeature) -> Support {
         support_of(&self.support, feature)
+    }
+
+    fn count_tokens(
+        &self,
+        _request: &ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_>> {
+        let count = self
+            .token_count
+            .map(|tokens| TokenCount::new(tokens, false));
+        Box::pin(std::future::ready(Ok(count)))
     }
 
     fn chat(
