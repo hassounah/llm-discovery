@@ -30,7 +30,9 @@ use crate::error::{ClientError, Scrubber, parse_retry_after};
 use crate::options::Protocol;
 use crate::transport::{Body, Transport};
 
-/// The most bytes of reply read: a list of ids for a long prompt is large, but not unbounded.
+/// The most bytes of a success reply read: a list of ids for a long prompt is large, but not unbounded. A non-2xx
+/// body is cut by the transport at its own 64 KiB error cap (`ERROR_BODY_BYTES`) without an error, so this cap
+/// does not apply to it.
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 /// How a server wants the text.

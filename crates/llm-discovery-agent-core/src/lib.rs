@@ -72,9 +72,9 @@ pub use policy::{
     Decision, DenyReason, Hook, HookAction, RepeatDenied, ToolPolicy, Verdict,
 };
 pub use pool::{
-    FallbackPolicy, MAX_COOLDOWN, ModelPool, ModelPoolBuilder, ModelRequirements, ModelSelector,
-    ModelSlot, NewOriginTrust, OriginLimits, RecordSource, RefreshPolicy, RefreshScope,
-    ServerTraits, SlotOptions, SlotTier, SlotTrust,
+    FallbackPolicy, InOrder, MAX_COOLDOWN, ModelPool, ModelPoolBuilder, ModelRequirements,
+    ModelSelector, ModelSlot, NewOriginTrust, OriginLimits, RecordSource, RefreshPolicy,
+    RefreshScope, ServerTraits, SlotOptions, SlotTier, SlotTrust,
 };
 pub use redact::Redactor;
 pub use run::{AgentRun, InputMessage, Provenance, RunOverrides, StopHandle, TurnInput};

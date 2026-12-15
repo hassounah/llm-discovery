@@ -485,6 +485,105 @@ mod tests {
         assert_eq!(order(&state, &ModelRequirements::default()), vec![1, 0, 2]);
     }
 
+    // declared order (`InOrder`, D31) ---------------------------------------------------------------------------
+
+    /// Three slots whose built-in ranking is the reverse of the declared order: the last one is loaded with the
+    /// largest served context, and the second reports the tools feature.
+    fn declared() -> Vec<ModelSlot> {
+        vec![
+            slot(MockChatModel::new("first"), None),
+            slot(
+                MockChatModel::new("second").with_support(ModelFeature::Tools, Support::Reported),
+                Some(card(LoadState::NotLoaded, Some(8192))),
+            ),
+            slot(
+                MockChatModel::new("third").with_support(ModelFeature::Tools, Support::Reported),
+                Some(card(LoadState::Loaded, Some(65536))),
+            ),
+        ]
+    }
+
+    fn in_order_state(slots: Vec<ModelSlot>) -> PoolState {
+        PoolState::new(
+            slots,
+            Parts {
+                selector: Some(Arc::new(super::super::InOrder)),
+                ..Parts::default()
+            },
+        )
+    }
+
+    #[test]
+    fn in_order_keeps_the_declared_order_whatever_the_ranking_keys_say() {
+        let builtin = state(declared());
+        assert_eq!(order(&builtin, &with_tools()), vec![2, 1, 0], "the ranking");
+        assert_eq!(order(&builtin, &ModelRequirements::default())[0], 2);
+        let state = in_order_state(declared());
+        assert_eq!(order(&state, &ModelRequirements::default()), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn in_order_still_filters_quarantined_and_featureless_slots() {
+        let state = in_order_state(declared());
+        // `first` says nothing about tools, which is not "known absent", so it passes
+        assert_eq!(order(&state, &with_tools()), vec![0, 1, 2]);
+        let mut slots = declared();
+        slots[0] = slot(
+            MockChatModel::new("first").with_support(ModelFeature::Tools, Support::NotReported),
+            None,
+        );
+        slots.insert(
+            1,
+            slot(MockChatModel::new("stranger"), None).with_trust(SlotTrust::Quarantined),
+        );
+        let state = in_order_state(slots);
+        // the quarantined slot (index 1) is never ranked
+        assert!(!order(&state, &ModelRequirements::default()).contains(&1));
+        // a known absent feature drops `first` (index 0)
+        assert_eq!(order(&state, &with_tools()), vec![2, 3]);
+        // `second` (8192) is below the minimum; `first` has no known context and passes
+        let big = ModelRequirements::default().with_min_context(32768);
+        assert_eq!(order(&state, &big), vec![0, 3], "min_context still applies");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_order_demotes_a_resting_slot_and_a_zero_cooldown_does_not_rest() {
+        let state = in_order_state(declared());
+        let need = ModelRequirements::default();
+        state.record(
+            SlotRef::new(0),
+            Outcome::Exhausted {
+                cooldown: Duration::from_secs(30),
+            },
+        );
+        // the next turn starts on the second slot while the first rests
+        assert_eq!(order(&state, &need), vec![1, 2, 0]);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(order(&state, &need), vec![0, 1, 2], "back on the first");
+        // with a zero cool-down the first slot is retried on the next turn
+        state.record(
+            SlotRef::new(0),
+            Outcome::Exhausted {
+                cooldown: Duration::ZERO,
+            },
+        );
+        assert_eq!(order(&state, &need), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn in_order_puts_a_refreshed_slot_after_the_builders_slots() {
+        let state = in_order_state(declared());
+        let refreshed: Arc<dyn ChatModel> = Arc::new(MockChatModel::new("fresh"));
+        state.append_if_new(ModelSlot::new(
+            refreshed,
+            Some(card(LoadState::Loaded, Some(1_000_000))),
+        ));
+        assert_eq!(
+            order(&state, &ModelRequirements::default()),
+            vec![0, 1, 2, 3]
+        );
+    }
+
     #[test]
     fn an_empty_pool_ranks_nothing() {
         let state = state(Vec::new());

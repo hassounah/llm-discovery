@@ -20,7 +20,7 @@ use std::time::Duration;
 
 pub use builder::ModelPoolBuilder;
 pub use limits::OriginLimits;
-pub use traits::{ModelSelector, RecordSource};
+pub use traits::{InOrder, ModelSelector, RecordSource};
 
 use llm_discovery::{DiscoveredModel, ModelCard, ModelFeature, ProviderId};
 use llm_discovery_client::{ChatModel, ModelInfo, Protocol, Url};

@@ -127,6 +127,34 @@ async fn a_500_that_echoes_the_key_is_an_error_without_the_key() {
     assert!(!shown.contains("91ac03e7d5"), "{shown}");
 }
 
+/// 3.4 L-4: the transport reads a non-2xx body only up to 64 KiB and stops without an error, so a hostile server
+/// cannot make a failed tokenize call cost memory or an oversized message; the reply is still the status error.
+#[tokio::test]
+async fn an_oversized_error_body_is_cut_and_still_the_status_error() {
+    let server = MockServer::start().await;
+    let huge = format!("{KEY} {}", "x".repeat(5 * 1024 * 1024));
+    Mock::given(method("POST"))
+        .and(path("/tokenize"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(huge.clone()))
+        .mount(&server)
+        .await;
+    let c = client(&server, ProviderId::VLLM, &ClientOptions::default());
+    let err = c.count_tokens(request()).await.expect_err("an error");
+    let shown = format!("{err} {err:?}");
+    assert!(shown.len() < 128 * 1024, "{} bytes", shown.len());
+    assert!(!shown.contains(KEY), "the key is scrubbed");
+
+    // an oversized body on a 404 is still "no tokenize route"
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tokenize"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(huge))
+        .mount(&server)
+        .await;
+    let c = client(&server, ProviderId::LLAMA_CPP, &ClientOptions::default());
+    assert_eq!(c.count_tokens(request()).await.expect("ok"), None);
+}
+
 #[tokio::test]
 async fn the_request_goes_only_to_the_bound_origin() {
     let bound = MockServer::start().await;

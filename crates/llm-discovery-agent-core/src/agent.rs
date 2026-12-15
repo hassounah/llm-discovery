@@ -689,6 +689,11 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
 
     /// Sets the token counter used for the re-count after every hook and after the origin permit (D89). The
     /// default is the heuristic. A counter that panics gives the heuristic for that call (D90).
+    ///
+    /// This counter feeds only that re-count, which has no model slot. To use the server's count (an
+    /// [`ExactCounter`](crate::ExactCounter)) for the fit of every step, give it to
+    /// [`StagedContext::with_counter`](crate::StagedContext::with_counter); an `ExactCounter` given here counts
+    /// with the heuristic.
     #[must_use]
     pub fn token_counter(mut self, counter: impl TokenCounter + 'static) -> Self {
         self.counter = Some(Arc::new(counter));
