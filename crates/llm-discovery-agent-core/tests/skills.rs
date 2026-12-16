@@ -677,6 +677,44 @@ async fn a4_each_hidden_reason_is_reported_to_the_app_and_never_to_the_model() {
     }
 }
 
+// 4.6b re-review M1: no loader, no catalogue ----------------------------------------------------------------
+
+/// With the loader hidden by the policy the model could not load what a catalogue lists, so the prompt has no
+/// catalogue and does not mention the loader; an always-loaded body stays.
+#[tokio::test]
+async fn a_hidden_loader_leaves_the_catalogue_out_of_the_prompt() {
+    let (model, b) = builder_of(MockChatModel::new("m").reply(said("ok")));
+    let agent = b
+        .skills(trusted(vec![
+            skill("listed", "L-BODY"),
+            skill("rules", "RULES-BODY").with_always_loaded(true),
+        ]))
+        .policy(Policy {
+            hide_tool: Some("load_skill"),
+            ..Policy::default()
+        })
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    let request = &model.requests()[0];
+    let system = system_text(request);
+    assert!(
+        !system.contains("listed") && !system.contains("load_skill"),
+        "{system}"
+    );
+    assert!(
+        system.contains("RULES-BODY"),
+        "the always-loaded body stays"
+    );
+    assert!(!tool_names(request).contains(&"load_skill".to_owned()));
+    assert!(
+        catalogue_names(&events).is_empty(),
+        "the event reports what the prompt has"
+    );
+    assert_eq!(selected(&events).1, [name("rules")]);
+}
+
 // 4.6a-A6 (D71, outcome 13) --------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1810,6 +1848,57 @@ mod trimming {
         assert!(system_of(&requests[1]).contains("- rules:"));
         assert!(tool_names(&requests[1]).contains(&"load_skill".to_owned()));
         assert_eq!(answer_to(&requests[2], "l1"), huge);
+    }
+
+    // 4.6b re-review M1: the loader is hidden, so a body the fit drops is not given a catalogue entry back, and the
+    // app is told (a content-free warning).
+    #[tokio::test]
+    async fn a_dropped_body_with_a_hidden_loader_gets_no_entry_and_a_warning() {
+        let huge = "rules ".repeat(700);
+        let (model, b) = builder_of(
+            MockChatModel::new("m")
+                .reply(asks(vec![use_tool("c1", "base")]))
+                .reply(said("done")),
+        );
+        let runs = Arc::new(AtomicUsize::new(0));
+        let agent = b
+            .context(StagedContext::new(
+                ContextConfig::default().with_window_override(2_048),
+            ))
+            .policy(Policy {
+                hide_tool: Some("load_skill"),
+                ..Policy::default()
+            })
+            .tool(counting("base", &runs))
+            .skills(trusted(vec![
+                skill("rules", &huge).with_always_loaded(true),
+            ]))
+            .build()
+            .unwrap();
+        let (capture, _guard) = common::capture::Capture::install();
+        let events = ask(&agent, "go").await;
+        assert!(outcome(&events).stop.is_completed());
+        let report = fit_of(&events).expect("a fit report");
+        assert!(report.sections_dropped.iter().any(|n| n == "skill:rules"));
+        let requests = model.requests();
+        for (n, request) in requests.iter().enumerate() {
+            let system = system_of(request);
+            assert!(
+                !system.contains("- rules:") && !system.contains("load_skill"),
+                "request {n}: {system}"
+            );
+            assert!(!tool_names(request).contains(&"load_skill".to_owned()));
+        }
+        assert_eq!(
+            capture.warns("skill body dropped").len(),
+            1,
+            "{:?}",
+            capture.all()
+        );
+        assert!(
+            !capture.contains("rules rules"),
+            "the warning holds no content"
+        );
     }
 
     // 4.6b-A8 (T6 skill parts)

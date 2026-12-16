@@ -9,14 +9,14 @@ use llm_discovery_client::Message;
 use super::Turn;
 use crate::config::AgentConfig;
 use crate::context::{FitReport, Origin, ViewItem};
-use crate::dispatch::{ActiveSkills, Offered, ToolStatus};
+use crate::dispatch::{ActiveSkills, Offered};
 use crate::event::{AgentEvent, Warning};
 use crate::obs;
 use crate::skill::{
     LoadSkillTool, SelectEnv, SkillName, SkillRun, SkillTrust, ToolGating, add_entry, entry_of,
     remove_entries, section_texts, select_skills,
 };
-use crate::tool::{ToolExchange, ToolResult};
+use crate::tool::{Tool, ToolExchange, ToolResult};
 
 /// The loader's name for the stub, when earlier-turn skill bodies are always stubbed (D73): only under
 /// `SkillScoped` gating.
@@ -32,7 +32,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 
     /// Debug check: a catalogue entry the model can see always comes with the loader that loads it, unless the
-    /// step offers no tools at all or the app's policy hides the loader (4.6b review M1).
+    /// step offers no tools at all (4.6b review M1).
     pub(super) fn debug_check_loader_offered(&self, offered: &Offered<C>, tools_off: bool) {
         let Some(run) = &self.skills else {
             return;
@@ -41,8 +41,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         debug_assert!(
             tools_off
                 || !run.has_loadable()
-                || offered.specs.iter().any(|spec| spec.name == loader)
-                || self.prepared.status_of(loader) == ToolStatus::Hidden,
+                || offered.specs.iter().any(|spec| spec.name == loader),
             "a skill catalogue entry is offered without `{loader}`"
         );
     }
@@ -100,10 +99,40 @@ impl<C: Send + Sync + 'static> Turn<C> {
         for warning in selection.warnings {
             self.warn(warning).await;
         }
+        // a body in the history of an earlier turn makes a load a reload
+        let earlier: BTreeSet<SkillName> = self
+            .view
+            .iter()
+            .filter_map(|item| match &item.origin {
+                Origin::Skill { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut catalogue = selection.catalogue;
+        let mut sections = selection.sections;
+        let run = SkillRun::new(
+            catalogue.clone(),
+            selection.always.clone(),
+            earlier,
+            Arc::new(agent.config.notices.clone()),
+        );
+        let tool: Arc<dyn Tool<C>> = Arc::new(LoadSkillTool::new(
+            agent.config.skills.tool_name.clone(),
+            Arc::clone(&run),
+        ));
+        let anything = !catalogue.is_empty() || !selection.always.is_empty();
+        if anything && !agent.dispatcher.can_add_loader(&self.prepared, &tool, &cx) {
+            // The loader is hidden by the policy, or its name is taken: the model could not load what a catalogue
+            // lists, so none is shown, now or after a fall-back. The always-loaded bodies stay in the prompt.
+            run.without_loader();
+            catalogue.clear();
+            sections.retain(|section| section.name != crate::skill::CATALOGUE_SECTION);
+        } else if run.has_loadable() {
+            agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
+        }
         self.emitter
             .emit(AgentEvent::SkillsSelected {
-                catalogue: selection
-                    .catalogue
+                catalogue: catalogue
                     .iter()
                     .map(|item| (item.skill.name.clone(), item.trust))
                     .collect(),
@@ -114,31 +143,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     .collect(),
             })
             .await;
-        // a body in the history of an earlier turn makes a load a reload
-        let earlier: BTreeSet<SkillName> = self
-            .view
-            .iter()
-            .filter_map(|item| match &item.origin {
-                Origin::Skill { name, .. } => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        let run = SkillRun::new(
-            selection.catalogue,
-            selection.always,
-            earlier,
-            Arc::new(agent.config.notices.clone()),
-        );
-        if run.has_loadable() {
-            let tool = Arc::new(LoadSkillTool::new(
-                agent.config.skills.tool_name.clone(),
-                Arc::clone(&run),
-            ));
-            agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
-        }
         self.skills = Some(run);
-        if !selection.sections.is_empty() {
-            self.sections.extend(selection.sections);
+        if !sections.is_empty() {
+            self.sections.extend(sections);
             self.refresh_system();
         }
     }
@@ -175,6 +182,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
             if let Some(listed) = run.fall_back(&name) {
                 add_entry(&mut self.sections, entry_of(&listed), priority);
                 fell_back = true;
+            } else if !run.has_loader() {
+                // no loader to load it with, so no entry either: the body is gone for this turn
+                obs::skill_body_dropped(&name);
             }
         }
         if fell_back {

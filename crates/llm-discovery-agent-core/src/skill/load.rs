@@ -62,6 +62,8 @@ struct State {
     loaded: Vec<SkillName>,
     /// Loads of the step that ran, until the loop settles them.
     pending: Vec<(Loaded, Arc<Skill>)>,
+    /// The loader cannot be offered this turn (the policy hides it, or its name is taken): nothing is loadable.
+    no_loader: bool,
 }
 
 /// What one run knows about its skills. Shared between the loop and the loader tool.
@@ -105,6 +107,19 @@ impl SkillRun {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The loader cannot be offered this turn, so the model could not load a listed skill: nothing is loadable
+    /// from now on, and a body the fit drops is not given a catalogue entry (4.6b re-review M1).
+    pub(crate) fn without_loader(&self) {
+        let mut state = self.lock();
+        state.no_loader = true;
+        state.loadable.clear();
+    }
+
+    /// Whether the loader can be offered this turn.
+    pub(crate) fn has_loader(&self) -> bool {
+        !self.lock().no_loader
+    }
+
     /// Whether anything can be loaded: the loader is offered only then (D71).
     pub(crate) fn has_loadable(&self) -> bool {
         !self.lock().loadable.is_empty()
@@ -139,7 +154,7 @@ impl SkillRun {
     /// returned (D70). `None` when `name` is not an active always-loaded skill or is already loadable.
     pub(crate) fn fall_back(&self, name: &SkillName) -> Option<ListedSkill> {
         let mut state = self.lock();
-        if state.loadable.contains_key(name) || state.loaded.contains(name) {
+        if state.no_loader || state.loadable.contains_key(name) || state.loaded.contains(name) {
             return None;
         }
         let active = state.active.iter().find(|a| a.skill.name == *name)?;

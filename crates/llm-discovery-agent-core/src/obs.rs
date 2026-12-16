@@ -270,6 +270,12 @@ pub(crate) fn skill_demoted(name: &SkillName) {
     tracing::warn!(target: "llm_discovery_agent::skill", skill = name.as_str(), "skill demoted");
 }
 
+/// The fit dropped an always-loaded skill's body and the skill cannot be offered as a catalogue entry, because
+/// the loader is hidden (WARN). The skill is gone for the turn.
+pub(crate) fn skill_body_dropped(name: &SkillName) {
+    tracing::warn!(target: "llm_discovery_agent::skill", skill = name.as_str(), "skill body dropped with no loader to reload it");
+}
+
 /// The catalogue was trimmed to fit (WARN): counts only.
 pub(crate) fn catalogue_trimmed(trim: &CatalogueTrim) {
     tracing::warn!(
@@ -861,6 +867,7 @@ pub(crate) mod tests {
         );
         calls.add("skill_rejected", Box::new(|| skill_rejected(&error)));
         calls.add("skill_demoted", Box::new(|| skill_demoted(&name)));
+        calls.add("skill_body_dropped", Box::new(|| skill_body_dropped(&name)));
         calls.add("catalogue_trimmed", Box::new(|| catalogue_trimmed(&trim)));
         calls.add("prompt_truncated", Box::new(|| prompt_truncated(2, 1)));
         calls.add("window_assumed", Box::new(|| window_assumed(&model, 4096)));

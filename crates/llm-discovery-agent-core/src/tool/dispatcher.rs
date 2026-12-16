@@ -1136,6 +1136,19 @@ impl<C: Send + Sync + 'static> Dispatcher<C> for ToolDispatcher<C> {
         self.add_loader_tool(prepared, tool, cx);
     }
 
+    fn can_add_loader(
+        &self,
+        prepared: &Prepared<C>,
+        tool: &Arc<dyn Tool<C>>,
+        cx: &TurnContext<C>,
+    ) -> bool {
+        let Some((spec, _)) = guard_sync(ToolSeam::ToolSpec, || (tool.spec(), tool.traits()))
+        else {
+            return false;
+        };
+        !prepared.entries.contains_key(&spec.name) && self.visible(&spec, cx)
+    }
+
     fn dispatch<'a>(
         &'a self,
         calls: Vec<ToolCall>,

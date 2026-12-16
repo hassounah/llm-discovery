@@ -359,6 +359,18 @@ pub(crate) trait Dispatcher<C>: Send + Sync {
         let _ = (prepared, tool, cx);
     }
 
+    /// Whether `add_loader` would offer the loader: the policy shows it and its name is free. When it would not,
+    /// the catalogue is left out of the prompt, because the model could not load what it lists.
+    fn can_add_loader(
+        &self,
+        prepared: &Prepared<C>,
+        tool: &Arc<dyn Tool<C>>,
+        cx: &TurnContext<C>,
+    ) -> bool {
+        let _ = (prepared, tool, cx);
+        false
+    }
+
     /// One step's calls: policy, approval floor, hooks, execution, caps, `catch_unwind` (§4.9 order). `state` is
     /// the turn's, shared by every step.
     fn dispatch<'a>(
