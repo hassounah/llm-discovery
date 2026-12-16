@@ -667,6 +667,24 @@ fn a_tool_future_that_calls_the_blocking_api_fails_fast_instead_of_hanging() {
     assert!(seen.iter().any(|l| l == "history: 0"));
 }
 
+/// NEW-3: a reset refused while a turn runs has a fixed, matchable message.
+#[test]
+fn a_reset_while_a_turn_runs_gives_the_documented_busy_message() {
+    let _g = serial();
+    let agent = agent_of(MockChatModel::new("m").hang());
+    let session = blocking::Session::transient();
+    let mut run = agent.chat(&session, "a");
+    assert!(matches!(run.next(), Some(AgentEvent::TurnStarted { .. })));
+    let refused = session.reset().unwrap_err();
+    assert_eq!(refused.kind(), StoreErrorKind::Backend);
+    assert_eq!(refused.to_string(), blocking::RESET_BUSY);
+    drop(run);
+    assert!(
+        session.reset().is_ok(),
+        "free again once the run is dropped"
+    );
+}
+
 /// A sync closure runs on a `spawn_blocking` thread, not a worker, so it may use the blocking API.
 #[test]
 fn a_sync_tool_may_call_the_blocking_api() {

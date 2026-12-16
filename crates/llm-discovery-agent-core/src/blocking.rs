@@ -70,6 +70,7 @@ use crate::ids::{Seq, SessionId, TurnId};
 use crate::outcome::{CancelReason, RunOutcome};
 use crate::run::{AgentRun, StopHandle, TurnInput};
 use crate::session::{HistoryStore, LoadReport, SessionState};
+use crate::supervisor::AdmissionError;
 use crate::worker::{mark_private_thread, on_private_worker};
 use crate::{Message, obs};
 
@@ -78,6 +79,10 @@ const ITER_BUFFER: usize = 64;
 
 /// How long dropping a [`RunIter`] waits for the turn to give up its session.
 const RELEASE_WAIT: Duration = Duration::from_secs(1);
+
+/// The message of the `StoreError::Backend` that [`Session::reset`] returns while a turn is running on the
+/// session, so a caller can tell that case from a store failure.
+pub const RESET_BUSY: &str = "the session is busy: a turn is running";
 
 /// Why a blocking call from one of the private runtime's own threads is refused.
 const REFUSED: &str = "blocking call from inside the agent runtime";
@@ -503,7 +508,13 @@ impl Session {
         let inner = self.inner.clone();
         match run_blocking(async move { inner.history().await }) {
             Ok(Ok(history)) => history,
-            _ => {
+            // the call ran and the stale session could not be reloaded
+            Ok(Err(_)) => {
+                obs::session_reload_failed();
+                Vec::new()
+            }
+            // the call could not run
+            Err(_) => {
                 obs::blocking_fallback(obs::FallbackCall::History);
                 Vec::new()
             }
@@ -514,13 +525,18 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// As [`crate::Session::reset`].
+    /// As [`crate::Session::reset`]. D99 fixes the error type to `StoreError`, so a reset refused because a turn
+    /// is running is a `StoreError::Backend` whose message is exactly
+    /// `"the session is busy: a turn is running"` (matchable as [`RESET_BUSY`]).
     pub fn reset(&self) -> Result<Seq, StoreError> {
         let inner = self.inner.clone();
         run_blocking(async move { inner.reset().await })
             .map_err(store_failure)?
             .map_err(|error| match error {
                 crate::AgentError::Store(store) => store,
+                crate::AgentError::Admission(AdmissionError::SessionBusy) => {
+                    StoreError::backend(RESET_BUSY)
+                }
                 other => StoreError::backend(other.to_string()),
             })
     }

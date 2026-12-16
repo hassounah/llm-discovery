@@ -174,16 +174,16 @@ pub(crate) fn project_items(
                     }
                     turn = buf.id.clone();
                 }
+                // every record of a turn goes to the buffer of its id, wherever that buffer is: a retried turn is
+                // not always the last one. A retry whose target is outside the window finds no buffer, and
+                // projects as a turn of its own from its first record.
                 match turns.iter_mut().rev().find(|buf| buf.id == turn) {
-                    Some(buf) if retry_of.is_some() => buf.items.push(item),
-                    _ => match turns.last_mut() {
-                        Some(buf) if buf.id == turn => buf.items.push(item),
-                        _ => turns.push(TurnBuf {
-                            id: turn,
-                            items: vec![item],
-                            end: None,
-                        }),
-                    },
+                    Some(buf) => buf.items.push(item),
+                    None => turns.push(TurnBuf {
+                        id: turn,
+                        items: vec![item],
+                        end: None,
+                    }),
                 }
             }
             Record::TurnEnd { turn, stop, .. } => {
@@ -535,6 +535,78 @@ mod tests {
         assert_eq!(project(&state, &notices, Some(0), None).len(), 0);
         assert_eq!(project(&state, &notices, Some(9), None).len(), 6);
         assert_eq!(project(&state, &notices, None, Some(Seq(4))).len(), 2);
+    }
+
+    /// NEW-1: the retry of an earlier turn keeps its records together, in place, whatever turns follow it.
+    #[test]
+    fn retrying_an_earlier_turn_keeps_its_records_together_and_in_place() {
+        let state = state_of(vec![
+            msg(1, Message::human("one")),
+            msg(1, asking(&["a"])),
+            msg(1, answer("a")),
+            msg(1, Message::ai("old answer")),
+            end(1, StopReason::Completed),
+            msg(2, Message::human("two")),
+            msg(2, Message::ai("b")),
+            end(2, StopReason::Completed),
+            // seq 9: the retry of the human message at seq 1
+            NewRecord::message(turn(3), asking(&["x"])).with_retry_of(Seq(1)),
+            msg(3, answer("x")),
+            msg(3, Message::ai("new answer")),
+            end(3, StopReason::Completed),
+        ]);
+        let view = project(&state, &Notices::new(), None, None);
+        assert_eq!(
+            roles(&view),
+            ["human", "ai", "tool", "ai", "human", "ai"],
+            "{view:?}"
+        );
+        let text = format!("{view:?}");
+        assert!(
+            text.contains("new answer") && !text.contains("old answer"),
+            "{text}"
+        );
+        // the retry's tool result is the retry's own, and it is not dropped
+        match &view[2] {
+            Message::Tool(tool) => assert_eq!(tool.tool_call_id, "x"),
+            other => panic!("{other:?}"),
+        }
+        // the later turn is untouched and still last
+        match &view[4] {
+            Message::Human(_) => {}
+            other => panic!("{other:?}"),
+        }
+        // the end of the retry belongs to the retried turn: no interrupted notice is added to it
+        let notices = Notices::new();
+        assert!(!text.contains(&notices.turn_interrupted), "{text}");
+        // a turn window of one keeps the last turn, which is turn 2
+        assert_eq!(project(&state, &Notices::new(), Some(1), None).len(), 2);
+    }
+
+    /// NEW-2: a retry whose target is before the last reset projects as one turn of its own, not scattered.
+    #[test]
+    fn a_retry_whose_target_is_outside_the_window_is_one_turn_of_its_own() {
+        let state = state_of(vec![
+            msg(1, Message::human("old")),
+            msg(1, Message::ai("old reply")),
+            end(1, StopReason::Completed),
+            NewRecord::Reset,
+            msg(2, Message::human("new")),
+            msg(2, Message::ai("b")),
+            end(2, StopReason::Completed),
+            // seq 8: a retry of seq 1, which a reset hid
+            NewRecord::message(turn(3), asking(&["x"])).with_retry_of(Seq(1)),
+            msg(3, answer("x")),
+            msg(3, Message::ai("late")),
+            end(3, StopReason::Completed),
+        ]);
+        let view = project(&state, &Notices::new(), None, None);
+        assert_eq!(
+            roles(&view),
+            ["human", "ai", "ai", "tool", "ai"],
+            "{view:?}"
+        );
+        assert!(!format!("{view:?}").contains("old"));
     }
 
     #[test]

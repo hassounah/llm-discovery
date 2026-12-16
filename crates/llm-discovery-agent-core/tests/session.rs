@@ -16,10 +16,11 @@ use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::mock::MockFailure;
 use llm_discovery_agent_core::{
     AdmissionError, Agent, AgentConfig, AgentError, AgentEvent, AiMessage, BoxFuture, BudgetKind,
-    CancelReason, ChatRequest, ChatResponse, ContentPart, Fence, FinishReason, HistoryStore, Hook,
-    HookAction, HumanMessage, LoadReport, MemoryStore, Message, NewRecord, Notices, PromptSection,
-    PromptSource, ReasoningPolicy, Record, RunContext, RunOverrides, Seq, Session, SessionId,
-    SessionState, StopReason, StoreError, StoreLock, ToolOutput, TurnContext, TurnInput,
+    CancelReason, ChatRequest, ChatResponse, ContentPart, Fence, FinishReason, FnTool,
+    HistoryStore, Hook, HookAction, HumanMessage, LoadReport, MemoryStore, Message, NewRecord,
+    Notices, PromptSection, PromptSource, ReasoningPolicy, Record, RunContext, RunOverrides, Seq,
+    Session, SessionId, SessionState, StopReason, StoreError, StoreLock, ToolOutput, ToolSpec,
+    TurnContext, TurnInput,
 };
 
 use common::session_scenarios::{self as scenarios, agent_of, check_records, records};
@@ -464,6 +465,7 @@ struct Flaky {
     inner: MemoryStore,
     fail_load: AtomicBool,
     fail_append: AtomicBool,
+    loads: AtomicUsize,
 }
 
 impl HistoryStore for Flaky {
@@ -472,6 +474,7 @@ impl HistoryStore for Flaky {
         id: &'a SessionId,
     ) -> BoxFuture<'a, Result<(SessionState, LoadReport), StoreError>> {
         Box::pin(async move {
+            self.loads.fetch_add(1, Ordering::SeqCst);
             if self.fail_load.load(Ordering::SeqCst) {
                 return Err(StoreError::backend("load failed"));
             }
@@ -869,10 +872,24 @@ async fn every_stop_reason_is_persisted_with_its_turn_end_on_a_session() {
         );
         let stored = records(&store, &name).await;
         check_records(&stored);
-        let Some(Record::TurnEnd { stop, .. }) = stored.last() else {
+        let Some(Record::TurnEnd { stop, usage, .. }) = stored.last() else {
             panic!("{expected}: the turn is closed: {stored:?}");
         };
         assert_eq!(stop_label(stop), expected, "{expected}: the TurnEnd");
+        // the contents, not only the shape: the human message first, and the end's usage is the outcome's
+        let Some(Record::Message {
+            message: Message::Human(human),
+            ..
+        }) = stored.first()
+        else {
+            panic!("{expected}: the turn starts with the human message: {stored:?}");
+        };
+        assert!(format!("{human:?}").contains("go"), "{expected}: {human:?}");
+        assert_eq!(
+            usage.model_calls,
+            outcome(&events).usage.model_calls,
+            "{expected}: the usage of the TurnEnd"
+        );
     }
 }
 
@@ -906,7 +923,21 @@ async fn a_later_append_that_fails_leaves_a_turn_the_next_run_closes() {
         "the turn was left open: {left:?}"
     );
     flaky.fail_append.store(false, Ordering::SeqCst);
-    // the cache was stale, so this run reloads, closes the open turn and completes
+    // the failed append left the cache stale: reading the session reloads once, and then it is fresh again
+    let loaded = flaky.loads.load(Ordering::SeqCst);
+    session.history().await.unwrap();
+    assert_eq!(
+        flaky.loads.load(Ordering::SeqCst),
+        loaded + 1,
+        "a stale session reloads"
+    );
+    session.history().await.unwrap();
+    assert_eq!(
+        flaky.loads.load(Ordering::SeqCst),
+        loaded + 1,
+        "and a fresh one does not"
+    );
+    // this run closes the open turn and completes
     let events = drain(agent.chat(&session, "two")).await;
     invariants::check(&events);
     assert!(outcome(&events).stop.is_completed());
@@ -922,4 +953,173 @@ async fn a_later_append_that_fails_leaves_a_turn_the_next_run_closes() {
         )),
         "the open turn was closed by recovery: {stored:?}"
     );
+}
+
+// ------------------------------------------------------------------------------------------ 3.1 re-review fixes
+
+fn roles_of(messages: &[Message]) -> Vec<&'static str> {
+    messages
+        .iter()
+        .map(|m| match m {
+            Message::Human(_) => "human",
+            Message::Ai(_) => "ai",
+            Message::Tool(_) => "tool",
+            Message::System(_) => "system",
+            _ => "other",
+        })
+        .collect()
+}
+
+/// NEW-1: retrying the first of two turns, with a tool step, keeps the retry's records in place.
+#[tokio::test]
+async fn retrying_an_earlier_turn_with_a_tool_step_shows_every_turn_in_order() {
+    let store = memory();
+    let (_, agent) = agent_of(
+        MockChatModel::new("m")
+            .reply(asks(vec![call("c1", "lookup")]))
+            .reply(said("OLD-ANSWER"))
+            .reply(said("second answer"))
+            .reply(asks(vec![call("c2", "lookup")]))
+            .reply(said("NEW-ANSWER"))
+            .reply(said("third answer")),
+    );
+    let session = Session::open_or_create(Arc::clone(&store), id("retry-early"))
+        .await
+        .unwrap()
+        .session;
+    drain(agent.chat(&session, "one")).await;
+    drain(agent.chat(&session, "two")).await;
+    let first_human = records(&store, &id("retry-early"))
+        .await
+        .iter()
+        .find_map(|r| match r {
+            Record::Message {
+                seq,
+                message: Message::Human(_),
+                ..
+            } => Some(*seq),
+            _ => None,
+        })
+        .unwrap();
+    let events = drain(agent.run_in(
+        &session,
+        TurnInput::retry(first_human),
+        RunContext::default(),
+    ))
+    .await;
+    invariants::check(&events);
+    assert!(outcome(&events).stop.is_completed());
+
+    let shown = session.history().await.unwrap();
+    assert_eq!(
+        roles_of(&shown),
+        ["human", "ai", "tool", "ai", "human", "ai"],
+        "{shown:?}"
+    );
+    let text = format!("{shown:?}");
+    assert!(
+        text.contains("NEW-ANSWER")
+            && !text.contains("OLD-ANSWER")
+            && text.contains("second answer"),
+        "{text}"
+    );
+    let Message::Tool(tool) = &shown[2] else {
+        panic!("{shown:?}");
+    };
+    assert_eq!(tool.tool_call_id, "c2", "the retry's own tool result");
+
+    // the turn after the retry sends the same history
+    let (model, next) = agent_of(MockChatModel::new("n").reply(said("later")));
+    drain(next.chat(&session, "three")).await;
+    let sent = &model.requests()[0].messages;
+    assert_eq!(
+        serde_json::to_string(&sent[..shown.len()]).unwrap(),
+        serde_json::to_string(&shown).unwrap()
+    );
+}
+
+/// Several tool calls of one step are stored and shown in the order they were asked.
+#[tokio::test]
+async fn several_tool_calls_keep_their_order_in_the_records_and_the_history() {
+    let store = memory();
+    let (_, agent) = agent_of(
+        MockChatModel::new("m")
+            .reply(asks(vec![
+                call("c1", "lookup"),
+                call("c2", "lookup"),
+                call("c3", "lookup"),
+            ]))
+            .reply(said("done")),
+    );
+    let session = Session::open_or_create(Arc::clone(&store), id("many-calls"))
+        .await
+        .unwrap()
+        .session;
+    drain(agent.chat(&session, "go")).await;
+    let stored = records(&store, &id("many-calls")).await;
+    check_records(&stored);
+    let stored_order: Vec<String> = stored
+        .iter()
+        .filter_map(|r| match r {
+            Record::Message {
+                message: Message::Tool(t),
+                ..
+            } => Some(t.tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored_order, ["c1", "c2", "c3"]);
+    let shown = session.history().await.unwrap();
+    assert_eq!(
+        roles_of(&shown),
+        ["human", "ai", "tool", "tool", "tool", "ai"]
+    );
+    let shown_order: Vec<String> = shown
+        .iter()
+        .filter_map(|m| match m {
+            Message::Tool(t) => Some(t.tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown_order, ["c1", "c2", "c3"]);
+}
+
+/// What the stores hold is scrubbed in every kind of record: the reply text and a tool result as well as the
+/// input.
+#[tokio::test]
+async fn persisted_records_are_scrubbed_in_replies_and_tool_results() {
+    let secret = "sk-RECORD-SECRET-0123456789";
+    let leak = FnTool::<()>::new(
+        ToolSpec::new("leak", "x", serde_json::json!({"type": "object"})),
+        move |_: serde_json::Value, _cx| async move {
+            Ok(ToolOutput::text(format!("the tool saw {secret}")))
+        },
+    );
+    let (_, builder) = builder(
+        MockChatModel::new("m")
+            .reply(asks(vec![call("c1", "leak")]))
+            .reply(said(&format!("the answer mentions {secret}"))),
+    );
+    // content scrubbing is the opt-in `redact_content`, as for the input document above
+    let agent = builder
+        .tool(leak)
+        .redact(secret)
+        .redact_content(true)
+        .build()
+        .unwrap();
+    let store = memory();
+    let session = Session::open_or_create(Arc::clone(&store), id("scrub"))
+        .await
+        .unwrap()
+        .session;
+    drain(agent.chat(&session, format!("my key is {secret}"))).await;
+    let stored = format!("{:?}", records(&store, &id("scrub")).await);
+    assert!(
+        !stored.contains(secret),
+        "the secret reached the store: {stored}"
+    );
+    assert!(stored.contains("the tool saw"), "the tool result is kept");
+    assert!(stored.contains("the answer mentions"), "the reply is kept");
+    let shown = format!("{:?}", session.history().await.unwrap());
+    assert!(!shown.contains(secret), "{shown}");
 }

@@ -495,6 +495,11 @@ impl LoadReport {
 
     /// Whether nothing was skipped, rebuilt or closed. A gap in the numbers alone is informational (D86) and
     /// does not make a report unclean.
+    ///
+    /// A report describes one load, and it is not updated afterwards: `closed_open_turn` stays set on the report
+    /// of the load that found the open turn, even after the next run has closed it (a later load reports it
+    /// false). An app that only wants to know about damage uses it through `Opened::into_session`, which logs
+    /// damage and ignores an open last turn.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         !self.torn_tail

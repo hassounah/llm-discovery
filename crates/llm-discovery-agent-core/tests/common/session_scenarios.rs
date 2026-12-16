@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
-    Agent, AgentEvent, AiMessage, ChatEvent, CompactionStats, HistoryStore, IdempotencyKey,
-    InputRejection, Message, NewRecord, Record, RunContext, Seq, Session, SessionId, StopReason,
-    TurnId, TurnInput,
+    Agent, AgentEvent, AiMessage, CancelReason, ChatEvent, CompactionStats, HistoryStore,
+    IdempotencyKey, InputRejection, Message, NewRecord, Record, RunContext, Seq, Session,
+    SessionId, StopReason, TurnId, TurnInput,
 };
 
 use super::{asks, builder, call, drain, invariants, outcome, said};
@@ -203,7 +203,14 @@ pub async fn an_open_turn_is_closed_exactly_once(store: Arc<dyn HistoryStore>) {
         .unwrap();
     assert!(matches!(
         &stored[at],
-        Record::TurnEnd { stop: StopReason::Cancelled { .. }, usage, .. } if !usage.complete
+        Record::TurnEnd {
+            stop: StopReason::Cancelled {
+                reason: CancelReason::Interrupted,
+                ..
+            },
+            usage,
+            ..
+        } if !usage.complete
     ));
     assert!(
         matches!(
