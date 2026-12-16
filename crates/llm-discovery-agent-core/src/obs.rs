@@ -448,6 +448,24 @@ pub(crate) fn counter_panicked() {
     tracing::warn!(target: "llm_discovery_agent::context", "token counter panicked");
 }
 
+/// The server cannot count tokens, so the slot stays on the heuristic (DEBUG).
+#[cfg(feature = "context")]
+pub(crate) fn count_unsupported() {
+    tracing::debug!(
+        target: "llm_discovery_agent::context",
+        "the server cannot count tokens; using the heuristic for this slot"
+    );
+}
+
+/// The server's token count failed, so the slot uses the heuristic for a while (DEBUG). No error text.
+#[cfg(feature = "context")]
+pub(crate) fn count_failed() {
+    tracing::debug!(
+        target: "llm_discovery_agent::context",
+        "the server's token count failed; using the heuristic for 60 s"
+    );
+}
+
 /// The summary stage was skipped because `max_model_calls` leaves no room for it (DEBUG).
 #[cfg(feature = "context")]
 pub(crate) fn summary_skipped_no_budget() {
@@ -465,24 +483,6 @@ pub(crate) fn summary_stopped(cause: &'static str) {
 #[cfg(feature = "context")]
 pub(crate) fn summary_committed(folded: u32, partial: bool) {
     tracing::info!(target: "llm_discovery_agent::context", folded, partial, "summary committed");
-}
-
-/// The server cannot count tokens, so the slot stays on the heuristic (DEBUG).
-#[cfg(feature = "context")]
-pub(crate) fn count_unsupported() {
-    tracing::debug!(
-        target: "llm_discovery_agent::context",
-        "the server cannot count tokens; using the heuristic for this slot"
-    );
-}
-
-/// The server's token count failed, so the slot uses the heuristic for a while (DEBUG). No error text.
-#[cfg(feature = "context")]
-pub(crate) fn count_failed() {
-    tracing::debug!(
-        target: "llm_discovery_agent::context",
-        "the server's token count failed; using the heuristic for 60 s"
-    );
 }
 
 /// A limit was left off at build time (WARN).

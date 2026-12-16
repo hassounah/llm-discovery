@@ -120,6 +120,70 @@ async fn a2_the_turn_moves_to_the_secondary_the_primary_rests_and_is_preferred_a
     assert_eq!(secondary.requests().len(), 2);
 }
 
+/// An `in_order` pool whose first slot fails for a whole step.
+fn in_order_agent(
+    cooldown: Duration,
+) -> (
+    Arc<MockChatModel>,
+    Arc<MockChatModel>,
+    llm_discovery_agent_core::Agent<()>,
+) {
+    let (first, f) = shared(three_failures(MockChatModel::new("first")).reply(said("back")));
+    let (second, s) = shared(
+        MockChatModel::new("second")
+            .reply(said("one"))
+            .reply(said("two")),
+    );
+    let pool = ModelPool::builder()
+        .model(f, None)
+        .model(s, None)
+        .in_order()
+        .build()
+        .unwrap();
+    let config =
+        AgentConfig::default().with_fallback(FallbackPolicy::default().with_cooldown(cooldown));
+    (
+        first,
+        second,
+        AgentBuilder::new(pool).config(config).build().unwrap(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_order_a_failed_first_slot_falls_back_and_the_cooldown_decides_the_next_turn() {
+    // during the cool-down the next turn starts on the second slot
+    let (first, second, agent) = in_order_agent(Duration::from_secs(30));
+    let one = ask(&agent, "go").await;
+    assert_eq!(
+        switched(&one),
+        vec![("first".to_owned(), "second".to_owned())]
+    );
+    assert_eq!(outcome(&one).model.as_ref().unwrap().model_id, "second");
+    assert_eq!(first.requests().len(), 3, "every retry was used");
+    let two = ask(&agent, "again").await;
+    assert!(switched(&two).is_empty(), "it started on the second slot");
+    assert_eq!(outcome(&two).model.as_ref().unwrap().model_id, "second");
+    assert_eq!(
+        first.requests().len(),
+        3,
+        "the resting first slot was not asked"
+    );
+    assert_eq!(second.requests().len(), 2);
+
+    // with no cool-down the next turn starts on the first slot again
+    let (first, second, agent) = in_order_agent(Duration::ZERO);
+    let one = ask(&agent, "go").await;
+    assert_eq!(
+        switched(&one),
+        vec![("first".to_owned(), "second".to_owned())]
+    );
+    let two = ask(&agent, "again").await;
+    assert!(switched(&two).is_empty());
+    assert_eq!(outcome(&two).model.as_ref().unwrap().model_id, "first");
+    assert_eq!(first.requests().len(), 4, "the first slot was asked again");
+    assert_eq!(second.requests().len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a2_auth_overflow_and_config_errors_do_not_move_on_and_on_auth_adds_auth_only() {
     for failure in [
@@ -894,7 +958,7 @@ async fn m4_same_tier_only_on_a_tiered_slot_does_not_refresh() {
     );
 }
 
-#[cfg(feature = "context")] // the refit is the context layer's
+#[cfg(feature = "context")] // the re-fit and the window warning belong to the context manager
 #[tokio::test(start_paused = true)]
 async fn m5_a_refit_is_per_slot_every_redo_is_counted_and_a_new_slot_warns_about_its_window() {
     use llm_discovery_agent_core::ResetReason;
