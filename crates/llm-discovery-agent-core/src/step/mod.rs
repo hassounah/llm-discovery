@@ -141,7 +141,12 @@ pub(crate) enum ModelResult {
         attempts: u32,
     },
     /// The server said the request does not fit its window.
-    Overflow(ContextOverflow),
+    Overflow {
+        /// What the server said.
+        overflow: ContextOverflow,
+        /// The attempts the call took, the first one included.
+        attempts: u32,
+    },
     /// The re-count after the permit found the request over the limit; nothing was sent (D89).
     OverLimit(ContextOverflowStop),
     /// The step was cut short; `collected` holds the partial reply.
@@ -647,7 +652,10 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
             AttemptEnd::Failed(error, got) => {
                 if let Some(overflow) = error.context_overflow() {
                     env.source.report(env.slot, Outcome::Failure);
-                    return ModelResult::Overflow(overflow);
+                    return ModelResult::Overflow {
+                        overflow,
+                        attempts: attempt,
+                    };
                 }
                 let may_retry = retry::is_retryable(&error)
                     && attempt < max_attempts

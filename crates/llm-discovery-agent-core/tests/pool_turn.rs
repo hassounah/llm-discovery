@@ -958,6 +958,86 @@ async fn m4_same_tier_only_on_a_tiered_slot_does_not_refresh() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn m4_same_tier_only_on_an_untiered_slot_still_refreshes() {
+    use llm_discovery_agent_core::SlotOptions;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (_, p) = shared(three_failures(MockChatModel::new("primary")));
+    let pool = ModelPool::builder()
+        .model_with(p, None, SlotOptions::new())
+        .record_source(Slow {
+            calls: Arc::clone(&calls),
+            delay: Some(Duration::from_secs(1)),
+        })
+        .refresh(RefreshPolicy::default().with_scope(RefreshScope::Any))
+        .build()
+        .unwrap();
+    let config =
+        AgentConfig::default().with_fallback(FallbackPolicy::default().with_same_tier_only(true));
+    let agent = AgentBuilder::new(pool).config(config).build().unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(matches!(
+        outcome(&events).stop,
+        StopReason::ModelFailed { .. }
+    ));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "an untiered slot has no tier to keep, so it refreshes"
+    );
+}
+
+#[cfg(feature = "context")]
+#[tokio::test(start_paused = true)]
+async fn m5_the_retries_before_an_overflow_are_counted_in_the_redo_numbers() {
+    use llm_discovery_agent_core::ResetReason;
+    let (_, a) = shared(
+        MockChatModel::new("a")
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::ContextOverflow {
+                limit: Some(8192),
+                requested: Some(9000),
+            })
+            .reply(said("ok")),
+    );
+    let agent = AgentBuilder::new(pool_of(vec![a])).build().unwrap();
+    let history: Vec<_> = (0..80)
+        .flat_map(|n| {
+            [
+                llm_discovery_agent_core::Message::human(format!("q{n} {}", "word ".repeat(50))),
+                llm_discovery_agent_core::Message::ai(format!("a{n} {}", "word ".repeat(50))),
+            ]
+        })
+        .collect();
+    let events = common::drain(agent.run(
+        history,
+        llm_discovery_agent_core::TurnInput::text("and now?"),
+        llm_discovery_agent_core::RunContext::default(),
+    ))
+    .await;
+    assert!(
+        outcome(&events).stop.is_completed(),
+        "{:?}",
+        outcome(&events).stop
+    );
+    let steps: Vec<(u32, u32, ResetReason)> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::StepReset {
+                index,
+                attempt,
+                reason,
+                ..
+            } => Some((*index, *attempt, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        vec![(0, 2, ResetReason::Retry), (0, 3, ResetReason::Refit)]
+    );
+}
+
 #[cfg(feature = "context")] // the re-fit and the window warning belong to the context manager
 #[tokio::test(start_paused = true)]
 async fn m5_a_refit_is_per_slot_every_redo_is_counted_and_a_new_slot_warns_about_its_window() {

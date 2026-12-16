@@ -1304,8 +1304,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 }
                 Some(Ending::Stop(StopReason::ModelFailed { failure }))
             }
-            ModelResult::Overflow(overflow) => {
+            ModelResult::Overflow { overflow, attempts } => {
                 self.usage.add_usage(None);
+                // the retries before the overflow were runs of the step too
+                self.redo_count += attempts.saturating_sub(1);
                 // D40: a limit the server named is learned, and the step is fitted and sent once more
                 if let (Some(limit), Some(manager)) = (overflow.limit, self.agent.context.clone())
                     && self.refit_used != Some((index, self.slot_ref))

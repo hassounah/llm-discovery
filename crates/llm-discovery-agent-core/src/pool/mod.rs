@@ -328,7 +328,8 @@ pub enum NewOriginTrust {
 ///
 /// A refreshed record joins without a tier, so a turn on a tiered slot with
 /// [`FallbackPolicy::same_tier_only`] set does not ask for a refresh. When several turns need a refresh at once
-/// the source is called once and the others take its answer.
+/// the source is called once and the others take its answer. A refresh that fails is not shared: the turns
+/// waiting on it each call the source in turn, each bounded by its own deadline.
 ///
 /// # Example
 ///
