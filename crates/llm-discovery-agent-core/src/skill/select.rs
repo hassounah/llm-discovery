@@ -227,7 +227,7 @@ fn rank(candidates: &[ListedSkill], names: Vec<SkillName>) -> Vec<ListedSkill> {
 }
 
 /// The catalogue line of a skill.
-fn entry_of(item: &ListedSkill) -> CatalogueEntry {
+pub(crate) fn entry_of(item: &ListedSkill) -> CatalogueEntry {
     CatalogueEntry::new(item.skill.name.clone(), item.skill.description.clone())
         .with_triggers(item.skill.triggers.clone())
         .with_untrusted(item.trust != SkillTrust::Trusted)

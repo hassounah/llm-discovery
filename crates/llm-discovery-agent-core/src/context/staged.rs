@@ -186,9 +186,14 @@ impl StagedContext {
             let limits = PromptLimits {
                 max_tokens: prompt_limit(prelim.threshold, config.prompt_fraction)
                     .saturating_sub(static_tokens),
-                description_trim_chars: DESCRIPTION_TRIM_CHARS,
+                description_trim_chars: input
+                    .catalogue_limits
+                    .map_or(DESCRIPTION_TRIM_CHARS, |(_, chars)| chars),
                 notices: input.notices,
                 skill_tool,
+                catalogue_tokens: input
+                    .catalogue_limits
+                    .map_or(u64::MAX, |(tokens, _)| tokens),
             };
             let fitted = fit_sections(input.sections, &limits, &|text| counter.text_estimate(text));
             let rendered = render_system(&fitted.sections, input.notices, skill_tool);

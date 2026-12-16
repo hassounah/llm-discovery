@@ -7,8 +7,7 @@
 
 use super::{CatalogueTrim, PromptSection, SectionBody, SectionPriority};
 use crate::config::Notices;
-use crate::fence::fence;
-use crate::skill::{CatalogueEntry, SkillName};
+use crate::skill::{CatalogueEntry, SkillName, render_catalogue};
 
 /// The default length a description is cut to when the catalogue is trimmed (`description_trim_chars`).
 pub(crate) const DESCRIPTION_TRIM_CHARS: usize = 120;
@@ -23,6 +22,8 @@ pub(crate) struct PromptLimits<'a> {
     pub notices: &'a Notices,
     /// The skill tool's name, for the catalogue instruction.
     pub skill_tool: &'a str,
+    /// The most tokens a catalogue may use by itself (`SkillConfig::catalogue_budget`, D69).
+    pub catalogue_tokens: u64,
 }
 
 /// What fitting the sections did.
@@ -37,47 +38,6 @@ pub(crate) struct SectionFit {
     pub catalogue: Option<CatalogueTrim>,
     /// The tokens of the rendered system text after the fit.
     pub tokens: u64,
-}
-
-/// The skill catalogue as text: the header, the instruction, then the trusted entries and the untrusted ones
-/// inside the catalogue fence (D69, D96). Empty for no entries.
-pub(crate) fn render_catalogue(
-    entries: &[CatalogueEntry],
-    notices: &Notices,
-    skill_tool: &str,
-) -> String {
-    if entries.is_empty() {
-        return String::new();
-    }
-    let line = |entry: &CatalogueEntry| {
-        let triggers = if entry.triggers.is_empty() {
-            String::new()
-        } else {
-            format!(" (triggers: {})", entry.triggers.join(", "))
-        };
-        format!("- {}: {}{triggers}", entry.name.as_str(), entry.description)
-    };
-    let (untrusted, trusted): (Vec<&CatalogueEntry>, Vec<&CatalogueEntry>) =
-        entries.iter().partition(|entry| entry.untrusted);
-    let mut out = format!(
-        "{}\n{}",
-        notices.catalogue_header,
-        notices.catalogue_instruction.replace("{tool}", skill_tool)
-    );
-    for entry in trusted {
-        out.push('\n');
-        out.push_str(&line(entry));
-    }
-    if !untrusted.is_empty() {
-        let body: Vec<String> = untrusted.into_iter().map(line).collect();
-        out.push('\n');
-        out.push_str(&fence(
-            &notices.fence_catalogue,
-            &notices.fences(),
-            &body.join("\n"),
-        ));
-    }
-    out
 }
 
 fn render_section(section: &PromptSection, notices: &Notices, skill_tool: &str) -> String {
@@ -209,6 +169,31 @@ pub(crate) fn fit_sections(
         &mut dropped,
     );
 
+    // a catalogue has a budget of its own, inside the prompt's (D69)
+    for section in &mut current {
+        let SectionBody::Catalogue { entries, .. } = &section.body else {
+            continue;
+        };
+        let own = |entries: &[CatalogueEntry]| {
+            tokens_of(&render_catalogue(
+                entries,
+                limits.notices,
+                limits.skill_tool,
+            ))
+        };
+        if own(entries) <= limits.catalogue_tokens {
+            continue;
+        }
+        let entries = entries.clone();
+        let (kept, trim) = trim_catalogue(&entries, limits.description_trim_chars, |candidate| {
+            own(candidate) <= limits.catalogue_tokens
+        });
+        if let Some(trim) = trim {
+            merge_trim(&mut catalogue, trim);
+        }
+        section.body = SectionBody::Catalogue { entries: kept };
+    }
+
     if measure(&current) > limits.max_tokens {
         for at in 0..current.len() {
             if measure(&current) <= limits.max_tokens {
@@ -235,16 +220,15 @@ pub(crate) fn fit_sections(
             }
             current[at].body = SectionBody::Catalogue { entries: kept };
         }
-        // a catalogue trimmed to nothing is no section at all, and its name is reported as dropped
-        current.retain(|s| {
-            let empty =
-                matches!(&s.body, SectionBody::Catalogue { entries, .. } if entries.is_empty());
-            if empty {
-                dropped.push(s.name.clone());
-            }
-            !empty
-        });
     }
+    // a catalogue trimmed to nothing is no section at all, and its name is reported as dropped
+    current.retain(|s| {
+        let empty = matches!(&s.body, SectionBody::Catalogue { entries, .. } if entries.is_empty());
+        if empty {
+            dropped.push(s.name.clone());
+        }
+        !empty
+    });
 
     drop_priority(
         &mut current,
@@ -307,6 +291,7 @@ mod tests {
             description_trim_chars: DESCRIPTION_TRIM_CHARS,
             notices,
             skill_tool: "load_skill",
+            catalogue_tokens: u64::MAX,
         }
     }
 
@@ -328,6 +313,38 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn the_catalogue_budget_trims_even_when_the_prompt_has_room() {
+        let notices = Notices::default();
+        let sections = vec![PromptSection::catalogue(
+            "skills",
+            SectionPriority::High,
+            catalogue_of(8),
+        )];
+        let roomy = limits(&notices, 100_000);
+        let untouched = fit_sections(&sections, &roomy, &tokens);
+        assert!(untouched.catalogue.is_none());
+        let whole = untouched.tokens;
+
+        let mut tight = limits(&notices, 100_000);
+        tight.catalogue_tokens = whole / 2;
+        let fitted = fit_sections(&sections, &tight, &tokens);
+        let trim = fitted.catalogue.expect("trimmed by its own budget");
+        assert!(trim.triggers_dropped);
+        assert!(
+            fitted.tokens <= tight.catalogue_tokens,
+            "{} tokens",
+            fitted.tokens
+        );
+
+        // a budget below the header drops every entry, and the section with them
+        tight.catalogue_tokens = 1;
+        let fitted = fit_sections(&sections, &tight, &tokens);
+        assert!(fitted.sections.is_empty());
+        assert_eq!(fitted.dropped, ["skills"]);
+        assert_eq!(fitted.catalogue.unwrap().dropped.len(), 8);
     }
 
     #[test]

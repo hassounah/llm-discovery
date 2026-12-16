@@ -8,12 +8,13 @@ use llm_discovery_client::Message;
 
 use super::Turn;
 use crate::config::AgentConfig;
-use crate::context::{Origin, SectionBody, ViewItem};
+use crate::context::{FitReport, Origin, ViewItem};
 use crate::dispatch::ActiveSkills;
-use crate::event::AgentEvent;
+use crate::event::{AgentEvent, Warning};
 use crate::obs;
 use crate::skill::{
-    LoadSkillTool, SelectEnv, SkillName, SkillRun, SkillTrust, ToolGating, select_skills,
+    LoadSkillTool, SelectEnv, SkillName, SkillRun, SkillTrust, ToolGating, add_entry, entry_of,
+    remove_entries, section_texts, select_skills,
 };
 use crate::tool::{ToolExchange, ToolResult};
 
@@ -126,6 +127,55 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
     }
 
+    /// Applies what a fit did to the prompt's skill sections (D69, D70, PC5):
+    ///
+    /// - a catalogue entry the fit dropped leaves the loadable set and the section for good, so the model cannot
+    ///   load what it was not shown, and `CatalogueTrimmed` tells the app;
+    /// - a trusted always-loaded body the fit dropped falls back to a catalogue entry and becomes loadable.
+    ///
+    /// The change shows from the next step's request: this step's has been fitted already.
+    pub(super) async fn apply_fit_to_skills(&mut self, report: &FitReport) {
+        let Some(run) = self.skills.clone() else {
+            return;
+        };
+        if let Some(trim) = &report.catalogue {
+            run.drop_from_catalogue(&trim.dropped);
+            remove_entries(&mut self.sections, &trim.dropped);
+            if !self.catalogue_warned || !trim.dropped.is_empty() {
+                self.catalogue_warned = true;
+                self.warn(Warning::catalogue_trimmed(trim.clone())).await;
+            }
+        }
+        let priority = self.agent.config.skills.catalogue_priority;
+        let mut fell_back = false;
+        for dropped in &report.sections_dropped {
+            let Some(name) = dropped
+                .strip_prefix("skill:")
+                .and_then(|name| SkillName::new(name).ok())
+            else {
+                continue;
+            };
+            self.sections.retain(|section| section.name != *dropped);
+            if let Some(listed) = run.fall_back(&name) {
+                add_entry(&mut self.sections, entry_of(&listed), priority);
+                fell_back = true;
+            }
+        }
+        if fell_back {
+            let agent = Arc::clone(&self.agent);
+            let cx = self
+                .cx
+                .clone()
+                .with_deadline(self.deadline)
+                .with_model(self.info.clone());
+            let tool = Arc::new(LoadSkillTool::new(
+                agent.config.skills.tool_name.clone(),
+                Arc::clone(&run),
+            ));
+            agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
+        }
+    }
+
     /// Rebuilds the leading system message from the static text and the text sections, after the skills added
     /// theirs. A manager that renders the sections itself ignores this message (D38).
     fn refresh_system(&mut self) {
@@ -133,11 +183,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if let Some(text) = &self.agent.system {
             parts.push(text.clone());
         }
-        for section in &self.sections {
-            if let SectionBody::Text { text } = &section.body {
-                parts.push(text.clone());
-            }
-        }
+        parts.extend(section_texts(
+            &self.sections,
+            &self.agent.config.notices,
+            self.agent.config.skills.tool_name.as_str(),
+        ));
         if parts.is_empty() {
             return;
         }

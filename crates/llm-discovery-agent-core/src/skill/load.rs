@@ -126,6 +126,31 @@ impl SkillRun {
             .collect()
     }
 
+    /// Takes names out of the loadable set: the fit dropped their catalogue entries, and the model cannot load
+    /// what it was not shown (D69).
+    pub(crate) fn drop_from_catalogue(&self, names: &[SkillName]) {
+        let mut state = self.lock();
+        for name in names {
+            state.loadable.remove(name);
+        }
+    }
+
+    /// An always-loaded skill whose body section the fit dropped becomes loadable, and its catalogue entry is
+    /// returned (D70). `None` when `name` is not an active always-loaded skill or is already loadable.
+    pub(crate) fn fall_back(&self, name: &SkillName) -> Option<ListedSkill> {
+        let mut state = self.lock();
+        if state.loadable.contains_key(name) || state.loaded.contains(name) {
+            return None;
+        }
+        let active = state.active.iter().find(|a| a.skill.name == *name)?;
+        let listed = ListedSkill {
+            skill: Arc::clone(&active.skill),
+            trust: active.trust,
+        };
+        state.loadable.insert(name.clone(), listed.clone());
+        Some(listed)
+    }
+
     /// The loads since the last call.
     pub(crate) fn take_loads(&self) -> Vec<Loaded> {
         std::mem::take(&mut self.lock().pending)

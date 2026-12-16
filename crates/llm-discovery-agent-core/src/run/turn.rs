@@ -15,8 +15,8 @@ use crate::config::{Budget, Priority};
 #[cfg(feature = "context")]
 use crate::context::{ContextBudget, FixedCost};
 use crate::context::{
-    ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody,
-    SummaryEnv, SummaryOutcome, View, ViewItem, WindowSource,
+    ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SummaryEnv,
+    SummaryOutcome, View, ViewItem, WindowSource,
 };
 use crate::dispatch::{Dispatched, EventSink, Offered, Prepared, TurnState};
 use crate::error::AgentError;
@@ -33,7 +33,7 @@ use crate::pool::iface::{RefreshBounds, SelectScope, SlotRef};
 use crate::pool::select::for_step;
 use crate::session::project::{self, fenced_content};
 use crate::session::{Busy, NewRecord, RecordFinish, Session, SessionState};
-use crate::skill::{SkillName, SkillRun};
+use crate::skill::{SkillName, SkillRun, section_texts};
 use crate::step::limit::{AfterPermit, Limit, NoRecheck};
 use crate::step::merge::{merge_system, needs_notice};
 use crate::step::repair::IdRepair;
@@ -311,6 +311,8 @@ struct Turn<C> {
     skill_input: Option<TurnInput>,
     /// The `load_skill` calls of the step that ran, with the skill each one loaded.
     loaded_calls: Vec<(String, SkillName)>,
+    /// `CatalogueTrimmed` was emitted in this turn.
+    catalogue_warned: bool,
 }
 
 impl<C: Send + Sync + 'static> Turn<C> {
@@ -420,6 +422,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             skills: None,
             skill_input: None,
             loaded_calls: Vec::new(),
+            catalogue_warned: false,
         })
     }
 
@@ -922,11 +925,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if let Some(text) = &self.agent.system {
             system.push(text.clone());
         }
-        for section in &sections {
-            if let SectionBody::Text { text } = &section.body {
-                system.push(text.clone());
-            }
-        }
+        system.extend(section_texts(
+            &sections,
+            &self.agent.config.notices,
+            self.agent.config.skills.tool_name.as_str(),
+        ));
         let mut view = Vec::new();
         if !system.is_empty() {
             view.push(ViewItem::new(
@@ -1070,7 +1073,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 let mut input = FitInput::new(&self.slot, &proto, &self.sections, &config.notices)
                     .with_step(index)
                     .with_priority(self.priority)
-                    .with_skill_tool(config.skills.tool_name.as_str());
+                    .with_skill_tool(config.skills.tool_name.as_str())
+                    .with_catalogue_limits(
+                        config.skills.catalogue_budget,
+                        config.skills.description_trim_chars as usize,
+                    );
                 if let Some(system) = self.agent.system.as_deref() {
                     input = input.with_system(system);
                 }
@@ -1144,6 +1151,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     .await;
                 self.fit = Some(report.clone());
             }
+            self.apply_fit_to_skills(report).await;
             if report.budget.source == WindowSource::Assumed && !self.window_warned {
                 self.window_warned = true;
                 obs::window_assumed(&self.info, report.budget.window);
