@@ -119,10 +119,13 @@ crate behind.
 The agent crates' requirements on `llm-discovery` and `llm-discovery-client` carry a trailing
 `# floor: X.Y.Z (...)` marker naming the version that first has the API the agent uses. The local
 versions of those two crates are not hand-bumped, so the numeric requirement cannot go above the
-local version until a release moves it. In the release PR the requirement is raised to the marker
-(release-plz does this when it bumps the crate; otherwise do it by hand), and `dep-floors` blocks the
-release PR until it is. A requirement at or above the marker is accepted, so markers stay in place
-after the release.
+local version until a release moves it. Two rules apply, both checked by `cargo xtask check-deps`,
+which runs on every PR. Before a release (the dependency's local version is below the marker), the
+requirement may not exceed the marker. Once the local version reaches the marker, the requirement
+must be at or above it, so the release PR raises it to the marker (release-plz does this when it
+bumps the crate; otherwise do it by hand). `dep-floors` is the second line: it blocks the release PR
+until the lower bound builds. A requirement above the marker is accepted after the release, so
+markers stay in place.
 
 Requirements between the crates are `major.minor` (for example `"0.2"`) unless a newer patch is
 needed. The `dep-floors` job builds every lower bound, so a requirement that is too low fails there
@@ -144,7 +147,7 @@ cargo-semver-checks compares `llm-discovery` (default features plus `blocking`) 
 `llm-discovery-client` and both agent crates (default features plus `blocking` and `schemars`)
 against their previous versions on crates.io, in the CI `semver` job (a required check) and in
 `release.yml`. The check covers every library crate. A crate that has no version on crates.io yet is
-skipped, which is what the agent crates do until their first publish. It never covers `unstable-provider-dsl` or the test
+skipped. It never covers `unstable-provider-dsl` or the test
 hooks.
 
 ## Repository setup (reference)

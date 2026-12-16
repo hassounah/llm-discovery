@@ -49,7 +49,7 @@ listeners only; never point a test at a real network.
 | package | `cargo package -p llm-discovery -p llm-discovery-tui -p llm-discovery-client -p llm-discovery-agent-core -p llm-discovery-agent --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
 | api-scan | `cargo xtask api-scan` |
 | docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
-| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking`, and the same for `llm-discovery-client`, `llm-discovery-agent-core` and `llm-discovery-agent` with `--features blocking,schemars` (it needs a published version to compare against, so the agent crates skip until their first release) |
+| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking`, and the same for `llm-discovery-client`, `llm-discovery-agent-core` and `llm-discovery-agent` with `--features blocking,schemars` (it needs a published version to compare against, so a crate with no version on crates.io is skipped) |
 | pr-title | `bash .github/scripts/check-pr-title.sh "<title>"` (and `--self-test` for the script's own table) |
 
 Live tests (ignored by default) run a crate against a real server: `LLM_DISCOVERY_<CRATE>_LIVE=<base-url> LLM_DISCOVERY_<CRATE>_LIVE_MODEL=<id> cargo test -p <crate> --test live -- --ignored`, where `<CRATE>` is `CLIENT` or `AGENT` and `<crate>` is `llm-discovery-client` or `llm-discovery-agent-core`.
@@ -115,14 +115,15 @@ scrolls`), not what you did (`fix stuff`), and do not put links or `@` mentions 
 
 If your change breaks the public API of `llm-discovery`, `llm-discovery-client` or an agent crate (the two agent crates are bumped together, and the facade's pin on `llm-discovery-agent-core` stays exact), the `semver` job fails, and the bump is
 yours: release-plz's own semver check is off. In the same pull request, use a `!` title and bump the
-version to the next minor, with all three edits together, because Cargo rejects a path dependency
-whose requirement no longer matches:
+version to the next minor, with every edit in this list together, because Cargo rejects a path
+dependency whose requirement no longer matches:
 
 1. the crate's version: `[workspace.package] version` in the root `Cargo.toml` for `llm-discovery`, or `version` in `crates/llm-discovery-client/Cargo.toml` for the client (a breaking `llm-discovery` release is a breaking client release too, so bump both);
 2. the `version = "..."` requirement on the bumped crate in the crates that depend on it (the TUI, the client and `xtask`);
-3. `Cargo.lock`, with `cargo update --workspace`.
+3. `Cargo.lock`, with `cargo update --workspace`;
+4. for the agent group only, the facade's exact `=` pin on `llm-discovery-agent-core`, which moves with the group.
 
-Or change only item 1 and run `release-plz update`, which rewrites items 2 and 3. If two pull
+Or change only item 1 and run `release-plz update`, which rewrites items 2 to 4. If two pull
 requests that break the API are open at the same time, the second to merge must rebase onto `main`
 and drop its own version bump (the first one already moved the version); otherwise the edits
 conflict or skip a minor.
