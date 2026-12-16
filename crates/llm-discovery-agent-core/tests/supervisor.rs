@@ -696,11 +696,200 @@ async fn the_turn_handle_gives_the_id_the_events_and_the_outcome() {
 #[tokio::test]
 async fn outcome_drops_the_events_still_queued() {
     let (_, agent) = agent_of(MockChatModel::new("m").reply(said("hello")));
-    let sup = Supervisor::new(SupervisorConfig::new());
+    // a buffer of one: if the handle kept its receiver, the second event would find the channel full and detach
+    // the consumer; a dropped receiver is a closed channel, which is not counted
+    let sup = Supervisor::new(SupervisorConfig::new().with_event_buffer(1));
     let session = Session::transient();
     let handle = start(&sup, &agent, &session, "hi").unwrap();
     let outcome = handle.outcome().await.unwrap();
     assert!(matches!(outcome.stop, StopReason::Completed));
+    assert_eq!(sup.stats().detached, 0, "outcome() dropped the receiver");
+}
+
+// ------------------------------------------------------------------------------------------ 4.1 review fixes
+
+/// A store whose append number `block_at` never returns. An append counts as in flight while its future is alive,
+/// so an aborted (dropped) append is no longer in flight, and two live appends at once trip `overlapped`.
+struct Blocking {
+    inner: MemoryStore,
+    appends: AtomicUsize,
+    block_at: usize,
+    in_flight: Arc<AtomicUsize>,
+    overlapped: Arc<AtomicBool>,
+}
+
+struct InFlight(Arc<AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl HistoryStore for Blocking {
+    fn load<'a>(
+        &'a self,
+        id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(SessionState, LoadReport), StoreError>> {
+        self.inner.load(id)
+    }
+
+    fn append<'a>(
+        &'a self,
+        id: &'a SessionId,
+        record: NewRecord,
+    ) -> BoxFuture<'a, Result<Record, StoreError>> {
+        Box::pin(async move {
+            let n = self.appends.fetch_add(1, Ordering::SeqCst);
+            if self.in_flight.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.overlapped.store(true, Ordering::SeqCst);
+            }
+            let _live = InFlight(Arc::clone(&self.in_flight));
+            if n == self.block_at {
+                std::future::pending::<()>().await;
+            }
+            self.inner.append(id, record).await
+        })
+    }
+
+    fn lock<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<StoreLock, StoreError>> {
+        self.inner.lock(id)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_in_the_middle_of_an_append_still_closes_the_store_once_without_overlap() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let overlapped = Arc::new(AtomicBool::new(false));
+    // appends: 0 the human message, 1 the step's reply, 2 the tool result, which never returns
+    let blocking = Arc::new(Blocking {
+        inner: MemoryStore::new(),
+        appends: AtomicUsize::new(0),
+        block_at: 2,
+        in_flight: Arc::clone(&in_flight),
+        overlapped: Arc::clone(&overlapped),
+    });
+    let store: Arc<dyn HistoryStore> = blocking.clone();
+    let session = open(&store, "blocked").await;
+    let (_, b) = builder(
+        MockChatModel::new("m")
+            .reply(asks(vec![call("c1", "t")]))
+            .reply(said("never")),
+    );
+    let agent = b.build().unwrap();
+    let config = SupervisorConfig::new()
+        .with_turn_timeout(Some(Duration::from_secs(10)))
+        .with_grace(Duration::from_secs(5));
+    let sup = Supervisor::new(config);
+    let handle = start(&sup, &agent, &session, "go").unwrap();
+    let outcome = handle.outcome().await.unwrap();
+    assert_eq!(cancelled_with(&outcome), Some(&CancelReason::Watchdog));
+    let ends: Vec<_> = records(&store, session.id())
+        .await
+        .into_iter()
+        .filter(|r| matches!(r, Record::TurnEnd { .. }))
+        .collect();
+    assert_eq!(ends.len(), 1, "written exactly once: {ends:?}");
+    let Record::TurnEnd {
+        usage, recovered, ..
+    } = &ends[0]
+    else {
+        unreachable!()
+    };
+    assert!(!recovered && !usage.complete);
+    // what the supervisor counted from the events is what it wrote and reported
+    assert_eq!(usage.tool_calls, 1, "{usage:?}");
+    assert_eq!(outcome.usage, *usage);
+    assert!(
+        !overlapped.load(Ordering::SeqCst),
+        "the closing append started while the aborted one was alive"
+    );
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(sup.stats(), SupervisorStats::default());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_turn_the_watchdog_aborts_gives_its_slot_to_the_next_one() {
+    let slow = slow_agent(
+        MockChatModel::new("m").reply(said("never")),
+        Duration::from_secs(3600),
+    );
+    let (_, quick) = agent_of(MockChatModel::new("q").reply(said("ok")));
+    let config = SupervisorConfig::new()
+        .with_turn_timeout(Some(Duration::from_secs(10)))
+        .with_grace(Duration::from_secs(5));
+    let sup = Supervisor::new(config);
+    let (a, b) = (Session::transient(), Session::transient());
+    let first = start_background(&sup, &slow, &a, "a").unwrap();
+    let second = start_background(&sup, &quick, &b, "b").unwrap();
+    assert_eq!(sup.stats().queued, 1);
+    let aborted = first.outcome().await.unwrap();
+    assert_eq!(cancelled_with(&aborted), Some(&CancelReason::Watchdog));
+    let ran = second.outcome().await.unwrap();
+    assert!(ran.stop.is_completed());
+    assert_eq!(sup.stats(), SupervisorStats::default());
+}
+
+/// On a multi-thread runtime a restart right after the outcome of a cancelled queued turn must not be refused:
+/// the busy mark is released before the outcome is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_right_after_a_queued_cancel_is_not_session_busy() {
+    let (_, hang) = agent_of(MockChatModel::new("h").hang());
+    let sup = Supervisor::new(SupervisorConfig::new());
+    let holder = Session::transient();
+    let mut first = start_background(&sup, &hang, &holder, "hold").unwrap();
+    until_step(&mut first).await;
+    for round in 0..200 {
+        let queued = Session::transient();
+        let waiting = start_background(&sup, &hang, &queued, "wait").unwrap();
+        waiting.cancel(CancelReason::User);
+        let outcome = waiting.outcome().await.unwrap();
+        assert_eq!(cancelled_with(&outcome), Some(&CancelReason::User));
+        let (_, quick) = agent_of(MockChatModel::new("q").reply(said("ok")));
+        let again = start(&sup, &quick, &queued, "later");
+        assert!(again.is_ok(), "round {round}: {:?}", again.err());
+        again.unwrap().outcome().await.unwrap();
+    }
+    first.cancel(CancelReason::User);
+    first.outcome().await.unwrap();
+}
+
+/// Cancels queued turns while their grants are in flight, on several threads. The background count never goes
+/// over the cap, and every count is back to zero at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_queued_turns_while_grants_are_in_flight_keeps_the_slot_counts_exact() {
+    // one hanging reply for each turn that may reach the model
+    let model = (0..40).fold(MockChatModel::new("h"), |model, _| model.hang());
+    let (_, hang) = agent_of(model);
+    let config = SupervisorConfig::new().with_background_slots(NonZeroUsize::new(2).unwrap());
+    let sup = Supervisor::new(config);
+    let mut handles = Vec::new();
+    for _ in 0..40 {
+        handles.push(start_background(&sup, &hang, &Session::transient(), "go").unwrap());
+        assert!(sup.stats().background <= 2);
+    }
+    let mut tasks = Vec::new();
+    for (n, handle) in handles.into_iter().enumerate() {
+        let sup = sup.clone();
+        tasks.push(tokio::spawn(async move {
+            if n % 3 != 0 {
+                tokio::task::yield_now().await;
+            }
+            handle.cancel(CancelReason::User);
+            assert!(sup.stats().background <= 2);
+            handle.outcome().await.unwrap()
+        }));
+    }
+    for task in tasks {
+        let outcome = task.await.unwrap();
+        assert_eq!(
+            cancelled_with(&outcome),
+            Some(&CancelReason::User),
+            "{:?}",
+            outcome.stop
+        );
+    }
+    assert_eq!(sup.stats(), SupervisorStats::default());
 }
 
 #[tokio::test]

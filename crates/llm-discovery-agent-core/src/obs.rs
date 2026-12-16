@@ -535,6 +535,12 @@ pub(crate) fn close_failed(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "could not close the turn in the store");
 }
 
+/// The store did not answer within the grace period while the supervisor closed a turn (WARN). The lease is
+/// released anyway; the next admission closes the turn (D84).
+pub(crate) fn close_timed_out(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "the store did not answer in time while closing the turn");
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{Arc, Mutex};

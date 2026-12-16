@@ -76,7 +76,9 @@ impl SupervisorConfig {
         self
     }
 
-    /// Sets the background reserve.
+    /// Sets the background reserve: the number of `background_slots` kept free for interactive turns. It only
+    /// lowers the background cap (`background_slots - reserve`, and at least 1); interactive turns are limited
+    /// by `max_interactive` alone.
     #[must_use]
     pub fn with_background_reserve(mut self, n: usize) -> Self {
         self.background_reserve = n;
@@ -161,7 +163,9 @@ pub enum AdmissionError {
 pub struct DrainReport {
     /// Turns that finished by themselves.
     pub finished: usize,
-    /// Turns that were still running at the timeout and were aborted.
+    /// Turns that were still running at the timeout and were cancelled with `Shutdown`. This counts the turns
+    /// that were asked to stop; it does not say whether each one stopped by itself or the watchdog had to abort
+    /// it after the grace period.
     pub aborted: usize,
 }
 
@@ -196,6 +200,8 @@ struct Waiter {
 struct State {
     closed: bool,
     next_id: u64,
+    /// Turns admitted and not yet ended (a lease exists), whether or not they are in `live` yet.
+    admitted: usize,
     interactive: usize,
     background: usize,
     detached: usize,
@@ -229,12 +235,19 @@ impl Shared {
             let Some(waiter) = state.queue.pop_front() else {
                 break;
             };
+            // The slot is counted for the waiter's lease now. When the waiter's task is gone (the send fails),
+            // the slot is not given back here: the lease is still alive and gives it back once, in its drop.
             state.background += 1;
-            if waiter.grant.send(()).is_err() {
-                state.background -= 1;
-            }
+            let _ = waiter.grant.send(());
         }
     }
+}
+
+/// Gives back one of a counter's units. A counter that is already 0 is a bug: it is a debug assertion, and
+/// stays at 0 in a release build.
+fn release(count: &mut usize) {
+    debug_assert!(*count > 0, "a slot or a turn was released twice");
+    *count = count.saturating_sub(1);
 }
 
 /// A turn's place in the supervisor. Dropping it frees the slot and the registry entry, whatever way the turn
@@ -252,15 +265,17 @@ impl Drop for Lease {
         {
             let mut state = self.shared.lock();
             state.live.remove(&self.id);
+            release(&mut state.admitted);
             match (self.class, self.running) {
-                (Class::Interactive, _) => state.interactive = state.interactive.saturating_sub(1),
-                (Class::Background, true) => state.background = state.background.saturating_sub(1),
+                (Class::Interactive, _) => release(&mut state.interactive),
+                (Class::Background, true) => release(&mut state.background),
                 (Class::Background, false) => {
                     let queued = state.queue.len();
                     state.queue.retain(|waiter| waiter.id != self.id);
                     if state.queue.len() == queued {
-                        // not in the queue: the grant was already given, and the slot with it
-                        state.background = state.background.saturating_sub(1);
+                        // not in the queue: the grant was given, and the slot with it. This is the one place
+                        // that gives it back (a grant nobody received is not given back in `dispatch`)
+                        release(&mut state.background);
                     }
                 }
             }
@@ -424,6 +439,24 @@ async fn close_turn(
     }
 }
 
+/// `close_turn`, bounded by `grace`: a store that hangs must not hold the lease, and with it the drain. On a
+/// timeout the lease is released and the next admission closes the turn instead (D84).
+async fn close_within(
+    grace: Duration,
+    session: &Session,
+    turn: &TurnId,
+    stop: StopReason,
+    usage: UsageTotals,
+    recovered: bool,
+) {
+    if tokio::time::timeout(grace, close_turn(session, turn, stop, usage, recovered))
+        .await
+        .is_err()
+    {
+        obs::close_timed_out(turn);
+    }
+}
+
 /// The task that watches one turn: waits for a slot, runs the turn, enforces the timeout and the grace period,
 /// and closes the store when the turn did not.
 async fn supervise<F>(mut watch: Watch, work: F)
@@ -440,6 +473,9 @@ where
             let reason = watch.stop.reason().unwrap_or(CancelReason::Shutdown);
             let outcome = RunOutcome::new(watch.turn.clone(), StopReason::Cancelled { reason });
             let event = AgentEvent::Finished(outcome.clone());
+            // the turn never ran, and `work` holds the session's busy mark: free it before the outcome is
+            // delivered, so a caller who restarts at once is not refused (D49)
+            drop(work);
             watch.finish(Ok(outcome), Some(event));
             return;
         }
@@ -464,8 +500,13 @@ where
             joined = &mut driver => Ended::from(joined),
             () = sleep(grace) => {
                 driver.abort();
-                let _ = (&mut driver).await;
-                Ended::Aborted
+                // the turn may have finished in the same instant: its result is kept, and `Aborted` is
+                // reported only when the abort actually took the task
+                match (&mut driver).await {
+                    Ok(result) => Ended::Done(Box::new(result)),
+                    Err(error) if error.is_panic() => Ended::Panicked,
+                    Err(_) => Ended::Aborted,
+                }
             }
         },
     };
@@ -480,7 +521,7 @@ where
             let stop = StopReason::Cancelled {
                 reason: CancelReason::Interrupted,
             };
-            close_turn(&watch.session, &watch.turn, stop, usage, true).await;
+            close_within(grace, &watch.session, &watch.turn, stop, usage, true).await;
             let failed = || AgentError::internal("the turn panicked");
             watch.finish(Err(failed()), Some(AgentEvent::Failed(failed())));
         }
@@ -495,7 +536,15 @@ where
             let stop = StopReason::Cancelled {
                 reason: CancelReason::Watchdog,
             };
-            close_turn(&watch.session, &watch.turn, stop.clone(), usage, false).await;
+            close_within(
+                grace,
+                &watch.session,
+                &watch.turn,
+                stop.clone(),
+                usage,
+                false,
+            )
+            .await;
             let outcome = RunOutcome::new(watch.turn.clone(), stop).with_usage(usage);
             let event = AgentEvent::Finished(outcome.clone());
             watch.finish(Ok(outcome), Some(event));
@@ -507,6 +556,10 @@ where
 ///
 /// Cheap to clone; clones share the slots. `start`, `start_background` and `drain` need a tokio runtime. The
 /// scheduler stays in the app: the supervisor answers "run this now, at this priority", not "when".
+///
+/// A panic that escapes a turn is caught and the turn ends with `AgentError::Internal`; the payload is never
+/// read or logged here. A library cannot change the process-wide panic hook, so the app's hook (the default one
+/// prints the payload to stderr) decides what a panic prints.
 ///
 /// # Example
 ///
@@ -566,6 +619,8 @@ impl Supervisor {
     /// Starts a background turn. It waits first in first out for one of `background_slots` slots (less the
     /// reserve), so low-priority work cannot take the last slot. The session is busy while the turn waits.
     ///
+    /// The queue has no cap of its own: each queued turn holds a session, so the number of sessions bounds it.
+    ///
     /// # Errors
     ///
     /// `AdmissionError::Closed` and `SessionBusy`.
@@ -624,6 +679,7 @@ impl Supervisor {
         let busy = session.begin().ok_or(AdmissionError::SessionBusy)?;
         let id = state.next_id;
         state.next_id += 1;
+        state.admitted += 1;
         let slot = match class {
             Class::Interactive => {
                 state.interactive += 1;
@@ -663,7 +719,15 @@ impl Supervisor {
         let (tx, events) = mpsc::channel(self.shared.config.event_buffer.max(1));
         let (done, outcome) = oneshot::channel();
         let usage = Arc::new(Mutex::new(UsageTotals::new()));
-        self.shared.lock().live.insert(lease.id, stop.clone());
+        {
+            let mut state = self.shared.lock();
+            state.live.insert(lease.id, stop.clone());
+            // `stop_all` or `drain` may have run between admission and here: this turn was not in `live` for
+            // them, so it is stopped now
+            if state.closed {
+                stop.cancel(CancelReason::Shutdown);
+            }
+        }
         let feed = Feed {
             tx: tx.clone(),
             usage: Arc::clone(&usage),
@@ -709,7 +773,7 @@ impl Supervisor {
         let started = {
             let mut state = self.shared.lock();
             state.closed = true;
-            state.live.len()
+            state.admitted
         };
         if tokio::time::timeout(timeout, self.idle()).await.is_ok() {
             return DrainReport {
@@ -729,13 +793,13 @@ impl Supervisor {
         }
     }
 
-    /// Resolves when no turn is registered.
+    /// Resolves when no turn is admitted: a turn counts from its admission, not from its registration in `live`.
     async fn idle(&self) {
         loop {
             let notified = self.shared.idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.shared.lock().live.is_empty() {
+            if self.shared.lock().admitted == 0 {
                 return;
             }
             notified.await;
@@ -819,9 +883,12 @@ impl fmt::Debug for TurnHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::SessionId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::error::StoreError;
+    use crate::ids::{BoxFuture, SessionId};
     use crate::obs::tests::tracing_subscriber_shim::{Capture, with_default};
-    use crate::session::{HistoryStore, MemoryStore, Record};
+    use crate::session::{HistoryStore, LoadReport, MemoryStore, Record, SessionState};
     use llm_discovery_client::Message;
 
     #[test]
@@ -1047,5 +1114,273 @@ mod tests {
         drop(granted.slot);
         drop(granted.lease);
         assert_eq!(supervisor.stats(), SupervisorStats::default());
+    }
+
+    #[test]
+    fn a_grant_nobody_received_is_given_back_once_by_its_lease() {
+        let config = SupervisorConfig::new().with_background_slots(NonZeroUsize::new(2).unwrap());
+        let supervisor = Supervisor::new(config);
+        let admit = |_: usize| {
+            supervisor
+                .admit(&Session::transient(), Class::Background)
+                .unwrap()
+        };
+        let (a, b, c, d, e) = (admit(0), admit(1), admit(2), admit(3), admit(4));
+        let counts = || {
+            let stats = supervisor.stats();
+            (stats.background, stats.queued)
+        };
+        assert_eq!(counts(), (2, 3));
+        // c's task is gone before its grant arrives (a cancelled queued turn), and its lease is still alive
+        drop(c.slot);
+        drop(a.lease);
+        // the grant went to c and failed; c's lease holds that slot until it drops, so d keeps waiting
+        assert_eq!(
+            counts(),
+            (2, 2),
+            "the slot was given back twice or too early"
+        );
+        drop(c.lease);
+        assert_eq!(counts(), (2, 1), "the slot went on to d");
+        for lease in [b.lease, d.lease, e.lease] {
+            drop(lease);
+            assert!(supervisor.stats().background <= 2);
+        }
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_waits_for_a_turn_that_is_admitted_but_not_yet_registered() {
+        let supervisor = Supervisor::new(SupervisorConfig::new());
+        let session = Session::transient();
+        let admitted = supervisor.admit(&session, Class::Interactive).unwrap();
+        let drainer = {
+            let supervisor = supervisor.clone();
+            tokio::spawn(async move { supervisor.drain(Duration::from_secs(60)).await })
+        };
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !drainer.is_finished(),
+            "drain returned while a turn was admitted"
+        );
+        drop(admitted);
+        let report = drainer.await.unwrap();
+        assert_eq!(
+            report,
+            DrainReport {
+                finished: 1,
+                aborted: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_registered_after_stop_all_is_cancelled_with_shutdown() {
+        let supervisor = Supervisor::new(SupervisorConfig::new());
+        let session = Session::transient();
+        let admitted = supervisor.admit(&session, Class::Interactive).unwrap();
+        // stop_all runs between admission and registration: the turn is not in `live` for it
+        supervisor.stop_all(CancelReason::Shutdown);
+        let stop = StopHandle::new();
+        let watcher = stop.clone();
+        let busy = admitted.busy;
+        let turn = TurnId::generate();
+        let handle = supervisor.spawn_turn(
+            &session,
+            turn.clone(),
+            stop,
+            admitted.lease,
+            admitted.slot,
+            move |_feed| async move {
+                let _busy = busy;
+                watcher.token().cancelled().await;
+                let reason = watcher.reason().unwrap_or(CancelReason::User);
+                Ok(RunOutcome::new(turn, StopReason::Cancelled { reason }))
+            },
+        );
+        let outcome = handle.outcome().await.unwrap();
+        assert!(
+            matches!(
+                outcome.stop,
+                StopReason::Cancelled {
+                    reason: CancelReason::Shutdown
+                }
+            ),
+            "{:?}",
+            outcome.stop
+        );
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_finishes_as_the_grace_ends_keeps_its_result() {
+        // timeout 1 s + grace 1 s: the turn ends at exactly 2 s, when the grace timer fires. Both are ready
+        // together, and either may be picked; the result must not be lost.
+        for round in 0..20 {
+            let config = SupervisorConfig::new()
+                .with_turn_timeout(Some(Duration::from_secs(1)))
+                .with_grace(Duration::from_secs(1));
+            let supervisor = Supervisor::new(config);
+            let session = Session::transient();
+            let admitted = supervisor.admit(&session, Class::Interactive).unwrap();
+            let busy = admitted.busy;
+            let turn = TurnId::generate();
+            let own = turn.clone();
+            let handle = supervisor.spawn_turn(
+                &session,
+                turn,
+                StopHandle::new(),
+                admitted.lease,
+                admitted.slot,
+                move |_feed| async move {
+                    let _busy = busy;
+                    sleep(Duration::from_secs(2)).await;
+                    Ok(RunOutcome::new(own, StopReason::Completed))
+                },
+            );
+            let outcome = handle.outcome().await.unwrap();
+            assert!(
+                outcome.stop.is_completed(),
+                "round {round}: {:?}",
+                outcome.stop
+            );
+        }
+    }
+
+    /// A store whose appends stop answering after the first `allowed` ones.
+    struct Hangs {
+        inner: MemoryStore,
+        allowed: usize,
+        seen: AtomicUsize,
+    }
+
+    impl HistoryStore for Hangs {
+        fn load<'a>(
+            &'a self,
+            id: &'a SessionId,
+        ) -> BoxFuture<'a, Result<(SessionState, LoadReport), StoreError>> {
+            self.inner.load(id)
+        }
+
+        fn append<'a>(
+            &'a self,
+            id: &'a SessionId,
+            record: NewRecord,
+        ) -> BoxFuture<'a, Result<Record, StoreError>> {
+            Box::pin(async move {
+                if self.seen.fetch_add(1, Ordering::SeqCst) >= self.allowed {
+                    std::future::pending::<()>().await;
+                }
+                self.inner.append(id, record).await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_hangs_while_the_turn_is_closed_does_not_hold_the_lease() {
+        let store: Arc<dyn HistoryStore> = Arc::new(Hangs {
+            inner: MemoryStore::new(),
+            allowed: 1,
+            seen: AtomicUsize::new(0),
+        });
+        let session = Session::open_or_create(store, SessionId::new("h").unwrap())
+            .await
+            .unwrap()
+            .session;
+        let config = SupervisorConfig::new().with_grace(Duration::from_secs(5));
+        let supervisor = Supervisor::new(config);
+        let turn = TurnId::generate();
+        session
+            .append(NewRecord::message(turn.clone(), Message::human("hi")))
+            .await
+            .unwrap();
+        let admitted = supervisor.admit(&session, Class::Interactive).unwrap();
+        let busy = admitted.busy;
+        let handle = supervisor.spawn_turn(
+            &session,
+            turn,
+            StopHandle::new(),
+            admitted.lease,
+            admitted.slot,
+            move |_feed| async move {
+                let _busy = busy;
+                explode()
+            },
+        );
+        let result = tokio::time::timeout(Duration::from_secs(600), handle.outcome())
+            .await
+            .expect("the close is bounded by the grace period");
+        assert!(matches!(result, Err(AgentError::Internal { .. })));
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
+        // drain returns at once: nothing is left admitted
+        assert_eq!(
+            supervisor.drain(Duration::from_secs(1)).await,
+            DrainReport::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_turn_that_panics_gives_its_slot_to_the_next_one() {
+        let supervisor = Supervisor::new(SupervisorConfig::new());
+        let (first, second) = (Session::transient(), Session::transient());
+        let a = supervisor.admit(&first, Class::Background).unwrap();
+        let b = supervisor.admit(&second, Class::Background).unwrap();
+        assert_eq!(
+            (supervisor.stats().background, supervisor.stats().queued),
+            (1, 1)
+        );
+        let (busy_a, busy_b) = (a.busy, b.busy);
+        let panicking = supervisor.spawn_turn(
+            &first,
+            TurnId::generate(),
+            StopHandle::new(),
+            a.lease,
+            a.slot,
+            move |_feed| async move {
+                let _busy = busy_a;
+                explode()
+            },
+        );
+        let own = TurnId::generate();
+        let next = {
+            let own = own.clone();
+            supervisor.spawn_turn(
+                &second,
+                own.clone(),
+                StopHandle::new(),
+                b.lease,
+                b.slot,
+                move |_feed| async move {
+                    let _busy = busy_b;
+                    Ok(RunOutcome::new(own, StopReason::Completed))
+                },
+            )
+        };
+        assert!(matches!(
+            panicking.outcome().await,
+            Err(AgentError::Internal { .. })
+        ));
+        // the waiter ran in the slot the panicked turn gave up
+        assert!(next.outcome().await.unwrap().stop.is_completed());
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
+    }
+
+    #[tokio::test]
+    async fn an_admission_dropped_before_its_turn_starts_frees_everything() {
+        // a launch that fails after admission drops what admission handed out
+        let supervisor = Supervisor::new(SupervisorConfig::new());
+        let session = Session::transient();
+        let admitted = supervisor.admit(&session, Class::Background).unwrap();
+        assert!(session.begin().is_none(), "admission took the session");
+        assert_eq!(supervisor.stats().background, 1);
+        drop(admitted);
+        assert_eq!(supervisor.stats(), SupervisorStats::default());
+        assert!(session.begin().is_some(), "the session is free again");
+        assert_eq!(
+            supervisor.drain(Duration::from_secs(1)).await,
+            DrainReport::default()
+        );
     }
 }
