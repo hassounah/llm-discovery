@@ -291,13 +291,17 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
         }
     };
 
-    // strip every fence tag before anything is committed (D81), scrub what the agent scrubs, and cap it
-    // (the scrub comes first: a secret split by a tag is whole again once the tags are gone, so strip last)
+    // strip every fence tag before anything is committed (D81), scrub what the agent scrubs, and cap it. The
+    // scrub runs on both sides of the strip: a tag can split a secret so that the first scrub misses it, and
+    // the strip joins it again, so the committed text is scrubbed last.
     let mut summary = reply.message.text.trim().to_owned();
     if let Some(redactor) = env.redactor {
         summary = redactor.scrub(&summary).into_owned();
     }
-    let summary = strip_tags(&summary, &job.input.notices.fences());
+    let mut summary = strip_tags(&summary, &job.input.notices.fences());
+    if let Some(redactor) = env.redactor {
+        summary = redactor.scrub(&summary).into_owned();
+    }
     let cap = usize::try_from(job.summary.max_tokens)
         .unwrap_or(usize::MAX)
         .saturating_mul(SUMMARY_CHARS_PER_TOKEN);
@@ -403,6 +407,7 @@ mod tests {
                 same_tier_only: false,
                 redactor: None,
                 turn: "t_test",
+                calls_left: None,
             });
         let (_, report) = manager.fit(view, input).await.unwrap();
         (report, session)

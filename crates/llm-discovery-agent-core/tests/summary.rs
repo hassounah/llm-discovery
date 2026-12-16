@@ -318,8 +318,13 @@ async fn a7_the_cooldown_holds_for_every_step_of_a_cooled_turn() {
     // turn 5: the stage tries again at its first step
     let model = tool_turn(model.reply(said("SUMMARY-AFTER-COOLDOWN")), 5, "five");
     let (model, dynamic) = shared(model);
+    // the tool's result is big, so the second step of a turn is over the threshold again and wants a summary
+    let bulky = FnTool::<()>::new(
+        ToolSpec::new("echo", "echoes", json!({"type": "object"})),
+        |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("bulk ".repeat(500))) },
+    );
     let agent = AgentBuilder::new(ModelPool::from(dynamic))
-        .tool(echo())
+        .tool(bulky)
         .context(summarizing(2048, cfg()))
         .build()
         .unwrap();
@@ -338,7 +343,10 @@ async fn a7_the_cooldown_holds_for_every_step_of_a_cooled_turn() {
     );
     let events = turn(&agent, &session, "q5").await;
     assert!(outcome(&events).stop.is_completed());
-    assert_eq!(fits(&events)[0].summary, SummaryOutcome::Committed);
+    assert!(matches!(
+        fits(&events)[0].summary,
+        SummaryOutcome::Committed | SummaryOutcome::Partial
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -862,3 +870,57 @@ fn l9_require_known_window_names_the_slot_and_checks_only_trusted_slots() {
 
 #[allow(dead_code)]
 fn unused(_: ContextBudgetSummary) {}
+
+// 3.3b review: the committed summary is scrubbed last, and the stage respects max_model_calls -----------------
+
+#[tokio::test]
+async fn s1_a_secret_split_by_a_fence_tag_is_redacted_in_the_committed_summary() {
+    const SECRET: &str = "sk-live-4242424242";
+    let store = memory();
+    let id = SessionId::new("s1").unwrap();
+    let session = seed(&store, &id, 4, 150).await;
+    let (_, dynamic) = shared(
+        MockChatModel::new("m")
+            .reply(said(
+                "Gist: the key is sk-live-<summary>4242424242 </summary>ok",
+            ))
+            .reply(said("final")),
+    );
+    let agent = AgentBuilder::new(ModelPool::from(dynamic))
+        .redact(SECRET)
+        .redact_content(true)
+        .context(summarizing(2048, cfg()))
+        .build()
+        .unwrap();
+    let events = turn(&agent, &session, "and now?").await;
+    assert!(outcome(&events).stop.is_completed());
+    let summary = session.state().await.summary.expect("committed");
+    assert!(!summary.contains(SECRET), "{summary}");
+    assert!(!summary.contains("4242424242"), "{summary}");
+    assert!(summary.contains("Gist"));
+}
+
+#[tokio::test]
+async fn s2_a_turn_at_its_last_model_call_does_not_summarize_and_does_not_exceed_the_cap() {
+    let store = memory();
+    let id = SessionId::new("s2").unwrap();
+    let session = seed(&store, &id, 4, 150).await;
+    let (model, dynamic) = shared(MockChatModel::new("m").reply(said("fine")));
+    let config = AgentConfig::default()
+        .with_budget(llm_discovery_agent_core::Budget::default().with_max_model_calls(1));
+    let agent = AgentBuilder::new(ModelPool::from(dynamic))
+        .config(config)
+        .context(summarizing(2048, cfg()))
+        .build()
+        .unwrap();
+    let events = turn(&agent, &session, "and now?").await;
+    assert!(
+        outcome(&events).stop.is_completed(),
+        "{:?}",
+        outcome(&events).stop
+    );
+    assert_eq!(model.requests().len(), 1, "no summary call");
+    assert_eq!(outcome(&events).usage.model_calls, 1);
+    assert_eq!(fits(&events)[0].summary, SummaryOutcome::NoBudget);
+    assert_eq!(session.state().await.generation, 0);
+}

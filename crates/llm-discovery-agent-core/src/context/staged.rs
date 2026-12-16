@@ -279,8 +279,16 @@ impl StagedContext {
                 }
                 _ => false,
             };
+            // a summary call is a model call: it needs room for itself and for the step that follows
+            let no_budget = input
+                .summary_env
+                .and_then(|env| env.calls_left)
+                .is_some_and(|left| left < 2);
             if wanted && cooling {
                 outcome = SummaryOutcome::CoolingDown;
+            } else if wanted && no_budget {
+                obs::summary_skipped_no_budget();
+                outcome = SummaryOutcome::NoBudget;
             } else if wanted && input.session.is_some() && input.summary_env.is_some() {
                 let job = summary::Job {
                     summary: summary_config,
