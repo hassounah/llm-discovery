@@ -9,7 +9,7 @@ listeners only; never point a test at a real network.
 
 - **Stable** (pinned in `rust-toolchain.toml`) for everyday work.
 - **1.85**, the core library's minimum Rust version: `rustup toolchain install 1.85`.
-- **1.97.1**, the minimum Rust version of the client and the terminal UI: `rustup toolchain install 1.97.1`.
+- **1.97.1**, the minimum Rust version of the client's, the agent's and the TUI's: `rustup toolchain install 1.97.1`.
 - **The pinned nightly** named in `.github/workflows/ci.yml` (search for `nightly-`), used only by
   the docs.rs build check and the public API scan.
 
@@ -35,22 +35,24 @@ listeners only; never point a test at a real network.
 | msrv-lib | `cargo +1.85 check -p llm-discovery --all-features --locked` |
 | msrv-tui | `cargo +1.97.1 check -p llm-discovery-tui --all-features --locked` |
 | msrv-client | `cargo +1.97.1 check -p llm-discovery-client --all-features --locked` (and `--no-default-features`) |
-| examples | `cargo build -p llm-discovery-client --examples --all-features --locked`; each example run with no arguments prints its usage and exits with 2 (except `mock`, which needs no arguments and exits 0) |
+| msrv-agent | `cargo +1.97.1 check -p llm-discovery-agent-core -p llm-discovery-agent --all-features --locked` (and `--no-default-features`) |
+| check-diagnostics | `cargo xtask check-diagnostics` (the agent's `on_unimplemented` messages and error texts) |
+| examples | `cargo build -p llm-discovery-client -p llm-discovery-agent --examples --all-features --locked`; each example run with no arguments prints its usage and exits with 2 (except `mock`, which needs no arguments and exits 0) |
 | dep-floors | `cargo xtask check-floors` (blocking only on a release PR) |
 | release-set | `shellcheck .github/scripts/release-set.sh && bash .github/scripts/release-set.sh --self-test` |
 | deny | `cargo deny check bans sources licenses` (and `cargo deny check advisories`) |
 | check-deps, check-actions | `cargo xtask check-deps`, `cargo xtask check-actions` |
 | gitleaks | `gitleaks git --config .gitleaks.toml --redact .` |
-| hack | `cargo hack --feature-powerset --no-dev-deps -p llm-discovery check` |
+| hack | `cargo hack --feature-powerset --no-dev-deps -p llm-discovery check` (the same for `llm-discovery-client`, and for `llm-discovery-agent-core` with `--exclude-features __test-support`) |
 | docs-stable | `cargo doc --no-deps --workspace --locked` |
 | docs-nightly | `cargo +<pinned nightly> doc --no-deps -p llm-discovery --all-features --locked` |
-| package | `cargo package -p llm-discovery -p llm-discovery-tui -p llm-discovery-client --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
+| package | `cargo package -p llm-discovery -p llm-discovery-tui -p llm-discovery-client -p llm-discovery-agent-core -p llm-discovery-agent --locked && cargo xtask check-package` (commit first: it refuses a dirty tree) |
 | api-scan | `cargo xtask api-scan` |
 | docs | `cargo xtask docs --check` (`cargo xtask docs` rewrites the generated provider table) |
-| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking`, and the same for `llm-discovery-client` with `--features blocking,schemars` (it needs a published version to compare against) |
+| semver | `cargo semver-checks --package llm-discovery --default-features --features blocking`, and the same for `llm-discovery-client`, `llm-discovery-agent-core` and `llm-discovery-agent` with `--features blocking,schemars` (it needs a published version to compare against, so the agent crates skip until their first release) |
 | pr-title | `bash .github/scripts/check-pr-title.sh "<title>"` (and `--self-test` for the script's own table) |
 
-Live tests (ignored by default) run the client against a real server: `LLM_DISCOVERY_CLIENT_LIVE=<base-url> LLM_DISCOVERY_CLIENT_LIVE_MODEL=<id> cargo test -p llm-discovery-client --test live -- --ignored`.
+Live tests (ignored by default) run a crate against a real server: `LLM_DISCOVERY_<CRATE>_LIVE=<base-url> LLM_DISCOVERY_<CRATE>_LIVE_MODEL=<id> cargo test -p <crate> --test live -- --ignored`, where `<CRATE>` is `CLIENT` or `AGENT` and `<crate>` is `llm-discovery-client` or `llm-discovery-agent-core`.
 
 Set `CARGO_INCREMENTAL=0` if disk space is tight: incremental caches grow to many gigabytes.
 
@@ -111,7 +113,7 @@ scrolls`), not what you did (`fix stuff`), and do not put links or `@` mentions 
 
 ### Breaking changes
 
-If your change breaks the public API of `llm-discovery` or `llm-discovery-client`, the `semver` job fails, and the bump is
+If your change breaks the public API of `llm-discovery`, `llm-discovery-client` or an agent crate (the two agent crates are bumped together, and the facade's pin on `llm-discovery-agent-core` stays exact), the `semver` job fails, and the bump is
 yours: release-plz's own semver check is off. In the same pull request, use a `!` title and bump the
 version to the next minor, with all three edits together, because Cargo rejects a path dependency
 whose requirement no longer matches:

@@ -5,6 +5,8 @@ chat, streaming, tool calls, structured output and embeddings, over Ollama's nat
 OpenAI-compatible API that vLLM, llama.cpp, SGLang, LM Studio and others serve. The backend is private: no
 third-party type appears in this crate's public API.
 
+- To run an agent loop (tools, skills, approvals, sessions) over these models, see
+  [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent).
 - Semver: the crate is 0.x. Minor releases may contain breaking changes (see the
   [changelog](https://github.com/hassounah/llm-discovery/blob/main/crates/llm-discovery-client/CHANGELOG.md)).
 - Except the
