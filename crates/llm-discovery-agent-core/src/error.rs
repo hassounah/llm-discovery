@@ -9,6 +9,7 @@ use llm_discovery::{EndpointUrlError, sanitize_display, sanitize_multiline};
 use llm_discovery_client::ClientError;
 
 use crate::ids::{NameError, SessionId};
+use crate::redact::Redactor;
 use crate::session::SkipReason;
 use crate::skill::SkillError;
 use crate::supervisor::AdmissionError;
@@ -217,6 +218,27 @@ impl StoreError {
             reason: sanitize_display(&reason).into_owned(),
         }
     }
+
+    /// The error with a `Backend` reason scrubbed by the agent's redactor: a third-party store can put anything
+    /// in a reason, such as a connection string with a password. Paths and the other variants stay as they are.
+    pub(crate) fn scrubbed(self, redactor: &Redactor) -> Self {
+        match self {
+            Self::Backend { reason } => Self::Backend {
+                reason: redactor.scrub(&reason).into_owned(),
+            },
+            other => other,
+        }
+    }
+}
+
+impl AgentError {
+    /// The error with a store failure's `Backend` reason scrubbed (see [`StoreError::scrubbed`]).
+    pub(crate) fn scrubbed(self, redactor: &Redactor) -> Self {
+        match self {
+            Self::Store(error) => Self::Store(error.scrubbed(redactor)),
+            other => other,
+        }
+    }
 }
 
 /// The class of an [`AgentError`].
@@ -373,7 +395,7 @@ mod tests {
     #[test]
     fn errors_md_has_an_entry_for_every_variant_of_every_error_and_reason_enum() {
         let page = include_str!("../docs/errors.md");
-        let sources: [(&str, &str, &[&str]); 7] = [
+        let sources: [(&str, &str, &[&str]); 9] = [
             (
                 include_str!("error.rs"),
                 "error.rs",
@@ -403,8 +425,14 @@ mod tests {
             (
                 include_str!("event.rs"),
                 "event.rs",
-                &["Warning", "SkillHiddenReason"],
+                &["Warning", "SkillHiddenReason", "ResetReason"],
             ),
+            (
+                include_str!("session/record.rs"),
+                "session/record.rs",
+                &["SkipReason"],
+            ),
+            (include_str!("ids.rs"), "ids.rs", &["NameKind"]),
             (
                 include_str!("skill/mod.rs"),
                 "skill/mod.rs",
@@ -445,7 +473,9 @@ mod tests {
             }
         }
         // a guard that reads nothing guards nothing
-        assert!(checked >= 70, "only {checked} variants were checked");
+        assert!(checked >= 90, "only {checked} variants were checked");
+        // the client's classes are linked, not copied
+        assert!(page.contains("`ErrorKind`") && page.contains("`llm-discovery-client` crate"));
         // the two ideas the page must explain
         assert!(page.contains("NoSuitableModel") && page.contains("ModelFailed"));
         assert!(page.contains("first event"));

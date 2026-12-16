@@ -206,6 +206,7 @@ pub(crate) async fn run<C: Send + Sync + 'static>(mut setup: TurnSetup<C>, emitt
         Some(session) => match admit(session, setup.busy.take()).await {
             Ok(binding) => Some(binding),
             Err(error) => {
+                let error = error.scrubbed(&setup.agent.redactor);
                 emitter.emit(AgentEvent::Failed(error)).await;
                 return;
             }
@@ -624,7 +625,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
             record = record.with_retry_of(of);
         }
         binding.wrote = true;
-        binding.session.append(record).await?;
+        let redactor = &self.agent.redactor;
+        binding
+            .session
+            .append(record)
+            .await
+            .map_err(|error| error.scrubbed(redactor))?;
         Ok(())
     }
 

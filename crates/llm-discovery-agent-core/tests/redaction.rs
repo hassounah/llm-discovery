@@ -1,0 +1,224 @@
+//! What the redactor reaches, and what it does not: a store's `Backend` reason and a tool's failure text are
+//! always scrubbed, and `redact_content(true)` alone scrubs what reaches the store.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use llm_discovery_agent_core::mock::MockChatModel;
+use llm_discovery_agent_core::{
+    AgentError, AgentEvent, BoxFuture, FnTool, HistoryStore, LoadReport, MemoryStore, NewRecord,
+    Record, Session, SessionId, SessionState, StoreError, StoreLock, ToolError, ToolOutput,
+    ToolResult, ToolSpec,
+};
+use serde_json::json;
+
+use common::{asks, builder, call, drain, outcome, said};
+
+const SECRET: &str = "hunter2-hunter2-hunter2";
+
+/// A store whose failures carry a connection string with the secret in it, as a third-party backend's might.
+#[derive(Default)]
+struct Leaky {
+    inner: MemoryStore,
+    fail_load: AtomicBool,
+    fail_append: AtomicBool,
+}
+
+fn leak() -> StoreError {
+    StoreError::backend(format!("connect to postgres://app:{SECRET}@db failed"))
+}
+
+impl HistoryStore for Leaky {
+    fn load<'a>(
+        &'a self,
+        id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(SessionState, LoadReport), StoreError>> {
+        Box::pin(async move {
+            if self.fail_load.load(Ordering::SeqCst) {
+                return Err(leak());
+            }
+            self.inner.load(id).await
+        })
+    }
+
+    fn append<'a>(
+        &'a self,
+        id: &'a SessionId,
+        record: NewRecord,
+    ) -> BoxFuture<'a, Result<Record, StoreError>> {
+        Box::pin(async move {
+            if self.fail_append.load(Ordering::SeqCst) {
+                return Err(leak());
+            }
+            self.inner.append(id, record).await
+        })
+    }
+
+    fn lock<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<StoreLock, StoreError>> {
+        self.inner.lock(id)
+    }
+}
+
+fn reason_of(error: &AgentError) -> &str {
+    match error {
+        AgentError::Store(StoreError::Backend { reason, .. }) => reason,
+        other => panic!("a backend store failure expected, got {other:?}"),
+    }
+}
+
+fn failed_event(events: &[AgentEvent]) -> &AgentError {
+    match events.last() {
+        Some(AgentEvent::Failed(error)) => error,
+        other => panic!("a Failed event expected, got {other:?}"),
+    }
+}
+
+async fn open(store: &Arc<Leaky>) -> Session {
+    let store: Arc<dyn HistoryStore> = Arc::clone(store) as _;
+    Session::open_or_create(store, SessionId::new("s").unwrap())
+        .await
+        .unwrap()
+        .session
+}
+
+/// By default, with no `redact_content`: the reason reaches the caller scrubbed, in the event and in `outcome()`.
+#[tokio::test]
+async fn a_backend_reason_with_a_secret_reaches_the_caller_scrubbed() {
+    let store = Arc::new(Leaky::default());
+    let session = open(&store).await;
+    let (_, agent) = builder(MockChatModel::new("m").reply(said("a")).reply(said("b")));
+    let agent = agent.redact(SECRET).build().unwrap();
+    drain(agent.chat(&session, "one")).await;
+
+    // a failed append at the first write of the next turn
+    store.fail_append.store(true, Ordering::SeqCst);
+    let events = drain(agent.chat(&session, "two")).await;
+    let reason = reason_of(failed_event(&events)).to_owned();
+    assert!(!reason.contains(SECRET), "{reason}");
+    assert!(reason.contains("[redacted]"), "{reason}");
+    assert!(
+        reason.contains("postgres://"),
+        "only the secret goes: {reason}"
+    );
+
+    // a failed load at admission, and the same through `outcome()`
+    store.fail_append.store(false, Ordering::SeqCst);
+    store.fail_load.store(true, Ordering::SeqCst);
+    let error = agent.chat(&session, "three").outcome().await.unwrap_err();
+    let reason = reason_of(&error);
+    assert!(!reason.contains(SECRET), "{reason}");
+    assert!(reason.contains("[redacted]"), "{reason}");
+    assert!(!format!("{error:?} {error}").contains(SECRET));
+}
+
+/// Paths are not secrets: a store error that is not `Backend` is left alone.
+#[tokio::test]
+async fn a_locked_store_error_keeps_its_text() {
+    let store = Arc::new(Leaky::default());
+    let first = open(&store).await;
+    let again = Session::open_or_create(
+        Arc::clone(&store) as Arc<dyn HistoryStore>,
+        SessionId::new("s").unwrap(),
+    )
+    .await;
+    assert!(matches!(again, Err(StoreError::Locked { .. })));
+    drop(first);
+}
+
+fn failing_tool(text: &'static str) -> FnTool<()> {
+    FnTool::<()>::new(
+        ToolSpec::new("t", "a tool", json!({"type": "object"})),
+        move |_: serde_json::Value, _cx| async move { Err(ToolError::failed(text)) },
+    )
+}
+
+/// A tool's failure text is scrubbed whatever `redact_content` says.
+#[tokio::test]
+async fn a_tool_failure_is_scrubbed_with_and_without_redact_content() {
+    for redact_content in [false, true] {
+        let (_, agent) = builder(
+            MockChatModel::new("m")
+                .reply(asks(vec![call("c1", "t")]))
+                .reply(said("done")),
+        );
+        let agent = agent
+            .redact(SECRET)
+            .redact_content(redact_content)
+            .tool(failing_tool("the key was hunter2-hunter2-hunter2"))
+            .build()
+            .unwrap();
+        let events = drain(agent.ask("go")).await;
+        let done = outcome(&events);
+        let exchange = &done.steps[0].tools[0];
+        let ToolResult::Error { error, .. } = &exchange.result else {
+            panic!("a failure expected, got {:?}", exchange.result);
+        };
+        let shown = format!("{error:?} {error}");
+        assert!(
+            !shown.contains(SECRET),
+            "redact_content={redact_content}: {shown}"
+        );
+        assert!(shown.contains("[redacted]"), "{shown}");
+    }
+}
+
+/// With `redact_content(true)` and no redactor on the store, what the store holds is scrubbed; by default it is not.
+#[tokio::test]
+async fn redact_content_alone_scrubs_what_reaches_the_store() {
+    let mut held = Vec::new();
+    for redact_content in [false, true] {
+        let store = Arc::new(Leaky::default());
+        let session = open(&store).await;
+        let (_, agent) =
+            builder(MockChatModel::new("m").reply(said(&format!("the key is {SECRET}"))));
+        let agent = agent
+            .redact(SECRET)
+            .redact_content(redact_content)
+            .build()
+            .unwrap();
+        let events = drain(agent.chat(&session, format!("my key is {SECRET}"))).await;
+        assert!(outcome(&events).stop.is_completed());
+        let (state, _) = store.inner.load(session.id()).await.unwrap();
+        held.push(format!("{:?}", state.records));
+    }
+    assert!(
+        held[0].contains(SECRET),
+        "by default the store keeps the text"
+    );
+    assert!(!held[1].contains(SECRET), "{}", held[1]);
+    assert!(held[1].contains("[redacted]"));
+}
+
+/// The tool output with a secret in it: scrubbed only with `redact_content(true)` (the contrast to the failure).
+#[tokio::test]
+async fn tool_output_is_scrubbed_only_with_redact_content() {
+    let mut seen = Vec::new();
+    for redact_content in [false, true] {
+        let tool = FnTool::<()>::new(
+            ToolSpec::new("t", "a tool", json!({"type": "object"})),
+            |_: serde_json::Value, _cx| async {
+                Ok(ToolOutput::text("key hunter2-hunter2-hunter2"))
+            },
+        );
+        let (_, agent) = builder(
+            MockChatModel::new("m")
+                .reply(asks(vec![call("c1", "t")]))
+                .reply(said("done")),
+        );
+        let agent = agent
+            .redact(SECRET)
+            .redact_content(redact_content)
+            .tool(tool)
+            .build()
+            .unwrap();
+        let events = drain(agent.ask("go")).await;
+        let exchange = &outcome(&events).steps[0].tools[0];
+        seen.push(serde_json::to_string(&exchange.result).unwrap());
+    }
+    assert!(seen[0].contains(SECRET), "{}", seen[0]);
+    assert!(!seen[1].contains(SECRET), "{}", seen[1]);
+}

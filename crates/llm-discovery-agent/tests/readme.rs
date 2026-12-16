@@ -107,8 +107,9 @@ fn the_security_section_has_its_statements() {
 #[test]
 fn the_redaction_statements_say_what_the_defaults_are() {
     for statement in [
-        "failure messages, notices and store errors are always scrubbed",
-        "message text and reasoning in events and outcomes are scrubbed only with `redact_content(true)`, which is off by default",
+        "always scrubbed, with no switch: a tool's refusal or failure text, a model failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a turn reports",
+        "Notices are your own text and file paths are not secrets, so neither is scrubbed",
+        "tool arguments, output and errors, and the human input a store keeps are scrubbed only with `redact_content(true)`, which is off by default",
         "session files are scrubbed only when the `FileStore` is given the agent's redactor (`FileStore::builder(..).redactor(agent.redactor())`), and not otherwise",
         "without either nothing is scrubbed",
     ] {

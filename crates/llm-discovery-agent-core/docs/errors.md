@@ -239,7 +239,8 @@ not regular, or a root that is not owned by you or that other users can write to
 ### {reason}
 
 `StoreError::Backend` (`StoreErrorKind::Backend`). A store written by you or by a third party failed, and said why
-in its own words. The agent does not interpret it.
+in its own words. The agent does not interpret it. A third-party store can put anything in the reason, so when a
+turn reports it, in `Failed` or in `outcome()`, the agent scrubs it with its redactor.
 
 ## Skill errors
 
@@ -328,3 +329,41 @@ A `Warning` is an `AgentEvent::Warning`: the run went on, and something is worth
 - `SkillHiddenReason::MissingTool`: a tool the skill requires is not registered.
 - `SkillHiddenReason::ToolHidden`: a tool the skill requires is hidden from this turn by the policy.
 - `SkillHiddenReason::PolicyHidden`: the policy hides the skill itself.
+
+## Why a line of a session file was skipped
+
+`SkipReason`, inside `StoreError::Corrupt` (strict recovery) and in each `SkippedLine` of a `LoadReport`
+(tolerant recovery, reported as `Warning::StoreSkipped`).
+
+- `SkipReason::Checksum`: the line's checksum did not match.
+- `SkipReason::Parse`: the line did not parse.
+- `SkipReason::SeqOutOfOrder`: the sequence number did not rise.
+- `SkipReason::UnknownType`: a record type from a newer version of the library.
+- `SkipReason::TooLong`: the line was over the cap.
+- `SkipReason::TornTail`: the last line was cut short, as by a crash during a write.
+- `SkipReason::MissingGeneration`: the head names a generation that is missing.
+- `SkipReason::Head`: the head was missing or invalid.
+
+## Which name was refused
+
+`NameKind`, the `kind` field of the `NameError` inside `AgentError::Name`. The message reads
+`invalid {kind} name '{value}': {rule}`, and the rule says the fix.
+
+- `NameKind::Session`: a session id.
+- `NameKind::Tool`: a tool name.
+- `NameKind::Skill`: a skill name.
+- `NameKind::IdempotencyKey`: an idempotency key.
+- `NameKind::SourcePrefix`: a tool-source prefix.
+
+## Why a step started again
+
+`ResetReason`, in `AgentEvent::StepReset`. Text streamed in the failed attempt is dropped, and the step begins again.
+
+- `ResetReason::Retry`: the stream failed and the same model is tried again.
+- `ResetReason::Refit`: the server said the request does not fit its window, so the view is fitted again.
+- `ResetReason::Fallback`: the turn moved to another model after the first one used up its retries.
+
+## The client's errors
+
+`AgentError::Client` and `ModelFailure` carry the client's error class, `ErrorKind`. Its variants and what to do
+about each are documented in the `llm-discovery-client` crate, on `ErrorKind`; they are not repeated here.

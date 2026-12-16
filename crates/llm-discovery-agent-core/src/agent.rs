@@ -701,7 +701,10 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     }
 
     /// Scrubs the registered secrets and the built-in patterns from message text and reasoning in events and
-    /// outcomes too (D55). Failure messages, notices and store errors are always scrubbed.
+    /// outcomes too (D55), and from tool arguments, tool output and tool errors, and the human input a store
+    /// keeps. Off by default. Always scrubbed, with or without it: a tool's refusal or failure text, a model
+    /// failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a
+    /// turn reports. Notices are the application's own text and are never scrubbed; neither are file paths.
     #[must_use]
     pub fn redact_content(mut self, yes: bool) -> Self {
         self.redact_content = yes;
