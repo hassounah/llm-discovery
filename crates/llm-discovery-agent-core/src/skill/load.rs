@@ -277,3 +277,48 @@ impl<C> Tool<C> for LoadSkillTool {
         Box::pin(std::future::ready(result))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_over(body: &str) -> (Arc<SkillRun>, SkillName) {
+        let name = SkillName::new("s").unwrap();
+        let skill = Arc::new(Skill::new(name.clone(), "d", body));
+        let run = SkillRun::new(
+            vec![ListedSkill::trusted(skill)],
+            Vec::new(),
+            BTreeSet::new(),
+            Arc::new(Notices::default()),
+        );
+        (run, name)
+    }
+
+    fn text_of(output: &ToolOutput) -> String {
+        serde_json::to_string(output).unwrap()
+    }
+
+    /// A load in a step that is run again (a fall-back or a re-fit) unlocks nothing, and a later load returns the
+    /// body and unlocks (S-M1).
+    #[test]
+    fn a_load_in_a_redone_step_unlocks_nothing_and_a_later_load_does() {
+        let (run, name) = run_over("S-BODY");
+        let first = run.load(&name, "l1").unwrap();
+        assert!(text_of(&first).contains("S-BODY"));
+        // the step is redone before the loop settled the load
+        run.discard_pending();
+        assert!(
+            run.settle(|_| true).is_empty(),
+            "nothing was left to settle"
+        );
+        assert!(run.active_pairs().is_empty());
+        assert!(run.loaded_names().is_empty());
+        // the model asks again: the body, not "already loaded above"
+        let second = run.load(&name, "l2").unwrap();
+        assert!(text_of(&second).contains("S-BODY"));
+        let settled = run.settle(|id| id == "l2");
+        assert_eq!(settled.len(), 1);
+        assert_eq!(run.active_pairs().len(), 1);
+        assert_eq!(run.loaded_names(), vec![name]);
+    }
+}
