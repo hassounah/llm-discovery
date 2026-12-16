@@ -326,6 +326,18 @@ pub struct AgentTool<P, C> {
     traits: ToolTraits,
 }
 
+/// Shows the tool's name and limits. The child agent and the context function are left out: neither is data an
+/// app wants in a log, and the agent's own `Debug` is what shows a pool (SM7).
+impl<P, C> std::fmt::Debug for AgentTool<P, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentTool")
+            .field("name", &self.spec.name)
+            .field("max_depth", &self.max_depth)
+            .field("inherit_approver", &self.inherit_approver)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<P: Send + Sync + 'static, C: Send + Sync + 'static> AgentTool<P, C> {
     /// A tool that runs `agent` on the task. `spec` gives the name and description (see
     /// [`task_spec`](Self::task_spec)); `context` builds the child's context from the parent's.

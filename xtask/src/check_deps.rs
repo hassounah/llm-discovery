@@ -652,11 +652,50 @@ pub fn check_logging_source(
             }
         }
     }
+    if is_obs {
+        found_at.extend(obs_signature_problems(label, &code));
+    }
     found_at.sort();
     Ok(found_at
         .into_iter()
         .map(|(_, _, problem)| problem)
         .collect())
+}
+
+/// The signature rule for `obs.rs` (SM9): no `pub(crate) fn` takes a `&str`, a `String` or a
+/// `serde_json::Value`. A function that takes free text could be handed content by a caller; the typed
+/// parameters make that impossible. `code` has its comments and string literals blanked out.
+fn obs_signature_problems(label: &str, code: &str) -> Vec<(usize, usize, String)> {
+    let (Ok(function), Ok(untyped)) = (
+        Regex::new(r"pub\s*\(\s*crate\s*\)\s*fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)"),
+        Regex::new(r"\b(?:str|String|Value)\b"),
+    ) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = code.lines().collect();
+    let mut problems = Vec::new();
+    for found in function.captures_iter(code) {
+        let (Some(whole), Some(name), Some(params)) = (found.get(0), found.get(1), found.get(2))
+        else {
+            continue;
+        };
+        let Some(bad) = untyped.find(params.as_str()) else {
+            continue;
+        };
+        let number = code[..whole.start()].matches('\n').count();
+        let text = lines.get(number).map_or("", |l| l.trim());
+        problems.push((
+            number,
+            usize::MAX,
+            format!(
+                "{label}:{}: `{}` takes a `{}` in {OBS_FILE} (SM9): {text}",
+                number + 1,
+                name.as_str(),
+                bad.as_str(),
+            ),
+        ));
+    }
+    problems
 }
 
 /// Collects every `.rs` file under `dir`, sorted.
@@ -1511,6 +1550,40 @@ mod tests {
             obs("// tracing::info!(?v)\nfn f() {}"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn an_obs_function_may_not_take_free_text() {
+        let obs = |source: &str| check_logging_source("obs.rs", source, true).expect("rules");
+        for planted in [
+            "pub(crate) fn a(tool: &str) {}",
+            "pub(crate) fn a(tool: &'static str) {}",
+            "pub(crate) fn a(n: u32, text: String) {}",
+            "pub(crate) fn a(v: &serde_json::Value) {}",
+            "pub(crate) fn a(v: Value) {}",
+            "pub(crate) fn a(v: Option<&str>) {}",
+            "pub(crate) fn a<'x>(v: &'x str) {}",
+            "pub(crate)  fn  a (\n    n: u32,\n    text: &mut String,\n) {}",
+        ] {
+            let problems = obs(planted);
+            assert_eq!(problems.len(), 1, "not caught: {planted}: {problems:?}");
+            assert!(problems[0].contains("(SM9)"), "{problems:?}");
+            assert!(problems[0].contains("obs.rs:1:"), "{problems:?}");
+        }
+        for fine in [
+            "pub(crate) fn a(turn: &TurnId, kind: ErrorKind, n: u32) {}",
+            "pub(crate) fn a(url: &Url) -> String { String::new() }",
+            "pub(crate) fn a() {}",
+            "fn private(text: &str) {}",
+            "pub(crate) fn a(name: &SkillName) { let _ = \"&str String Value\"; }",
+            "// pub(crate) fn a(text: &str) {}\nfn f() {}",
+        ] {
+            assert_eq!(obs(fine), Vec::<String>::new(), "{fine}");
+        }
+        // only obs.rs has the rule
+        let elsewhere =
+            check_logging_source("other.rs", "pub(crate) fn a(t: &str) {}", false).expect("rules");
+        assert_eq!(elsewhere, Vec::<String>::new());
     }
 
     #[test]

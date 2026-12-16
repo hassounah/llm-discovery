@@ -14,7 +14,7 @@ use super::{FitInput, Origin, SummaryOutcome, View, ViewItem};
 use crate::config::{Notices, Priority};
 use crate::fence::{fence, strip_tags};
 use crate::ids::Seq;
-use crate::obs;
+use crate::obs::{self, SummaryCause};
 use crate::pool::iface::{Outcome, SelectScope};
 use crate::session::{CompactionStats, NewRecord};
 
@@ -188,11 +188,11 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
     let need = job.summary.model.as_ref().unwrap_or(env.requirements);
     let source = env.pool.source();
     let Some(slot_ref) = source.select_scoped(need, &scope).first().copied() else {
-        obs::summary_stopped("no_model");
+        obs::summary_stopped(SummaryCause::NoModel);
         return Summarized::unchanged(view, SummaryOutcome::Failed);
     };
     let Some(slot) = env.pool.slot(&slot_ref) else {
-        obs::summary_stopped("no_model");
+        obs::summary_stopped(SummaryCause::NoModel);
         return Summarized::unchanged(view, SummaryOutcome::Failed);
     };
 
@@ -219,7 +219,7 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
             .sum()
     };
     let Some(&end) = cuts.iter().rev().find(|&&end| tokens_of(end) <= room) else {
-        obs::summary_stopped("too_large");
+        obs::summary_stopped(SummaryCause::TooLarge);
         return Summarized::unchanged(view, SummaryOutcome::Failed);
     };
     let partial = end < turn_start;
@@ -270,11 +270,11 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
             };
         }
         Ok(Err(_closed)) => {
-            obs::summary_stopped("pool_closed");
+            obs::summary_stopped(SummaryCause::PoolClosed);
             return Summarized::unchanged(view, SummaryOutcome::Failed);
         }
         Err(_elapsed) => {
-            obs::summary_stopped("timeout");
+            obs::summary_stopped(SummaryCause::Timeout);
             return Summarized {
                 called: true,
                 ..Summarized::unchanged(view, SummaryOutcome::Failed)
@@ -282,7 +282,7 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
         }
     };
     let usage = reply.usage;
-    let failed = |view: View, cause: &'static str| {
+    let failed = |view: View, cause: SummaryCause| {
         obs::summary_stopped(cause);
         Summarized {
             called: true,
@@ -307,7 +307,7 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
         .saturating_mul(SUMMARY_CHARS_PER_TOKEN);
     let summary: String = summary.trim().chars().take(cap).collect();
     if summary.is_empty() {
-        return failed(view, "empty");
+        return failed(view, SummaryCause::Empty);
     }
 
     let stats = CompactionStats::new(
@@ -320,7 +320,7 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
         .await
         .is_err()
     {
-        return failed(view, "commit");
+        return failed(view, SummaryCause::Commit);
     }
     obs::summary_committed(stats.records_folded, partial);
 

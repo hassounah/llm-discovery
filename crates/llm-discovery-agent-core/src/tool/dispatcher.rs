@@ -545,7 +545,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 for loaded in &active.skills {
                     for required in &loaded.skill.required_tools {
                         let Some(entry) = prepared.entries.get(required.as_str()) else {
-                            obs::skill_tool_missing(&crate::error::echo(required.as_str()));
+                            obs::skill_tool_missing(required);
                             continue;
                         };
                         let unlocked = match loaded.trust {

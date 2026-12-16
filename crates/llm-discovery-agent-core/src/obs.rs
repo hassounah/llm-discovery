@@ -18,7 +18,7 @@ use llm_discovery_client::{ErrorKind, ModelInfo, ToolCall, Url};
 use crate::context::CatalogueTrim;
 use crate::error::echo;
 use crate::event::SkillHiddenReason;
-use crate::ids::{SessionId, TurnId};
+use crate::ids::{SessionId, ToolName, TurnId};
 use crate::outcome::{Seam, StopReason, UsageTotals};
 use crate::session::LoadReport;
 use crate::skill::{SkillError, SkillName, SkillTrust};
@@ -459,11 +459,38 @@ pub(crate) fn summary_skipped_no_budget() {
     tracing::debug!(target: "llm_discovery_agent::context", "summary skipped: no model call left in the budget");
 }
 
-/// The summary stage failed, and stage 3 and the cool-down follow (WARN). `cause` is a fixed code, never text
+/// Why the summary stage stopped.
+#[cfg(feature = "context")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryCause {
+    /// No model in the pool meets the summary's needs.
+    NoModel,
+    /// Not even the smallest cut fits the summarizer's input room.
+    TooLarge,
+    /// The pool is closed.
+    PoolClosed,
+    /// The summary call timed out.
+    Timeout,
+    /// The model answered with nothing.
+    Empty,
+    /// The summary could not be committed to the store.
+    Commit,
+}
+
+/// The summary stage failed, and stage 3 and the cool-down follow (WARN). The cause is a fixed code, never text
 /// from the model or the store.
 #[cfg(feature = "context")]
-pub(crate) fn summary_stopped(cause: &'static str) {
-    tracing::warn!(target: "llm_discovery_agent::context", cause, "summary failed");
+pub(crate) fn summary_stopped(cause: SummaryCause) {
+    let code = match cause {
+        SummaryCause::NoModel => "no_model",
+        SummaryCause::TooLarge => "too_large",
+        SummaryCause::PoolClosed => "pool_closed",
+        SummaryCause::Timeout => "timeout",
+        SummaryCause::Empty => "empty",
+        SummaryCause::Commit => "commit",
+    };
+    tracing::warn!(target: "llm_discovery_agent::context", cause = code, "summary failed");
 }
 
 /// A summary was committed (INFO): sizes only.
@@ -486,11 +513,11 @@ pub(crate) fn tool_hints_untrusted() {
 }
 
 /// A loaded skill requires a tool that is not offered this step: a typo, or a source tool that is not listed
-/// (DEBUG). `tool` is the echoed name.
-pub(crate) fn skill_tool_missing(tool: &str) {
+/// (DEBUG). The name was validated when the skill was built, and is echoed all the same.
+pub(crate) fn skill_tool_missing(tool: &ToolName) {
     tracing::debug!(
         target: "llm_discovery_agent::tool",
-        tool,
+        tool = echo(tool.as_str()).as_str(),
         "a loaded skill requires a tool that is not available"
     );
 }
@@ -675,6 +702,178 @@ pub(crate) mod tests {
         assert!(lines.iter().any(|l| l.starts_with("INFO ")));
         assert!(lines.iter().filter(|l| l.starts_with("WARN ")).count() >= 12);
         let _ = Mutex::new(());
+    }
+
+    /// T11 (4.4-A6): every function of the §8 set is called, and each one logs. The names come from the source,
+    /// so a function added without a call here fails the test.
+    #[test]
+    fn every_obs_function_is_called_once_and_logs() {
+        let model = ModelInfo::new("m");
+        let call = ToolCall::new("id", "tool", serde_json::json!({}));
+        let name = SkillName::new("s").unwrap();
+        let tool = ToolName::new("t").unwrap();
+        let url = Url::parse("http://host.example:8080/").unwrap();
+        let turn = TurnId::generate();
+        let report = LoadReport::new();
+        let trim = CatalogueTrim::default();
+        let error = SkillError::duplicate(&name);
+
+        type Call<'a> = (&'static str, Box<dyn Fn() + 'a>);
+
+        struct Calls<'a>(Vec<Call<'a>>);
+
+        impl<'a> Calls<'a> {
+            fn add(&mut self, label: &'static str, f: Box<dyn Fn() + 'a>) {
+                self.0.push((label, f));
+            }
+        }
+
+        let mut calls = Calls(Vec::new());
+        calls.add(
+            "turn_started",
+            Box::new(|| turn_started(&turn, None, &model)),
+        );
+        calls.add(
+            "turn_end",
+            Box::new(|| {
+                turn_end(
+                    &turn,
+                    &StopReason::Completed,
+                    1,
+                    Duration::ZERO,
+                    &UsageTotals::default(),
+                );
+            }),
+        );
+        calls.add("step_started", Box::new(|| step_started(0, 1, &model)));
+        calls.add(
+            "tool_finished",
+            Box::new(|| tool_finished(&call, true, Duration::ZERO)),
+        );
+        calls.add("skills_selected", Box::new(|| skills_selected(1, 1)));
+        calls.add(
+            "skill_hidden",
+            Box::new(|| skill_hidden(&name, &SkillHiddenReason::PolicyHidden)),
+        );
+        calls.add(
+            "skill_loaded",
+            Box::new(|| skill_loaded(&name, SkillTrust::Trusted)),
+        );
+        calls.add("skill_rejected", Box::new(|| skill_rejected(&error)));
+        calls.add("skill_demoted", Box::new(|| skill_demoted(&name)));
+        calls.add("catalogue_trimmed", Box::new(|| catalogue_trimmed(&trim)));
+        calls.add("prompt_truncated", Box::new(|| prompt_truncated(2, 1)));
+        calls.add("window_assumed", Box::new(|| window_assumed(&model, 4096)));
+        calls.add(
+            "summary_failed",
+            Box::new(|| summary_failed(ErrorKind::Timeout)),
+        );
+        calls.add(
+            "load_report_not_clean",
+            Box::new(|| load_report_not_clean(&report)),
+        );
+        #[cfg(feature = "file-store")]
+        calls.add("store_cleanup_failed", Box::new(|| store_cleanup_failed(2)));
+        #[cfg(feature = "file-store")]
+        calls.add("store_head_skipped", Box::new(store_head_skipped));
+        calls.add(
+            "recovered_open_turn",
+            Box::new(|| recovered_open_turn(&turn)),
+        );
+        calls.add(
+            "fallback",
+            Box::new(|| fallback(&model, &model, ErrorKind::Server)),
+        );
+        calls.add("record_rejected", Box::new(|| record_rejected(&url)));
+        calls.add("record_quarantined", Box::new(|| record_quarantined(&url)));
+        calls.add("selector_declined", Box::new(selector_declined));
+        calls.add("key_in_clear_text", Box::new(|| key_in_clear_text(&url)));
+        calls.add("refresh_cut_short", Box::new(|| refresh_cut_short(false)));
+        calls.add(
+            "record_refused_full",
+            Box::new(|| record_refused_full(&url)),
+        );
+        calls.add(
+            "panic_caught",
+            Box::new(|| panic_caught(Seam::ContextManager)),
+        );
+        calls.add(
+            "hook_panicked",
+            Box::new(|| hook_panicked(HookPoint::Checkpoint)),
+        );
+        calls.add(
+            "tool_seam_panicked",
+            Box::new(|| tool_seam_panicked(ToolSeam::Check)),
+        );
+        calls.add(
+            "pool_seam_panicked",
+            Box::new(|| pool_seam_panicked(PoolSeam::Selector)),
+        );
+        #[cfg(feature = "context")]
+        {
+            calls.add(
+                "request_over_limit",
+                Box::new(|| request_over_limit(Recount::AfterHook)),
+            );
+            calls.add("counter_panicked", Box::new(counter_panicked));
+            calls.add("count_unsupported", Box::new(count_unsupported));
+            calls.add("count_failed", Box::new(count_failed));
+            calls.add(
+                "summary_skipped_no_budget",
+                Box::new(summary_skipped_no_budget),
+            );
+            calls.add(
+                "summary_stopped",
+                Box::new(|| summary_stopped(SummaryCause::Timeout)),
+            );
+            calls.add(
+                "summary_committed",
+                Box::new(|| summary_committed(3, false)),
+            );
+        }
+        calls.add("unbounded", Box::new(|| unbounded(Unbounded::Deadline)));
+        calls.add("tool_hints_untrusted", Box::new(tool_hints_untrusted));
+        calls.add("skill_tool_missing", Box::new(|| skill_tool_missing(&tool)));
+        calls.add("no_approver", Box::new(no_approver));
+        calls.add("consumer_detached", Box::new(|| consumer_detached(&turn)));
+        calls.add("watchdog_cancelled", Box::new(|| watchdog_cancelled(&turn)));
+        calls.add("watchdog_aborted", Box::new(|| watchdog_aborted(&turn)));
+        calls.add("turn_panicked", Box::new(|| turn_panicked(&turn)));
+        calls.add("close_failed", Box::new(|| close_failed(&turn)));
+
+        let calls = calls.0;
+        for (label, f) in &calls {
+            let lines = capture(f);
+            assert!(!lines.is_empty(), "{label} logged nothing");
+        }
+
+        // the set in the source, less what this build leaves out and the one helper that does not log
+        let source = include_str!("obs.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        let mut declared: Vec<String> = Vec::new();
+        let mut gated_off = false;
+        for line in production.lines() {
+            if line.starts_with("#[cfg(feature = \"file-store\")]") {
+                gated_off = !cfg!(feature = "file-store");
+            } else if line.starts_with("#[cfg(feature = \"context\")]") {
+                gated_off = !cfg!(feature = "context");
+            } else if let Some(rest) = line.strip_prefix("pub(crate) fn ") {
+                let name = rest.split('(').next().unwrap_or("");
+                if !gated_off && name != "origin_of" {
+                    declared.push(name.to_owned());
+                }
+                gated_off = false;
+            } else if !line.starts_with("///") && !line.starts_with("#[") {
+                gated_off = false;
+            }
+        }
+        declared.sort();
+        let mut called: Vec<String> = calls.iter().map(|(label, _)| (*label).to_owned()).collect();
+        called.sort();
+        assert_eq!(
+            declared, called,
+            "an obs function is not called by this test"
+        );
     }
 
     #[test]
