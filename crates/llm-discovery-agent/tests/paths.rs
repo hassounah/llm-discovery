@@ -91,6 +91,69 @@ fn quick_start_paths_resolve() {
     let _: Option<ApproverFn<()>> = None;
 }
 
+/// Every module of the core crate is reachable through the facade, under the same name.
+#[test]
+fn every_module_resolves() {
+    #[allow(unused_imports)]
+    use llm_discovery_agent::{
+        agent, config, context, error, event, fence, ids, outcome, policy, pool, redact, run,
+        session, session_format, skill, sub, supervisor, testing, tool, troubleshooting,
+    };
+    // one item from each, through the module path
+    let _: Option<llm_discovery_agent::agent::Agent<()>> = None;
+    let _: Option<llm_discovery_agent::config::Budget> = None;
+    let _: Option<llm_discovery_agent::context::View> = None;
+    let _: Option<llm_discovery_agent::error::AgentError> = None;
+    let _: Option<llm_discovery_agent::event::AgentEvent> = None;
+    let _: Option<llm_discovery_agent::fence::Fence> = None;
+    let _: Option<llm_discovery_agent::ids::SessionId> = None;
+    let _: Option<llm_discovery_agent::outcome::RunOutcome> = None;
+    let _: Option<llm_discovery_agent::policy::Verdict> = None;
+    let _: Option<llm_discovery_agent::pool::ModelPool> = None;
+    let _: Option<llm_discovery_agent::redact::Redactor> = None;
+    let _: Option<llm_discovery_agent::run::AgentRun> = None;
+    let _: Option<llm_discovery_agent::session::Session> = None;
+    let _: Option<llm_discovery_agent::skill::Skill> = None;
+    let _: Option<llm_discovery_agent::sub::AgentTool<(), ()>> = None;
+    let _: Option<llm_discovery_agent::supervisor::Supervisor> = None;
+    let _: Option<llm_discovery_agent::tool::ToolSet<()>> = None;
+}
+
+/// The types the examples and the quick start use, each through the crate root.
+#[test]
+fn example_paths_resolve() {
+    use llm_discovery_agent::{
+        AgentTool, ApiKey, ApprovalConfig, ApprovalRequest, Budget, BudgetShare, ListedSkill,
+        MatchTriggers, ModelFeature, ModelInfo, ModelRequirements, OriginLimits, RecordSource,
+        RefreshPolicy, RefreshScope, SelectAll, SkillConfig, SkillError, ToolContext, ToolError,
+        ToolGating, TurnContext, Warning,
+    };
+
+    let _: Option<AgentTool<(), ()>> = None;
+    let _: Option<ApiKey> = None;
+    let _: Option<ApprovalConfig> = None;
+    let _: Option<ApprovalRequest> = None;
+    let _: Option<Budget> = None;
+    let _: Option<BudgetShare> = None;
+    let _: Option<ListedSkill> = None;
+    let _: Option<MatchTriggers> = None;
+    let _: Option<ModelFeature> = None;
+    let _: Option<ModelInfo> = None;
+    let _: Option<ModelRequirements> = None;
+    let _: Option<OriginLimits> = None;
+    let _: Option<Box<dyn RecordSource>> = None;
+    let _: Option<RefreshPolicy> = None;
+    let _ = RefreshScope::KnownOrigins;
+    let _: Option<SelectAll> = None;
+    let _: Option<SkillConfig> = None;
+    let _: Option<SkillError> = None;
+    let _: Option<ToolContext<()>> = None;
+    let _: Option<ToolError> = None;
+    let _ = ToolGating::skill_scoped(Vec::new());
+    let _: Option<TurnContext<()>> = None;
+    let _: Option<Warning> = None;
+}
+
 #[cfg(feature = "context")]
 mod context_paths {
     use llm_discovery_agent::{
@@ -128,6 +191,9 @@ mod schemars_paths {
     #[test]
     fn schemars_paths_resolve() {
         let _: Option<Typed<()>> = None;
+        // the re-exported crate, for `#[derive(JsonSchema)]` with `#[schemars(crate = "...")]`
+        fn takes<T: llm_discovery_agent::schemars::JsonSchema>() {}
+        takes::<String>();
     }
 }
 

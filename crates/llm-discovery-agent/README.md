@@ -4,4 +4,306 @@ A typed agent loop for self-hosted LLMs found by
 [`llm-discovery`](https://crates.io/crates/llm-discovery): tools, skills, approvals, budgets, context fitting
 and durable sessions.
 
-This is a stub until the later steps fill it in.
+- Semver: the crate is 0.x. A breaking release of `llm-discovery-agent-core` or `llm-discovery-client` is also a
+  breaking release of this crate, because it re-exports their types.
+- The agent opens no connection of its own. Every request goes through the client's transport.
+
+## Install
+
+```sh
+cargo add llm-discovery-agent
+cargo add tokio --features rt-multi-thread,macros
+cargo add serde --features derive
+cargo add serde_json
+```
+
+`serde` and `serde_json` are for tool arguments. Without an async runtime, use the `blocking` feature (see the
+features table below).
+
+## Try it without a server
+
+```sh
+cargo run -p llm-discovery-agent --example mock
+```
+
+The `mock` example runs an agent over a scripted model: one tool call, one approval, and no network. The other
+examples take a server's base URL and a model id, and print how to use them when run without arguments:
+
+| Example | What it shows |
+|---|---|
+| `mock` | a tool that needs approval, over a scripted model |
+| `chat` | a multi-turn chat on a durable session |
+| `tools` | tools, and an approval prompt on the terminal |
+| `approval_channel` | an approver that sends its questions to another task |
+| `app_context` | the app's own context type, a generic tool, a policy per principal |
+| `autonomous` | an unattended run under a deadline and a budget |
+| `skills` | trusted and untrusted skills, a catalogue, gated tools |
+| `pool` | a pool built from a scan, requirements, fallback and refresh |
+| `background` | the supervisor and background turns |
+| `sub_agent` | a researcher agent called as a tool |
+| `blocking` | the blocking API (feature `blocking`) |
+| `typed` | tools with a derived schema (feature `schemars`) |
+
+## Quick start
+
+```rust,no_run
+# #[cfg(feature = "file-store")]
+use std::io::Write;
+
+# #[cfg(feature = "file-store")]
+use llm_discovery_agent::{
+    Agent, AgentEvent, ApprovalDecision, ApproverFn, DiscoveredModel, FileStore, ModelPool, Opened,
+    ProviderId, RunContext, Session, SessionId, Skill, SkillName, SkillSet, SkillTrust, SlotOptions,
+    ToolName, ToolOutput, ToolSet, ToolSpec, ToolTraits, TurnInput,
+};
+# #[cfg(feature = "file-store")]
+use serde::Deserialize;
+# #[cfg(feature = "file-store")]
+use serde_json::json;
+
+# #[cfg(feature = "file-store")]
+#[derive(Deserialize)]
+struct Weather {
+    city: String,
+}
+
+# #[cfg(feature = "file-store")]
+#[derive(Deserialize)]
+struct Alert {
+    city: String,
+    text: String,
+}
+
+# #[cfg(feature = "file-store")]
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A model found by `llm-discovery` (or written by hand, as here).
+    let mut record = DiscoveredModel::at("http://127.0.0.1:11434", "qwen3:8b")?;
+    record.endpoint = record.endpoint.with_provider(ProviderId::OLLAMA);
+    // The server's num_ctx. Without it the window is assumed to be 4096 tokens.
+    let pool = ModelPool::builder()
+        .record_with(&record, None, SlotOptions::new().with_window(32_768))?
+        .build()?;
+
+    let city = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]});
+    let alert = json!({"type":"object","properties":{"city":{"type":"string"},"text":{"type":"string"}},"required":["city","text"]});
+    let tools = ToolSet::new()
+        .function(
+            ToolSpec::new("weather", "Weather for a city", city),
+            |args: Weather, _cx| async move { Ok(ToolOutput::text(format!("Sunny in {}", args.city))) },
+        )
+        // Marked: the library asks the approver before every call, whatever the policy says.
+        .function_with(
+            ToolSpec::new("send_alert", "Send a weather alert", alert),
+            ToolTraits::new().with_requires_approval(true),
+            |args: Alert, _cx| async move {
+                Ok(ToolOutput::text(format!("alert sent for {}: {}", args.city, args.text)))
+            },
+        );
+
+    // The app's own skills are trusted, so the always-loaded body goes into the system prompt.
+    let skills = SkillSet::new().with_trust(SkillTrust::Trusted).with(
+        Skill::new(
+            SkillName::new("forecast")?,
+            "Answer weather questions",
+            "Call `weather` once per city; answer in one line.",
+        )
+        .with_triggers(vec!["weather".into()])
+        .with_required_tools(vec![ToolName::new("weather")?])
+        .with_always_loaded(true),
+    )?;
+
+    let agent = Agent::builder(pool)
+        .system("You are terse.")
+        .tools(tools)
+        .skills(skills)
+        .approver(ApproverFn::blocking(|request, _app: &()| {
+            // `Display` and `display_arguments` are cut and cleaned of control characters; the raw call is not.
+            eprintln!("approve {request}? [y/N]");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            if line.trim() == "y" {
+                ApprovalDecision::Approve
+            } else {
+                ApprovalDecision::deny("declined")
+            }
+        }))
+        .build()?;
+
+    // The store scrubs what the agent's redactor knows, so the two must share it.
+    let store = std::sync::Arc::new(
+        FileStore::builder("./sessions").redactor(agent.redactor()).build()?,
+    );
+    let Opened { session, report, .. } =
+        Session::open_or_create(store, SessionId::new("demo")?).await?;
+    if !report.is_clean() {
+        eprintln!("[recovered session: {report:?}]");
+    }
+
+    let mut run = agent.run_in(&session, TurnInput::text("Weather in Oslo?"), RunContext::default());
+    while let Some(event) = run.next().await {
+        if let Some(text) = event.text_delta() {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+        match &event {
+            AgentEvent::SkillLoaded { name, .. } => eprintln!("[skill {}]", name.as_str()),
+            AgentEvent::Finished(outcome) if !outcome.stop.is_completed() => {
+                eprintln!("\n[stopped: {}]", outcome.stop)
+            }
+            AgentEvent::Failed(error) => eprintln!("\n[failed: {error}]"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+# #[cfg(not(feature = "file-store"))]
+# fn main() {}
+```
+
+`ask` and `chat` exist only on `Agent<()>`, an agent without an app context. For your own context type, build the
+agent with `AgentBuilder::<YourContext>::new(pool)` and start turns with `agent.run(history, input, cx)` or
+`agent.run_in(&session, input, cx)`, where `cx` is a `RunContext::new(your_context)`. Your tools and policy then
+receive it as `cx.app()`.
+
+```rust,no_run
+# use llm_discovery_agent::{Agent, AgentBuilder, AgentError, ModelPool, RunContext, TurnInput};
+struct YourContext {
+    user: String,
+}
+
+# async fn demo(pool: ModelPool) -> Result<(), AgentError> {
+let agent: Agent<YourContext> = AgentBuilder::<YourContext>::new(pool).build()?;
+let cx = RunContext::new(YourContext { user: "ada".into() });
+let outcome = agent
+    .run(Vec::new(), TurnInput::text("hello"), cx)
+    .outcome()
+    .await?;
+# let _ = outcome;
+# Ok(())
+# }
+# fn main() {}
+```
+
+## Configurations
+
+| Configuration | How |
+|---|---|
+| Single-shot | `agent.ask(text)`, or `agent.run(vec![], input, cx)` with `Budget::max_steps = 1` and no tools |
+| Multi-turn chat | `Session::open_or_create` or `Session::transient()`, then one `chat` or `run_in` per message |
+| Budgeted autonomous | `Budget { max_model_calls, max_input_tokens, max_output_tokens, max_tool_calls, deadline }`; the turn stops with `StopReason::Budget` |
+| Human approval | mark tools `requires_approval` and set `.approver(a)` (`ApproverFn` for a closure); a custom `ToolPolicy` can add `Ask` for others |
+| Background or scheduled | `Supervisor::start_background`; your scheduler decides when |
+| Sub-agents | `AgentTool::new(child, spec, map)` in the parent's tool set; the child inherits the parent's approver |
+| Skills | `.skills(set)` or `.skill_source(src)` with a trust level, a selector, and optional `SkillScoped` gating |
+
+Which run API to use:
+
+| You want | Use |
+|---|---|
+| to render events as they come (a UI) | `next()` on the run, or its `Stream` impl |
+| only the result | `outcome()` |
+| to watch events and still get the result | `outcome_with(f)` |
+
+## Features
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `context` | yes | `StagedContext`: fits the conversation to the model's window, with summaries and token counting |
+| `file-store` | yes | `FileStore`: durable sessions in a directory (unix hardening, see Security) |
+| `blocking` | no | `llm_discovery_agent::blocking`: an iterator of events instead of an async stream |
+| `schemars` | no | typed tools: `ToolSet::typed` and `TypedTool` derive the argument schema from a struct. Switch it on in `Cargo.toml` with `features = ["schemars"]`; `llm_discovery_agent::schemars` is the same crate, for `#[derive(JsonSchema)]` |
+
+## Stopped is not failed
+
+A run that was stopped (a budget ran out, the model failed after its retries, a hook said stop, you cancelled)
+is an `Ok(RunOutcome)` with a `StopReason`, and keeps its steps, usage and history. Only a run that could not
+start or that broke is an `Err`. Read the reason, do not treat every stop as an error:
+
+```rust,no_run
+# use llm_discovery_agent::{RunOutcome, StopReason};
+# fn show(outcome: RunOutcome) {
+match outcome.stop {
+    StopReason::Completed => println!("{}", outcome.reply.map(|reply| reply.text).unwrap_or_default()),
+    other => eprintln!("stopped: {other}"),
+}
+# }
+# fn main() {}
+```
+
+## Error handling in an app
+
+`AgentBuilder::build`, `outcome()` and the session calls return `AgentError` (or `StoreError` for a store), and
+both are `Error + Send + Sync`, so `main` can return `Result<(), AgentError>`, or `Box<dyn std::error::Error>`.
+`AgentError::kind()` gives a class to match on. The text of an error says what to do next. The
+[troubleshooting page](https://docs.rs/llm-discovery-agent/latest/llm_discovery_agent/troubleshooting/index.html)
+lists them. A store error can name a file path, so do not show it to an end user.
+
+## Skills
+
+A skill is a named piece of instructions (a `Skill`: name, description, body, optional triggers and required
+tools) that the model loads when it needs it.
+
+- **Types.** `Skill`, `SkillSet` (skills you write in code), `SkillSource` (skills read at run time), and
+  `SkillSelector` (which ones are listed for this question: `SelectAll`, `MatchTriggers`, or your own).
+- **Trust.** The app assigns it, never the skill's content. A `SkillSet` or `ListedSkill` is `Untrusted` unless
+  you say `Trusted`. A trusted skill is your own instruction: its body is not fenced, it can be always loaded into
+  the system prompt, and loading it unlocks its tools. An untrusted skill is data: its metadata is checked, its
+  size is capped lower, its body is fenced, it is never system text, and it unlocks no tool unless your policy
+  allows it. Mark a source trusted only if you would let its authors write your system prompt.
+- **The catalogue.** The model sees a list of names and one-line descriptions, within `catalogue_budget`.
+- **`load_skill`.** The model asks for a skill by name, and gets its body as a tool result. A skill that is hidden
+  and one that does not exist get the same answer.
+- **Gating is focus, not authorization.** With `ToolGating::SkillScoped`, only the base tools and the loaded
+  skills' tools are offered, which keeps a small model on task. It is not a permission check: any catalogued skill
+  can be loaded, including by an injected instruction. Decide what may be catalogued with `ToolPolicy`.
+- **`with_always_loaded`.** For a skill a weak model needs in every turn: a trusted one goes into the system
+  prompt directly. If the window is tight and the body is dropped, it falls back to a catalogue entry.
+- **Loading from files is yours.** The library reads no skill files. A `SkillSource` that does must check symlinks
+  and keep paths inside its folder.
+
+## Security
+
+The library supplies the seams; sandboxing tools and deciding who may do what stay the app's job.
+
+What the library guarantees:
+
+- A marked tool is always asked about, and a missing or silent approver is a denial. An approval timeout is a
+  denial. Approvers see sanitized arguments (`display_arguments`).
+- The model is untrusted input: tool names and arguments are sanitized in logs, arguments are never logged, and
+  a hidden, gated or unknown tool is refused with the same text.
+- Summaries, tool output marked untrusted, and sub-agent tasks are fenced, and each fence strips its own tags
+  from what it encloses.
+- Overriding a fence or notice text weakens the defence: keep the tag pair, and keep the text telling the model that fenced content is data.
+- One `Redactor` scrubs registered secrets (at least 8 bytes) and the built-in key patterns from everything the
+  library writes. Content is never logged. `Debug` of the agent, pool, session, store and skills prints no key and
+  no content.
+- Context overflow is refused rather than cut silently, and an unknown window is treated as small.
+- Records and keys: the pool takes only records you give it, a refresh is limited to known origins, and new
+  origins are quarantined until you promote them. Bind each API key to one origin in the `records` closure.
+
+The file store (`FileStore`):
+
+- New files are `0600` and directories `0700`.
+- The root must be owned by the user and not group- or world-writable.
+- Symlinks, hard links and files that are not regular are refused on unix. On other platforms these checks are best-effort.
+- On Windows the session files inherit the directory's ACL: use Windows ACLs to protect them.
+- The CRC guards against a crash, not against tampering: protect the directory.
+- Session ids are not secrets and must not be used as access tokens.
+- The files are plain text unless `redact_content(true)` is on, which scrubs the content too.
+
+What stays yours: the tools' own sandboxing, who may use which tool (`ToolPolicy`), what to show an end user,
+what to log, and which skill sources are trusted.
+
+## Troubleshooting
+
+- context overflow on a small model: set the slot's window to the server's `num_ctx` (`SlotOptions::with_window`); without it the window is assumed to be 4096 tokens
+- no model meets the requirements: `NoSuitableModel` is returned before any request, so add a record that has the features asked for, or relax `ModelRequirements`
+- the session is open elsewhere: `session demo is open elsewhere (another process, or another Session in this one)`; close the other process or `Session`, then open it again
+- a skill does not appear: look for `Warning::SkillHidden` (policy or missing tool) or `Warning::CatalogueTrimmed` (dropped by the catalogue budget; raise `catalogue_budget`)
+
+The model sees the same not-found text for a skill in every one of those cases, so the app's logs and events are
+the place to look.
+
+More in the [troubleshooting page](https://docs.rs/llm-discovery-agent/latest/llm_discovery_agent/troubleshooting/index.html)
+and the [session file format](https://docs.rs/llm-discovery-agent/latest/llm_discovery_agent/session_format/index.html).

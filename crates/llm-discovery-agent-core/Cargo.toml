@@ -66,5 +66,9 @@ required-features = ["file-store"]
 name = "context"
 required-features = ["context"]
 
+[[test]]
+name = "live"
+required-features = ["context", "file-store"]
+
 [lints]
 workspace = true

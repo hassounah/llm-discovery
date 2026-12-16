@@ -28,10 +28,14 @@ schemars = ["llm-discovery-agent-core/schemars"]
 llm-discovery-agent-core = { path = "../llm-discovery-agent-core", version = "=0.1.0", default-features = false }
 
 [dev-dependencies]
-tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 llm-discovery = { path = "../llm-discovery", version = "0.1.2" }
+
+[[example]]
+name = "chat"
+required-features = ["file-store"]
 
 [[example]]
 name = "blocking"

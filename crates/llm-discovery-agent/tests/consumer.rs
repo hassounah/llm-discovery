@@ -1,11 +1,8 @@
 //! Compile-only consumer check (Decision 4, PC8). It never runs: it proves that the TRD section 4.20 quick
 //! start and the `mock` example's shape compile against the facade's public API.
 //!
-//! Statements that use an item that has not landed yet sit in `#[cfg(any())]` blocks, each with a comment
-//! naming the step that removes the gate. The steps are: 2.2 (`Agent::ask`, `redactor()`), 2.2b (tools,
-//! approver, `build()`), 3.1 (`Session::open_or_create`, `run_in`), 3.2
-//! (`FileStore::builder(..).redactor(..)`), 4.6a (skills). Each of those steps removes its gate and keeps
-//! this file compiling. At step 4.5 no gate is left.
+//! Nothing in it is gated: every item it names exists. (Earlier steps kept the statements that used an item that
+//! had not landed yet behind `#[cfg(any())]`; the last gate went at step 4.5.)
 
 #![allow(
     dead_code,

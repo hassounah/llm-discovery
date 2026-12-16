@@ -400,6 +400,11 @@ jobs:
       - name: Each agent example exits with 2 when run with no arguments (mock needs none and prints its reply)
         run: |
           count=0
+          # `mock` is the one example that needs no server, and the loop below must always check it.
+          if [ ! -f crates/llm-discovery-agent/examples/mock.rs ]; then
+            echo "::error::crates/llm-discovery-agent/examples/mock.rs is missing"
+            exit 1
+          fi
           for source in crates/llm-discovery-agent/examples/*.rs; do
             name="$(basename "$source" .rs)"
             example="target/agent-examples/debug/examples/$name"
@@ -410,9 +415,7 @@ jobs:
             count=$((count + 1))
             status=0
             output=$("$example" 2>/dev/null < /dev/null) || status=$?
-            # `mock` uses no server: it must exit 0 and print its scripted reply. It is checked only while
-            # `examples/mock.rs` exists (step 2.2b adds it), because the loop reads the sources. Step 4.5
-            # removes the allowance for a missing file.
+            # `mock` uses no server: it must exit 0 and print its scripted reply.
             if [ "$name" = "mock" ]; then
               if [ "$status" -ne 0 ] || ! grep -q "Hello from the mock agent" <<<"$output"; then
                 echo "::error::$example exited with $status or did not print its scripted reply"

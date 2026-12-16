@@ -4,4 +4,44 @@ The core crate of the typed agent loop for self-hosted LLMs found by
 [`llm-discovery`](https://crates.io/crates/llm-discovery). Depend on
 [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent) unless you are writing an extension.
 
-This is a stub until the later steps fill it in.
+This crate holds everything: the loop, the types, the traits, the model pool, sessions and stores, skills and the
+supervisor. The facade `llm-discovery-agent` re-exports all of it and adds the README, the examples and the
+feature switches; an application depends on the facade, and an extension that only implements a trait can depend
+on this crate alone.
+
+## What an extension implements
+
+Each of these is a trait in this crate. A value and an `Arc` of it are both accepted wherever the agent takes one.
+
+| Trait | What it is for |
+|---|---|
+| `Tool` and `ToolSource` | tools the model can call, written by hand or listed from another system |
+| `ToolPolicy` | which tools and skills the model may see, and a verdict for each call (`Allow`, `Ask`, `Deny`) |
+| `Approver` | the answer to an approval question |
+| `Hook` | checkpoints in the loop (before a step, before a model call, after a tool); the place to re-check authorization |
+| `PromptSource` | sections added to the system prompt |
+| `SkillSource` and `SkillSelector` | where skills come from, and which are listed for a question |
+| `ContextManager` and `TokenCounter` | how a conversation is fitted to the model's window |
+| `HistoryStore` | where sessions are kept (the file store and the in-memory store are two of them) |
+| `RecordSource` and `ModelSelector` | fresh model records for the pool, and how models are ranked |
+
+The traits are object-safe, `Send + Sync`, and generic over the app's context type `C` where they need it, so one
+implementation can serve `Agent<()>` and `Agent<YourApp>`.
+
+## Rules for an extension
+
+- Errors say what to do next, and carry no content from a conversation. Follow that in your own errors.
+- Do not log arguments, tool output or message text. Log names and counts.
+- A seam that panics stops the turn; it never allows anything. Do not rely on that: return an error instead.
+- Trust is set by the app and never read from content. A source that anyone can write to lists its skills as
+  untrusted and marks its tools as untrusted output.
+- Overriding a fence or notice text weakens the defence it gives. Keep the tag pair, and keep the text that tells
+  the model fenced content is data.
+
+## Pages
+
+- `troubleshooting`: what each error and stop reason means, and what to do.
+- `session_format`: the on-disk format of a session (format v1) that the file store reads and writes, for tools
+  that read or migrate session files.
+
+See the facade crate's README for the quick start, the configuration table and the security notes.

@@ -64,6 +64,11 @@ pub use ids::{
     ApprovalId, BoxFuture, IdempotencyKey, NameError, NameKind, Seq, SessionId, Timestamp,
     ToolName, TurnId,
 };
+/// The `schemars` crate the typed tools use, so that an app can `#[derive(JsonSchema)]` without a dependency of
+/// its own that has to match the version. Add `#[schemars(crate = "llm_discovery_agent::schemars")]` to the type.
+#[cfg(feature = "schemars")]
+#[cfg_attr(docsrs, doc(cfg(feature = "schemars")))]
+pub use llm_discovery_client::schemars;
 pub use outcome::{
     BudgetKind, CancelReason, InputRejection, ModelFailure, RunOutcome, Seam, Step, StopReason,
     Stopped, UsageTotals,

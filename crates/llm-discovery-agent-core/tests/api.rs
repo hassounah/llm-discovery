@@ -113,6 +113,129 @@ fn a_generic_tool_serves_unit_and_app_agents() {
     assert!(app.is_ok());
 }
 
+/// A policy and a selector written over the app's own context (T12, UM5).
+struct AppPolicy;
+
+impl ToolPolicy<App> for AppPolicy {
+    fn visible(&self, _spec: &ToolSpec, _cx: &TurnContext<App>) -> bool {
+        true
+    }
+
+    fn check<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+        _spec: &'a ToolSpec,
+        _cx: &'a TurnContext<App>,
+    ) -> BoxFuture<'a, Verdict> {
+        Box::pin(async { Verdict::Allow })
+    }
+}
+
+struct AppSelector;
+
+impl SkillSelector<App> for AppSelector {
+    fn select<'a>(
+        &'a self,
+        candidates: &'a [llm_discovery_agent_core::ListedSkill],
+        _input: &'a llm_discovery_agent_core::TurnInput,
+        _cx: &'a TurnContext<App>,
+    ) -> BoxFuture<'a, Vec<SkillName>> {
+        Box::pin(async move {
+            candidates
+                .iter()
+                .map(|listed| listed.skill.name.clone())
+                .collect()
+        })
+    }
+}
+
+#[test]
+fn a_policy_and_a_selector_over_an_app_context_build_an_app_agent() {
+    let agent = llm_discovery_agent_core::AgentBuilder::<App>::new(ModelPool::single(
+        MockChatModel::new("m"),
+    ))
+    .policy(AppPolicy)
+    .skill_selector(AppSelector)
+    .tool(Generic)
+    .build();
+    assert!(agent.is_ok());
+    // and the same two behind an `Arc`
+    let by_arc = llm_discovery_agent_core::AgentBuilder::<App>::new(ModelPool::single(
+        MockChatModel::new("m"),
+    ))
+    .policy(Arc::new(AppPolicy))
+    .skill_selector(Arc::new(AppSelector))
+    .build();
+    assert!(by_arc.is_ok());
+}
+
+/// A prompt source, a skill source and a tool source of the simplest kind.
+struct Prompt;
+
+impl PromptSource for Prompt {
+    fn sections<'a>(&'a self, _cx: &'a TurnContext<()>) -> BoxFuture<'a, Vec<PromptSection>> {
+        Box::pin(async { Vec::new() })
+    }
+}
+
+struct Skills;
+
+impl SkillSource for Skills {
+    fn list(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<llm_discovery_agent_core::ListedSkill>, SkillError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct Tools;
+
+impl ToolSource for Tools {
+    fn list(&self) -> BoxFuture<'_, Vec<ToolSpec>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    fn get(&self, _name: &str) -> Option<Arc<dyn Tool<()>>> {
+        None
+    }
+}
+
+/// `ToolPolicy`, `Approver` and `Hook` are covered above. The other seams each take a value and an `Arc`.
+#[test]
+fn the_other_seams_accept_a_value_and_an_arc() {
+    use llm_discovery_agent_core::{MemoryStore, SourceTrust, ToolSet};
+
+    let model = || ModelPool::single(MockChatModel::new("m"));
+    let by_value = Agent::builder(model())
+        .prompt_source(Prompt)
+        .skill_source(Skills)
+        .tools(ToolSet::new().with_source("ext", Tools, SourceTrust::Untrusted))
+        .build();
+    assert!(by_value.is_ok());
+    let by_arc = Agent::builder(model())
+        .prompt_source(Arc::new(Prompt))
+        .skill_source(Arc::new(Skills))
+        .tools(ToolSet::new().with_source("ext", Arc::new(Tools), SourceTrust::Untrusted))
+        .build();
+    assert!(by_arc.is_ok());
+    // a store is taken as a value (`Arc<dyn HistoryStore>` holds it) and `Arc<T>` is a store too
+    fn takes_store(_: impl HistoryStore) {}
+    takes_store(MemoryStore::new());
+    takes_store(Arc::new(MemoryStore::new()));
+    #[cfg(feature = "context")]
+    {
+        use llm_discovery_agent_core::{ContextConfig, StagedContext};
+        let by_value = Agent::builder(model())
+            .context(StagedContext::new(ContextConfig::default()))
+            .build();
+        assert!(by_value.is_ok());
+        let by_arc = Agent::builder(model())
+            .context(Arc::new(StagedContext::new(ContextConfig::default())))
+            .build();
+        assert!(by_arc.is_ok());
+    }
+}
+
 #[tokio::test]
 async fn every_seam_accepts_a_value_and_an_arc() {
     let model = || ModelPool::single(MockChatModel::new("m"));

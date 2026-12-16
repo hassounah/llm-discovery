@@ -335,6 +335,99 @@ impl AgentError {
 mod tests {
     use super::*;
     use crate::ids::NameKind;
+    use crate::outcome::StopReason;
+
+    /// The variant's name. The match has no wildcard, so adding a variant breaks the build here until the new
+    /// name is listed (and then the drift guard below checks that `errors.md` explains it).
+    fn kind_name(kind: AgentErrorKind) -> &'static str {
+        match kind {
+            AgentErrorKind::Store => "Store",
+            AgentErrorKind::Admission => "Admission",
+            AgentErrorKind::NoModel => "NoModel",
+            AgentErrorKind::Config => "Config",
+            AgentErrorKind::Name => "Name",
+            AgentErrorKind::Skill => "Skill",
+            AgentErrorKind::Client => "Client",
+            AgentErrorKind::Record => "Record",
+            AgentErrorKind::Internal => "Internal",
+        }
+    }
+
+    /// The same for a stop reason.
+    fn stop_name(stop: &StopReason) -> &'static str {
+        match stop {
+            StopReason::Completed => "Completed",
+            StopReason::StepLimit { .. } => "StepLimit",
+            StopReason::Budget { .. } => "Budget",
+            StopReason::Cancelled { .. } => "Cancelled",
+            StopReason::ContextOverflow { .. } => "ContextOverflow",
+            StopReason::ModelFailed { .. } => "ModelFailed",
+            StopReason::InputRejected { .. } => "InputRejected",
+            StopReason::Hook { .. } => "Hook",
+            StopReason::ReplyTooLarge { .. } => "ReplyTooLarge",
+            StopReason::SeamPanicked { .. } => "SeamPanicked",
+            StopReason::Unknown => "Unknown",
+        }
+    }
+
+    /// Every class of error and every stop reason is named in `docs/errors.md` (D100, D110, UM3).
+    #[test]
+    fn errors_md_names_every_error_kind_and_stop_reason() {
+        let page = include_str!("../docs/errors.md");
+        let kinds = [
+            AgentErrorKind::Store,
+            AgentErrorKind::Admission,
+            AgentErrorKind::NoModel,
+            AgentErrorKind::Config,
+            AgentErrorKind::Name,
+            AgentErrorKind::Skill,
+            AgentErrorKind::Client,
+            AgentErrorKind::Record,
+            AgentErrorKind::Internal,
+        ];
+        for kind in kinds {
+            let needle = format!("AgentErrorKind::{}", kind_name(kind));
+            assert!(page.contains(&needle), "errors.md does not name {needle}");
+        }
+        // Beside `stop_name`, whose match breaks the build when a variant is added: add it to both.
+        let stops = [
+            StopReason::Completed,
+            StopReason::StepLimit { steps: 1 },
+            StopReason::Budget {
+                kind: crate::outcome::BudgetKind::ModelCalls,
+            },
+            StopReason::Cancelled {
+                reason: crate::outcome::CancelReason::User,
+            },
+            StopReason::ContextOverflow {
+                tokens: 1,
+                limit: 1,
+                exact: true,
+                window_source: None,
+            },
+            StopReason::InputRejected {
+                reason: crate::outcome::InputRejection::TooLarge { bytes: 1, limit: 1 },
+            },
+            StopReason::Hook {
+                code: "c".to_owned(),
+                message: "m".to_owned(),
+            },
+            StopReason::ReplyTooLarge { bytes: 1, limit: 1 },
+            StopReason::SeamPanicked {
+                seam: crate::outcome::Seam::PromptSource,
+            },
+            StopReason::Unknown,
+        ];
+        for stop in &stops {
+            let needle = format!("StopReason::{}", stop_name(stop));
+            assert!(page.contains(&needle), "errors.md does not name {needle}");
+        }
+        // `ModelFailed` holds a `ModelInfo`, which is awkward to build here: its name is checked directly
+        assert!(page.contains("StopReason::ModelFailed"));
+        // the two ideas the page must explain
+        assert!(page.contains("NoSuitableModel") && page.contains("ModelFailed"));
+        assert!(page.contains("first event"));
+    }
 
     #[test]
     fn echo_sanitizes_and_caps_at_64_bytes() {
