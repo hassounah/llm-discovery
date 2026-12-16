@@ -589,12 +589,18 @@ pub(crate) fn close_timed_out(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "the store did not answer in time while closing the turn");
 }
 
+/// Dropping a blocking `RunIter` did not see the turn released within the wait (WARN). The drop returns anyway;
+/// the session may report busy for a moment longer.
+#[cfg_attr(not(feature = "blocking"), allow(dead_code))]
+pub(crate) fn release_wait_timed_out(turn: &TurnId) {
+    tracing::warn!(target: "llm_discovery_agent::blocking", turn_id = turn.as_str(), "the turn was not released in time when its run was dropped");
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
-    use tracing::subscriber::with_default;
-    use tracing_subscriber_shim::Capture;
+    use tracing_subscriber_shim::{Capture, with_default};
 
     use super::*;
     use crate::ids::ToolName;
@@ -606,10 +612,61 @@ pub(crate) mod tests {
 
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
+        use tracing::subscriber::Interest;
         use tracing::{Event, Metadata, Subscriber};
 
         /// Re-exported so that tests outside this file need no `tracing` import (D105).
-        pub(crate) use tracing::subscriber::with_default;
+        pub(crate) use tracing::subscriber::DefaultGuard;
+
+        /// A global subscriber that records nothing and is interested in everything. Without one, a callsite
+        /// first reached on a thread with no subscriber can be cached as disabled while a parallel test is
+        /// installing its own, and that test then sees no event. With one, no callsite is ever disabled, and
+        /// the scoped subscribers decide.
+        struct Quiet;
+
+        impl Subscriber for Quiet {
+            fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+                Interest::sometimes()
+            }
+
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+            fn event(&self, _: &Event<'_>) {}
+
+            fn enter(&self, _: &Id) {}
+
+            fn exit(&self, _: &Id) {}
+        }
+
+        fn install_quiet() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                // another global subscriber is fine too: it only has to exist
+                let _ = tracing::subscriber::set_global_default(Quiet);
+            });
+        }
+
+        /// Runs `f` with `sink` as this thread's subscriber.
+        pub(crate) fn with_default<T>(sink: Capture, f: impl FnOnce() -> T) -> T {
+            install_quiet();
+            tracing::subscriber::with_default(sink, f)
+        }
+
+        /// Makes `sink` this thread's subscriber until the guard drops.
+        pub(crate) fn set_default(sink: Capture) -> DefaultGuard {
+            install_quiet();
+            tracing::subscriber::set_default(sink)
+        }
 
         #[derive(Clone, Default)]
         pub(crate) struct Capture {
@@ -631,6 +688,12 @@ pub(crate) mod tests {
         }
 
         impl Subscriber for Capture {
+            // Never cached: tests run in parallel with a scoped subscriber each, and a callsite whose interest was
+            // first computed on a thread with no subscriber would otherwise stay silent for the others.
+            fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+                Interest::sometimes()
+            }
+
             fn enabled(&self, _: &Metadata<'_>) -> bool {
                 true
             }
@@ -875,6 +938,10 @@ pub(crate) mod tests {
         calls.add("turn_panicked", Box::new(|| turn_panicked(&turn)));
         calls.add("close_failed", Box::new(|| close_failed(&turn)));
         calls.add("close_timed_out", Box::new(|| close_timed_out(&turn)));
+        calls.add(
+            "release_wait_timed_out",
+            Box::new(|| release_wait_timed_out(&turn)),
+        );
         calls.add("session_reload_failed", Box::new(session_reload_failed));
         calls.add(
             "blocking_fallback",

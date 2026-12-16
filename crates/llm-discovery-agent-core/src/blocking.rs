@@ -22,6 +22,9 @@
 //! `StoreError::backend("blocking call from inside the agent runtime")`, an agent call gives a single `Failed`
 //! event, and `history()` and `state()` log a warning and return their fallback. A sync closure given to
 //! `FnTool::blocking` or `ApproverFn::blocking` runs on a `spawn_blocking` thread and may call this module.
+//! The `spawn_blocking` pool of the private runtime is marked too, so a plain `std::thread` or closure running
+//! there is refused as well. Only `FnTool::blocking` and `ApproverFn::blocking` lift the mark for the closure
+//! they run.
 //!
 //! # Lifetime
 //!
@@ -357,7 +360,9 @@ impl Drop for RunIter {
         drop(self.drop_signal.take());
         if !on_private_worker() {
             // `Disconnected` is the answer: the forwarder is done. A timeout leaves the drop late, not stuck.
-            let _ = self.released.recv_timeout(RELEASE_WAIT);
+            if self.released.recv_timeout(RELEASE_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                obs::release_wait_timed_out(&self.turn_id);
+            }
         }
     }
 }

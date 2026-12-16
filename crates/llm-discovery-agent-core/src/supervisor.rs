@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::sleep;
 
 use crate::agent::{Agent, RunContext};
@@ -406,6 +406,17 @@ impl From<Result<Result<RunOutcome, AgentError>, JoinError>> for Ended {
     }
 }
 
+/// Aborts the turn's task and says how it ended. The turn may have finished in the same instant, and then its
+/// result is kept: `Aborted` is reported only when the abort actually took the task.
+async fn abort_and_settle(driver: &mut JoinHandle<Result<RunOutcome, AgentError>>) -> Ended {
+    driver.abort();
+    match driver.await {
+        Ok(result) => Ended::Done(Box::new(result)),
+        Err(error) if error.is_panic() => Ended::Panicked,
+        Err(_) => Ended::Aborted,
+    }
+}
+
 async fn elapsed(limit: Option<Duration>) {
     match limit {
         Some(limit) => sleep(limit).await,
@@ -498,16 +509,7 @@ where
         Some(joined) => Ended::from(joined),
         None => tokio::select! {
             joined = &mut driver => Ended::from(joined),
-            () = sleep(grace) => {
-                driver.abort();
-                // the turn may have finished in the same instant: its result is kept, and `Aborted` is
-                // reported only when the abort actually took the task
-                match (&mut driver).await {
-                    Ok(result) => Ended::Done(Box::new(result)),
-                    Err(error) if error.is_panic() => Ended::Panicked,
-                    Err(_) => Ended::Aborted,
-                }
-            }
+            () = sleep(grace) => abort_and_settle(&mut driver).await,
         },
     };
 
@@ -768,7 +770,9 @@ impl Supervisor {
 
     /// Stops accepting turns and waits up to `timeout` for the running ones to finish. At the deadline the rest
     /// are cancelled with `Shutdown`, and the report counts each kind. The call returns when every turn has
-    /// ended, which the watchdog bounds by `grace`.
+    /// ended, so it takes about `timeout` plus up to twice the grace period (the watchdog's grace before it
+    /// aborts a turn, and the grace for closing the turn's record). A turn that is admitted but not yet running at
+    /// the deadline is cancelled when it starts, and counts as aborted.
     pub async fn drain(&self, timeout: Duration) -> DrainReport {
         let started = {
             let mut state = self.shared.lock();
@@ -781,8 +785,12 @@ impl Supervisor {
                 aborted: 0,
             };
         }
-        let stops: Vec<StopHandle> = self.shared.lock().live.values().cloned().collect();
-        let remaining = stops.len();
+        let (stops, unregistered) = {
+            let state = self.shared.lock();
+            let stops: Vec<StopHandle> = state.live.values().cloned().collect();
+            (stops, state.admitted.saturating_sub(state.live.len()))
+        };
+        let remaining = stops.len() + unregistered;
         for stop in stops {
             stop.cancel(CancelReason::Shutdown);
         }
@@ -887,7 +895,7 @@ mod tests {
 
     use crate::error::StoreError;
     use crate::ids::{BoxFuture, SessionId};
-    use crate::obs::tests::tracing_subscriber_shim::{Capture, with_default};
+    use crate::obs::tests::tracing_subscriber_shim::{Capture, set_default, with_default};
     use crate::session::{HistoryStore, LoadReport, MemoryStore, Record, SessionState};
     use llm_discovery_client::Message;
 
@@ -1215,38 +1223,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_turn_that_finishes_as_the_grace_ends_keeps_its_result() {
-        // timeout 1 s + grace 1 s: the turn ends at exactly 2 s, when the grace timer fires. Both are ready
-        // together, and either may be picked; the result must not be lost.
-        for round in 0..20 {
-            let config = SupervisorConfig::new()
-                .with_turn_timeout(Some(Duration::from_secs(1)))
-                .with_grace(Duration::from_secs(1));
-            let supervisor = Supervisor::new(config);
-            let session = Session::transient();
-            let admitted = supervisor.admit(&session, Class::Interactive).unwrap();
-            let busy = admitted.busy;
-            let turn = TurnId::generate();
-            let own = turn.clone();
-            let handle = supervisor.spawn_turn(
-                &session,
-                turn,
-                StopHandle::new(),
-                admitted.lease,
-                admitted.slot,
-                move |_feed| async move {
-                    let _busy = busy;
-                    sleep(Duration::from_secs(2)).await;
-                    Ok(RunOutcome::new(own, StopReason::Completed))
-                },
-            );
-            let outcome = handle.outcome().await.unwrap();
-            assert!(
-                outcome.stop.is_completed(),
-                "round {round}: {:?}",
-                outcome.stop
-            );
+    async fn a_turn_that_finished_before_the_abort_keeps_its_result() {
+        // no timers: the task is finished before the abort, which is the race the grace period can hit
+        let own = TurnId::generate();
+        let mut done = tokio::spawn({
+            let own = own.clone();
+            async move { Ok(RunOutcome::new(own, StopReason::Completed)) }
+        });
+        while !done.is_finished() {
+            tokio::task::yield_now().await;
         }
+        match abort_and_settle(&mut done).await {
+            Ended::Done(result) => assert!((*result).unwrap().stop.is_completed()),
+            _ => panic!("a finished turn lost its result"),
+        }
+
+        let mut failed = tokio::spawn(async { Err(AgentError::internal("x")) });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        match abort_and_settle(&mut failed).await {
+            Ended::Done(result) => assert!((*result).is_err()),
+            _ => panic!("a failed turn lost its error"),
+        }
+
+        let mut panicked = tokio::spawn(async { explode() });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            abort_and_settle(&mut panicked).await,
+            Ended::Panicked
+        ));
+
+        // a task that is still running is taken by the abort
+        let mut running = tokio::spawn(std::future::pending::<Result<RunOutcome, AgentError>>());
+        assert!(matches!(
+            abort_and_settle(&mut running).await,
+            Ended::Aborted
+        ));
     }
 
     /// A store whose appends stop answering after the first `allowed` ones.
@@ -1293,9 +1308,14 @@ mod tests {
         let supervisor = Supervisor::new(config);
         let turn = TurnId::generate();
         session
-            .append(NewRecord::message(turn.clone(), Message::human("hi")))
+            .append(NewRecord::message(
+                turn.clone(),
+                Message::human("CANARY-hung-store-3317"),
+            ))
             .await
             .unwrap();
+        let sink = Capture::default();
+        let _logs = set_default(sink.clone());
         let admitted = supervisor.admit(&session, Class::Interactive).unwrap();
         let busy = admitted.busy;
         let handle = supervisor.spawn_turn(
@@ -1314,6 +1334,18 @@ mod tests {
             .expect("the close is bounded by the grace period");
         assert!(matches!(result, Err(AgentError::Internal { .. })));
         assert_eq!(supervisor.stats(), SupervisorStats::default());
+        // the timeout is logged once, with the turn id and no content
+        let lines = sink.lines.lock().unwrap().clone();
+        let timed_out: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("did not answer in time"))
+            .collect();
+        assert_eq!(timed_out.len(), 1, "{lines:?}");
+        assert!(timed_out[0].starts_with("WARN "), "{}", timed_out[0]);
+        assert!(
+            !lines.iter().any(|line| line.contains("CANARY")),
+            "no content in the logs: {lines:?}"
+        );
         // drain returns at once: nothing is left admitted
         assert_eq!(
             supervisor.drain(Duration::from_secs(1)).await,
