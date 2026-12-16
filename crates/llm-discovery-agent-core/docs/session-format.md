@@ -49,6 +49,13 @@ generation. Then come the records, one per line:
 - `crc32` is CRC-32 (IEEE) as eight lowercase hex digits, over the exact UTF-8 bytes of the `rec` value as written.
 - `rec` is a [`Record`](crate::Record): `message`, `compaction`, `turn_end` or `reset`. A tool result that loaded a
   skill carries `"skill":"<name>"`.
+- The first message of a turn that retried a human message carries `"retry_of":<seq>` (the retried record). The
+  replies written after that record are superseded, and a reader leaves them out of the model's view.
+- A human message is stored as its `content` parts. Text parts, and documents whose source is text, are scrubbed
+  with the store's redactor when content scrubbing is on; URLs and encoded media are stored as they came.
+  Provenance, an idempotency key and the finish reason sit beside the message.
+- A message a caller seeded (`Session::seed`) with the system or tool role carries an external provenance, so
+  the model sees it in the external fence.
 - A record is at most 1 MiB and a line at most 4 MiB.
 - A generation made by a `Compaction` holds copies of the records the compaction keeps (`kept_from` and later), with
   their original sequence numbers, and then the compaction record. A generation made by a `Reset` holds the reset

@@ -26,9 +26,11 @@ pub use record::{
 pub use store::{HistoryStore, StoreLock};
 
 use crate::config::Notices;
-use crate::error::StoreError;
+use crate::error::{AgentError, StoreError};
 use crate::ids::{Seq, SessionId, TurnId};
 use crate::outcome::{StopReason, UsageTotals};
+use crate::run::Provenance;
+use crate::supervisor::AdmissionError;
 
 /// The cached state and whether it may be behind the store (D46).
 struct Cache {
@@ -47,6 +49,8 @@ struct Inner {
     cache: Mutex<Cache>,
     /// Whether a turn runs in this session (a second one is refused at once).
     busy: AtomicBool,
+    /// The notices of the agent that last ran a turn here, for `history()`.
+    notices: Mutex<Option<Notices>>,
 }
 
 /// A conversation: an id, a store and the single-writer state (D43). Cheap to clone; the writer lock is held
@@ -104,6 +108,7 @@ impl Session {
                     stale: false,
                 }),
                 busy: AtomicBool::new(false),
+                notices: Mutex::new(None),
             }),
         }
     }
@@ -155,6 +160,12 @@ impl Session {
     /// Imports `history` into a session that has no records yet. Each human message starts a turn, and every
     /// turn is closed with a `Completed` end.
     ///
+    /// The caller's system and tool messages are stored with an external provenance, so the model sees them in
+    /// the external fence like any other outside input.
+    ///
+    /// The import is not atomic: a store failure part-way leaves the records written so far, and the session
+    /// is then no longer empty, so a second `seed` of the same id fails. Remove the session and seed again.
+    ///
     /// # Errors
     ///
     /// `StoreError::Locked`, a store failure, or `StoreError::Backend` when the session already has records.
@@ -179,9 +190,12 @@ impl Session {
                 turn = Some(TurnId::generate());
             }
             if let Some(current) = &turn {
-                session
-                    .append(NewRecord::message(current.clone(), message))
-                    .await?;
+                let outside = matches!(message, Message::System(_) | Message::Tool(_));
+                let mut record = NewRecord::message(current.clone(), message);
+                if outside {
+                    record = record.with_provenance(Provenance::external("seed"));
+                }
+                session.append(record).await?;
             }
         }
         if let Some(done) = turn {
@@ -241,26 +255,53 @@ impl Session {
         Ok(self.cached())
     }
 
-    /// The live window, reloaded first when it may be stale. A failed reload gives the cached window.
+    /// The live window, reloaded first when it may be stale. A failed reload gives the cached window, which
+    /// stays marked stale, and logs a warning with no error text. The next turn reloads and reports the failure.
     pub async fn state(&self) -> SessionState {
         match self.refresh().await {
             Ok(state) => state,
-            Err(_) => self.cached(),
+            Err(_) => {
+                crate::obs::session_reload_failed();
+                self.cached()
+            }
         }
     }
 
-    /// The projected live window: what the model would see next, built with the default `Notices`.
-    pub async fn history(&self) -> Vec<Message> {
-        let state = self.state().await;
-        project::project(&state, &Notices::new(), None, None)
+    /// Uses the notices of the agent that runs in this session when it renders `history()`.
+    pub(crate) fn use_notices(&self, notices: &Notices) {
+        *self
+            .inner
+            .notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(notices.clone());
+    }
+
+    /// The projected live window: what the model would see next. It is built with the notices of the last
+    /// agent that ran a turn in this session (the default `Notices` before that).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports when the cache is stale and the reload fails.
+    pub async fn history(&self) -> Result<Vec<Message>, StoreError> {
+        let state = self.refresh().await?;
+        let notices = self
+            .inner
+            .notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
+        Ok(project::project(&state, &notices, None, None))
     }
 
     /// Hides the history from the model (a new generation, D87). Only `FileStore::remove` deletes it.
     ///
     /// # Errors
     ///
-    /// Whatever the store reports.
-    pub async fn reset(&self) -> Result<Seq, StoreError> {
+    /// `AdmissionError::SessionBusy` (as `AgentError::Admission`) while a turn runs in the session, because the
+    /// rest of that turn would land in the new generation; whatever the store reports.
+    pub async fn reset(&self) -> Result<Seq, AgentError> {
+        let _idle = self.begin().ok_or(AdmissionError::SessionBusy)?;
         let record = self.append(NewRecord::Reset).await?;
         Ok(record.seq())
     }
@@ -337,10 +378,10 @@ impl Opened {
         Self { session, report }
     }
 
-    /// The session, logging a warning when the report is not clean (D103).
+    /// The session, logging a warning when the load found damage (D103). An open last turn alone is not damage.
     #[must_use]
     pub fn into_session(self) -> Session {
-        if !self.report.is_clean() {
+        if self.report.is_damaged() {
             crate::obs::load_report_not_clean(&self.report);
         }
         self.session
@@ -461,7 +502,7 @@ mod tests {
         let session = Session::seed(Arc::clone(&store), id.clone(), history)
             .await
             .unwrap();
-        assert_eq!(session.history().await.len(), 4);
+        assert_eq!(session.history().await.unwrap().len(), 4);
         drop(session);
         let reopened = Session::open(Arc::clone(&store), id.clone()).await.unwrap();
         assert!(reopened.report.is_clean());
@@ -472,7 +513,7 @@ mod tests {
             .filter(|r| matches!(r, Record::TurnEnd { .. }))
             .count();
         assert_eq!(ends, 2);
-        assert_eq!(reopened.session.history().await.len(), 4);
+        assert_eq!(reopened.session.history().await.unwrap().len(), 4);
         drop(reopened);
         let again = Session::seed(store, id, vec![Message::human("x")]).await;
         assert!(matches!(again, Err(StoreError::Backend { .. })));
@@ -484,7 +525,7 @@ mod tests {
         let session = Session::seed(store, id, vec![Message::ai("hello")])
             .await
             .unwrap();
-        assert_eq!(session.history().await.len(), 1);
+        assert_eq!(session.history().await.unwrap().len(), 1);
         let empty = Session::seed(
             Arc::new(MemoryStore::new()),
             SessionId::generate(),
@@ -492,7 +533,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(empty.history().await.is_empty());
+        assert!(empty.history().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -504,10 +545,10 @@ mod tests {
             .await
             .unwrap();
         session.close_turn(turn).await.unwrap();
-        assert_eq!(session.history().await.len(), 2);
+        assert_eq!(session.history().await.unwrap().len(), 2);
         let seq = session.reset().await.unwrap();
         assert_eq!(seq, Seq(3));
-        assert!(session.history().await.is_empty());
+        assert!(session.history().await.unwrap().is_empty());
         assert_eq!(session.state().await.generation, 1);
     }
 
@@ -535,8 +576,10 @@ mod tests {
         assert!(session.begin().is_some());
     }
 
+    /// A compile-time check only; see `a_dropped_append_still_lands_and_the_next_one_waits_for_it` for the
+    /// behaviour.
     #[tokio::test]
-    async fn the_append_guard_is_owned_and_send() {
+    async fn type_check_the_append_guard_is_owned_and_send() {
         fn assert_send_static<T: Send + 'static>(_: &T) {}
         let session = Session::transient();
         let guard = Arc::clone(&session.inner.append).lock_owned().await;

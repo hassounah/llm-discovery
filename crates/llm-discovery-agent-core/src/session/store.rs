@@ -69,6 +69,12 @@ pub trait HistoryStore: Send + Sync {
     ) -> BoxFuture<'a, Result<(SessionState, LoadReport), StoreError>>;
 
     /// Appends a record and returns it with its sequence number and time.
+    ///
+    /// The session does not hand the store its own append guard, so the store must serialize its writes per
+    /// session itself: once an append has started, it must finish before the next append to the same session
+    /// starts, even when the first future was dropped. `FileStore` does this with a per-session slot, and
+    /// `MemoryStore` because its append is synchronous. A store over a network or another async backend needs
+    /// the same (a per-session async mutex held by a spawned task, not by the future).
     fn append<'a>(
         &'a self,
         id: &'a SessionId,
@@ -77,6 +83,9 @@ pub trait HistoryStore: Send + Sync {
 
     /// Takes the single-writer lock. The default holds it in this process only; a file store overrides it with
     /// a cross-process lock.
+    ///
+    /// The default keys the lock on the store's address, so a zero-sized store type would give every instance
+    /// the same key. Give the store a field, or override this method.
     fn lock<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<StoreLock, StoreError>> {
         // The store's address tells two stores apart; the lock lives no longer than a `Session` holds the store.
         let store_key = std::ptr::from_ref(self).cast::<()>() as usize;

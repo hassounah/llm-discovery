@@ -296,6 +296,12 @@ pub(crate) fn summary_failed(kind: ErrorKind) {
     tracing::warn!(target: "llm_discovery_agent::context", kind = error_kind_code(kind), "summary failed");
 }
 
+/// A reload of a session failed, so the cached state is used and stays stale (WARN). No error text: a store
+/// error can name a path.
+pub(crate) fn session_reload_failed() {
+    tracing::warn!(target: "llm_discovery_agent::store", "a session reload failed; the cached state is used");
+}
+
 /// A load found something to repair or skip (WARN): counts and flags.
 pub(crate) fn load_report_not_clean(report: &LoadReport) {
     tracing::warn!(

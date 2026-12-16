@@ -90,6 +90,10 @@ pub enum Record {
         /// The skill, when this is a loaded body (D75).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skill: Option<SkillName>,
+        /// Set on the first record of a turn that retried the human message at this `seq`: the replies after
+        /// that message are superseded, and the projection leaves them out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_of: Option<Seq>,
     },
     /// A summary that replaces older records (D87).
     #[non_exhaustive]
@@ -191,6 +195,8 @@ pub enum NewRecord {
         finish: Option<RecordFinish>,
         /// The skill, for a loaded body.
         skill: Option<SkillName>,
+        /// The human message this turn retries.
+        retry_of: Option<Seq>,
     },
     /// A compaction.
     #[non_exhaustive]
@@ -229,7 +235,18 @@ impl NewRecord {
             idempotency_key: None,
             finish: None,
             skill: None,
+            retry_of: None,
         }
+    }
+
+    /// Marks a message record as the first of a turn that retries the human message at `of`; other kinds are
+    /// returned unchanged.
+    #[must_use]
+    pub fn with_retry_of(mut self, of: Seq) -> Self {
+        if let Self::Message { retry_of, .. } = &mut self {
+            *retry_of = Some(of);
+        }
+        self
     }
 
     /// A turn end that was written in the normal course.
@@ -312,6 +329,7 @@ impl NewRecord {
                 idempotency_key,
                 finish,
                 skill,
+                retry_of,
             } => Record::Message {
                 seq,
                 at,
@@ -321,6 +339,7 @@ impl NewRecord {
                 idempotency_key,
                 finish,
                 skill,
+                retry_of,
             },
             Self::Compaction {
                 summary,
@@ -461,7 +480,8 @@ pub struct LoadReport {
     /// Whether the head was rebuilt (D87).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub head_recovered: bool,
-    /// Whether an open turn was closed (D84).
+    /// Whether the window ends in an open turn, which the next turn closes (D84). A turn that ended mid-way (a
+    /// dropped run, a crash) is ordinary, so this alone is not logged as damage.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_open_turn: bool,
 }
@@ -482,6 +502,15 @@ impl LoadReport {
             && self.orphans.is_empty()
             && !self.head_recovered
             && !self.closed_open_turn
+    }
+
+    /// Whether the load found damage: a torn tail, skipped or orphan records, or a rebuilt head. An open last
+    /// turn is not damage.
+    pub(crate) fn is_damaged(&self) -> bool {
+        self.torn_tail
+            || !self.skipped.is_empty()
+            || !self.orphans.is_empty()
+            || self.head_recovered
     }
 }
 
@@ -511,6 +540,7 @@ mod tests {
             idempotency_key: key.map(|k| IdempotencyKey::new(k).unwrap()),
             finish,
             skill: skill.map(|s| SkillName::new(s).unwrap()),
+            retry_of: None,
         }
     }
 
@@ -527,6 +557,7 @@ mod tests {
                 idempotency_key: None,
                 finish: None,
                 skill: None,
+                retry_of: None,
             },
             message(None, None, None),
             message(
@@ -605,6 +636,7 @@ mod tests {
                 idempotency_key: None,
                 finish: None,
                 skill: None,
+                retry_of: None,
             },
             Record::Message {
                 seq: Seq(2),
@@ -618,6 +650,7 @@ mod tests {
                 idempotency_key: None,
                 finish: None,
                 skill: None,
+                retry_of: None,
             },
             end(3, StopReason::ModelFailed { failure }),
             end(
@@ -752,7 +785,7 @@ mod tests {
     #[test]
     fn optional_fields_are_skipped_and_default_on_read() {
         let json = serde_json::to_value(message(None, None, None)).unwrap();
-        for key in ["idempotency_key", "finish", "skill"] {
+        for key in ["idempotency_key", "finish", "skill", "retry_of"] {
             assert!(json.get(key).is_none(), "{key}");
         }
         assert_eq!(json["at_ms"], 1_700_000_000_000_u64);
@@ -864,6 +897,36 @@ mod tests {
         for report in dirty {
             assert!(!report.is_clean(), "{report:?}");
         }
+    }
+
+    #[test]
+    fn an_open_last_turn_is_not_damage() {
+        let open = LoadReport {
+            closed_open_turn: true,
+            ..LoadReport::default()
+        };
+        assert!(!open.is_clean() && !open.is_damaged());
+        for damaged in [
+            LoadReport {
+                torn_tail: true,
+                ..LoadReport::default()
+            },
+            LoadReport {
+                skipped: vec![SkippedLine::new(2, None, SkipReason::UnknownType)],
+                ..LoadReport::default()
+            },
+            LoadReport {
+                orphans: vec![2],
+                ..LoadReport::default()
+            },
+            LoadReport {
+                head_recovered: true,
+                ..LoadReport::default()
+            },
+        ] {
+            assert!(damaged.is_damaged(), "{damaged:?}");
+        }
+        assert!(!LoadReport::new().is_damaged());
     }
 
     #[test]

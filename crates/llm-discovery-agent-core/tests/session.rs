@@ -6,16 +6,20 @@
 
 mod common;
 
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use llm_discovery_agent_core::mock::MockChatModel;
+#[cfg(feature = "context")]
+use llm_discovery_agent_core::mock::MockFailure;
 use llm_discovery_agent_core::{
-    AdmissionError, AgentConfig, AgentError, AgentEvent, AiMessage, BoxFuture, ChatResponse,
-    FinishReason, HistoryStore, LoadReport, MemoryStore, Message, NewRecord, ReasoningPolicy,
-    Record, RunContext, RunOverrides, Seq, Session, SessionId, SessionState, StopReason,
-    StoreError, StoreLock, TurnInput,
+    AdmissionError, Agent, AgentConfig, AgentError, AgentEvent, AiMessage, BoxFuture, BudgetKind,
+    CancelReason, ChatRequest, ChatResponse, ContentPart, Fence, FinishReason, HistoryStore, Hook,
+    HookAction, HumanMessage, LoadReport, MemoryStore, Message, NewRecord, Notices, PromptSection,
+    PromptSource, ReasoningPolicy, Record, RunContext, RunOverrides, Seq, Session, SessionId,
+    SessionState, StopReason, StoreError, StoreLock, ToolOutput, TurnContext, TurnInput,
 };
 
 use common::session_scenarios::{self as scenarios, agent_of, check_records, records};
@@ -40,7 +44,7 @@ async fn history_is_exactly_what_the_model_sees_next() {
     );
     let session = Session::transient();
     drain(agent.chat(&session, "hello")).await;
-    let history = session.history().await;
+    let history = session.history().await.unwrap();
     drain(agent.chat(&session, "again")).await;
     let sent = &model.requests()[1].messages;
     assert_eq!(
@@ -55,10 +59,10 @@ async fn reset_returns_a_seq_and_empties_the_history() {
     let (_, agent) = agent_of(MockChatModel::new("m").reply(said("one")));
     let session = Session::transient();
     drain(agent.chat(&session, "hello")).await;
-    assert!(!session.history().await.is_empty());
+    assert!(!session.history().await.unwrap().is_empty());
     let seq = session.reset().await.unwrap();
     assert!(seq > Seq(0));
-    assert!(session.history().await.is_empty());
+    assert!(session.history().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -174,8 +178,11 @@ async fn appends_to_one_session_never_overlap() {
     );
 }
 
+/// A compile-time check of the guard's type only. The behaviour that matters (a dropped append still lands and
+/// the next one waits for it) is tested on `FileStore`: `a_dropped_append_still_lands_and_the_next_one_waits_for_it`
+/// in `tests/file_store.rs`.
 #[test]
-fn the_append_guard_is_owned_so_a_store_can_move_it_into_a_blocking_closure() {
+fn type_check_the_append_guard_is_owned_and_send() {
     fn needs_send_static<T: Send + 'static>() {}
     needs_send_static::<Session>();
     needs_send_static::<tokio::sync::OwnedMutexGuard<()>>();
@@ -319,7 +326,7 @@ async fn a_tool_round_is_persisted_with_its_result() {
 }
 
 #[tokio::test]
-async fn persist_steps_false_writes_no_step_records_and_the_steps_stay_in_the_view() {
+async fn persist_steps_false_writes_only_the_answer_and_the_steps_stay_in_the_view() {
     let (model, agent) = agent_of(
         MockChatModel::new("m")
             .reply(asks(vec![call("c1", "t")]))
@@ -335,10 +342,21 @@ async fn persist_steps_false_writes_no_step_records_and_the_steps_stay_in_the_vi
     invariants::check(&events);
     assert!(outcome(&events).stop.is_completed());
     let stored = records(&store, &id("s")).await;
+    // the step that called a tool is not written; the answer is, so the next turn remembers it
     assert_eq!(
         stored.len(),
-        2,
-        "the human message and the turn end: {stored:?}"
+        3,
+        "the human message, the answer and the turn end: {stored:?}"
+    );
+    let answer = format!("{:?}", stored[1]);
+    assert!(
+        answer.contains("done") && !answer.contains("c1"),
+        "{answer}"
+    );
+    let next = session.history().await.unwrap();
+    assert!(
+        format!("{next:?}").contains("done"),
+        "the next turn sees the answer: {next:?}"
     );
     // the second request still carried the first step
     let second = serde_json::to_string(&model.requests()[1].messages).unwrap();
@@ -623,4 +641,285 @@ async fn the_session_debug_shows_the_id_and_the_generation_and_no_content() {
     let shown = format!("{session:?}");
     assert!(shown.contains("dbg") && shown.contains("generation"));
     assert!(!shown.contains("CANARY"));
+}
+
+// ------------------------------------------------------------------------------------------ 3.1 review fixes
+
+#[tokio::test]
+async fn reset_is_refused_while_a_turn_runs() {
+    let (_, agent) = agent_of(MockChatModel::new("m").hang());
+    let session = Session::transient();
+    let mut run = agent.chat(&session, "a");
+    assert!(matches!(
+        run.next().await,
+        Some(AgentEvent::TurnStarted { .. })
+    ));
+    let refused = session.reset().await;
+    assert!(
+        matches!(
+            refused,
+            Err(AgentError::Admission(AdmissionError::SessionBusy))
+        ),
+        "{refused:?}"
+    );
+    drop(run);
+}
+
+#[tokio::test]
+async fn history_is_rendered_with_the_notices_of_the_agent_that_ran() {
+    let outside = Fence::new("outside_text", "<outside_text>{text}</outside_text>").unwrap();
+    let mut notices = Notices::new();
+    notices.fence_external = outside;
+    let mut config = AgentConfig::default();
+    config.notices = notices;
+    let (_, builder) = builder(MockChatModel::new("m").reply(said("ok")));
+    let agent = builder.config(config).build().unwrap();
+    let session = Session::transient();
+    let input = TurnInput::from_untrusted(HumanMessage::new(vec![ContentPart::text("hi")]), "hook");
+    drain(agent.run_in(&session, input, RunContext::default())).await;
+    let shown = format!("{:?}", session.history().await.unwrap());
+    assert!(shown.contains("<outside_text>"), "{shown}");
+    assert!(!shown.contains("<external_data"), "{shown}");
+}
+
+#[tokio::test]
+async fn seeded_system_and_tool_messages_are_fenced_as_external_input() {
+    let ask = call("c1", "lookup");
+    let mut asking = AiMessage::new("");
+    asking.tool_calls = vec![ask.clone()];
+    let history = vec![
+        Message::human("hi"),
+        Message::Ai(asking),
+        Message::tool(&ask, ToolOutput::text("SEEDED-RESULT")),
+        Message::system("SEEDED-SYSTEM"),
+        Message::ai("done"),
+    ];
+    let session = Session::seed(memory(), id("seeded"), history)
+        .await
+        .unwrap();
+    let shown = session.history().await.unwrap();
+    for needle in ["SEEDED-RESULT", "SEEDED-SYSTEM"] {
+        let message = shown
+            .iter()
+            .map(|m| format!("{m:?}"))
+            .find(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is in the history: {shown:?}"));
+        assert!(message.contains("<external_data"), "{needle}: {message}");
+    }
+    // the human message and the model's own replies are not fenced
+    let human = format!("{:?}", shown[0]);
+    assert!(!human.contains("<external_data"), "{human}");
+}
+
+#[tokio::test]
+async fn a_text_document_in_the_input_is_scrubbed_before_it_is_stored() {
+    let secret = "sk-DOCUMENT-SECRET-0123456789";
+    let (_, builder) = builder(MockChatModel::new("m").reply(said("ok")));
+    let agent = builder.redact(secret).redact_content(true).build().unwrap();
+    let store = memory();
+    let session = Session::open_or_create(Arc::clone(&store), id("doc"))
+        .await
+        .unwrap()
+        .session;
+    let input = TurnInput::new(HumanMessage::new(vec![
+        ContentPart::text(format!("note {secret}")),
+        ContentPart::document_text(format!("the file holds {secret}")),
+    ]));
+    drain(agent.run_in(&session, input, RunContext::default())).await;
+    let stored = format!("{:?}", records(&store, &id("doc")).await);
+    assert!(!stored.contains(secret), "the secret reached the store");
+    assert!(stored.contains("the file holds"), "the document is kept");
+}
+
+// ------------------------------------------------------------------------------------------ 3.1-A12 stops
+
+struct StopsBeforeTheModel;
+
+impl Hook for StopsBeforeTheModel {
+    fn before_model<'a>(
+        &'a self,
+        _request: &'a mut ChatRequest,
+        _cx: &'a TurnContext<()>,
+    ) -> BoxFuture<'a, HookAction> {
+        Box::pin(async { HookAction::stop("quota", "no more") })
+    }
+}
+
+struct PanickingSource;
+
+impl PromptSource for PanickingSource {
+    fn sections<'a>(&'a self, _cx: &'a TurnContext<()>) -> BoxFuture<'a, Vec<PromptSection>> {
+        panic!("source bug")
+    }
+}
+
+/// A short name for how a turn stopped.
+fn stop_label(stop: &StopReason) -> &'static str {
+    match stop {
+        StopReason::Completed => "completed",
+        StopReason::Cancelled { .. } => "cancelled",
+        StopReason::Budget {
+            kind: BudgetKind::Deadline,
+            ..
+        } => "deadline",
+        StopReason::Budget { .. } => "budget",
+        StopReason::StepLimit { .. } => "step_limit",
+        StopReason::Hook { .. } => "hook",
+        StopReason::SeamPanicked { .. } => "seam_panicked",
+        StopReason::ReplyTooLarge { .. } => "reply_too_large",
+        StopReason::ContextOverflow { .. } => "context_overflow",
+        _ => "other",
+    }
+}
+
+fn configured(model: MockChatModel, edit: impl FnOnce(&mut AgentConfig)) -> Agent<()> {
+    let (_, builder) = builder(model);
+    let mut config = AgentConfig::default();
+    edit(&mut config);
+    builder.config(config).build().unwrap()
+}
+
+/// Every way a turn can stop, on a session: the records stay consistent, and the `TurnEnd` carries the same
+/// stop as the outcome (3.1-A12).
+#[tokio::test(start_paused = true)]
+async fn every_stop_reason_is_persisted_with_its_turn_end_on_a_session() {
+    #[cfg_attr(not(feature = "context"), allow(unused_mut))]
+    let mut cases: Vec<(&str, Agent<()>)> = vec![
+        ("cancelled", agent_of(MockChatModel::new("m").hang()).1),
+        (
+            "deadline",
+            builder(MockChatModel::new("m").hang())
+                .1
+                .deadline(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        ),
+        (
+            "budget",
+            configured(
+                MockChatModel::new("m")
+                    .reply(asks(vec![call("a", "t")]))
+                    .reply(said("never")),
+                |c| c.budget.max_model_calls = Some(1),
+            ),
+        ),
+        (
+            "step_limit",
+            configured(
+                MockChatModel::new("m")
+                    .reply(asks(vec![call("a", "t")]))
+                    .reply(asks(vec![call("b", "t")])),
+                |c| c.budget.max_steps = NonZeroU32::new(2).unwrap(),
+            ),
+        ),
+        (
+            "hook",
+            builder(MockChatModel::new("m").reply(said("x")))
+                .1
+                .hook(StopsBeforeTheModel)
+                .build()
+                .unwrap(),
+        ),
+        (
+            "seam_panicked",
+            builder(MockChatModel::new("m").reply(said("x")))
+                .1
+                .prompt_source(PanickingSource)
+                .build()
+                .unwrap(),
+        ),
+        ("reply_too_large", {
+            let mut big = AiMessage::new(format!("a{}", "\u{1D11E}".repeat(270_000)));
+            big.tool_calls = vec![call("a", "t")];
+            agent_of(MockChatModel::new("m").reply(ChatResponse::new(big, FinishReason::ToolCalls)))
+                .1
+        }),
+    ];
+    #[cfg(feature = "context")] // the overflow stop comes from the context layer
+    cases.push((
+        "context_overflow",
+        agent_of(MockChatModel::new("m").fail(MockFailure::ContextOverflow {
+            limit: None,
+            requested: Some(200),
+        }))
+        .1,
+    ));
+    for (expected, agent) in cases {
+        let store = memory();
+        let name = id(&format!("stop-{expected}"));
+        let session = Session::open_or_create(Arc::clone(&store), name.clone())
+            .await
+            .unwrap()
+            .session;
+        let events = if expected == "cancelled" {
+            let mut run = agent.chat(&session, "go");
+            let first = run.next().await.unwrap();
+            run.cancel(CancelReason::User);
+            let mut events = vec![first];
+            events.extend(drain(run).await);
+            events
+        } else {
+            drain(agent.chat(&session, "go")).await
+        };
+        invariants::check(&events);
+        assert_eq!(
+            stop_label(&outcome(&events).stop),
+            expected,
+            "{expected}: the outcome"
+        );
+        let stored = records(&store, &name).await;
+        check_records(&stored);
+        let Some(Record::TurnEnd { stop, .. }) = stored.last() else {
+            panic!("{expected}: the turn is closed: {stored:?}");
+        };
+        assert_eq!(stop_label(stop), expected, "{expected}: the TurnEnd");
+    }
+}
+
+#[tokio::test]
+async fn a_later_append_that_fails_leaves_a_turn_the_next_run_closes() {
+    // the human message lands, then the store fails on the reply: the turn is left open and the cache stale
+    let flaky = Arc::new(Flaky::default());
+    let store: Arc<dyn HistoryStore> = flaky.clone();
+    let session = Session::open_or_create(Arc::clone(&store), id("later"))
+        .await
+        .unwrap()
+        .session;
+    let (_, agent) = agent_of(MockChatModel::new("m").reply(said("a")).reply(said("b")));
+    let mut run = agent.chat(&session, "one");
+    let mut events = Vec::new();
+    while let Some(event) = run.next().await {
+        // the human message is written before TurnStarted; fail every append after it
+        if matches!(event, AgentEvent::TurnStarted { .. }) {
+            flaky.fail_append.store(true, Ordering::SeqCst);
+        }
+        events.push(event);
+    }
+    invariants::check(&events);
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Failed(AgentError::Store(_)))
+    ));
+    let left = records(&store, &id("later")).await;
+    assert!(
+        !matches!(left.last(), Some(Record::TurnEnd { .. })),
+        "the turn was left open: {left:?}"
+    );
+    flaky.fail_append.store(false, Ordering::SeqCst);
+    // the cache was stale, so this run reloads, closes the open turn and completes
+    let events = drain(agent.chat(&session, "two")).await;
+    invariants::check(&events);
+    assert!(outcome(&events).stop.is_completed());
+    let stored = records(&store, &id("later")).await;
+    check_records(&stored);
+    assert!(
+        stored.iter().any(|r| matches!(
+            r,
+            Record::TurnEnd {
+                recovered: true,
+                ..
+            }
+        )),
+        "the open turn was closed by recovery: {stored:?}"
+    );
 }

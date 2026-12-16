@@ -30,7 +30,7 @@ async fn into_session_warns_once_for_a_dirty_report_and_never_for_a_clean_one() 
     assert!(capture.warns("store load was not clean").is_empty());
     drop(session);
 
-    // an open turn makes the next load report `closed_open_turn`
+    // an open turn makes the next load report `closed_open_turn`, which is ordinary and is not logged
     store
         .append(
             &id,
@@ -44,13 +44,17 @@ async fn into_session_warns_once_for_a_dirty_report_and_never_for_a_clean_one() 
     let dirty = Session::open(Arc::clone(&store), id.clone()).await.unwrap();
     assert!(dirty.report.closed_open_turn);
     let _session = dirty.into_session();
-    assert_eq!(capture.warns("store load was not clean").len(), 1);
+    assert!(
+        capture.warns("store load was not clean").is_empty(),
+        "an open last turn alone is not damage"
+    );
     assert!(!capture.contains("CANARY"), "no record content in the logs");
 
+    // damage is logged once
     let mut report = LoadReport::new();
     assert!(report.is_clean());
     report.torn_tail = true;
     assert!(!report.is_clean());
     let _ = Opened::new(Session::transient(), report).into_session();
-    assert_eq!(capture.warns("store load was not clean").len(), 2);
+    assert_eq!(capture.warns("store load was not clean").len(), 1);
 }

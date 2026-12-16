@@ -2385,10 +2385,10 @@ async fn a_session_opens_and_runs_on_a_file_store_with_a_reset() {
     let before = session.state().await;
     assert_eq!(before.records.len(), 1);
     session.reset().await.unwrap();
-    assert!(session.history().await.is_empty());
+    assert!(session.history().await.unwrap().is_empty());
     assert_eq!(session.state().await.generation, 2);
     drop(session);
     let reopened = Session::open(store, id("chat")).await.unwrap();
     assert!(reopened.report.is_clean());
-    assert!(reopened.session.history().await.is_empty());
+    assert!(reopened.session.history().await.unwrap().is_empty());
 }

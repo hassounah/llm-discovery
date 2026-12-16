@@ -192,7 +192,7 @@ async fn max_interactive_reached_is_no_slot_and_a_finished_turn_frees_it() {
     let refused = start(&sup.clone(), &agent, &b, "b");
     assert_eq!(refused.unwrap_err(), AdmissionError::NoSlot);
     // the refused turn did not take session b
-    assert!(b.history().await.is_empty());
+    assert!(b.history().await.unwrap().is_empty());
     first.cancel(CancelReason::User);
     first.outcome().await.unwrap();
     let (_, quick) = agent_of(MockChatModel::new("m").reply(said("ok")));

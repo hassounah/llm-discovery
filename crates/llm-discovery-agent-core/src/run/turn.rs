@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use llm_discovery::ModelFeature;
 use llm_discovery_client::{
-    AiMessage, ChatRequest, ContentPart, FinishReason, Message, ModelInfo, ToolSpec,
+    AiMessage, ChatRequest, ContentPart, DocumentSource, FinishReason, HumanMessage, Message,
+    ModelInfo, ToolSpec,
 };
 use tokio::time::Instant;
 
@@ -301,6 +302,8 @@ struct Turn<C> {
     // persistence (step 3.1)
     binding: Option<Binding>,
     persist_steps: bool,
+    /// The human message this turn retries, until the turn writes its first message record (which carries it).
+    retry_mark: Option<Seq>,
 }
 
 impl<C: Send + Sync + 'static> Turn<C> {
@@ -335,6 +338,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .with_priority(priority)
             .with_session(binding.as_ref().map(|b| b.session.id().clone()));
         let persist_steps = input.overrides.persist_steps.unwrap_or(true);
+        if let Some(binding) = &binding {
+            // the session's `history()` renders with the notices of the agent that runs in it
+            binding.session.use_notices(&agent.config.notices);
+        }
         let mut budget = agent.config.budget.clone();
         let mut tool_state =
             TurnState::new().with_sub_agent_limit(agent.config.max_subagent_calls_per_turn);
@@ -407,6 +414,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             refreshed: false,
             binding,
             persist_steps,
+            retry_mark: None,
         })
     }
 
@@ -584,10 +592,17 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 
     /// Appends a record of this turn. A turn without a session writes nothing.
-    async fn write(&mut self, record: NewRecord) -> Result<(), AgentError> {
+    async fn write(&mut self, mut record: NewRecord) -> Result<(), AgentError> {
         let Some(binding) = &mut self.binding else {
             return Ok(());
         };
+        // the first message of a retry turn says which human message it retries, so the projection leaves the
+        // replies it supersedes out
+        if matches!(record, NewRecord::Message { .. })
+            && let Some(of) = self.retry_mark.take()
+        {
+            record = record.with_retry_of(of);
+        }
         binding.wrote = true;
         binding.session.append(record).await?;
         Ok(())
@@ -602,15 +617,16 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
     }
 
-    /// Writes a step: the reply, then each tool result in call order. Nothing is written without a session or
-    /// with `persist_steps: false`. An `Ending` is returned when the store failed (TRD 3.7, D46).
+    /// Writes a step: the reply, then each tool result in call order. Nothing is written without a session. With
+    /// `persist_steps: false` the steps that call tools are not written, but a reply that calls none (the answer)
+    /// is. An `Ending` is returned when the store failed (TRD 3.7, D46).
     async fn persist_step(
         &mut self,
         ai: &AiMessage,
         exchanges: &[ToolExchange],
         finish: Option<RecordFinish>,
     ) -> Option<Ending> {
-        if self.binding.is_none() || !self.persist_steps {
+        if self.binding.is_none() || (!self.persist_steps && !ai.tool_calls.is_empty()) {
             return None;
         }
         let mut stored = self.clean_ai(ai);
@@ -649,6 +665,24 @@ impl<C: Send + Sync + 'static> Turn<C> {
         } else {
             text.to_owned()
         }
+    }
+
+    /// A content part of a human message with its text scrubbed: a text part, or a document that holds text.
+    /// A URL or an encoded media body is not text and is stored as it came.
+    fn clean_part(&self, part: &ContentPart) -> ContentPart {
+        let mut out = part.clone();
+        match &mut out {
+            ContentPart::Text { text, .. }
+            | ContentPart::Document {
+                source: DocumentSource::Text { text, .. },
+                ..
+            } => {
+                let cleaned = self.clean(text);
+                *text = cleaned;
+            }
+            _ => {}
+        }
+        out
     }
 
     fn clean_ai(&self, message: &AiMessage) -> AiMessage {
@@ -831,11 +865,24 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 };
                 provenance = stored;
                 retry_of = Some(of);
+                self.retry_mark = Some(of);
                 message
             }
         };
-        let bytes =
-            serde_json::to_vec(&human).map_or_else(|_| text_bytes(&human.content), |v| v.len());
+        // what is stored: the message with every text-bearing part scrubbed when content is scrubbed (D55). The
+        // cap is checked on that copy, because a redactor can make the text longer.
+        let stored_human = if self.agent.redact_content {
+            let content = human
+                .content
+                .iter()
+                .map(|part| self.clean_part(part))
+                .collect();
+            HumanMessage::new(content)
+        } else {
+            human.clone()
+        };
+        let bytes = serde_json::to_vec(&stored_human)
+            .map_or_else(|_| text_bytes(&stored_human.content), |v| v.len());
         if bytes > RECORD_CAP {
             return Err(Ending::Stop(StopReason::InputRejected {
                 reason: InputRejection::TooLarge {
@@ -846,20 +893,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         if self.binding.is_some() && retry_of.is_none() {
             // the human message is stored as it came, with its provenance; projection fences it (D56)
-            let stored = if self.agent.redact_content {
-                let content = human
-                    .content
-                    .iter()
-                    .map(|part| match part {
-                        ContentPart::Text { text, .. } => ContentPart::text(self.clean(text)),
-                        other => other.clone(),
-                    })
-                    .collect();
-                Message::human_parts(content)
-            } else {
-                Message::Human(human.clone())
-            };
-            let mut record = NewRecord::message(self.turn_id.clone(), stored)
+            let mut record = NewRecord::message(self.turn_id.clone(), Message::Human(stored_human))
                 .with_provenance(provenance.clone());
             if let Some(key) = &input.idempotency_key {
                 record = record.with_idempotency_key(key.clone());

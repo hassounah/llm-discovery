@@ -289,6 +289,37 @@ pub async fn idempotency_and_retry(store: Arc<dyn HistoryStore>) {
         })
         .count();
     assert_eq!(humans, 1, "a retry does not store the input again");
+    // the history after a retry: the human message once, then only the new reply, so the roles alternate
+    let shown = session.history().await.unwrap();
+    let roles: Vec<&str> = shown
+        .iter()
+        .map(|m| match m {
+            Message::Human(_) => "human",
+            Message::Ai(_) => "ai",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(roles, ["human", "ai"], "{shown:?}");
+    let text = format!("{shown:?}");
+    assert!(
+        text.contains("retried") && !text.contains("first"),
+        "{text}"
+    );
+    // and the turn after the retry sees the same history
+    let retry_marks = records(&store, &id)
+        .await
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Record::Message {
+                    retry_of: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(retry_marks, 1, "one record carries the retry mark");
 
     let events =
         drain(agent.run_in(&session, TurnInput::retry(Seq(999)), RunContext::default())).await;

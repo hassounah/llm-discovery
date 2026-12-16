@@ -1,8 +1,10 @@
 //! Projection of a `SessionState` into the model's view (TRD 3.7, D29, D38, D56, D73, D81, D84): the fenced
 //! summary, the provenance fences, the tool-pair repair, the synthetic replies and the open-turn rule.
 
+use std::collections::HashMap;
+
 use llm_discovery_client::{
-    AiMessage, ContentPart, HumanMessage, Message, ToolMessage, ToolOutput,
+    AiMessage, ContentPart, HumanMessage, Message, SystemMessage, ToolMessage, ToolOutput,
 };
 
 use super::record::{Record, RecordFinish, SessionState};
@@ -70,6 +72,21 @@ pub(crate) fn fenced_content(
         .collect()
 }
 
+/// A tool result of a non-user producer (a seeded import) in the external fence. A result a turn wrote has the
+/// default provenance and is left as it is: the dispatcher fenced it when it was made.
+fn fenced_tool(mut tool: ToolMessage, provenance: &Provenance, notices: &Notices) -> ToolMessage {
+    if *provenance == Provenance::User {
+        return tool;
+    }
+    let text = match &tool.result {
+        ToolOutput::Text { text, .. } => text.clone(),
+        ToolOutput::Json { value, .. } => value.to_string(),
+        _ => return tool,
+    };
+    tool.result = ToolOutput::text(fence(&notices.fence_external, &notices.fences(), &text));
+    tool
+}
+
 struct Item {
     seq: Seq,
     message: Message,
@@ -113,6 +130,9 @@ pub(crate) fn project_items(
         }
     }
     let mut turns: Vec<TurnBuf> = Vec::new();
+    // a turn that retried a human message continues the turn of that message: the replies it supersedes are
+    // dropped, and its own records and end take their place
+    let mut continues: HashMap<TurnId, TurnId> = HashMap::new();
     for record in &state.records[start..] {
         if before.is_some_and(|limit| record.seq() >= limit) {
             continue;
@@ -124,6 +144,7 @@ pub(crate) fn project_items(
                 message,
                 provenance,
                 finish,
+                retry_of,
                 ..
             } => {
                 let item = Item {
@@ -132,16 +153,33 @@ pub(crate) fn project_items(
                     provenance: provenance.clone(),
                     finish: *finish,
                 };
-                match turns.last_mut() {
-                    Some(buf) if buf.id == *turn => buf.items.push(item),
-                    _ => turns.push(TurnBuf {
-                        id: turn.clone(),
-                        items: vec![item],
-                        end: None,
-                    }),
+                let mut turn = continues.get(turn).unwrap_or(turn).clone();
+                if let Some(of) = retry_of
+                    && let Some(buf) = turns
+                        .iter_mut()
+                        .find(|buf| buf.items.iter().any(|kept| kept.seq == *of))
+                {
+                    buf.items.retain(|kept| kept.seq <= *of);
+                    buf.end = None;
+                    if let Record::Message { turn: retry, .. } = record {
+                        continues.insert(retry.clone(), buf.id.clone());
+                    }
+                    turn = buf.id.clone();
+                }
+                match turns.iter_mut().rev().find(|buf| buf.id == turn) {
+                    Some(buf) if retry_of.is_some() => buf.items.push(item),
+                    _ => match turns.last_mut() {
+                        Some(buf) if buf.id == turn => buf.items.push(item),
+                        _ => turns.push(TurnBuf {
+                            id: turn,
+                            items: vec![item],
+                            end: None,
+                        }),
+                    },
                 }
             }
             Record::TurnEnd { turn, stop, .. } => {
+                let turn = continues.get(turn).unwrap_or(turn);
                 match turns.iter_mut().rev().find(|buf| buf.id == *turn) {
                     Some(buf) => buf.end = Some(stop.clone()),
                     None => turns.push(TurnBuf {
@@ -154,6 +192,8 @@ pub(crate) fn project_items(
             Record::Compaction { .. } | Record::Reset { .. } => {}
         }
     }
+    // a turn with no messages (only its end) is no turn of the conversation, and is not counted
+    turns.retain(|buf| !buf.items.is_empty());
     if let Some(keep) = history_turns {
         let keep = keep as usize;
         if turns.len() > keep {
@@ -199,6 +239,7 @@ fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<ViewItem>) {
             Message::Tool(tool) => {
                 if let Some(at) = pending.iter().position(|(id, _)| *id == tool.tool_call_id) {
                     pending.remove(at);
+                    let tool = fenced_tool(tool, &item.provenance, notices);
                     out.push(ViewItem::new(Message::Tool(tool), origin));
                 }
                 // an orphan result (no open call) is dropped
@@ -223,6 +264,16 @@ fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<ViewItem>) {
                     shown.text.push_str(&notices.turn_interrupted);
                 }
                 out.push(ViewItem::new(Message::Ai(shown), origin));
+            }
+            Message::System(system) => {
+                flush(&mut pending, notices, out);
+                // a system message in the history came from a caller (a seeded import), so it is fenced like
+                // any other outside input
+                let content = fenced_content(system.content, &item.provenance, notices);
+                out.push(ViewItem::new(
+                    Message::System(SystemMessage::new(content)),
+                    origin,
+                ));
             }
             other => {
                 flush(&mut pending, notices, out);

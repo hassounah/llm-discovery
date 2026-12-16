@@ -248,7 +248,8 @@ pub enum AgentErrorKind {
 #[non_exhaustive]
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AgentError {
-    /// A history store failed.
+    /// A history store failed. The `Display` text can include a store path (a file store names the file), so
+    /// do not show it to an end user.
     #[error(transparent)]
     Store(#[from] StoreError),
     /// The supervisor or a session refused the turn.

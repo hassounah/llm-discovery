@@ -403,11 +403,19 @@ impl Session {
         run_blocking(async move { inner.state().await }).unwrap_or_else(|_| self.inner.cached())
     }
 
-    /// The projected live window: what the model would see next. Empty when the private runtime cannot start.
+    /// The projected live window: what the model would see next. Empty (with a warning in the log) when the
+    /// private runtime cannot start or a stale session cannot be reloaded; D99 fixes this signature, so use
+    /// [`Session::as_async`] and `history()` to see the error.
     #[must_use]
     pub fn history(&self) -> Vec<Message> {
         let inner = self.inner.clone();
-        run_blocking(async move { inner.history().await }).unwrap_or_default()
+        match run_blocking(async move { inner.history().await }) {
+            Ok(Ok(history)) => history,
+            _ => {
+                crate::obs::session_reload_failed();
+                Vec::new()
+            }
+        }
     }
 
     /// Hides the history from the model (a new generation, D87).
@@ -417,7 +425,12 @@ impl Session {
     /// As [`crate::Session::reset`].
     pub fn reset(&self) -> Result<Seq, StoreError> {
         let inner = self.inner.clone();
-        run_blocking(async move { inner.reset().await }).map_err(store_failure)?
+        run_blocking(async move { inner.reset().await })
+            .map_err(store_failure)?
+            .map_err(|error| match error {
+                crate::AgentError::Store(store) => store,
+                other => StoreError::backend(other.to_string()),
+            })
     }
 
     /// The async session, for the entry points that take one.
@@ -460,10 +473,10 @@ impl Opened {
         }
     }
 
-    /// The session, logging a warning when the report is not clean (D103).
+    /// The session, logging a warning when the load found damage (D103). An open last turn alone is not damage.
     #[must_use]
     pub fn into_session(self) -> Session {
-        if !self.report.is_clean() {
+        if self.report.is_damaged() {
             obs::load_report_not_clean(&self.report);
         }
         self.session

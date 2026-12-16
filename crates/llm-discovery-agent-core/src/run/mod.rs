@@ -97,7 +97,9 @@ pub struct RunOverrides {
     /// How many earlier turns the model sees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_turns: Option<u32>,
-    /// Whether steps are persisted; `false` keeps only the final record.
+    /// Whether steps are persisted. `false` skips the steps that call tools (the reply and its results); the
+    /// final reply of the turn is still written, so the next turn remembers the answer. The steps stay in the
+    /// model's view for the rest of the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_steps: Option<bool>,
     /// A shorter deadline.
