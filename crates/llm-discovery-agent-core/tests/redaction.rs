@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
     AgentError, AgentEvent, BoxFuture, FnTool, HistoryStore, LoadReport, MemoryStore, NewRecord,
-    Record, Session, SessionId, SessionState, StoreError, StoreLock, ToolError, ToolOutput,
-    ToolResult, ToolSpec,
+    Record, Session, SessionId, SessionState, SkipReason, StoreError, StoreLock, ToolError,
+    ToolOutput, ToolResult, ToolSpec,
 };
 use serde_json::json;
 
@@ -26,6 +26,7 @@ struct Leaky {
     inner: MemoryStore,
     fail_load: AtomicBool,
     fail_append: AtomicBool,
+    corrupt_on_append: AtomicBool,
 }
 
 fn leak() -> StoreError {
@@ -53,6 +54,13 @@ impl HistoryStore for Leaky {
         Box::pin(async move {
             if self.fail_append.load(Ordering::SeqCst) {
                 return Err(leak());
+            }
+            if self.corrupt_on_append.load(Ordering::SeqCst) {
+                return Err(StoreError::corrupt(
+                    "/var/lib/sessions/s.jsonl",
+                    3,
+                    SkipReason::Checksum,
+                ));
             }
             self.inner.append(id, record).await
         })
@@ -125,8 +133,28 @@ async fn a_locked_store_error_keeps_its_text() {
         SessionId::new("s").unwrap(),
     )
     .await;
-    assert!(matches!(again, Err(StoreError::Locked { .. })));
+    let error = again.expect_err("a second open of the same id fails");
+    assert!(matches!(error, StoreError::Locked { .. }));
+    assert_eq!(
+        error.to_string(),
+        "session s is open elsewhere (another process, or another Session in this one)"
+    );
     drop(first);
+
+    // and a turn that reports a corrupt-file error keeps its path and text: only a `Backend` reason is scrubbed
+    let path = "/var/lib/sessions/s.jsonl";
+    let expected = StoreError::corrupt(path, 3, SkipReason::Checksum).to_string();
+    assert!(expected.contains(path), "{expected}");
+    let store = Arc::new(Leaky::default());
+    let session = open(&store).await;
+    let (_, agent) = builder(MockChatModel::new("m").reply(said("a")));
+    let agent = agent.redact(SECRET).build().unwrap();
+    store.corrupt_on_append.store(true, Ordering::SeqCst);
+    let events = drain(agent.chat(&session, "one")).await;
+    let AgentError::Store(kept) = failed_event(&events) else {
+        panic!("a store failure expected: {events:?}");
+    };
+    assert_eq!(kept.to_string(), expected);
 }
 
 fn failing_tool(text: &'static str) -> FnTool<()> {

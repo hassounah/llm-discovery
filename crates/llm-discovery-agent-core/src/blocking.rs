@@ -443,7 +443,7 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// As [`crate::Session::open`].
+    /// As [`crate::Session::open`]: a `StoreError::Backend` reason returned from here is not scrubbed.
     pub fn open(store: Arc<dyn HistoryStore>, id: SessionId) -> Result<Opened, StoreError> {
         run_blocking(async move { crate::Session::open(store, id).await })
             .map_err(store_failure)?
@@ -454,7 +454,7 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// As [`crate::Session::open_or_create`].
+    /// As [`crate::Session::open_or_create`]: a `StoreError::Backend` reason returned from here is not scrubbed.
     pub fn open_or_create(
         store: Arc<dyn HistoryStore>,
         id: SessionId,
@@ -532,7 +532,8 @@ impl Session {
     ///
     /// As [`crate::Session::reset`]. D99 fixes the error type to `StoreError`, so a reset refused because a turn
     /// is running is a `StoreError::Backend` whose message is exactly
-    /// `"the session is busy: a turn is running"` (matchable as [`RESET_BUSY`]).
+    /// `"the session is busy: a turn is running"` (matchable as [`RESET_BUSY`]). A `StoreError::Backend` reason
+    /// returned from here is not scrubbed: there is no agent redactor on this path.
     pub fn reset(&self) -> Result<Seq, StoreError> {
         let inner = self.inner.clone();
         run_blocking(async move { inner.reset().await })

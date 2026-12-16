@@ -140,7 +140,8 @@ impl Session {
     /// # Errors
     ///
     /// `StoreError::Locked` when another `Session` holds the id, `StoreError::Io` when it does not exist, and
-    /// whatever the store reports.
+    /// whatever the store reports. A `StoreError::Backend` reason returned from here is not scrubbed: there is no
+    /// agent redactor on this path.
     pub async fn open(store: Arc<dyn HistoryStore>, id: SessionId) -> Result<Opened, StoreError> {
         Self::open_with(store, id, false).await
     }
@@ -149,7 +150,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// `StoreError::Locked` when another `Session` holds the id, and whatever the store reports.
+    /// `StoreError::Locked` when another `Session` holds the id, and whatever the store reports. A
+    /// `StoreError::Backend` reason returned from here is not scrubbed: there is no agent redactor on this path.
     pub async fn open_or_create(
         store: Arc<dyn HistoryStore>,
         id: SessionId,
@@ -168,7 +170,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// `StoreError::Locked`, a store failure, or `StoreError::Backend` when the session already has records.
+    /// `StoreError::Locked`, a store failure, or `StoreError::Backend` when the session already has records. A
+    /// `StoreError::Backend` reason returned from here is not scrubbed: there is no agent redactor on this path.
     pub async fn seed(
         store: Arc<dyn HistoryStore>,
         id: SessionId,
@@ -300,7 +303,7 @@ impl Session {
     ///
     /// `AdmissionError::SessionBusy` (as `AgentError::Admission`) while a turn runs in the session, because the
     /// rest of that turn would land in the new generation; whatever the store reports. A session has no
-    /// redactor, so a `StoreError::Backend` reason is returned here as the store gave it (a turn scrubs it).
+    /// redactor, so a `StoreError::Backend` reason returned from here is not scrubbed (a turn scrubs it).
     pub async fn reset(&self) -> Result<Seq, AgentError> {
         let _idle = self.begin().ok_or(AdmissionError::SessionBusy)?;
         let record = self.append(NewRecord::Reset).await?;

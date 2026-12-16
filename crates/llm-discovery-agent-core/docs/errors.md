@@ -240,7 +240,9 @@ not regular, or a root that is not owned by you or that other users can write to
 
 `StoreError::Backend` (`StoreErrorKind::Backend`). A store written by you or by a third party failed, and said why
 in its own words. The agent does not interpret it. A third-party store can put anything in the reason, so when a
-turn reports it, in `Failed` or in `outcome()`, the agent scrubs it with its redactor.
+turn reports it, in `Failed` or in `outcome()`, the agent scrubs it with its redactor. A reason returned from
+`Session::open`, `open_or_create`, `seed` or `reset` (or the blocking versions) is not scrubbed, because there is no
+agent redactor on those paths.
 
 ## Skill errors
 
