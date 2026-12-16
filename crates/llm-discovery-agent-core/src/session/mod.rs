@@ -299,7 +299,8 @@ impl Session {
     /// # Errors
     ///
     /// `AdmissionError::SessionBusy` (as `AgentError::Admission`) while a turn runs in the session, because the
-    /// rest of that turn would land in the new generation; whatever the store reports.
+    /// rest of that turn would land in the new generation; whatever the store reports. A session has no
+    /// redactor, so a `StoreError::Backend` reason is returned here as the store gave it (a turn scrubs it).
     pub async fn reset(&self) -> Result<Seq, AgentError> {
         let _idle = self.begin().ok_or(AdmissionError::SessionBusy)?;
         let record = self.append(NewRecord::Reset).await?;
