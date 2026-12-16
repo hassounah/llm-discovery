@@ -583,6 +583,63 @@ mod tests {
         assert_eq!(project(&state, &Notices::new(), Some(1), None).len(), 2);
     }
 
+    /// Two retries of one turn: the last one is shown, in the place of the original, and the first retry is gone.
+    #[test]
+    fn two_retries_of_the_same_turn_show_the_last_one_in_place() {
+        let state = state_of(vec![
+            msg(1, Message::human("one")),
+            msg(1, Message::ai("v1")),
+            end(1, StopReason::Completed),
+            msg(2, Message::human("two")),
+            msg(2, Message::ai("b")),
+            end(2, StopReason::Completed),
+            NewRecord::message(turn(3), Message::ai("v2")).with_retry_of(Seq(1)),
+            end(3, StopReason::Completed),
+            NewRecord::message(turn(4), Message::ai("v3")).with_retry_of(Seq(1)),
+            end(4, StopReason::Completed),
+        ]);
+        let view = project(&state, &Notices::new(), None, None);
+        assert_eq!(roles(&view), ["human", "ai", "human", "ai"], "{view:?}");
+        let text = format!("{view:?}");
+        assert!(
+            text.contains("v3") && !text.contains("v2") && !text.contains("v1"),
+            "{text}"
+        );
+        assert!(text.contains("\"two\"") || text.contains("two"), "{text}");
+    }
+
+    /// A `before` cut at the first record of a retry shows the turns as they were before it; a cut after it shows
+    /// the retry.
+    #[test]
+    fn a_before_cut_at_a_retry_shows_the_turns_as_they_were() {
+        let state = state_of(vec![
+            msg(1, Message::human("one")),
+            msg(1, Message::ai("old answer")),
+            end(1, StopReason::Completed),
+            msg(2, Message::human("two")),
+            msg(2, Message::ai("b")),
+            end(2, StopReason::Completed),
+            // seq 7: the retry of the human message at seq 1
+            NewRecord::message(turn(3), Message::ai("new answer")).with_retry_of(Seq(1)),
+            end(3, StopReason::Completed),
+        ]);
+        let notices = Notices::new();
+        let before = project(&state, &notices, None, Some(Seq(7)));
+        assert_eq!(roles(&before), ["human", "ai", "human", "ai"], "{before:?}");
+        let text = format!("{before:?}");
+        assert!(
+            text.contains("old answer") && !text.contains("new answer"),
+            "{text}"
+        );
+        let after = project(&state, &notices, None, Some(Seq(9)));
+        assert_eq!(roles(&after), ["human", "ai", "human", "ai"], "{after:?}");
+        let text = format!("{after:?}");
+        assert!(
+            text.contains("new answer") && !text.contains("old answer"),
+            "{text}"
+        );
+    }
+
     /// NEW-2: a retry whose target is before the last reset projects as one turn of its own, not scattered.
     #[test]
     fn a_retry_whose_target_is_outside_the_window_is_one_turn_of_its_own() {

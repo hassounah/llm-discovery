@@ -900,6 +900,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 message
             }
         };
+        // a selector reads the text of the turn: for a retry that is the original human message, so a retried turn
+        // selects the same skills as the first one
+        if retry_of.is_some()
+            && let Some(skill_input) = &mut self.skill_input
+        {
+            skill_input.message = InputMessage::New {
+                message: human.clone(),
+            };
+        }
         // what is stored: the message with every text-bearing part scrubbed when content is scrubbed (D55). The
         // cap is checked on that copy, because a redactor can make the text longer.
         let stored_human = if self.agent.redact_content {

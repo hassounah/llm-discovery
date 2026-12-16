@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
     Agent, AgentBuilder, AgentConfig, AgentError, AgentEvent, BoxFuture, ChatRequest, Decision,
-    DenyReason, FnTool, ListedSkill, MatchTriggers, Message, Record, RunContext, RunOverrides,
+    DenyReason, FnTool, ListedSkill, MatchTriggers, Message, Record, RunContext, RunOverrides, Seq,
     Session, Skill, SkillConfig, SkillError, SkillHiddenReason, SkillName, SkillSelector, SkillSet,
     SkillSource, SkillTrust, ToolCall, ToolGating, ToolName, ToolOutput, ToolPolicy, ToolResult,
     ToolSpec, ToolTraits, TurnContext, TurnInput, Verdict, Warning,
@@ -173,6 +173,8 @@ fn loads_then_says(skill_name: &str) -> MockChatModel {
 struct Policy {
     hide_skill: Option<&'static str>,
     hide_tool: Option<&'static str>,
+    /// A call to this tool is denied by `check`.
+    deny_tool: Option<&'static str>,
     unlock: bool,
     seen: std::sync::Mutex<Vec<String>>,
 }
@@ -189,7 +191,12 @@ impl ToolPolicy for Policy {
         _cx: &'a TurnContext<()>,
     ) -> BoxFuture<'a, Verdict> {
         self.seen.lock().unwrap().push(call.name.clone());
-        Box::pin(std::future::ready(Verdict::Allow))
+        let verdict = if self.deny_tool == Some(call.name.as_str()) {
+            Verdict::deny("not today")
+        } else {
+            Verdict::Allow
+        };
+        Box::pin(std::future::ready(verdict))
     }
 
     fn skill_visible(&self, skill: &Skill, _trust: SkillTrust, _cx: &TurnContext<()>) -> bool {
@@ -455,6 +462,33 @@ async fn a2_trust_is_reported_in_events_and_never_written_to_a_record() {
     let json = serde_json::to_string(&records).unwrap();
     assert!(!json.contains("\"trust\""), "{json}");
     assert!(json.contains("\"skill\":\"t\""), "{json}");
+}
+
+/// 4.6a review L2: a retried turn reads the original human message, so `MatchTriggers` selects what it did the
+/// first time.
+#[tokio::test]
+async fn a_retried_turn_selects_the_same_skills_as_the_original() {
+    let (_, b) = builder_of(
+        MockChatModel::new("m")
+            .reply(said("one"))
+            .reply(said("again")),
+    );
+    let agent = b
+        .skills(trusted(vec![
+            skill("weather", "w").with_triggers(vec!["forecast".into()]),
+            skill("other", "o").with_triggers(vec!["zzz".into()]),
+        ]))
+        .skill_selector(MatchTriggers)
+        .build()
+        .unwrap();
+    let session = Session::transient();
+    let first = drain(agent.chat(&session, "what is the forecast")).await;
+    assert_eq!(catalogue_names(&first), ["weather"]);
+    let retried =
+        drain(agent.run_in(&session, TurnInput::retry(Seq(1)), RunContext::default())).await;
+    invariants::check(&retried);
+    assert!(outcome(&retried).stop.is_completed());
+    assert_eq!(catalogue_names(&retried), ["weather"]);
 }
 
 // 4.6a-A3 (D68) --------------------------------------------------------------------------------------------
@@ -1002,6 +1036,54 @@ async fn a9_under_skill_scoped_a_gated_tool_appears_after_the_load_and_calling_i
         1,
         "only the call after the load ran"
     );
+}
+
+/// 4.6a review L1: a load the policy denies never ran, so it unlocks nothing: the gated tool stays out of every
+/// later request, and a call to it is refused.
+#[tokio::test]
+async fn a_load_the_policy_denies_leaves_the_gated_tool_locked() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (model, b) = builder_of(
+        MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "s")]))
+            .reply(asks(vec![use_tool("late", "gated")]))
+            .reply(said("done")),
+    );
+    let agent = b
+        .config(scoped(&["base"]))
+        .policy(Policy {
+            deny_tool: Some("load_skill"),
+            ..Policy::default()
+        })
+        .tool(counting("base", &runs))
+        .tool(counting("gated", &runs))
+        .skills(trusted(vec![
+            skill("s", "S-BODY").with_required_tools(vec![tool_name("gated")]),
+        ]))
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    let requests = model.requests();
+    for (n, request) in requests.iter().enumerate() {
+        assert!(
+            !tool_names(request).contains(&"gated".to_owned()),
+            "request {n} offered the gated tool"
+        );
+    }
+    assert!(
+        !answer_to(&requests[1], "l1").contains("S-BODY"),
+        "the denied load gave no body"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the gated tool never ran");
+    let steps = &outcome(&events).steps;
+    assert!(matches!(
+        &steps[1].tools[0].decision,
+        Decision::Denied {
+            reason: DenyReason::Hidden,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

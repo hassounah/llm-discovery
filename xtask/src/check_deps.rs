@@ -662,24 +662,50 @@ pub fn check_logging_source(
         .collect())
 }
 
-/// The signature rule for `obs.rs` (SM9): no `pub(crate) fn` takes a `&str`, a `String` or a
-/// `serde_json::Value`. A function that takes free text could be handed content by a caller; the typed
-/// parameters make that impossible. `code` has its comments and string literals blanked out.
+/// The signature rule for `obs.rs` (SM9), failing closed: no `pub(crate) fn` takes a `&str`, a `String` or a
+/// `serde_json::Value`, and none has generic parameters or an `impl`, `dyn` or `fn(` type in its parameters,
+/// because any of those can carry free text. A function that takes free text could be handed content by a
+/// caller; the typed parameters make that impossible. The parameter list is read with its brackets balanced, so
+/// a `)` inside a type does not end it. `code` has its comments and string literals blanked out.
 fn obs_signature_problems(label: &str, code: &str) -> Vec<(usize, usize, String)> {
     let (Ok(function), Ok(untyped)) = (
-        Regex::new(r"pub\s*\(\s*crate\s*\)\s*fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)"),
-        Regex::new(r"\b(?:str|String|Value)\b"),
+        Regex::new(r"pub\s*\(\s*crate\s*\)\s*fn\s+(\w+)\s*"),
+        Regex::new(r"\b(?:str|String|Value|impl|dyn)\b|\bfn\s*\("),
     ) else {
         return Vec::new();
     };
     let lines: Vec<&str> = code.lines().collect();
     let mut problems = Vec::new();
     for found in function.captures_iter(code) {
-        let (Some(whole), Some(name), Some(params)) = (found.get(0), found.get(1), found.get(2))
-        else {
+        let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else {
             continue;
         };
-        let Some(bad) = untyped.find(params.as_str()) else {
+        let rest = &code[whole.end()..];
+        let reason = if rest.starts_with('<') {
+            Some("generic parameters".to_owned())
+        } else if rest.starts_with('(') {
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            for (at, c) in rest.char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = at;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            untyped
+                .find(&rest[..end])
+                .map(|bad| format!("a `{}`", bad.as_str()))
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
             continue;
         };
         let number = code[..whole.start()].matches('\n').count();
@@ -688,10 +714,9 @@ fn obs_signature_problems(label: &str, code: &str) -> Vec<(usize, usize, String)
             number,
             usize::MAX,
             format!(
-                "{label}:{}: `{}` takes a `{}` in {OBS_FILE} (SM9): {text}",
+                "{label}:{}: `{}` takes {reason} in {OBS_FILE} (SM9): {text}",
                 number + 1,
                 name.as_str(),
-                bad.as_str(),
             ),
         ));
     }
@@ -1564,6 +1589,17 @@ mod tests {
             "pub(crate) fn a(v: Option<&str>) {}",
             "pub(crate) fn a<'x>(v: &'x str) {}",
             "pub(crate)  fn  a (\n    n: u32,\n    text: &mut String,\n) {}",
+            // fail closed on every shape that can carry free text (4.4 review L1 to L3)
+            "pub(crate) fn a<T: AsRef<str>>(t: T) {}",
+            "pub(crate) fn a<T>(t: T) {}",
+            "pub(crate) fn a(t: impl std::fmt::Display) {}",
+            "pub(crate) fn a(t: &dyn std::fmt::Display) {}",
+            "pub(crate) fn a(t: Box<dyn Debug>) {}",
+            "pub(crate) fn a(f: fn(u32), t: &str) {}",
+            "pub(crate) fn a(f: fn(u32)) {}",
+            "pub(crate) fn a(f: &dyn Fn(u32), n: u32) {}",
+            "pub(crate) fn a(pair: (u32, String)) {}",
+            "pub(crate) fn a(list: &[String]) {}",
         ] {
             let problems = obs(planted);
             assert_eq!(problems.len(), 1, "not caught: {planted}: {problems:?}");

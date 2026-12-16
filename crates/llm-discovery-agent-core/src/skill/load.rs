@@ -158,6 +158,9 @@ impl SkillRun {
         let mut state = self.lock();
         let mut settled = Vec::new();
         for (load, skill) in std::mem::take(&mut state.pending) {
+            // Two parallel calls that load one skill in a step are both pending, and both got the body. The first
+            // one settles; the second is skipped here, so only the first tool message is marked as the skill's
+            // body (and stubbed later). That is the safe side: a body is never marked without being unlocked.
             if !delivered(&load.call_id) || state.loaded.contains(&load.name) {
                 continue;
             }

@@ -472,7 +472,8 @@ fn files_under(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>
 #[cfg(all(feature = "context", feature = "file-store"))]
 async fn combined_scenario() {
     use llm_discovery_agent_core::{
-        ContextConfig, FileStore, HistoryStore, Session, SessionId, StagedContext, SummaryConfig,
+        ContextConfig, Decision, FileStore, HistoryStore, Session, SessionId, StagedContext,
+        SummaryConfig,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -607,6 +608,37 @@ async fn combined_scenario() {
             .collect::<Vec<_>>()
     );
     events.extend(turn);
+
+    // every path the canary was sent down ran, so its absence below is not for want of a path (4.4 review L4)
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SkillLoaded { .. })),
+        "the skill body was loaded"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolFinished(exchange)
+                if exchange.call.name == "marked"
+                    && matches!(exchange.decision, Decision::Denied { .. })
+        )),
+        "the approval was asked and denied"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Retrying { .. } | AgentEvent::StepReset { .. }
+        )),
+        "the model error body was retried"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolFinished(exchange) if exchange.call.name == "loud"
+        )),
+        "the tool output was produced"
+    );
 
     // A2: the events
     let escaped = QUOTED.replace('"', "\\\"");
