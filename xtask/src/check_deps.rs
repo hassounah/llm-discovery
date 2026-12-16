@@ -687,6 +687,7 @@ const OBS_PARAM_TYPES: &[&str] = &[
     "TurnId",
     "SessionId",
     "ToolName",
+    "CallId",
     "SkillName",
     "ModelInfo",
     "Url",

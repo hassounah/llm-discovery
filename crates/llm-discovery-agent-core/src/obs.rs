@@ -18,7 +18,7 @@ use llm_discovery_client::{ErrorKind, ModelInfo, Url};
 use crate::context::CatalogueTrim;
 use crate::error::echo;
 use crate::event::SkillHiddenReason;
-use crate::ids::{SessionId, ToolName, TurnId};
+use crate::ids::{CallId, SessionId, ToolName, TurnId};
 use crate::outcome::{Seam, StopCode, UsageTotals};
 use crate::session::LoadReport;
 use crate::skill::{SkillErrorCode, SkillName, SkillTrust};
@@ -200,12 +200,18 @@ pub(crate) fn step_started(index: u32, attempt: u32, model: &ModelInfo) {
     );
 }
 
-/// A tool call ended (DEBUG). `tool` is the name when the model's call named a valid one, `None` for any other
-/// text: a name the model made up is not logged, and neither is the call id.
-pub(crate) fn tool_finished(tool: Option<&ToolName>, ok: bool, elapsed: Duration) {
+/// A tool call ended (DEBUG). `tool` and `call_id` are there when the model's call named a valid tool and a
+/// plain id, `None` for any other text: a name or an id the model made up is not logged.
+pub(crate) fn tool_finished(
+    tool: Option<&ToolName>,
+    call_id: Option<&CallId>,
+    ok: bool,
+    elapsed: Duration,
+) {
     tracing::debug!(
         target: "llm_discovery_agent::tool",
         tool = tool.map_or("", ToolName::as_str),
+        call_id = call_id.map_or("", CallId::as_str),
         ok,
         elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         "tool finished"
@@ -727,8 +733,13 @@ pub(crate) mod tests {
                 &UsageTotals::default(),
             );
             step_started(0, 1, &hostile);
-            tool_finished(Some(&tool), true, Duration::ZERO);
-            tool_finished(None, false, Duration::ZERO);
+            tool_finished(
+                Some(&tool),
+                CallId::of("call_1").as_ref(),
+                true,
+                Duration::ZERO,
+            );
+            tool_finished(None, None, false, Duration::ZERO);
             skills_selected(3, 1);
             skill_hidden(&name, &SkillHiddenReason::PolicyHidden);
             skill_hidden(
@@ -820,7 +831,9 @@ pub(crate) mod tests {
         calls.add("step_started", Box::new(|| step_started(0, 1, &model)));
         calls.add(
             "tool_finished",
-            Box::new(|| tool_finished(Some(&tool), true, Duration::ZERO)),
+            Box::new(|| {
+                tool_finished(Some(&tool), CallId::of("c1").as_ref(), true, Duration::ZERO);
+            }),
         );
         calls.add("skills_selected", Box::new(|| skills_selected(1, 1)));
         calls.add(
@@ -957,6 +970,28 @@ pub(crate) mod tests {
             declared, called,
             "an obs function is not called by this test"
         );
+    }
+
+    #[test]
+    fn a_call_id_is_logged_only_when_it_is_plain() {
+        for plain in ["call_1", "toolu_01A-b.c:d", &"x".repeat(64)] {
+            assert!(CallId::of(plain).is_some(), "{plain}");
+        }
+        for odd in [
+            "",
+            "id\u{1b}[31m",
+            "a b",
+            "id\n",
+            "SECRET=hunter2",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(CallId::of(odd).is_none(), "{odd:?}");
+        }
+        let lines = capture(|| {
+            tool_finished(None, CallId::of("c-1").as_ref(), true, Duration::ZERO);
+        });
+        assert!(lines[0].contains("call_id=c-1"), "{lines:?}");
     }
 
     #[test]

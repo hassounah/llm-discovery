@@ -35,7 +35,7 @@ use crate::dispatch::{
     TurnState,
 };
 use crate::event::{AgentEvent, Warning};
-use crate::ids::{BoxFuture, ToolName};
+use crate::ids::{BoxFuture, CallId, ToolName};
 use crate::obs::{self, HookPoint, ToolSeam};
 use crate::policy::{
     ApprovalConfig, ApprovalDecision, ApprovalRequest, Approver, Checkpoint, Decision, DenyReason,
@@ -941,6 +941,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         let ok = matches!(exchange.result, ToolResult::Output { .. });
         obs::tool_finished(
             ToolName::new(&exchange.call.name).ok().as_ref(),
+            CallId::of(&exchange.call.id).as_ref(),
             ok,
             exchange.duration,
         );

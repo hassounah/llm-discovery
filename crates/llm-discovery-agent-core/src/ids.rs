@@ -365,6 +365,29 @@ impl fmt::Display for ApprovalId {
 )]
 pub struct Seq(pub u64);
 
+/// A tool call's id as a log field: only a short id made of letters, digits and `_ - . :` is accepted, so a
+/// model cannot put text of its own into a log line through it. Anything else is not logged (`CallId::of` is
+/// `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallId(String);
+
+impl CallId {
+    /// The id, or `None` when it is empty, over 64 bytes or holds any other character.
+    pub(crate) fn of(id: &str) -> Option<Self> {
+        let fine = !id.is_empty()
+            && id.len() <= MAX_NAME_BYTES
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+        fine.then(|| Self(id.to_owned()))
+    }
+
+    /// The id.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A caller-chosen key that makes a turn input idempotent: 1 to 128 visible ASCII characters.
 ///
 /// # Example
