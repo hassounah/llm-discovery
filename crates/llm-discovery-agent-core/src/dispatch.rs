@@ -119,6 +119,32 @@ pub(crate) struct Prepared<C> {
     pub(crate) entries: Entries<C>,
     /// What setup found wrong (`SourceToolsDropped`, `SourceFailed`); the loop emits them before the first step.
     pub(crate) warnings: Vec<Warning>,
+    /// The names of the tools the policy hid this turn, so a skill that needs one can say why it is hidden (D97).
+    pub(crate) hidden: Vec<String>,
+}
+
+impl<C> Prepared<C> {
+    /// Whether `name` is offered to the model, hidden by the policy, or nothing provides it (D74, D97).
+    pub(crate) fn status_of(&self, name: &str) -> ToolStatus {
+        if self.entries.contains_key(name) {
+            ToolStatus::Visible
+        } else if self.hidden.iter().any(|hidden| hidden == name) {
+            ToolStatus::Hidden
+        } else {
+            ToolStatus::Missing
+        }
+    }
+}
+
+/// What a skill's required tool is this turn (D74, D97).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolStatus {
+    /// Listed and visible to the policy.
+    Visible,
+    /// Listed, and the policy hides it.
+    Hidden,
+    /// Neither registered nor listed by a source.
+    Missing,
 }
 
 impl<C> Clone for Prepared<C> {
@@ -127,6 +153,7 @@ impl<C> Clone for Prepared<C> {
             specs: self.specs.clone(),
             entries: Arc::clone(&self.entries),
             warnings: self.warnings.clone(),
+            hidden: self.hidden.clone(),
         }
     }
 }
@@ -137,6 +164,7 @@ impl<C> Default for Prepared<C> {
             specs: Vec::new(),
             entries: Arc::default(),
             warnings: Vec::new(),
+            hidden: Vec::new(),
         }
     }
 }
@@ -291,6 +319,18 @@ pub(crate) trait Dispatcher<C>: Send + Sync {
         active: &ActiveSkills,
         cx: &TurnContext<C>,
     ) -> Offered<C>;
+
+    /// Whether the policy lets `skill` be catalogued this turn; a panic gives `false` (D74, D90).
+    fn skill_visible(&self, skill: &Skill, trust: SkillTrust, cx: &TurnContext<C>) -> bool {
+        let _ = (skill, trust, cx);
+        true
+    }
+
+    /// Adds the skill loader to the turn's tools (D71). Like any tool it passes `ToolPolicy::visible`, so the
+    /// app can hide it; its timeout and cap are exempt from the ceilings.
+    fn add_loader(&self, prepared: &mut Prepared<C>, tool: Arc<dyn Tool<C>>, cx: &TurnContext<C>) {
+        let _ = (prepared, tool, cx);
+    }
 
     /// One step's calls: policy, approval floor, hooks, execution, caps, `catch_unwind` (§4.9 order). `state` is
     /// the turn's, shared by every step.

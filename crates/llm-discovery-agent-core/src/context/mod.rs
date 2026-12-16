@@ -506,6 +506,8 @@ pub struct FitInput<'a> {
     pub system: Option<&'a str>,
     /// What the summary stage needs from the loop: the pool, the requirements, the tier rule and the redactor.
     pub(crate) summary_env: Option<SummaryEnv<'a>>,
+    /// The name of the skill loader, for the catalogue instruction and the stub (`SkillConfig::tool_name`).
+    pub(crate) skill_tool: Option<&'a str>,
 }
 
 /// What the built-in summary stage reads from the loop (D83): where to find a model, which ones it may use and
@@ -546,7 +548,15 @@ impl<'a> FitInput<'a> {
             notices,
             system: None,
             summary_env: None,
+            skill_tool: None,
         }
+    }
+
+    /// Names the skill loader, for the catalogue instruction and the stub.
+    #[must_use]
+    pub(crate) fn with_skill_tool(mut self, name: &'a str) -> Self {
+        self.skill_tool = Some(name);
+        self
     }
 
     /// Gives the summary stage its pool and rules.

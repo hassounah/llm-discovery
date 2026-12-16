@@ -12,6 +12,7 @@ use crate::fence::fence;
 use crate::ids::{IdempotencyKey, Seq, TurnId};
 use crate::outcome::StopReason;
 use crate::run::Provenance;
+use crate::skill::SkillName;
 
 /// The turn the window ends in, when that turn has no `TurnEnd` (D84).
 pub(crate) fn open_turn(records: &[Record]) -> Option<TurnId> {
@@ -75,6 +76,8 @@ struct Item {
     message: Message,
     provenance: Provenance,
     finish: Option<RecordFinish>,
+    /// The skill whose body this message is (D75).
+    skill: Option<SkillName>,
 }
 
 struct TurnBuf {
@@ -91,7 +94,7 @@ pub(crate) fn project(
     history_turns: Option<u32>,
     before: Option<Seq>,
 ) -> Vec<Message> {
-    project_items(state, notices, history_turns, before)
+    project_items(state, notices, history_turns, before, None)
         .into_iter()
         .map(|item| item.message)
         .collect()
@@ -99,12 +102,15 @@ pub(crate) fn project(
 
 /// [`project`] with the origin of every message: a stored record is `Origin::Record` with its sequence number,
 /// the summary is `Origin::Summary`, and what the projection adds (the tool-pair repair, the synthetic replies)
-/// is `Origin::Synthetic`. The context stages key their sticky elision on the sequence numbers.
+/// is `Origin::Synthetic`. The context stages key their sticky elision on the sequence numbers. A loaded skill
+/// body is `Origin::Skill` (D73); with `stub_tool` set (gating is `SkillScoped`), every body of an earlier turn is
+/// replaced by the stub that names that tool, so the model never follows instructions whose tools are gone.
 pub(crate) fn project_items(
     state: &SessionState,
     notices: &Notices,
     history_turns: Option<u32>,
     before: Option<Seq>,
+    stub_tool: Option<&str>,
 ) -> Vec<ViewItem> {
     let mut start = 0;
     for (at, record) in state.records.iter().enumerate() {
@@ -124,6 +130,7 @@ pub(crate) fn project_items(
                 message,
                 provenance,
                 finish,
+                skill,
                 ..
             } => {
                 let item = Item {
@@ -131,6 +138,7 @@ pub(crate) fn project_items(
                     message: message.clone(),
                     provenance: provenance.clone(),
                     finish: *finish,
+                    skill: skill.clone(),
                 };
                 match turns.last_mut() {
                     Some(buf) if buf.id == *turn => buf.items.push(item),
@@ -168,7 +176,7 @@ pub(crate) fn project_items(
         ));
     }
     for buf in turns {
-        render_turn(buf, notices, &mut out);
+        render_turn(buf, notices, stub_tool, &mut out);
     }
     out
 }
@@ -187,7 +195,7 @@ fn flush(pending: &mut Vec<(String, String)>, notices: &Notices, out: &mut Vec<V
     }
 }
 
-fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<ViewItem>) {
+fn render_turn(buf: TurnBuf, notices: &Notices, stub_tool: Option<&str>, out: &mut Vec<ViewItem>) {
     if buf.items.is_empty() {
         return;
     }
@@ -196,9 +204,23 @@ fn render_turn(buf: TurnBuf, notices: &Notices, out: &mut Vec<ViewItem>) {
     for item in buf.items {
         let origin = Origin::record(item.seq);
         match item.message {
-            Message::Tool(tool) => {
+            Message::Tool(mut tool) => {
                 if let Some(at) = pending.iter().position(|(id, _)| *id == tool.tool_call_id) {
                     pending.remove(at);
+                    let origin = match item.skill {
+                        Some(name) => {
+                            if let Some(loader) = stub_tool {
+                                tool.result = ToolOutput::text(
+                                    notices
+                                        .skill_stub
+                                        .replace("{name}", name.as_str())
+                                        .replace("{tool}", loader),
+                                );
+                            }
+                            Origin::skill(name, Some(item.seq))
+                        }
+                        None => origin,
+                    };
                     out.push(ViewItem::new(Message::Tool(tool), origin));
                 }
                 // an orphan result (no open call) is dropped
@@ -319,7 +341,7 @@ mod tests {
             msg(1, answer("a")),
             msg(2, Message::human("again")),
         ]);
-        let items = project_items(&state, &Notices::new(), None, None);
+        let items = project_items(&state, &Notices::new(), None, None, None);
         let origins: Vec<Origin> = items.iter().map(|item| item.origin.clone()).collect();
         // the record numbers are 1-based in the order of the helper; the repair tool message, the synthetic reply
         // and the closing reply of the open turn are the projection's own

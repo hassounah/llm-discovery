@@ -1,1 +1,235 @@
-//! The built-in `load_skill` tool (D71). Filled in step 4.6a.
+//! The built-in `load_skill` tool (D71) and the state a run keeps about its skills: what can be loaded, what is
+//! active, and what was loaded in this turn.
+//!
+//! The loader is a library-written `Tool`, so it runs through the dispatcher like any other: `ToolPolicy` can hide
+//! it, its calls are counted, and its result is a tool message. What is special is only what it knows: the run's
+//! loadable set, and the activation it records for the next step (D72).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use llm_discovery::sanitize_multiline;
+use llm_discovery_client::{ToolCall, ToolOutput, ToolSpec};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{ListedSkill, MAX_SKILL_BYTES, SkillName, SkillTrust};
+use crate::config::{Notices, OutputCap};
+use crate::dispatch::{ActiveSkill, ActiveSkills};
+use crate::error::echo;
+use crate::fence::fence;
+use crate::ids::{BoxFuture, ToolName};
+use crate::tool::{Tool, ToolContext, ToolError, ToolTraits};
+
+/// The text for a name that cannot be loaded. The same for a skill that is hidden, dropped or not there, so the
+/// model cannot tell which skills exist (D71, outcome 13).
+fn not_found(name: &str) -> String {
+    format!(
+        "skill '{}' not found; check the skills catalogue",
+        echo(name)
+    )
+}
+
+/// The text for a skill that is already loaded in this turn.
+const ALREADY_LOADED: &str = "already loaded above";
+
+/// The text for arguments that are not a skill name. Fixed, so nothing the model sent is echoed.
+const INVALID_NAME: &str =
+    "expected {\"name\": \"<skill-name>\"} with a name from the skills catalogue";
+
+/// The room above `MAX_SKILL_BYTES` for the fence an untrusted body is wrapped in, so the closing tag is never
+/// the part that is cut.
+const FENCE_SLACK: usize = 2048;
+
+/// One skill body that `load_skill` handed out in a step: the loop turns it into `SkillLoaded`, marks the tool
+/// message's origin and writes `skill: Some(name)` on its record.
+#[derive(Debug, Clone)]
+pub(crate) struct Loaded {
+    pub(crate) name: SkillName,
+    pub(crate) call_id: String,
+    /// The body was in the history of an earlier turn (now a stub, or still there).
+    pub(crate) reload: bool,
+    pub(crate) trust: SkillTrust,
+}
+
+#[derive(Default)]
+struct State {
+    /// What `load_skill` may load: the run's catalogue (D68, D69).
+    loadable: BTreeMap<SkillName, ListedSkill>,
+    /// The skills whose tools are unlocked: the trusted always-loaded ones, then the loaded ones, in load order.
+    active: Vec<ActiveSkill>,
+    /// Loaded in this turn, in load order.
+    loaded: Vec<SkillName>,
+    /// Loads of the step that ran, until the loop takes them.
+    pending: Vec<Loaded>,
+}
+
+/// What one run knows about its skills. Shared between the loop and the loader tool.
+pub(crate) struct SkillRun {
+    state: Mutex<State>,
+    /// Skills whose body is in the history of an earlier turn.
+    earlier: BTreeSet<SkillName>,
+    notices: Arc<Notices>,
+}
+
+impl SkillRun {
+    /// A run over `catalogue` (loadable) and `always` (trusted, always-loaded, active from step 0).
+    pub(crate) fn new(
+        catalogue: Vec<ListedSkill>,
+        always: Vec<ListedSkill>,
+        earlier: BTreeSet<SkillName>,
+        notices: Arc<Notices>,
+    ) -> Arc<Self> {
+        let state = State {
+            loadable: catalogue
+                .into_iter()
+                .map(|listed| (listed.skill.name.clone(), listed))
+                .collect(),
+            active: always
+                .into_iter()
+                .map(|listed| ActiveSkill {
+                    skill: listed.skill,
+                    trust: listed.trust,
+                })
+                .collect(),
+            ..State::default()
+        };
+        Arc::new(Self {
+            state: Mutex::new(state),
+            earlier,
+            notices,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether anything can be loaded: the loader is offered only then (D71).
+    pub(crate) fn has_loadable(&self) -> bool {
+        !self.lock().loadable.is_empty()
+    }
+
+    /// The active skills, for the offered set (D72).
+    pub(crate) fn active(&self) -> ActiveSkills {
+        ActiveSkills {
+            skills: self.lock().active.clone(),
+        }
+    }
+
+    /// The active skills with their trust, for `TurnContext::active_skills` (D95).
+    pub(crate) fn active_pairs(&self) -> Vec<(SkillName, SkillTrust)> {
+        self.lock()
+            .active
+            .iter()
+            .map(|active| (active.skill.name.clone(), active.trust))
+            .collect()
+    }
+
+    /// The loads since the last call.
+    pub(crate) fn take_loads(&self) -> Vec<Loaded> {
+        std::mem::take(&mut self.lock().pending)
+    }
+
+    /// Every skill loaded in this turn, in load order.
+    pub(crate) fn loaded_names(&self) -> Vec<SkillName> {
+        self.lock().loaded.clone()
+    }
+
+    /// Loads `name`: the body, as written for a trusted skill and fenced for an untrusted one (D96), and the
+    /// skill becomes active for the next step (D72).
+    fn load(&self, name: &SkillName, call_id: &str) -> Result<ToolOutput, ToolError> {
+        let mut state = self.lock();
+        let Some(listed) = state.loadable.get(name).cloned() else {
+            return Err(ToolError::failed(&not_found(name.as_str())));
+        };
+        if state.loaded.contains(name) {
+            return Ok(ToolOutput::text(ALREADY_LOADED));
+        }
+        let skill = Arc::clone(&listed.skill);
+        let text = match listed.trust {
+            SkillTrust::Trusted => skill.body.clone(),
+            // `Untrusted` and any trust a later version adds: data, never instructions
+            _ => {
+                let body = sanitize_multiline(&skill.body);
+                fence(&self.notices.fence_skill, &self.notices.fences(), &body)
+            }
+        };
+        state.loaded.push(name.clone());
+        state.active.push(ActiveSkill {
+            skill,
+            trust: listed.trust,
+        });
+        state.pending.push(Loaded {
+            name: name.clone(),
+            call_id: call_id.to_owned(),
+            reload: self.earlier.contains(name),
+            trust: listed.trust,
+        });
+        Ok(ToolOutput::text(text))
+    }
+}
+
+#[derive(Deserialize)]
+struct LoadArgs {
+    name: String,
+}
+
+/// The tool the model calls to load a skill's instructions (D71).
+pub(crate) struct LoadSkillTool {
+    name: ToolName,
+    run: Arc<SkillRun>,
+}
+
+impl LoadSkillTool {
+    pub(crate) fn new(name: ToolName, run: Arc<SkillRun>) -> Self {
+        Self { name, run }
+    }
+
+    fn answer(&self, call: &ToolCall, call_id: &str) -> Result<ToolOutput, ToolError> {
+        let args: LoadArgs = call
+            .arguments_as()
+            .map_err(|_| ToolError::invalid_arguments(INVALID_NAME))?;
+        let Ok(name) = SkillName::new(args.name.as_str()) else {
+            return Err(ToolError::invalid_arguments(INVALID_NAME));
+        };
+        self.run.load(&name, call_id)
+    }
+}
+
+impl<C> Tool<C> for LoadSkillTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            self.name.as_str(),
+            "Load the full instructions of a skill from the skills catalogue.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The name of the skill, as listed in the skills catalogue."
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        )
+    }
+
+    fn traits(&self) -> ToolTraits {
+        // the library writes this tool, so the ceilings do not apply (D53, D80): a body is never cut
+        ToolTraits::new()
+            .with_read_only(true)
+            .with_parallel_safe(true)
+            .with_output_cap(OutputCap::new(MAX_SKILL_BYTES + FENCE_SLACK))
+    }
+
+    fn call(
+        &self,
+        call: ToolCall,
+        cx: ToolContext<C>,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        let result = self.answer(&call, cx.call_id());
+        Box::pin(std::future::ready(result))
+    }
+}

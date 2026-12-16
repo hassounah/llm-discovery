@@ -25,7 +25,7 @@ use crate::ids::BoxFuture;
 use crate::obs;
 use crate::pool::ModelSlot;
 
-/// The skill tool's name in the catalogue instruction until the skills runtime passes its own (step 4.6).
+/// The skill tool's name when the loop does not pass its own (a manager driven by hand).
 const SKILL_TOOL: &str = "load_skill";
 /// The most slots and sessions the manager remembers; past it the oldest knowledge is dropped wholesale.
 const MAX_TRACKED: usize = 64;
@@ -155,6 +155,8 @@ impl StagedContext {
             .calibration
             .counter(config.media_tokens, config.heuristic_padding);
 
+        let skill_tool = input.skill_tool.unwrap_or(SKILL_TOOL);
+
         // the tool schemas
         let mut tools_only: ChatRequest = input.request.clone();
         tools_only.messages = Vec::new();
@@ -186,10 +188,10 @@ impl StagedContext {
                     .saturating_sub(static_tokens),
                 description_trim_chars: DESCRIPTION_TRIM_CHARS,
                 notices: input.notices,
-                skill_tool: SKILL_TOOL,
+                skill_tool,
             };
             let fitted = fit_sections(input.sections, &limits, &|text| counter.text_estimate(text));
-            let rendered = render_system(&fitted.sections, input.notices, SKILL_TOOL);
+            let rendered = render_system(&fitted.sections, input.notices, skill_tool);
             let text = [static_text, rendered.as_str()]
                 .into_iter()
                 .filter(|part| !part.is_empty())
@@ -215,7 +217,7 @@ impl StagedContext {
             keep_chars: config.elide_keep_chars as usize,
             truncate_input: config.truncate_input,
             notices: input.notices,
-            skill_tool: SKILL_TOOL,
+            skill_tool,
         };
         let meter = measure_with(counter, system_tokens.saturating_add(tool_tokens));
 
