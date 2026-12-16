@@ -246,11 +246,24 @@ impl TurnState {
         self.sub_agent_limit.is_none_or(|max| n <= max)
     }
 
-    /// Counts one approval request and returns the new total.
-    pub(crate) fn count_approval(&self) -> u32 {
-        self.approvals
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1)
+    /// Counts one approval request unless `max` is already used, in one atomic step: parallel asks of the parent
+    /// and of its children never pass the limit together. `None` is no limit.
+    pub(crate) fn try_count_approval(&self, max: Option<u32>) -> bool {
+        let mut used = self.approvals.load(Ordering::SeqCst);
+        loop {
+            if max.is_some_and(|max| used >= max) {
+                return false;
+            }
+            match self.approvals.compare_exchange_weak(
+                used,
+                used.saturating_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => used = now,
+            }
+        }
     }
 
     /// Counts one sub-agent call and returns the new total.
@@ -516,12 +529,53 @@ mod tests {
     #[test]
     fn turn_state_counts_and_remembers() {
         let state = TurnState::new();
-        assert_eq!((state.count_approval(), state.count_approval()), (1, 2));
+        assert!(state.try_count_approval(Some(2)));
+        assert!(state.try_count_approval(Some(2)));
+        assert!(!state.try_count_approval(Some(2)), "the limit is used");
+        assert!(state.try_count_approval(None), "no limit");
+        assert_eq!(state.approvals.load(Ordering::SeqCst), 3);
         assert_eq!((state.count_sub_agent(), state.count_sub_agent()), (1, 2));
         assert!(!state.was_denied("k"));
         assert!(state.remember_denied("k".to_owned()));
         assert!(!state.remember_denied("k".to_owned()));
         assert!(state.was_denied("k"));
+    }
+
+    /// The parent and its children ask in parallel on one counter: the limit is never passed, and every slot
+    /// below it is used.
+    #[test]
+    fn parallel_approvals_of_a_parent_and_its_children_never_pass_the_limit() {
+        const LIMIT: u32 = 50;
+        const ASKERS: usize = 8;
+        for _ in 0..50 {
+            let parent = Arc::new(TurnState::new());
+            let barrier = Arc::new(std::sync::Barrier::new(ASKERS));
+            let granted = Arc::new(AtomicU32::new(0));
+            let handles: Vec<_> = (0..ASKERS)
+                .map(|n| {
+                    // half of the askers are children of the parent
+                    let state = if n % 2 == 0 {
+                        Arc::clone(&parent)
+                    } else {
+                        Arc::new(parent.child())
+                    };
+                    let (barrier, granted) = (Arc::clone(&barrier), Arc::clone(&granted));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        for _ in 0..20 {
+                            if state.try_count_approval(Some(LIMIT)) {
+                                granted.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            assert_eq!(granted.load(Ordering::SeqCst), LIMIT);
+            assert_eq!(parent.approvals.load(Ordering::SeqCst), LIMIT);
+        }
     }
 
     #[test]

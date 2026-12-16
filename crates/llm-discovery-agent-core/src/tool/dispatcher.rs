@@ -638,10 +638,13 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         env: &Env<'_, C>,
     ) -> Result<ApprovalDecision, ToolExchange> {
         let approval = &self.config.approval;
-        if self.approval_limit_reached(env) {
+        // check and count in one step: the counter is shared with the sub-agents, which ask in parallel
+        if !env
+            .state
+            .try_count_approval(approval.max_approvals_per_turn)
+        {
             return Err(unrun(call.clone(), DenyReason::ApprovalLimit));
         }
-        env.state.count_approval();
         let (shown_call, shown_reason) = if self.config.redact_content {
             (
                 ToolCall::new(

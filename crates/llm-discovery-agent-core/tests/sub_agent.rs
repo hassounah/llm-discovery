@@ -14,8 +14,8 @@ use llm_discovery_agent_core::testing::ScriptedApprover;
 use llm_discovery_agent_core::{
     Agent, AgentBuilder, AgentConfig, AgentEvent, AgentTool, ApprovalConfig, ApprovalDecision,
     Budget, BudgetKind, BudgetShare, CancelReason, ConfigError, Decision, DenyReason, FnTool,
-    RunContext, StopReason, ToolCall, ToolError, ToolExchange, ToolOutput, ToolPolicy,
-    ToolProgress, ToolResult, ToolSpec, ToolTraits, TurnContext, TurnInput, Verdict,
+    RunContext, StopReason, Tool, ToolCall, ToolContext, ToolError, ToolExchange, ToolOutput,
+    ToolPolicy, ToolProgress, ToolResult, ToolSpec, ToolTraits, TurnContext, TurnInput, Verdict,
 };
 use serde_json::{Value, json};
 
@@ -548,6 +548,58 @@ fn a13_a_marked_agent_tool_with_no_approver_is_a_build_error_naming_it() {
     };
     assert_eq!(error.option, "approver");
     assert!(error.to_string().contains("risky_sub"), "{error}");
+}
+
+/// Delegates to an `AgentTool` and notes whether the call's own cancel token was cancelled once the child had
+/// finished (4.2 re-review LOW 1: dropping the child's run used to cancel the call's token).
+struct TokenProbe {
+    inner: AgentTool<(), ()>,
+    cancelled_after: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Tool<()> for TokenProbe {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    fn traits(&self) -> ToolTraits {
+        self.inner.traits()
+    }
+
+    fn call(
+        &self,
+        call: ToolCall,
+        cx: ToolContext<()>,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        Box::pin(async move {
+            let token = cx.cancel().clone();
+            let out = self.inner.call(call, cx).await;
+            self.cancelled_after
+                .lock()
+                .unwrap()
+                .push(token.is_cancelled());
+            out
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_finished_child_does_not_cancel_the_calls_token() {
+    let (_, child) = child_over::<()>(MockChatModel::new("child").reply(said("done")), vec![]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let probe = TokenProbe {
+        inner: unit_tool(child, "sub"),
+        cancelled_after: Arc::clone(&seen),
+    };
+    let (_, pool) = shared(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("fine")),
+    );
+    let parent = AgentBuilder::<()>::new(pool).tool(probe).build().unwrap();
+    let events = drain(parent.ask("go")).await;
+    assert!(outcome(&events).stop.is_completed());
+    assert_eq!(*seen.lock().unwrap(), [false], "the call's token is live");
 }
 
 // 4.2-A11 (T3) --------------------------------------------------------------------------------------------

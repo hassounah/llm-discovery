@@ -134,9 +134,17 @@ fn in_order_agent(
             .reply(said("one"))
             .reply(said("two")),
     );
+    // The second slot is loaded and has the larger context, so the default selector would rank it first: only
+    // `in_order` makes the first one the first choice.
+    let card = |id: &str, load: LoadState, served: u64| {
+        let mut card = ModelCard::new(id);
+        card.load_state = load;
+        card.served_context_length = Some(served);
+        card
+    };
     let pool = ModelPool::builder()
-        .model(f, None)
-        .model(s, None)
+        .model(f, Some(card("first", LoadState::NotLoaded, 4096)))
+        .model(s, Some(card("second", LoadState::Loaded, 65536)))
         .in_order()
         .build()
         .unwrap();

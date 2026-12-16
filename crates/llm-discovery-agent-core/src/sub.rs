@@ -304,13 +304,22 @@ struct Tally {
 
 impl Tally {
     fn observe(&mut self, event: &AgentEvent) {
-        if let AgentEvent::StepFinished(step) = event {
-            self.usage.add_usage(step.usage.as_ref());
-            let calls = u32::try_from(step.tools.len()).unwrap_or(u32::MAX);
-            self.usage.tool_calls = self.usage.tool_calls.saturating_add(calls);
-            for nested in step.tools.iter().filter_map(|t| t.usage.as_ref()) {
-                self.usage.add(nested);
+        match event {
+            AgentEvent::StepFinished(step) => {
+                self.usage.add_usage(step.usage.as_ref());
+                let calls = u32::try_from(step.tools.len()).unwrap_or(u32::MAX);
+                self.usage.tool_calls = self.usage.tool_calls.saturating_add(calls);
+                for nested in step.tools.iter().filter_map(|t| t.usage.as_ref()) {
+                    self.usage.add(nested);
+                }
             }
+            // A failed model call ends the child with no step, so its call is not otherwise seen. It counts as
+            // one call: over-counting toward the cap is safer than under-counting. A failure before any call
+            // (the child refused at its start) counts one too.
+            AgentEvent::Failed(_) => {
+                self.usage.model_calls = self.usage.model_calls.saturating_add(1);
+            }
+            _ => {}
         }
     }
 }
@@ -659,6 +668,13 @@ mod tests {
         let second = ledger.reserve(1, &remaining, &BudgetShare::default());
         assert_eq!(second.limits.model_calls, Some(2));
         assert_eq!(ledger.used.model_calls, 1);
+    }
+
+    #[test]
+    fn a_failed_model_call_counts_as_one_call() {
+        let mut seen = Tally::default();
+        seen.observe(&AgentEvent::Failed(crate::AgentError::internal("x")));
+        assert_eq!(seen.usage.model_calls, 1);
     }
 
     #[test]
