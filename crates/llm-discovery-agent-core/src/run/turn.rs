@@ -16,10 +16,10 @@ use crate::config::{Budget, Priority};
 #[cfg(feature = "context")]
 use crate::context::{ContextBudget, FixedCost};
 use crate::context::{
-    ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SectionBody,
-    SummaryEnv, SummaryOutcome, View, ViewItem, WindowSource,
+    ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SummaryEnv,
+    SummaryOutcome, View, ViewItem, WindowSource,
 };
-use crate::dispatch::{ActiveSkills, Dispatched, EventSink, Offered, Prepared, TurnState};
+use crate::dispatch::{Dispatched, EventSink, Offered, Prepared, TurnState};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, ResetReason, Warning};
 use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
@@ -34,6 +34,7 @@ use crate::pool::iface::{RefreshBounds, SelectScope, SlotRef};
 use crate::pool::select::for_step;
 use crate::session::project::{self, fenced_content};
 use crate::session::{Busy, NewRecord, RecordFinish, Session, SessionState};
+use crate::skill::{SkillName, SkillRun, section_texts};
 use crate::step::limit::{AfterPermit, Limit, NoRecheck};
 use crate::step::merge::{merge_system, needs_notice};
 use crate::step::repair::IdRepair;
@@ -43,6 +44,8 @@ use crate::step::{
 };
 use crate::supervisor::AdmissionError;
 use crate::tool::{ToolError, ToolExchange, ToolResult};
+
+mod skills;
 
 /// The record cap (D48, D85): 1 MiB.
 pub(crate) const RECORD_CAP: usize = 1 << 20;
@@ -304,6 +307,15 @@ struct Turn<C> {
     persist_steps: bool,
     /// The human message this turn retries, until the turn writes its first message record (which carries it).
     retry_mark: Option<Seq>,
+    // skills (step 4.6a)
+    /// What the run knows about its skills; set once they are chosen.
+    skills: Option<Arc<SkillRun>>,
+    /// The input, kept for the skill selector until the skills are chosen. Only held when the agent has skills.
+    skill_input: Option<TurnInput>,
+    /// The `load_skill` calls of the step that ran, with the skill each one loaded.
+    loaded_calls: Vec<(String, SkillName)>,
+    /// `CatalogueTrimmed` was emitted in this turn.
+    catalogue_warned: bool,
 }
 
 impl<C: Send + Sync + 'static> Turn<C> {
@@ -415,6 +427,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
             binding,
             persist_steps,
             retry_mark: None,
+            skills: None,
+            skill_input: None,
+            loaded_calls: Vec::new(),
+            catalogue_warned: false,
         })
     }
 
@@ -436,6 +452,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
         self.redo_step = true;
         self.redo_count += 1;
         self.pending_cut_off = self.cut_off_taken;
+        // a load of the attempt that is void unlocks nothing
+        if let Some(run) = &self.skills {
+            run.discard_pending();
+        }
     }
 
     /// Runs the step again and says so: every redo emits `StepReset` with the number of the run that follows (2
@@ -649,7 +669,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
             let message = shown
                 .result
                 .to_message(&shown.call, &self.agent.config.notices);
-            let record = NewRecord::message(self.turn_id.clone(), Message::Tool(message));
+            let mut record = NewRecord::message(self.turn_id.clone(), Message::Tool(message));
+            // a loaded skill body carries its skill, so projection can stub it later (D73, D75)
+            if let Some((_, name)) = self
+                .loaded_calls
+                .iter()
+                .find(|(id, _)| *id == shown.call.id)
+            {
+                record = record.with_skill(name.clone());
+            }
             if let Err(error) = self.write(record).await {
                 return Some(Ending::Fail(error));
             }
@@ -753,7 +781,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if let Some(fit) = &self.fit {
             outcome = outcome.with_fit(fit.clone());
         }
-        outcome
+        outcome.with_skills_loaded(self.skills_loaded())
     }
 
     // ---------------------------------------------------------------- helpers
@@ -837,6 +865,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 "the input was taken twice",
             )));
         };
+        if self.has_skills() {
+            self.skill_input = Some(input.clone());
+        }
         let mut provenance = input.provenance.clone();
         let mut retry_of: Option<Seq> = None;
         let human = match input.message {
@@ -908,6 +939,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 notices,
                 input.overrides.history_turns,
                 retry_of,
+                skills::stub_tool(&self.agent.config),
             ),
             None => std::mem::take(&mut self.history)
                 .into_iter()
@@ -931,11 +963,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
         if let Some(text) = &self.agent.system {
             system.push(text.clone());
         }
-        for section in &sections {
-            if let SectionBody::Text { text } = &section.body {
-                system.push(text.clone());
-            }
-        }
+        system.extend(section_texts(
+            &sections,
+            &self.agent.config.notices,
+            self.agent.config.skills.tool_name.as_str(),
+        ));
         let mut view = Vec::new();
         if !system.is_empty() {
             view.push(ViewItem::new(
@@ -964,6 +996,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         for warning in std::mem::take(&mut self.prepared.warnings) {
             self.warn(warning).await;
         }
+        self.select_skills().await;
         let mut index = 0;
         while index < self.max_steps {
             if let Some(ending) = self.step(index).await {
@@ -1028,7 +1061,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .with_step(index)
             .with_model(self.info.clone())
             .with_remaining(self.remaining(index))
-            .with_deadline(self.deadline);
+            .with_deadline(self.deadline)
+            .with_active_skills(self.active_skill_pairs());
         let config = self.agent.config.clone();
 
         // 3.1 checkpoint, cancel, budget
@@ -1063,7 +1097,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         } else {
             self.agent
                 .dispatcher
-                .offer(&self.prepared, &ActiveSkills::default(), &cx)
+                .offer(&self.prepared, &self.active_skills(), &cx)
         };
         // a step that offers tools needs a slot that may call them (D31)
         if !offered.specs.is_empty() && self.settle_for_tools() {
@@ -1076,7 +1110,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
             Some(manager) => {
                 let mut input = FitInput::new(&self.slot, &proto, &self.sections, &config.notices)
                     .with_step(index)
-                    .with_priority(self.priority);
+                    .with_priority(self.priority)
+                    .with_skill_tool(config.skills.tool_name.as_str())
+                    .with_catalogue_limits(
+                        config.skills.catalogue_budget,
+                        config.skills.description_trim_chars as usize,
+                    );
                 if let Some(system) = self.agent.system.as_deref() {
                     input = input.with_system(system);
                 }
@@ -1150,6 +1189,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     .await;
                 self.fit = Some(report.clone());
             }
+            self.apply_fit_to_skills(report).await;
             if report.budget.source == WindowSource::Assumed && !self.window_warned {
                 self.window_warned = true;
                 obs::window_assumed(&self.info, report.budget.window);
@@ -1637,12 +1677,22 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let origin = self.step_origin();
         self.view
             .push(ViewItem::new(Message::Ai(kept), origin.clone()));
+        self.loaded_calls = self.record_loads(&exchanges).await;
         for exchange in &exchanges {
             let message = exchange
                 .result
                 .to_message(&exchange.call, &self.agent.config.notices);
+            // a loaded skill body has its own origin, so compaction can stub it (D73)
+            let origin = self
+                .loaded_calls
+                .iter()
+                .find(|(id, _)| *id == exchange.call.id)
+                .map_or_else(
+                    || origin.clone(),
+                    |(_, name)| Origin::skill(name.clone(), None),
+                );
             self.view
-                .push(ViewItem::new(Message::Tool(message), origin.clone()));
+                .push(ViewItem::new(Message::Tool(message), origin));
         }
         if let Some(ending) = self.persist_step(&ai, &exchanges, None).await {
             return Some(ending);

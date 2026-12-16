@@ -489,7 +489,7 @@ impl Session {
     pub fn state(&self) -> SessionState {
         let inner = self.inner.clone();
         run_blocking(async move { inner.state().await }).unwrap_or_else(|_| {
-            obs::blocking_fallback("state");
+            obs::blocking_fallback(obs::FallbackCall::State);
             self.inner.cached()
         })
     }
@@ -504,7 +504,7 @@ impl Session {
         match run_blocking(async move { inner.history().await }) {
             Ok(Ok(history)) => history,
             _ => {
-                obs::blocking_fallback("history");
+                obs::blocking_fallback(obs::FallbackCall::History);
                 Vec::new()
             }
         }

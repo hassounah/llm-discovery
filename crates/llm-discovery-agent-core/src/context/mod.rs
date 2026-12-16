@@ -506,6 +506,10 @@ pub struct FitInput<'a> {
     pub system: Option<&'a str>,
     /// What the summary stage needs from the loop: the pool, the requirements, the tier rule and the redactor.
     pub(crate) summary_env: Option<SummaryEnv<'a>>,
+    /// The name of the skill loader, for the catalogue instruction and the stub (`SkillConfig::tool_name`).
+    pub(crate) skill_tool: Option<&'a str>,
+    /// The catalogue's own token budget and the length a description is cut to (`SkillConfig`, D69).
+    pub(crate) catalogue_limits: Option<(u64, usize)>,
 }
 
 /// What the built-in summary stage reads from the loop (D83): where to find a model, which ones it may use and
@@ -546,7 +550,23 @@ impl<'a> FitInput<'a> {
             notices,
             system: None,
             summary_env: None,
+            skill_tool: None,
+            catalogue_limits: None,
         }
+    }
+
+    /// Names the skill loader, for the catalogue instruction and the stub.
+    #[must_use]
+    pub(crate) fn with_skill_tool(mut self, name: &'a str) -> Self {
+        self.skill_tool = Some(name);
+        self
+    }
+
+    /// Sets the catalogue's token budget and the length descriptions are cut to.
+    #[must_use]
+    pub(crate) fn with_catalogue_limits(mut self, tokens: u64, description_chars: usize) -> Self {
+        self.catalogue_limits = Some((tokens, description_chars));
+        self
     }
 
     /// Gives the summary stage its pool and rules.

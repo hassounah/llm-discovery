@@ -1,0 +1,235 @@
+//! The turn's side of the skills runtime (step 4.6a): choosing the run's skills once, adding the loader tool,
+//! reporting loads, and what the loop reads from the run at each step (D68, D71, D72).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use llm_discovery_client::Message;
+
+use super::Turn;
+use crate::config::AgentConfig;
+use crate::context::{FitReport, Origin, ViewItem};
+use crate::dispatch::ActiveSkills;
+use crate::event::{AgentEvent, Warning};
+use crate::obs;
+use crate::skill::{
+    LoadSkillTool, SelectEnv, SkillName, SkillRun, SkillTrust, ToolGating, add_entry, entry_of,
+    remove_entries, section_texts, select_skills,
+};
+use crate::tool::{ToolExchange, ToolResult};
+
+/// The loader's name for the stub, when earlier-turn skill bodies are always stubbed (D73): only under
+/// `SkillScoped` gating.
+pub(super) fn stub_tool(config: &AgentConfig) -> Option<&str> {
+    matches!(config.skills.gating, ToolGating::SkillScoped { .. })
+        .then(|| config.skills.tool_name.as_str())
+}
+
+impl<C: Send + Sync + 'static> Turn<C> {
+    /// Whether the agent has any skill source at all.
+    pub(super) fn has_skills(&self) -> bool {
+        !self.agent.skills.is_empty() || !self.agent.skill_sources.is_empty()
+    }
+
+    /// The active skills for this step's offered set (D72).
+    pub(super) fn active_skills(&self) -> ActiveSkills {
+        self.skills
+            .as_ref()
+            .map(|run| run.active())
+            .unwrap_or_default()
+    }
+
+    /// The active skills with their trust, for `TurnContext::active_skills` (D95).
+    pub(super) fn active_skill_pairs(&self) -> Vec<(SkillName, SkillTrust)> {
+        self.skills
+            .as_ref()
+            .map(|run| run.active_pairs())
+            .unwrap_or_default()
+    }
+
+    /// The skills loaded in this turn, in load order.
+    pub(super) fn skills_loaded(&self) -> Vec<SkillName> {
+        self.skills
+            .as_ref()
+            .map(|run| run.loaded_names())
+            .unwrap_or_default()
+    }
+
+    /// Chooses the run's skills once (D68): lists, validates, scopes, selects and narrows them, announces the
+    /// result, adds the always-loaded bodies and the catalogue to the prompt, and adds the loader when there is
+    /// something to load (D71).
+    pub(super) async fn select_skills(&mut self) {
+        let Some(input) = self.skill_input.take() else {
+            return;
+        };
+        let agent = Arc::clone(&self.agent);
+        let cx = self
+            .cx
+            .clone()
+            .with_deadline(self.deadline)
+            .with_model(self.info.clone());
+        let selection = {
+            let env = SelectEnv {
+                sets: &agent.skills,
+                sources: &agent.skill_sources,
+                selector: agent.skill_selector.as_ref(),
+                config: &agent.config.skills,
+                dispatcher: agent.dispatcher.as_ref(),
+                prepared: &self.prepared,
+                input: &input,
+                cx: &cx,
+            };
+            select_skills(&env).await
+        };
+        for warning in selection.warnings {
+            self.warn(warning).await;
+        }
+        self.emitter
+            .emit(AgentEvent::SkillsSelected {
+                catalogue: selection
+                    .catalogue
+                    .iter()
+                    .map(|item| (item.skill.name.clone(), item.trust))
+                    .collect(),
+                always: selection
+                    .always
+                    .iter()
+                    .map(|item| item.skill.name.clone())
+                    .collect(),
+            })
+            .await;
+        // a body in the history of an earlier turn makes a load a reload
+        let earlier: BTreeSet<SkillName> = self
+            .view
+            .iter()
+            .filter_map(|item| match &item.origin {
+                Origin::Skill { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let run = SkillRun::new(
+            selection.catalogue,
+            selection.always,
+            earlier,
+            Arc::new(agent.config.notices.clone()),
+        );
+        if run.has_loadable() {
+            let tool = Arc::new(LoadSkillTool::new(
+                agent.config.skills.tool_name.clone(),
+                Arc::clone(&run),
+            ));
+            agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
+        }
+        self.skills = Some(run);
+        if !selection.sections.is_empty() {
+            self.sections.extend(selection.sections);
+            self.refresh_system();
+        }
+    }
+
+    /// Applies what a fit did to the prompt's skill sections (D69, D70, PC5):
+    ///
+    /// - a catalogue entry the fit dropped leaves the loadable set and the section for good, so the model cannot
+    ///   load what it was not shown, and `CatalogueTrimmed` tells the app;
+    /// - a trusted always-loaded body the fit dropped falls back to a catalogue entry and becomes loadable.
+    ///
+    /// The change shows from the next step's request: this step's has been fitted already.
+    pub(super) async fn apply_fit_to_skills(&mut self, report: &FitReport) {
+        let Some(run) = self.skills.clone() else {
+            return;
+        };
+        if let Some(trim) = &report.catalogue {
+            run.drop_from_catalogue(&trim.dropped);
+            remove_entries(&mut self.sections, &trim.dropped);
+            if !self.catalogue_warned || !trim.dropped.is_empty() {
+                self.catalogue_warned = true;
+                self.warn(Warning::catalogue_trimmed(trim.clone())).await;
+            }
+        }
+        let priority = self.agent.config.skills.catalogue_priority;
+        let mut fell_back = false;
+        for dropped in &report.sections_dropped {
+            let Some(name) = dropped
+                .strip_prefix("skill:")
+                .and_then(|name| SkillName::new(name).ok())
+            else {
+                continue;
+            };
+            self.sections.retain(|section| section.name != *dropped);
+            if let Some(listed) = run.fall_back(&name) {
+                add_entry(&mut self.sections, entry_of(&listed), priority);
+                fell_back = true;
+            }
+        }
+        if fell_back {
+            let agent = Arc::clone(&self.agent);
+            let cx = self
+                .cx
+                .clone()
+                .with_deadline(self.deadline)
+                .with_model(self.info.clone());
+            let tool = Arc::new(LoadSkillTool::new(
+                agent.config.skills.tool_name.clone(),
+                Arc::clone(&run),
+            ));
+            agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
+        }
+    }
+
+    /// Rebuilds the leading system message from the static text and the text sections, after the skills added
+    /// theirs. A manager that renders the sections itself ignores this message (D38).
+    fn refresh_system(&mut self) {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(text) = &self.agent.system {
+            parts.push(text.clone());
+        }
+        parts.extend(section_texts(
+            &self.sections,
+            &self.agent.config.notices,
+            self.agent.config.skills.tool_name.as_str(),
+        ));
+        if parts.is_empty() {
+            return;
+        }
+        let item = ViewItem::new(Message::system(parts.join("\n\n")), Origin::Prompt);
+        match self.view.first_mut() {
+            Some(first) if first.origin == Origin::Prompt => *first = item,
+            _ => {
+                self.view.insert(0, item);
+                self.turn_start += 1;
+            }
+        }
+    }
+
+    /// Reports the skills `load_skill` handed out in the step that ran: `SkillLoaded` for each, and the call ids
+    /// with the skill, so the loop can mark the tool messages (D71, D73, D75). A load whose call did not end with
+    /// output is not reported.
+    pub(super) async fn record_loads(
+        &mut self,
+        exchanges: &[ToolExchange],
+    ) -> Vec<(String, SkillName)> {
+        let Some(run) = self.skills.clone() else {
+            return Vec::new();
+        };
+        let mut loads = Vec::new();
+        // only a load whose exchange ended as output unlocks anything (S-M1)
+        let settled = run.settle(|call_id| {
+            exchanges.iter().any(|exchange| {
+                exchange.call.id == call_id && matches!(exchange.result, ToolResult::Output { .. })
+            })
+        });
+        for load in settled {
+            obs::skill_loaded(&load.name, load.trust);
+            self.emitter
+                .emit(AgentEvent::SkillLoaded {
+                    name: load.name.clone(),
+                    call_id: load.call_id.clone(),
+                    reload: load.reload,
+                    trust: load.trust,
+                })
+                .await;
+            loads.push((load.call_id, load.name));
+        }
+        loads
+    }
+}

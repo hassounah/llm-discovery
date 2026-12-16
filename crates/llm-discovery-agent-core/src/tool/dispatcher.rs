@@ -368,7 +368,6 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
     }
 
     /// Whether a skill may be catalogued this turn; a panic gives `false` (D74, D90).
-    #[cfg_attr(not(test), allow(dead_code))] // read by the skill catalogue in step 4.6a
     pub(crate) fn skill_visible(
         &self,
         skill: &Skill,
@@ -408,13 +407,18 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         let mut specs = Vec::new();
         let mut entries: BTreeMap<String, ToolEntry<C>> = BTreeMap::new();
         let mut warnings = Vec::new();
+        let mut hidden = Vec::new();
         for tool in &self.tools {
             let Some((spec, traits)) =
                 guard_sync(ToolSeam::ToolSpec, || (tool.spec(), tool.traits()))
             else {
                 continue;
             };
-            if entries.contains_key(&spec.name) || !self.visible(&spec, cx) {
+            if entries.contains_key(&spec.name) {
+                continue;
+            }
+            if !self.visible(&spec, cx) {
+                hidden.push(spec.name);
                 continue;
             }
             let exempt = spec.name == self.config.loader;
@@ -452,6 +456,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 let mut spec = listed_spec;
                 spec.name = name.clone();
                 if !self.visible(&spec, cx) {
+                    hidden.push(name);
                     continue;
                 }
                 // `get` is called for a listed, visible name only, and its answer is pinned for the turn
@@ -491,6 +496,39 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             specs,
             entries: Arc::new(entries),
             warnings,
+            hidden,
+        }
+    }
+
+    /// Adds the skill loader after `prepare_all`: it passes `visible` like any tool, and its timeout and cap are
+    /// exempt from the ceilings (D71). Nothing is added when the loader's name is taken (the build refuses that).
+    fn add_loader_tool(
+        &self,
+        prepared: &mut Prepared<C>,
+        tool: Arc<dyn Tool<C>>,
+        cx: &TurnContext<C>,
+    ) {
+        let Some((spec, traits)) = guard_sync(ToolSeam::ToolSpec, || (tool.spec(), tool.traits()))
+        else {
+            return;
+        };
+        if prepared.entries.contains_key(&spec.name) {
+            return;
+        }
+        if !self.visible(&spec, cx) {
+            prepared.hidden.push(spec.name);
+            return;
+        }
+        let entry = ToolEntry {
+            traits: self.pin_traits(traits, true),
+            spec: spec.clone(),
+            origin: ToolOrigin::Local,
+            tool,
+        };
+        // `prepare` just built the map, so nothing else holds it yet
+        if let Some(entries) = Arc::get_mut(&mut prepared.entries) {
+            entries.insert(spec.name.clone(), entry);
+            prepared.specs.push(spec);
         }
     }
 
@@ -507,7 +545,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 for loaded in &active.skills {
                     for required in &loaded.skill.required_tools {
                         let Some(entry) = prepared.entries.get(required.as_str()) else {
-                            obs::skill_tool_missing(&crate::error::echo(required.as_str()));
+                            obs::skill_tool_missing(required);
                             continue;
                         };
                         let unlocked = match loaded.trust {
@@ -1086,6 +1124,14 @@ impl<C: Send + Sync + 'static> Dispatcher<C> for ToolDispatcher<C> {
         cx: &TurnContext<C>,
     ) -> Offered<C> {
         self.offered_set(prepared, active, cx)
+    }
+
+    fn skill_visible(&self, skill: &Skill, trust: SkillTrust, cx: &TurnContext<C>) -> bool {
+        ToolDispatcher::skill_visible(self, skill, trust, cx)
+    }
+
+    fn add_loader(&self, prepared: &mut Prepared<C>, tool: Arc<dyn Tool<C>>, cx: &TurnContext<C>) {
+        self.add_loader_tool(prepared, tool, cx);
     }
 
     fn dispatch<'a>(

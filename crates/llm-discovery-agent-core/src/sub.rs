@@ -4,8 +4,11 @@
 //!
 //! - the task is fenced as `External { producer: "agent:<tool-name>" }` (D56);
 //! - the child's cancel token is a child of the call's, so cancelling the parent cancels the tree;
-//! - the child's limits are the minimum of its own and a **reserved** share of what the parent has left; the
-//!   reservation is released when the child ends (D107);
+//! - the child's limits are the minimum of its own and a **reserved** share of what the parent has left, model
+//!   calls included (`max_model_calls` is a hard cap, so the grants of parallel children add up to at most what
+//!   is left); the reservation is released when the child ends (D107);
+//! - approvals and denied calls are limits per user turn: a child counts on its parent's, whether it inherits
+//!   the approver or has its own;
 //! - the child's events reach the parent as `ToolProgress::SubAgent`, and its usage is added to the parent's
 //!   totals and to `ToolExchange.usage` (D50);
 //! - with `inherit_approver(true)`, the child's `Ask` verdicts go to the parent's approver.
@@ -57,7 +60,8 @@ pub struct BudgetShare {
     pub max_steps: Option<NonZeroU32>,
     /// The share of the parent's remaining tokens: 0.5.
     pub token_fraction: f32,
-    /// The share of the parent's remaining tool calls: 0.5.
+    /// The share of the parent's remaining tool calls: 0.5. The same fraction is the share of its remaining
+    /// model calls.
     pub tool_call_fraction: f32,
 }
 
@@ -186,20 +190,28 @@ impl Ledger {
             );
             u32::try_from(part).unwrap_or(u32::MAX)
         });
-        // model calls are not shared by fraction: the child may use what is left, less what finished children used
-        let models = left
-            .model_calls
-            .map(|n| n.saturating_sub(self.used.model_calls));
+        // Model calls are a hard cap, so they are reserved like the rest: `tool_call_fraction` of what is left
+        // after what other children hold or used. Each grant is at most what remains, so the grants of the
+        // children of one step add up to at most what the parent had left (`max_model_calls` cannot be passed).
+        let taken_models = u64::from(self.held.model_calls) + u64::from(self.used.model_calls);
+        let models = left.model_calls.map(|n| {
+            let part = share_of(
+                u64::from(n).saturating_sub(taken_models),
+                share.tool_call_fraction,
+            );
+            u32::try_from(part).unwrap_or(u32::MAX)
+        });
         self.held.input = self.held.input.saturating_add(input.unwrap_or(0));
         self.held.output = self.held.output.saturating_add(output.unwrap_or(0));
         self.held.tool_calls = self.held.tool_calls.saturating_add(tools.unwrap_or(0));
+        self.held.model_calls = self.held.model_calls.saturating_add(models.unwrap_or(0));
         Grant {
             step,
             held: Counts {
                 input: input.unwrap_or(0),
                 output: output.unwrap_or(0),
                 tool_calls: tools.unwrap_or(0),
-                model_calls: 0,
+                model_calls: models.unwrap_or(0),
             },
             limits: ChildLimits {
                 model_calls: models,
@@ -218,7 +230,11 @@ impl Ledger {
         self.held.input = self.held.input.saturating_sub(grant.held.input);
         self.held.output = self.held.output.saturating_sub(grant.held.output);
         self.held.tool_calls = self.held.tool_calls.saturating_sub(grant.held.tool_calls);
+        self.held.model_calls = self.held.model_calls.saturating_sub(grant.held.model_calls);
         if let Some(usage) = usage {
+            // The estimate is added even when the server reported usage, as `budget_hit` does for the parent's
+            // own count, so a later sibling's share may be a little smaller than needed. That errs on the side
+            // of the limit.
             self.used.input = self.used.input.saturating_add(
                 usage
                     .input_tokens
@@ -278,6 +294,27 @@ impl Drop for Reservation {
 
 // ---------------------------------------------------------------------------------------------- the approver
 
+/// What a child's steps showed so far, to count its usage when it ends without a `Finished` event (a `Failed`
+/// one carries no totals). It follows the turn's own counts: a model call per step, a tool call per exchange,
+/// and the usage of nested children.
+#[derive(Debug, Default)]
+struct Tally {
+    usage: UsageTotals,
+}
+
+impl Tally {
+    fn observe(&mut self, event: &AgentEvent) {
+        if let AgentEvent::StepFinished(step) = event {
+            self.usage.add_usage(step.usage.as_ref());
+            let calls = u32::try_from(step.tools.len()).unwrap_or(u32::MAX);
+            self.usage.tool_calls = self.usage.tool_calls.saturating_add(calls);
+            for nested in step.tools.iter().filter_map(|t| t.usage.as_ref()) {
+                self.usage.add(nested);
+            }
+        }
+    }
+}
+
 /// The parent's approver as the child's: a request from the child is decided by the parent's approver, in the
 /// parent's turn context (D107).
 struct ParentApprover<P> {
@@ -324,6 +361,18 @@ pub struct AgentTool<P, C> {
     max_depth: u32,
     inherit_approver: bool,
     traits: ToolTraits,
+}
+
+/// Shows the tool's name and limits. The child agent and the context function are left out: neither is data an
+/// app wants in a log, and the agent's own `Debug` is what shows a pool (SM7).
+impl<P, C> std::fmt::Debug for AgentTool<P, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentTool")
+            .field("name", &self.spec.name)
+            .field("max_depth", &self.max_depth)
+            .field("inherit_approver", &self.inherit_approver)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: Send + Sync + 'static, C: Send + Sync + 'static> AgentTool<P, C> {
@@ -384,10 +433,11 @@ impl<P: Send + Sync + 'static, C: Send + Sync + 'static> AgentTool<P, C> {
     }
 
     /// Sets what the loop may assume about the tool, such as `requires_approval` (D78). The default is
-    /// `untrusted_output`: the child's reply is fenced.
+    /// `untrusted_output`: the child's reply is fenced. This cannot be turned off: whatever traits are passed,
+    /// `untrusted_output` stays on, because the reply is model output that may carry injected text.
     #[must_use]
     pub fn with_traits(mut self, traits: ToolTraits) -> Self {
-        self.traits = traits;
+        self.traits = traits.with_untrusted_output(true);
         self
     }
 
@@ -402,6 +452,8 @@ impl<P: Send + Sync + 'static, C: Send + Sync + 'static> AgentTool<P, C> {
         if depth >= self.max_depth {
             return Err(ToolError::failed(TOO_DEEP));
         }
+        // A tool that runs outside a turn (a direct call in a test) has no turn state: it gets a throwaway one,
+        // so its reservation and call counter are shared with nobody.
         let state = cx
             .turn_state()
             .cloned()
@@ -438,22 +490,27 @@ impl<P: Send + Sync + 'static, C: Send + Sync + 'static> AgentTool<P, C> {
         .with_overrides(overrides);
         let app = (self.context)(cx.app());
         let rcx = RunContext::new(app)
-            .with_cancel(cx.cancel().clone())
+            .with_cancel(cx.cancel().child())
             .with_priority(turn.priority());
         let mut run = self.agent.run_child(input, rcx, child);
         let mut outcome = None;
+        let mut seen = Tally::default();
         while let Some(event) = run.next().await {
+            seen.observe(&event);
             if let AgentEvent::Finished(done) = &event {
                 outcome = Some(done.clone());
             }
             cx.progress(ToolProgress::sub_agent(depth + 1, event));
         }
         drop(run);
+        // Every end settles the reservation and reports the usage: the outcome's when there is one, else what
+        // the child's steps showed before it failed.
+        let usage = outcome.as_ref().map_or(seen.usage, |done| done.usage);
+        cx.report_usage(usage);
+        reservation.finish(usage);
         let Some(outcome) = outcome else {
             return Err(ToolError::failed(CHILD_FAILED));
         };
-        cx.report_usage(outcome.usage);
-        reservation.finish(outcome.usage);
         if !outcome.stop.is_completed() {
             return Err(ToolError::failed(CHILD_FAILED));
         }
@@ -552,7 +609,56 @@ mod tests {
         assert_eq!(second.limits.input_tokens, Some(250));
         assert_eq!(first.limits.tool_calls, Some(5));
         assert_eq!(second.limits.tool_calls, Some(3));
-        assert_eq!(first.limits.model_calls, Some(5));
+        // model calls are a hard cap: the grants add up to at most what was left
+        assert_eq!(first.limits.model_calls, Some(3));
+        assert_eq!(second.limits.model_calls, Some(1));
+        assert_eq!(ledger.held.model_calls, 4);
+    }
+
+    #[test]
+    fn the_model_call_grants_of_any_number_of_children_never_pass_what_is_left() {
+        for left_models in 1..=12_u32 {
+            let mut ledger = Ledger::default();
+            let remaining = left(None, None, Some(left_models));
+            let granted: u32 = (0..6)
+                .map(|_| {
+                    ledger
+                        .reserve(1, &remaining, &BudgetShare::default())
+                        .limits
+                        .model_calls
+                        .unwrap()
+                })
+                .sum();
+            assert!(granted <= left_models, "{granted} > {left_models}");
+        }
+    }
+
+    #[test]
+    fn a_child_that_failed_after_a_model_call_still_counts_its_use() {
+        use crate::outcome::Step;
+        use llm_discovery_client::{AiMessage, FinishReason, ModelInfo};
+
+        // a child that showed one step and then ended with `Failed`: no outcome, only its steps
+        let mut seen = Tally::default();
+        let step = Step::new(
+            0,
+            ModelInfo::new("m"),
+            AiMessage::default(),
+            FinishReason::Stop,
+        );
+        seen.observe(&AgentEvent::StepFinished(step));
+        assert_eq!(seen.usage.model_calls, 1);
+
+        let mut ledger = Ledger::default();
+        let remaining = left(None, None, Some(4));
+        let first = ledger.reserve(1, &remaining, &BudgetShare::default());
+        assert_eq!(first.limits.model_calls, Some(2));
+        ledger.release(&first, Some(&seen.usage));
+        assert_eq!(ledger.held, Counts::default());
+        // 4 left, 1 used by the failed child: ceil(0.5 * 3) = 2, not ceil(0.5 * 4)
+        let second = ledger.reserve(1, &remaining, &BudgetShare::default());
+        assert_eq!(second.limits.model_calls, Some(2));
+        assert_eq!(ledger.used.model_calls, 1);
     }
 
     #[test]
@@ -568,7 +674,8 @@ mod tests {
         let second = ledger.reserve(1, &remaining, &share);
         // 0.5 of (1000 - 100 used); the first's reservation is gone
         assert_eq!(second.limits.input_tokens, Some(450));
-        assert_eq!(second.limits.model_calls, Some(3));
+        // 0.5 of (5 - 2 used), rounded up
+        assert_eq!(second.limits.model_calls, Some(2));
         assert_eq!(second.limits.tool_calls, None, "no limit stays no limit");
         // a new step starts from its own snapshot
         let third = ledger.reserve(2, &remaining, &share);

@@ -12,6 +12,11 @@ use std::sync::Arc;
 use llm_discovery::sanitize_multiline;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "context")]
+pub(crate) use catalogue::render_catalogue;
+pub(crate) use catalogue::{add_entry, remove_entries, section_texts};
+pub(crate) use load::{LoadSkillTool, SkillRun};
+pub(crate) use select::{Env as SelectEnv, entry_of, select as select_skills};
 pub use select::{MatchTriggers, SelectAll};
 pub use set::SkillSet;
 
