@@ -36,7 +36,15 @@ impl RecordSource for Reprobe {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    // an error is printed with `Display`, which never carries more than its message
+    if let Err(error) = run().await {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [host, rest @ ..] = args.as_slice() else {
         eprintln!(
@@ -52,10 +60,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A key is sent only to the one origin it belongs to. The closure gets the origin the client will send to:
     // compare the whole origin, never the record's `base_url`, which a hostile record can set to anything.
-    let key = rest
-        .first()
-        .and_then(|var| std::env::var(var).ok())
-        .and_then(|secret| ApiKey::new(secret).ok());
+    // The key is optional, but a variable that is named and unusable (unset, empty or not a valid key) stops the
+    // run with a message that never shows the value, instead of running unauthenticated and failing with a 401.
+    let key = match rest.first() {
+        None => None,
+        Some(var) => match std::env::var(var) {
+            Ok(secret) if !secret.is_empty() => match ApiKey::new(secret) {
+                Ok(key) => Some(key),
+                Err(_) => {
+                    eprintln!("the variable {var} does not hold a usable API key");
+                    std::process::exit(1);
+                }
+            },
+            _ => {
+                eprintln!(
+                    "the variable {var} is unset or empty; name no variable to run without a key"
+                );
+                std::process::exit(1);
+            }
+        },
+    };
     let trusted = ModelPool::send_origin(&records[0])?;
     let pool = ModelPool::builder()
         .records(&records, |_record, origin| {

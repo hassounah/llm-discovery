@@ -7,7 +7,15 @@ use std::io::Write;
 use llm_discovery_agent::blocking;
 use llm_discovery_agent::{Agent, AgentEvent, DiscoveredModel, ModelPool, SlotOptions};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    // an error is printed with `Display`, which never carries more than its message
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [base_url, model, ..] = args.as_slice() else {
         eprintln!(

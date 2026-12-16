@@ -335,98 +335,136 @@ impl AgentError {
 mod tests {
     use super::*;
     use crate::ids::NameKind;
-    use crate::outcome::StopReason;
 
-    /// The variant's name. The match has no wildcard, so adding a variant breaks the build here until the new
-    /// name is listed (and then the drift guard below checks that `errors.md` explains it).
-    fn kind_name(kind: AgentErrorKind) -> &'static str {
-        match kind {
-            AgentErrorKind::Store => "Store",
-            AgentErrorKind::Admission => "Admission",
-            AgentErrorKind::NoModel => "NoModel",
-            AgentErrorKind::Config => "Config",
-            AgentErrorKind::Name => "Name",
-            AgentErrorKind::Skill => "Skill",
-            AgentErrorKind::Client => "Client",
-            AgentErrorKind::Record => "Record",
-            AgentErrorKind::Internal => "Internal",
-        }
+    /// The variant names of `pub enum {name}` in `source`, read from the source text. Nothing is listed by hand,
+    /// so a variant added to an enum has no way to escape the check: a variant is a line at four spaces of
+    /// indent that starts with a capital letter, between the enum's opening line and the `}` at column 0.
+    fn variants_of(source: &str, name: &str) -> Vec<String> {
+        let opening = format!("pub enum {name} {{");
+        let mut lines = source.lines().skip_while(|line| *line != opening);
+        assert!(lines.next().is_some(), "no `{opening}` in the source");
+        lines
+            .take_while(|line| *line != "}")
+            .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+            .filter(|line| {
+                line.trim_start()
+                    .starts_with(|c: char| c.is_ascii_uppercase())
+            })
+            .map(|line| {
+                line.trim_start()
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect()
     }
 
-    /// The same for a stop reason.
-    fn stop_name(stop: &StopReason) -> &'static str {
-        match stop {
-            StopReason::Completed => "Completed",
-            StopReason::StepLimit { .. } => "StepLimit",
-            StopReason::Budget { .. } => "Budget",
-            StopReason::Cancelled { .. } => "Cancelled",
-            StopReason::ContextOverflow { .. } => "ContextOverflow",
-            StopReason::ModelFailed { .. } => "ModelFailed",
-            StopReason::InputRejected { .. } => "InputRejected",
-            StopReason::Hook { .. } => "Hook",
-            StopReason::ReplyTooLarge { .. } => "ReplyTooLarge",
-            StopReason::SeamPanicked { .. } => "SeamPanicked",
-            StopReason::Unknown => "Unknown",
-        }
+    /// Whether an entry of the page starts with `` `Enum::Variant` ``: the first thing in a paragraph, a list item
+    /// or a table row. A mention in the middle of a sentence does not count.
+    fn has_entry(page: &str, enum_name: &str, variant: &str) -> bool {
+        let start = format!("`{enum_name}::{variant}`");
+        page.lines().any(|line| {
+            line.trim_start_matches(['|', '-', '*', ' '])
+                .starts_with(&start)
+        })
     }
 
-    /// Every class of error and every stop reason is named in `docs/errors.md` (D100, D110, UM3).
+    /// Every public error and reason enum has an entry per variant in `docs/errors.md` (D100, D110, UM3).
     #[test]
-    fn errors_md_names_every_error_kind_and_stop_reason() {
+    fn errors_md_has_an_entry_for_every_variant_of_every_error_and_reason_enum() {
         let page = include_str!("../docs/errors.md");
-        let kinds = [
-            AgentErrorKind::Store,
-            AgentErrorKind::Admission,
-            AgentErrorKind::NoModel,
-            AgentErrorKind::Config,
-            AgentErrorKind::Name,
-            AgentErrorKind::Skill,
-            AgentErrorKind::Client,
-            AgentErrorKind::Record,
-            AgentErrorKind::Internal,
+        let sources: [(&str, &str, &[&str]); 7] = [
+            (
+                include_str!("error.rs"),
+                "error.rs",
+                &["AgentError", "StoreError"],
+            ),
+            (
+                include_str!("outcome.rs"),
+                "outcome.rs",
+                &[
+                    "StopReason",
+                    "CancelReason",
+                    "BudgetKind",
+                    "InputRejection",
+                    "Seam",
+                ],
+            ),
+            (
+                include_str!("policy/approval.rs"),
+                "policy/approval.rs",
+                &["DenyReason"],
+            ),
+            (
+                include_str!("supervisor.rs"),
+                "supervisor.rs",
+                &["AdmissionError"],
+            ),
+            (
+                include_str!("event.rs"),
+                "event.rs",
+                &["Warning", "SkillHiddenReason"],
+            ),
+            (
+                include_str!("skill/mod.rs"),
+                "skill/mod.rs",
+                &["SkillError"],
+            ),
+            (
+                include_str!("tool/traits.rs"),
+                "tool/traits.rs",
+                &["ToolError"],
+            ),
         ];
-        for kind in kinds {
-            let needle = format!("AgentErrorKind::{}", kind_name(kind));
-            assert!(page.contains(&needle), "errors.md does not name {needle}");
+        let mut checked = 0;
+        for (source, file, enums) in sources {
+            for enum_name in enums {
+                let variants = variants_of(source, enum_name);
+                assert!(
+                    !variants.is_empty(),
+                    "{file}: no variants read for {enum_name}"
+                );
+                for variant in &variants {
+                    assert!(
+                        has_entry(page, enum_name, variant),
+                        "errors.md has no entry that starts with `{enum_name}::{variant}` ({file})"
+                    );
+                    checked += 1;
+                }
+            }
         }
-        // Beside `stop_name`, whose match breaks the build when a variant is added: add it to both.
-        let stops = [
-            StopReason::Completed,
-            StopReason::StepLimit { steps: 1 },
-            StopReason::Budget {
-                kind: crate::outcome::BudgetKind::ModelCalls,
-            },
-            StopReason::Cancelled {
-                reason: crate::outcome::CancelReason::User,
-            },
-            StopReason::ContextOverflow {
-                tokens: 1,
-                limit: 1,
-                exact: true,
-                window_source: None,
-            },
-            StopReason::InputRejected {
-                reason: crate::outcome::InputRejection::TooLarge { bytes: 1, limit: 1 },
-            },
-            StopReason::Hook {
-                code: "c".to_owned(),
-                message: "m".to_owned(),
-            },
-            StopReason::ReplyTooLarge { bytes: 1, limit: 1 },
-            StopReason::SeamPanicked {
-                seam: crate::outcome::Seam::PromptSource,
-            },
-            StopReason::Unknown,
-        ];
-        for stop in &stops {
-            let needle = format!("StopReason::{}", stop_name(stop));
-            assert!(page.contains(&needle), "errors.md does not name {needle}");
+        // the classes are mentioned by their own names, in the entries of the errors they classify
+        for enum_name in ["AgentErrorKind", "StoreErrorKind"] {
+            let variants = variants_of(include_str!("error.rs"), enum_name);
+            assert!(!variants.is_empty());
+            for variant in &variants {
+                assert!(
+                    page.contains(&format!("{enum_name}::{variant}")),
+                    "errors.md does not name {enum_name}::{variant}"
+                );
+            }
         }
-        // `ModelFailed` holds a `ModelInfo`, which is awkward to build here: its name is checked directly
-        assert!(page.contains("StopReason::ModelFailed"));
+        // a guard that reads nothing guards nothing
+        assert!(checked >= 70, "only {checked} variants were checked");
         // the two ideas the page must explain
         assert!(page.contains("NoSuitableModel") && page.contains("ModelFailed"));
         assert!(page.contains("first event"));
+    }
+
+    /// The reader finds what it should: a planted enum, an attribute and a doc line that look like variants but
+    /// are not, and a mention that is not an entry.
+    #[test]
+    fn the_variant_reader_reads_names_and_the_entry_check_wants_the_start_of_a_line() {
+        let source = "/// docs\n#[non_exhaustive]\npub enum Planted {\n    /// A.\n    #[error(\"x\")]\n    A,\n    /// B.\n    B {\n        /// field\n        n: u32,\n    },\n    C(u8),\n}\nenum Other {\n    D,\n}\n";
+        assert_eq!(variants_of(source, "Planted"), ["A", "B", "C"]);
+        let page = "`Planted::A`. Explained.\n- `Planted::B`: explained\n| `Planted::C` | explained |\nSee also `Planted::D` later.\n";
+        assert!(has_entry(page, "Planted", "A"));
+        assert!(has_entry(page, "Planted", "B"));
+        assert!(has_entry(page, "Planted", "C"));
+        assert!(
+            !has_entry(page, "Planted", "D"),
+            "a mention is not an entry"
+        );
     }
 
     #[test]

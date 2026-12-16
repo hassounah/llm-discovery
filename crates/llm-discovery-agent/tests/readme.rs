@@ -1,7 +1,12 @@
 //! The README is part of the contract (UH1): the troubleshooting bullets, the security statements and the texts
 //! they quote must match the code, so a rename or a reworded error shows up here and not in a user's terminal.
 
-use llm_discovery_agent::{SkillConfig, Warning};
+#![allow(clippy::expect_used)] // the helpers outside `#[test]` fns
+
+use llm_discovery_agent::mock::MockChatModel;
+use llm_discovery_agent::{
+    Agent, AiMessage, ChatResponse, FinishReason, ModelPool, SkillConfig, Warning,
+};
 
 const README: &str = include_str!("../README.md");
 
@@ -28,7 +33,13 @@ fn the_identifiers_the_bullets_quote_exist() {
             _ => "other",
         }
     }
-    let _ = names;
+    // the patterns the troubleshooting text names are real variants, and the function is really called
+    assert_eq!(
+        names(&Warning::catalogue_trimmed(
+            llm_discovery_agent::CatalogueTrim::default()
+        )),
+        "CatalogueTrimmed"
+    );
     let config = SkillConfig::new();
     assert!(config.catalogue_budget > 0);
     for identifier in [
@@ -90,6 +101,131 @@ fn the_security_section_has_its_statements() {
     ] {
         assert!(README.contains(statement), "Security lacks: {statement}");
     }
+}
+
+/// The redaction sentences are exact: what is scrubbed by default, and which switch scrubs the rest.
+#[test]
+fn the_redaction_statements_say_what_the_defaults_are() {
+    for statement in [
+        "failure messages, notices and store errors are always scrubbed",
+        "message text and reasoning in events and outcomes are scrubbed only with `redact_content(true)`, which is off by default",
+        "session files are scrubbed only when the `FileStore` is given the agent's redactor (`FileStore::builder(..).redactor(agent.redactor())`), and not otherwise",
+        "without either nothing is scrubbed",
+    ] {
+        assert!(README.contains(statement), "Security lacks: {statement}");
+    }
+    // the claim this replaced
+    assert!(!README.contains("from everything the\n  library writes"));
+    assert!(!README.contains("from everything the library writes"));
+}
+
+const SECRET: &str = "hunter2-hunter2-hunter2";
+
+/// What the outcome's reply says, for a model that repeats a registered secret.
+async fn reply_to_a_leaky_model(redact_content: bool) -> String {
+    let model = MockChatModel::new("m").reply(ChatResponse::new(
+        AiMessage::new(format!("the key is {SECRET}")),
+        FinishReason::Stop,
+    ));
+    let agent = Agent::builder(ModelPool::single(model))
+        .redact(SECRET)
+        .redact_content(redact_content)
+        .build()
+        .expect("an agent");
+    let outcome = agent.ask("hi").outcome().await.expect("an outcome");
+    outcome.reply.expect("a reply").text
+}
+
+/// By default the text of a reply is not scrubbed, and with `redact_content(true)` it is: the README says so.
+#[tokio::test]
+async fn event_text_is_scrubbed_only_with_redact_content() {
+    assert!(
+        reply_to_a_leaky_model(false).await.contains(SECRET),
+        "the default is not to scrub the reply"
+    );
+    let scrubbed = reply_to_a_leaky_model(true).await;
+    assert!(!scrubbed.contains(SECRET), "{scrubbed}");
+    assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
+}
+
+/// Everything the store wrote under `root`, as one string.
+#[cfg(feature = "file-store")]
+fn files_under(root: &std::path::Path) -> String {
+    let mut text = String::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                std::fs::read_dir(&path)
+                    .expect("a directory")
+                    .map(|entry| entry.expect("an entry").path()),
+            );
+        } else if let Ok(contents) = std::fs::read(&path) {
+            text.push_str(&String::from_utf8_lossy(&contents));
+        }
+    }
+    text
+}
+
+/// The session files of one chat with a model that repeats the secret, with and without the agent's redactor.
+#[cfg(feature = "file-store")]
+async fn stored_by_a_store(give_the_redactor: bool) -> String {
+    use std::sync::Arc;
+
+    use llm_discovery_agent::{FileStore, Session, SessionId};
+
+    let unique = format!(
+        "llm-discovery-agent-redact-{}-{}-{give_the_redactor}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let root = std::env::temp_dir().join(unique);
+    let model = MockChatModel::new("m").reply(ChatResponse::new(
+        AiMessage::new(format!("the key is {SECRET}")),
+        FinishReason::Stop,
+    ));
+    // `redact_content` stays at its default, so only the store can scrub
+    let agent = Agent::builder(ModelPool::single(model))
+        .redact(SECRET)
+        .build()
+        .expect("an agent");
+    let mut builder = FileStore::builder(&root);
+    if give_the_redactor {
+        builder = builder.redactor(agent.redactor());
+    }
+    let store = Arc::new(builder.build().expect("a file store"));
+    let opened = Session::open_or_create(store as _, SessionId::new("leak").expect("an id"))
+        .await
+        .expect("a session");
+    let outcome = agent
+        .chat(&opened.session, "hi")
+        .outcome()
+        .await
+        .expect("an outcome");
+    assert!(outcome.stop.is_completed());
+    drop(opened);
+    let written = files_under(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    written
+}
+
+/// The file store scrubs only when it is given the agent's redactor, as the README says.
+#[cfg(feature = "file-store")]
+#[tokio::test]
+async fn the_file_store_scrubs_only_with_the_agents_redactor() {
+    let plain = stored_by_a_store(false).await;
+    assert!(
+        plain.contains(SECRET),
+        "without a redactor nothing is scrubbed"
+    );
+    let scrubbed = stored_by_a_store(true).await;
+    assert!(
+        !scrubbed.contains(SECRET),
+        "the store given the redactor wrote the secret"
+    );
+    assert!(scrubbed.contains("[redacted]"));
 }
 
 /// The first line carries the MSRV, the install line and the `mock` example come before the quick start.

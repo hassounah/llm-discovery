@@ -14,7 +14,15 @@ struct Greeting {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    // an error is printed with `Display`, which never carries more than its message
+    if let Err(error) = run().await {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut wants_the_tool = AiMessage::new("");
     wants_the_tool.tool_calls = vec![ToolCall::new("1", "greet", json!({"who": "world"}))];
     let model = MockChatModel::new("mock")

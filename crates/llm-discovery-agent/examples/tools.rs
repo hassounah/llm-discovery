@@ -20,7 +20,15 @@ struct Note {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    // an error is printed with `Display`, which never carries more than its message
+    if let Err(error) = run().await {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [base_url, model, ..] = args.as_slice() else {
         eprintln!("usage: cargo run -p llm-discovery-agent --example tools -- <base-url> <model>");

@@ -270,14 +270,13 @@ What the library guarantees:
 
 - A marked tool is always asked about, and a missing or silent approver is a denial. An approval timeout is a
   denial. Approvers see sanitized arguments (`display_arguments`).
-- The model is untrusted input: tool names and arguments are sanitized in logs, arguments are never logged, and
+- The model is untrusted input: only a valid tool name is logged, arguments are never logged, and
   a hidden, gated or unknown tool is refused with the same text.
 - Summaries, tool output marked untrusted, and sub-agent tasks are fenced, and each fence strips its own tags
   from what it encloses.
 - Overriding a fence or notice text weakens the defence: keep the tag pair, and keep the text telling the model that fenced content is data.
-- One `Redactor` scrubs registered secrets (at least 8 bytes) and the built-in key patterns from everything the
-  library writes. Content is never logged. `Debug` of the agent, pool, session, store and skills prints no key and
-  no content.
+- One `Redactor` holds the registered secrets (at least 8 bytes) and the built-in key patterns, and it is applied in three places, each with its own switch. First, failure messages, notices and store errors are always scrubbed. Second, message text and reasoning in events and outcomes are scrubbed only with `redact_content(true)`, which is off by default. Third, session files are scrubbed only when the `FileStore` is given the agent's redactor (`FileStore::builder(..).redactor(agent.redactor())`), and not otherwise.
+- Content is never logged. `Debug` of the agent, pool, session, store and skills prints no key and no content.
 - Context overflow is refused rather than cut silently, and an unknown window is treated as small.
 - Records and keys: the pool takes only records you give it, a refresh is limited to known origins, and new
   origins are quarantined until you promote them. Bind each API key to one origin in the `records` closure.
@@ -290,7 +289,7 @@ The file store (`FileStore`):
 - On Windows the session files inherit the directory's ACL: use Windows ACLs to protect them.
 - The CRC guards against a crash, not against tampering: protect the directory.
 - Session ids are not secrets and must not be used as access tokens.
-- The files are plain text unless `redact_content(true)` is on, which scrubs the content too.
+- The files are plain text and hold the conversation as the agent saw it. Give the store the agent's redactor to scrub every record before it is written; `redact_content(true)` alone scrubs the text before it reaches the store, and without either nothing is scrubbed.
 
 What stays yours: the tools' own sandboxing, who may use which tool (`ToolPolicy`), what to show an end user,
 what to log, and which skill sources are trusted.

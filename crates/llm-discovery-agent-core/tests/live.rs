@@ -39,6 +39,21 @@ const MODEL: &str = "LLM_DISCOVERY_AGENT_LIVE_MODEL";
 const PROVIDER: &str = "LLM_DISCOVERY_AGENT_LIVE_PROVIDER";
 const KEY: &str = "LLM_DISCOVERY_AGENT_LIVE_KEY";
 
+/// Whether the two required variables are set. With `--ignored` and no server named, a test says why it did
+/// nothing and returns, so a hand run without a server is not a wall of panics. The nightly job sets both, so
+/// a server that is missing there still fails loudly (the first request errors).
+fn configured() -> bool {
+    let missing: Vec<&str> = [BASE, MODEL]
+        .into_iter()
+        .filter(|name| std::env::var(name).is_err())
+        .collect();
+    if missing.is_empty() {
+        return true;
+    }
+    eprintln!("skipped: {} not set", missing.join(" and "));
+    false
+}
+
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name} to run the live suite"))
 }
@@ -118,6 +133,9 @@ fn echo_tools(calls: &Arc<AtomicUsize>) -> ToolSet<()> {
 #[tokio::test]
 #[ignore = "needs a live server: see the module docs"]
 async fn a_tool_round_trip_ends_well_formed() {
+    if !configured() {
+        return;
+    }
     let calls = Arc::new(AtomicUsize::new(0));
     let agent = Agent::builder(pool(SlotOptions::new()))
         .tools(echo_tools(&calls))
@@ -140,6 +158,9 @@ async fn a_tool_round_trip_ends_well_formed() {
 #[tokio::test]
 #[ignore = "needs a live server: see the module docs"]
 async fn a_gated_tool_is_used_only_after_its_skill_is_loaded() {
+    if !configured() {
+        return;
+    }
     let calls = Arc::new(AtomicUsize::new(0));
     let echo = ToolName::new("echo").expect("a name");
     let skills = SkillSet::new()
@@ -180,6 +201,9 @@ async fn a_gated_tool_is_used_only_after_its_skill_is_loaded() {
 #[tokio::test]
 #[ignore = "needs a live server: see the module docs"]
 async fn a_file_store_session_survives_a_reset_and_a_reopen() {
+    if !configured() {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let agent = Agent::builder(pool(SlotOptions::new()))
         .build()
@@ -230,6 +254,9 @@ async fn a_file_store_session_survives_a_reset_and_a_reopen() {
 #[tokio::test]
 #[ignore = "needs a live server: see the module docs"]
 async fn a_small_window_fits_or_stops_cleanly() {
+    if !configured() {
+        return;
+    }
     let agent = Agent::builder(pool(SlotOptions::new()))
         .context(StagedContext::new(
             ContextConfig::default().with_window_override(1_024),
