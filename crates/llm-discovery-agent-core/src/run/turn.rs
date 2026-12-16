@@ -444,6 +444,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
         self.redo_step = true;
         self.redo_count += 1;
         self.pending_cut_off = self.cut_off_taken;
+        // a load of the attempt that is void unlocks nothing
+        if let Some(run) = &self.skills {
+            run.discard_pending();
+        }
     }
 
     /// Runs the step again and says so: every redo emits `StepReset` with the number of the run that follows (2

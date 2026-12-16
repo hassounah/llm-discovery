@@ -13,7 +13,7 @@ use llm_discovery_client::{ToolCall, ToolOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ListedSkill, MAX_SKILL_BYTES, SkillName, SkillTrust};
+use super::{ListedSkill, MAX_SKILL_BYTES, Skill, SkillName, SkillTrust};
 use crate::config::{Notices, OutputCap};
 use crate::dispatch::{ActiveSkill, ActiveSkills};
 use crate::error::echo;
@@ -60,8 +60,8 @@ struct State {
     active: Vec<ActiveSkill>,
     /// Loaded in this turn, in load order.
     loaded: Vec<SkillName>,
-    /// Loads of the step that ran, until the loop takes them.
-    pending: Vec<Loaded>,
+    /// Loads of the step that ran, until the loop settles them.
+    pending: Vec<(Loaded, Arc<Skill>)>,
 }
 
 /// What one run knows about its skills. Shared between the loop and the loader tool.
@@ -151,9 +151,29 @@ impl SkillRun {
         Some(listed)
     }
 
-    /// The loads since the last call.
-    pub(crate) fn take_loads(&self) -> Vec<Loaded> {
-        std::mem::take(&mut self.lock().pending)
+    /// Settles the loads made since the last call: a load whose call id `delivered` accepts (its exchange ended
+    /// as output, so the model has the text) becomes loaded and active, and is returned; every other one is
+    /// dropped, so a call that was cancelled, timed out, denied or replaced unlocks nothing (D72, S-M1).
+    pub(crate) fn settle(&self, delivered: impl Fn(&str) -> bool) -> Vec<Loaded> {
+        let mut state = self.lock();
+        let mut settled = Vec::new();
+        for (load, skill) in std::mem::take(&mut state.pending) {
+            if !delivered(&load.call_id) || state.loaded.contains(&load.name) {
+                continue;
+            }
+            state.loaded.push(load.name.clone());
+            state.active.push(ActiveSkill {
+                skill,
+                trust: load.trust,
+            });
+            settled.push(load);
+        }
+        settled
+    }
+
+    /// Drops the loads that were never settled: a step that is run again, or one that ended early.
+    pub(crate) fn discard_pending(&self) {
+        self.lock().pending.clear();
     }
 
     /// Every skill loaded in this turn, in load order.
@@ -180,17 +200,16 @@ impl SkillRun {
                 fence(&self.notices.fence_skill, &self.notices.fences(), &body)
             }
         };
-        state.loaded.push(name.clone());
-        state.active.push(ActiveSkill {
+        // nothing is unlocked here: the loop does that in `settle`, once the model has the text
+        state.pending.push((
+            Loaded {
+                name: name.clone(),
+                call_id: call_id.to_owned(),
+                reload: self.earlier.contains(name),
+                trust: listed.trust,
+            },
             skill,
-            trust: listed.trust,
-        });
-        state.pending.push(Loaded {
-            name: name.clone(),
-            call_id: call_id.to_owned(),
-            reload: self.earlier.contains(name),
-            trust: listed.trust,
-        });
+        ));
         Ok(ToolOutput::text(text))
     }
 }

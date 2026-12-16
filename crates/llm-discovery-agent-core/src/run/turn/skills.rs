@@ -212,14 +212,13 @@ impl<C: Send + Sync + 'static> Turn<C> {
             return Vec::new();
         };
         let mut loads = Vec::new();
-        for load in run.take_loads() {
-            let delivered = exchanges.iter().any(|exchange| {
-                exchange.call.id == load.call_id
-                    && matches!(exchange.result, ToolResult::Output { .. })
-            });
-            if !delivered {
-                continue;
-            }
+        // only a load whose exchange ended as output unlocks anything (S-M1)
+        let settled = run.settle(|call_id| {
+            exchanges.iter().any(|exchange| {
+                exchange.call.id == call_id && matches!(exchange.result, ToolResult::Output { .. })
+            })
+        });
+        for load in settled {
             obs::skill_loaded(&load.name, load.trust);
             self.emitter
                 .emit(AgentEvent::SkillLoaded {

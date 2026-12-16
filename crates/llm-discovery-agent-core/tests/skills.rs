@@ -1131,6 +1131,99 @@ async fn a9_a_trusted_always_loaded_skill_has_its_tools_from_step_0() {
     );
 }
 
+// S-M1 fix: a load unlocks only once the model has the text ------------------------------------------------
+
+/// A hook that turns the result of `load_skill` calls into an error, as a cap or a scrub might. With `only_first`
+/// it does so for the first call alone.
+struct FailLoads {
+    only_first: bool,
+    seen: AtomicUsize,
+}
+
+impl llm_discovery_agent_core::Hook for FailLoads {
+    fn after_tool<'a>(
+        &'a self,
+        exchange: &'a mut llm_discovery_agent_core::ToolExchange,
+        _cx: &'a TurnContext<()>,
+    ) -> BoxFuture<'a, llm_discovery_agent_core::HookAction> {
+        if exchange.call.name == "load_skill"
+            && (!self.only_first || self.seen.fetch_add(1, Ordering::SeqCst) == 0)
+        {
+            exchange.result = ToolResult::error(llm_discovery_agent_core::ToolError::failed("no"));
+        }
+        Box::pin(std::future::ready(
+            llm_discovery_agent_core::HookAction::Continue,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_load_whose_result_is_replaced_by_an_error_unlocks_nothing() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (model, b) = builder_of(
+        MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "s")]))
+            .reply(asks(vec![use_tool("g", "gated")]))
+            .reply(said("done")),
+    );
+    let agent = b
+        .config(scoped(&[]))
+        .tool(counting("gated", &runs))
+        .skills(trusted(vec![
+            skill("s", "S").with_required_tools(vec![tool_name("gated")]),
+        ]))
+        .hook(FailLoads {
+            only_first: false,
+            seen: AtomicUsize::new(0),
+        })
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    assert!(!tool_names(&model.requests()[1]).contains(&"gated".to_owned()));
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the gated tool never ran");
+    assert!(outcome(&events).skills_loaded.is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SkillLoaded { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_load_does_not_mark_the_skill_loaded_so_a_second_try_unlocks() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (model, b) = builder_of(
+        MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "s")]))
+            .reply(asks(vec![load("l2", "s")]))
+            .reply(asks(vec![use_tool("g", "gated")]))
+            .reply(said("done")),
+    );
+    let agent = b
+        .config(scoped(&[]))
+        .tool(counting("gated", &runs))
+        .skills(trusted(vec![
+            skill("s", "S-BODY").with_required_tools(vec![tool_name("gated")]),
+        ]))
+        .hook(FailLoads {
+            only_first: true,
+            seen: AtomicUsize::new(0),
+        })
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert!(outcome(&events).stop.is_completed());
+    let requests = model.requests();
+    assert_eq!(
+        answer_to(&requests[2], "l2"),
+        "S-BODY",
+        "not 'already loaded'"
+    );
+    assert!(tool_names(&requests[2]).contains(&"gated".to_owned()));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
 // 4.6a-A10 (S-M1) ------------------------------------------------------------------------------------------
 
 #[tokio::test]
