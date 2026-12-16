@@ -9,7 +9,7 @@ use llm_discovery_client::Message;
 use super::Turn;
 use crate::config::AgentConfig;
 use crate::context::{FitReport, Origin, ViewItem};
-use crate::dispatch::ActiveSkills;
+use crate::dispatch::{ActiveSkills, Offered, ToolStatus};
 use crate::event::{AgentEvent, Warning};
 use crate::obs;
 use crate::skill::{
@@ -29,6 +29,22 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// Whether the agent has any skill source at all.
     pub(super) fn has_skills(&self) -> bool {
         !self.agent.skills.is_empty() || !self.agent.skill_sources.is_empty()
+    }
+
+    /// Debug check: a catalogue entry the model can see always comes with the loader that loads it, unless the
+    /// step offers no tools at all or the app's policy hides the loader (4.6b review M1).
+    pub(super) fn debug_check_loader_offered(&self, offered: &Offered<C>, tools_off: bool) {
+        let Some(run) = &self.skills else {
+            return;
+        };
+        let loader = self.agent.config.skills.tool_name.as_str();
+        debug_assert!(
+            tools_off
+                || !run.has_loadable()
+                || offered.specs.iter().any(|spec| spec.name == loader)
+                || self.prepared.status_of(loader) == ToolStatus::Hidden,
+            "a skill catalogue entry is offered without `{loader}`"
+        );
     }
 
     /// The active skills for this step's offered set (D72).

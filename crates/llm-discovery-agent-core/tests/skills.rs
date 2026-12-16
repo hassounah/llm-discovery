@@ -1697,6 +1697,39 @@ mod trimming {
         assert_eq!(answer_to(&requests[1], "l1"), huge);
     }
 
+    // 4.6b review M1: the only skill is always-loaded and the fit drops its body, so the loader has to be added by
+    // the fall-back in the middle of the turn, and the entry the model is then shown has to be loadable.
+    #[tokio::test]
+    async fn a_lone_dropped_always_loaded_body_gets_the_loader_with_its_catalogue_entry() {
+        let huge = "rules ".repeat(700);
+        let (model, b) = builder_of(
+            MockChatModel::new("m")
+                // step 0 has no catalogue and no loader; the model asks anyway and is told it is unknown
+                .reply(asks(vec![load("l0", "rules")]))
+                .reply(asks(vec![load("l1", "rules")]))
+                .reply(said("done")),
+        );
+        let agent = b
+            .context(StagedContext::new(
+                ContextConfig::default().with_window_override(2_048),
+            ))
+            .skills(trusted(vec![
+                skill("rules", &huge).with_always_loaded(true),
+            ]))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let stop = &outcome(&events).stop;
+        assert!(stop.is_completed(), "{stop:?}");
+        let requests = model.requests();
+        assert!(!tool_names(&requests[0]).contains(&"load_skill".to_owned()));
+        assert!(!system_of(&requests[0]).contains("- rules:"));
+        // the entry and the loader come together, from the next step on
+        assert!(system_of(&requests[1]).contains("- rules:"));
+        assert!(tool_names(&requests[1]).contains(&"load_skill".to_owned()));
+        assert_eq!(answer_to(&requests[2], "l1"), huge);
+    }
+
     // 4.6b-A8 (T6 skill parts)
     #[tokio::test]
     async fn a8_an_earlier_turn_body_is_stubbed_under_pressure_and_a_current_one_is_kept() {

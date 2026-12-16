@@ -525,11 +525,10 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             origin: ToolOrigin::Local,
             tool,
         };
-        // `prepare` just built the map, so nothing else holds it yet
-        if let Some(entries) = Arc::get_mut(&mut prepared.entries) {
-            entries.insert(spec.name.clone(), entry);
-            prepared.specs.push(spec);
-        }
+        // Mid-turn (a fall-back after a fit) the step's `Offered` still holds the map, so it is copied then; the
+        // step in flight keeps its own, and the next one offers the loader.
+        Arc::make_mut(&mut prepared.entries).insert(spec.name.clone(), entry);
+        prepared.specs.push(spec);
     }
 
     fn offered_set(

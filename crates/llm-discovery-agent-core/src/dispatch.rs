@@ -48,6 +48,17 @@ pub(crate) struct ToolEntry<C> {
     pub(crate) tool: Arc<dyn Tool<C>>,
 }
 
+impl<C> Clone for ToolEntry<C> {
+    fn clone(&self) -> Self {
+        Self {
+            spec: self.spec.clone(),
+            traits: self.traits.clone(),
+            origin: self.origin.clone(),
+            tool: Arc::clone(&self.tool),
+        }
+    }
+}
+
 impl<C> fmt::Debug for ToolEntry<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolEntry")

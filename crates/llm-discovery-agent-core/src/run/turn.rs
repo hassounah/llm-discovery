@@ -1099,6 +1099,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 .dispatcher
                 .offer(&self.prepared, &self.active_skills(), &cx)
         };
+        self.debug_check_loader_offered(&offered, tools_off);
         // a step that offers tools needs a slot that may call them (D31)
         if !offered.specs.is_empty() && self.settle_for_tools() {
             cx = cx.with_model(self.info.clone());
