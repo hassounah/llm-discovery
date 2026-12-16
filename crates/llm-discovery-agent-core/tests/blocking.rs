@@ -16,9 +16,9 @@ use llm_discovery_agent_core::blocking::{self, Agent, RunIter};
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
     AdmissionError, AgentConfig, AgentError, AgentEvent, ApprovalDecision, ApproverFn, BoxFuture,
-    Budget, BudgetKind, CancelReason, Checkpoint, FnTool, HistoryStore, Hook, HookAction,
-    MemoryStore, Message, RunContext, SessionId, StopReason, StoreError, StoreErrorKind,
-    ToolOutput, ToolSpec, ToolTraits, TurnContext, TurnInput,
+    Budget, BudgetKind, CancelReason, Checkpoint, Decision, DenyReason, FnTool, HistoryStore, Hook,
+    HookAction, MemoryStore, Message, RunContext, SessionId, StopReason, StoreError,
+    StoreErrorKind, ToolOutput, ToolSpec, ToolTraits, TurnContext, TurnInput,
 };
 
 use common::{asks, call, said};
@@ -471,23 +471,223 @@ fn the_blocking_surface_names_compile() {
     let _: Option<blocking::Opened> = None;
 }
 
-#[test]
-fn a_blocking_approver_and_a_marked_tool_build_and_a_turn_runs_through_the_blocking_agent() {
-    let _g = serial();
-    let tool = FnTool::<()>::blocking(
+/// A sync tool that needs approval and counts its runs.
+fn danger(ran: &Arc<AtomicUsize>) -> FnTool<()> {
+    let ran = Arc::clone(ran);
+    FnTool::<()>::blocking(
         ToolSpec::new("danger", "x", serde_json::json!({"type": "object"})),
-        |_: serde_json::Value, _app: &()| Ok(ToolOutput::text("done")),
+        move |_: serde_json::Value, _app: &()| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("done"))
+        },
     )
-    .with_traits(ToolTraits::new().with_requires_approval(true));
-    let (_, builder) = common::builder(script());
+    .with_traits(ToolTraits::new().with_requires_approval(true))
+}
+
+/// A turn that asks for `danger` once and then answers, with `approver` deciding.
+fn danger_turn(approver: ApproverFn<()>, ran: &Arc<AtomicUsize>) -> Vec<AgentEvent> {
+    let model = MockChatModel::new("m")
+        .reply(asks(vec![call("c1", "danger")]))
+        .reply(said("finished"));
+    let (_, builder) = common::builder(model);
     let agent = Agent::new(
         builder
-            .tool(tool)
-            .approver(ApproverFn::<()>::blocking(|_request, _app| {
-                ApprovalDecision::Approve
-            }))
+            .tool(danger(ran))
+            .approver(approver)
             .build()
             .unwrap(),
     );
+    collect(agent.ask("go"))
+}
+
+fn decision_of(events: &[AgentEvent]) -> Decision {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolFinished(exchange) => Some(exchange.decision.clone()),
+            _ => None,
+        })
+        .expect("the tool call finished")
+}
+
+#[test]
+fn a_call_that_needs_approval_runs_when_the_blocking_approver_approves_it() {
+    let _g = serial();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let events = danger_turn(
+        ApproverFn::<()>::blocking(|request, _app| {
+            assert_eq!(request.call.name, "danger");
+            ApprovalDecision::Approve
+        }),
+        &ran,
+    );
+    assert_eq!(decision_of(&events), Decision::Approved);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(common::outcome(&events).stop.is_completed());
+}
+
+#[test]
+fn a_call_the_blocking_approver_denies_never_runs() {
+    let _g = serial();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let events = danger_turn(
+        ApproverFn::<()>::blocking(|_request, _app| ApprovalDecision::deny("not today")),
+        &ran,
+    );
+    assert!(matches!(decision_of(&events), Decision::Denied { .. }));
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the tool must not run");
+    assert!(common::outcome(&events).stop.is_completed());
+}
+
+#[test]
+fn a_blocking_approver_that_panics_fails_closed() {
+    let _g = serial();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let events = danger_turn(
+        ApproverFn::<()>::blocking(|_request, _app| panic!("approver bug")),
+        &ran,
+    );
+    assert_eq!(
+        decision_of(&events),
+        Decision::denied(DenyReason::ApproverFailed)
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "a panic must not approve");
+    assert!(common::outcome(&events).stop.is_completed());
+}
+
+// ------------------------------------------------------------------------------------------ 4.3 review fixes
+
+#[test]
+fn outcome_with_calls_back_with_the_failed_event_and_returns_it() {
+    let _g = serial();
+    let agent = agent_of(MockChatModel::new("m").hang());
+    let session = blocking::Session::transient();
+    let mut first = agent.chat(&session, "a");
+    assert!(matches!(first.next(), Some(AgentEvent::TurnStarted { .. })));
+    let mut seen = Vec::new();
+    let result = agent
+        .chat(&session, "b")
+        .outcome_with(|event| seen.push(common::label(event)));
+    assert!(matches!(
+        result,
+        Err(AgentError::Admission(AdmissionError::SessionBusy))
+    ));
+    assert_eq!(seen, ["failed"], "f saw the Failed event");
+    drop(first);
+}
+
+#[test]
+fn opening_a_session_that_is_open_elsewhere_is_locked() {
+    let _g = serial();
+    let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+    // `open` needs a session that exists, so it has a record
+    let held = blocking::Session::seed(
+        Arc::clone(&store),
+        session_id("l"),
+        vec![Message::human("q")],
+    )
+    .unwrap();
+    let second = blocking::Session::open(Arc::clone(&store), session_id("l"));
+    assert!(
+        matches!(second, Err(StoreError::Locked { .. })),
+        "{second:?}"
+    );
+    drop(held);
+    assert!(blocking::Session::open(store, session_id("l")).is_ok());
+}
+
+/// M1: when `drop` returns the session is free, so a `chat` right after it is never `SessionBusy`.
+#[test]
+fn a_chat_right_after_dropping_a_run_is_not_session_busy() {
+    let _g = serial();
+    let rounds = 200;
+    let model = (0..=rounds).fold(MockChatModel::new("m"), |model, _| model.hang());
+    let agent = agent_of(model);
+    let session = blocking::Session::transient();
+    let mut run = agent.chat(&session, "first");
+    assert!(matches!(run.next(), Some(AgentEvent::TurnStarted { .. })));
+    for round in 0..rounds {
+        drop(run);
+        run = agent.chat(&session, "again");
+        match run.next() {
+            Some(AgentEvent::TurnStarted { .. }) => {}
+            other => panic!("round {round}: the session was still busy: {other:?}"),
+        }
+    }
+    drop(run);
+}
+
+const REFUSED_TEXT: &str = "blocking call from inside the agent runtime";
+
+/// M2: an async tool of a blocking agent runs on a private worker. Calls into the blocking API from there are
+/// refused at once, where two of them used to be able to hang both workers.
+#[test]
+fn a_tool_future_that_calls_the_blocking_api_fails_fast_instead_of_hanging() {
+    let _g = serial();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record = Arc::clone(&seen);
+    let tool = FnTool::<()>::new(
+        ToolSpec::new("nested", "x", serde_json::json!({"type": "object"})),
+        move |_: serde_json::Value, _cx| {
+            let record = Arc::clone(&record);
+            async move {
+                let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+                let opened = blocking::Session::open_or_create(store, session_id("inner"));
+                let run = agent_of(script()).ask("x").outcome();
+                let history = blocking::Session::transient().history();
+                let mut record = record.lock().unwrap_or_else(PoisonError::into_inner);
+                record.push(format!("open: {:?}", opened.as_ref().err()));
+                record.push(format!("run: {:?}", run.as_ref().err()));
+                record.push(format!("history: {}", history.len()));
+                Ok(ToolOutput::text("ok"))
+            }
+        },
+    );
+    let model = MockChatModel::new("m")
+        .reply(asks(vec![call("c1", "nested"), call("c2", "nested")]))
+        .reply(said("finished"));
+    let (_, builder) = common::builder(model);
+    let agent = Agent::new(builder.tool(tool).build().unwrap());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(agent.ask("go").outcome());
+    });
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the nested blocking calls must not hang the runtime")
+        .unwrap();
+    assert!(outcome.stop.is_completed());
+
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(seen.len(), 6, "both calls ran: {seen:?}");
+    for line in seen.iter().filter(|l| !l.starts_with("history")) {
+        assert!(line.contains(REFUSED_TEXT), "{line}");
+    }
+    assert!(seen.iter().any(|l| l == "history: 0"));
+}
+
+/// A sync closure runs on a `spawn_blocking` thread, not a worker, so it may use the blocking API.
+#[test]
+fn a_sync_tool_may_call_the_blocking_api() {
+    let _g = serial();
+    let opened_ok = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&opened_ok);
+    let tool = FnTool::<()>::blocking(
+        ToolSpec::new("nested", "x", serde_json::json!({"type": "object"})),
+        move |_: serde_json::Value, _app: &()| {
+            let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+            if blocking::Session::open_or_create(store, session_id("inner")).is_ok() {
+                flag.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(ToolOutput::text("ok"))
+        },
+    );
+    let model = MockChatModel::new("m")
+        .reply(asks(vec![call("c1", "nested")]))
+        .reply(said("finished"));
+    let (_, builder) = common::builder(model);
+    let agent = Agent::new(builder.tool(tool).build().unwrap());
     assert!(agent.ask("go").outcome().unwrap().stop.is_completed());
+    assert_eq!(opened_ok.load(Ordering::SeqCst), 1);
 }

@@ -302,6 +302,13 @@ pub(crate) fn session_reload_failed() {
     tracing::warn!(target: "llm_discovery_agent::store", "a session reload failed; the cached state is used");
 }
 
+/// A blocking session call returned its fallback because the call could not run (WARN): the private runtime
+/// is unavailable, the call came from inside it, or a stale session could not be reloaded. D99 fixes these
+/// signatures, so the fallback is an empty or cached value; this is the only trace. `call` is a constant.
+pub(crate) fn blocking_fallback(call: &'static str) {
+    tracing::warn!(target: "llm_discovery_agent::store", call, "a blocking session call could not run; a fallback value is returned");
+}
+
 /// A load found something to repair or skip (WARN): counts and flags.
 pub(crate) fn load_report_not_clean(report: &LoadReport) {
     tracing::warn!(
@@ -658,6 +665,7 @@ pub(crate) mod tests {
             window_assumed(&hostile, 4096);
             summary_failed(ErrorKind::Timeout);
             load_report_not_clean(&LoadReport::new());
+            blocking_fallback("history");
             recovered_open_turn(&turn);
             fallback(&hostile, &hostile, ErrorKind::Server);
             record_rejected(&url);
@@ -672,7 +680,7 @@ pub(crate) mod tests {
             unbounded(Unbounded::Deadline);
             consumer_detached(&turn);
         });
-        assert_eq!(lines.len(), 28, "{lines:#?}");
+        assert_eq!(lines.len(), 29, "{lines:#?}");
         let all = lines.join("\n");
         assert!(!all.contains("u:p") && !all.contains("k=v"), "{all}");
         assert!(

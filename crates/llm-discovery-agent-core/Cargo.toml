@@ -55,6 +55,10 @@ name = "blocking"
 required-features = ["__test-support"]
 
 [[test]]
+name = "blocking_log"
+required-features = ["blocking"]
+
+[[test]]
 name = "file_store"
 required-features = ["file-store"]
 

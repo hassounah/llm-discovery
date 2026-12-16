@@ -405,7 +405,8 @@ impl<C: Send + Sync + 'static> ApproverFn<C> {
             f: Box::new(move |request, cx| {
                 let f = Arc::clone(&f);
                 Box::pin(async move {
-                    match tokio::task::spawn_blocking(move || f(&request, cx.app())).await {
+                    let work = move || crate::worker::off_the_workers(|| f(&request, cx.app()));
+                    match tokio::task::spawn_blocking(work).await {
                         Ok(decision) => decision,
                         Err(error) => match error.try_into_panic() {
                             Ok(payload) => std::panic::resume_unwind(payload),

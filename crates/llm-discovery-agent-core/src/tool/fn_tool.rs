@@ -66,9 +66,11 @@ impl<C: Send + Sync + 'static> FnTool<C> {
             let f = Arc::clone(&f);
             Box::pin(async move {
                 let args = decode_arguments::<A>(&call)?;
-                tokio::task::spawn_blocking(move || f(args, cx.app()))
-                    .await
-                    .unwrap_or_else(|_| Err(ToolError::failed(TOOL_FAILED)))
+                tokio::task::spawn_blocking(move || {
+                    crate::worker::off_the_workers(|| f(args, cx.app()))
+                })
+                .await
+                .unwrap_or_else(|_| Err(ToolError::failed(TOOL_FAILED)))
             })
         };
         Self {

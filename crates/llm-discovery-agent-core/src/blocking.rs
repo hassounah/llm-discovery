@@ -7,13 +7,32 @@
 //! Every turn and every session call runs on a private two-worker runtime named `llm-discovery-agent-blocking`,
 //! with time enabled, created on first use and kept for the life of the process. The caller waits on a channel,
 //! so the calls are legal from any thread: a plain thread, a `spawn_blocking` thread, or an async worker. On an
-//! async worker the call blocks that worker, which is an anti-pattern, but it cannot deadlock, because the work
-//! never runs on the caller's runtime.
+//! async worker the call blocks that worker, which is an anti-pattern, but it cannot deadlock the caller's
+//! runtime, because the work never runs on it.
 //!
 //! A process can therefore hold two private blocking runtimes: the client's and this one (K11). They are
 //! separate and each has its own two threads.
 //!
-//! Dropping a [`RunIter`] cancels the turn at once, even while the model is silent.
+//! # Calls from inside the private runtime
+//!
+//! The private runtime has only two workers, so a call that waits for them from one of them could wait for
+//! itself. The futures of a tool, a hook or an approver of a blocking agent's turn run on those workers, so
+//! **they must not call this module, and a hook must not block synchronously** (a `thread::sleep` holds a
+//! worker). A blocking call made from a worker is refused at once instead of hanging: a session call returns
+//! `StoreError::backend("blocking call from inside the agent runtime")`, an agent call gives a single `Failed`
+//! event, and `history()` and `state()` log a warning and return their fallback. A sync closure given to
+//! `FnTool::blocking` or `ApproverFn::blocking` runs on a `spawn_blocking` thread and may call this module.
+//!
+//! # Lifetime
+//!
+//! - **A failed start is permanent.** If the private runtime cannot be built (for example the process is out of
+//!   threads), the failure is kept for the life of the process and there is no retry: every call reports it.
+//! - **There is no graceful shutdown.** The runtime is a static that is never dropped. When the process exits, a
+//!   turn still running is cut off without a final record; the next run of that session closes the open turn
+//!   (D84), and the operating system releases a file store's lock.
+//!
+//! Dropping a [`RunIter`] cancels the turn at once, even while the model is silent, and returns only after the
+//! session is free again (see [`RunIter`]).
 //!
 //! Deliberately absent: the supervisor, a `Stream` implementation and `next().await`.
 //!
@@ -37,8 +56,9 @@
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Semaphore, oneshot};
@@ -50,10 +70,17 @@ use crate::ids::{Seq, SessionId, TurnId};
 use crate::outcome::{CancelReason, RunOutcome};
 use crate::run::{AgentRun, StopHandle, TurnInput};
 use crate::session::{HistoryStore, LoadReport, SessionState};
+use crate::worker::{mark_private_thread, on_private_worker};
 use crate::{Message, obs};
 
 /// Events that wait for the consumer before the forwarder stops asking the turn for more (D23).
 const ITER_BUFFER: usize = 64;
+
+/// How long dropping a [`RunIter`] waits for the turn to give up its session.
+const RELEASE_WAIT: Duration = Duration::from_secs(1);
+
+/// Why a blocking call from one of the private runtime's own threads is refused.
+const REFUSED: &str = "blocking call from inside the agent runtime";
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
@@ -66,6 +93,7 @@ fn runtime() -> Result<&'static Runtime, String> {
             Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("llm-discovery-agent-blocking")
+                .on_thread_start(mark_private_thread)
                 .enable_time()
                 .build()
                 .map_err(|e| format!("failed to start the blocking runtime: {e}"))
@@ -74,10 +102,14 @@ fn runtime() -> Result<&'static Runtime, String> {
         .map_err(Clone::clone)
 }
 
-/// Runs `future` on the private runtime and waits for its result.
+/// Runs `future` on the private runtime and waits for its result. A call from one of the runtime's own threads
+/// is refused: it could wait for the thread it holds.
 fn run_blocking<T: Send + 'static>(
     future: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, String> {
+    if on_private_worker() {
+        return Err(REFUSED.to_owned());
+    }
     let runtime = runtime()?;
     let (tx, rx) = mpsc::channel();
     runtime.spawn(async move {
@@ -189,13 +221,22 @@ impl<C> fmt::Debug for Agent<C> {
 
 /// The events of a turn, as an iterator. The last item is `Finished` or `Failed`. **Dropping it cancels the
 /// turn at once**, even while the model is silent.
+///
+/// `drop` also waits, for at most one second, until the turn has let go of its session, so a `chat` on the same
+/// session right after the drop is not refused as busy. (A drop made from inside the private runtime does not
+/// wait.) A `RunIter` is `Send` but not `Sync`: share it by moving it, or use [`stop_handle`](Self::stop_handle)
+/// to cancel from another thread.
 pub struct RunIter {
     turn_id: TurnId,
     events: Receiver<AgentEvent>,
     credits: Arc<Semaphore>,
     stop: StopHandle,
     // Dropping the sender wakes the forwarder, which cancels the turn.
-    _drop_signal: oneshot::Sender<()>,
+    drop_signal: Option<oneshot::Sender<()>>,
+    // The forwarder holds the other end and lets go of it after the turn is gone, which disconnects this one.
+    released: Receiver<()>,
+    // A call from inside the private runtime was refused and reported once.
+    refused: bool,
 }
 
 impl RunIter {
@@ -203,6 +244,7 @@ impl RunIter {
         let turn_id = run.turn_id().clone();
         let stop = run.stop_handle();
         let (tx, events) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         let credits = Arc::new(Semaphore::new(ITER_BUFFER));
         let (drop_signal, drop_rx) = oneshot::channel();
         let iter = Self {
@@ -210,12 +252,19 @@ impl RunIter {
             events,
             credits: Arc::clone(&credits),
             stop,
-            _drop_signal: drop_signal,
+            drop_signal: Some(drop_signal),
+            released,
+            refused: false,
         };
-        match runtime() {
+        let started = if on_private_worker() {
+            Err(REFUSED.to_owned())
+        } else {
+            runtime()
+        };
+        match started {
             Ok(runtime) => {
                 let alive = Alive::new();
-                runtime.spawn(forward(run, tx, credits, drop_rx, alive));
+                runtime.spawn(forward(run, tx, credits, drop_rx, alive, release));
             }
             Err(reason) => {
                 let _ = tx.send(AgentEvent::Failed(AgentError::internal(&reason)));
@@ -277,9 +326,34 @@ impl Iterator for RunIter {
     type Item = AgentEvent;
 
     fn next(&mut self) -> Option<AgentEvent> {
-        let event = self.events.recv().ok()?;
+        let event = if on_private_worker() {
+            // waiting here could wait for the worker this thread is: take what is ready, and refuse the rest
+            match self.events.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) if self.refused => return None,
+                Err(TryRecvError::Empty) => {
+                    self.refused = true;
+                    return Some(AgentEvent::Failed(AgentError::internal(REFUSED)));
+                }
+            }
+        } else {
+            self.events.recv().ok()?
+        };
         self.credits.add_permits(1);
         Some(event)
+    }
+}
+
+impl Drop for RunIter {
+    fn drop(&mut self) {
+        self.stop.cancel(CancelReason::User);
+        // wakes the forwarder, which drops the turn, and with it the session's busy mark
+        drop(self.drop_signal.take());
+        if !on_private_worker() {
+            // `Disconnected` is the answer: the forwarder is done. A timeout leaves the drop late, not stuck.
+            let _ = self.released.recv_timeout(RELEASE_WAIT);
+        }
     }
 }
 
@@ -291,14 +365,28 @@ impl fmt::Debug for RunIter {
     }
 }
 
-/// Drives the turn on the private runtime and hands its events to the iterator, at most `ITER_BUFFER` ahead of
-/// the consumer. It stops, and cancels the turn, as soon as the iterator is dropped.
+/// Drives the turn on the private runtime, then reports it gone: the turn, and the session's busy mark with it,
+/// is dropped before `alive` and `released` are.
 async fn forward(
+    run: AgentRun,
+    tx: mpsc::Sender<AgentEvent>,
+    credits: Arc<Semaphore>,
+    dropped: oneshot::Receiver<()>,
+    alive: Alive,
+    released: mpsc::Sender<()>,
+) {
+    drive(run, tx, credits, dropped).await;
+    drop(alive);
+    drop(released);
+}
+
+/// Hands the turn's events to the iterator, at most `ITER_BUFFER` ahead of the consumer. It stops, and cancels
+/// the turn, as soon as the iterator is dropped.
+async fn drive(
     mut run: AgentRun,
     tx: mpsc::Sender<AgentEvent>,
     credits: Arc<Semaphore>,
     mut dropped: oneshot::Receiver<()>,
-    _alive: Alive,
 ) {
     loop {
         let permit = tokio::select! {
@@ -395,24 +483,28 @@ impl Session {
         self.inner.id()
     }
 
-    /// The live window, reloaded first when it may be stale. When the private runtime cannot start, the
-    /// cached window.
+    /// The live window, reloaded first when it may be stale. When the call cannot run (the private runtime
+    /// cannot start, or the call came from inside it), the cached window, with a warning in the log.
     #[must_use]
     pub fn state(&self) -> SessionState {
         let inner = self.inner.clone();
-        run_blocking(async move { inner.state().await }).unwrap_or_else(|_| self.inner.cached())
+        run_blocking(async move { inner.state().await }).unwrap_or_else(|_| {
+            obs::blocking_fallback("state");
+            self.inner.cached()
+        })
     }
 
     /// The projected live window: what the model would see next. Empty (with a warning in the log) when the
-    /// private runtime cannot start or a stale session cannot be reloaded; D99 fixes this signature, so use
-    /// [`Session::as_async`] and `history()` to see the error.
+    /// call cannot run (the private runtime cannot start, or the call came from inside it) or a stale session
+    /// cannot be reloaded; D99 fixes this signature, so use [`Session::as_async`] and `history()` to see the
+    /// error.
     #[must_use]
     pub fn history(&self) -> Vec<Message> {
         let inner = self.inner.clone();
         match run_blocking(async move { inner.history().await }) {
             Ok(Ok(history)) => history,
             _ => {
-                crate::obs::session_reload_failed();
+                obs::blocking_fallback("history");
                 Vec::new()
             }
         }
