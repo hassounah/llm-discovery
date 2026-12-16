@@ -662,11 +662,8 @@ pub(crate) mod tests {
             });
         }
 
-        // `pub`, not `pub(crate)`: the module is crate-private already, and the SM9 rule is about the signatures
-        // of the logging functions, not of this test helper.
-
         /// Runs `f` with `sink` as this thread's subscriber.
-        pub fn with_default<T>(sink: Capture, f: impl FnOnce() -> T) -> T {
+        pub(crate) fn with_default<T>(sink: Capture, f: impl FnOnce() -> T) -> T {
             install_quiet();
             tracing::subscriber::with_default(sink, f)
         }

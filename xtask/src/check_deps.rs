@@ -662,21 +662,123 @@ pub fn check_logging_source(
         .collect())
 }
 
-/// The signature rule for `obs.rs` (SM9), failing closed: no `pub(crate) fn` takes a `&str`, a `String` or a
-/// `serde_json::Value`, and none has generic parameters or an `impl`, `dyn` or `fn(` type in its parameters,
-/// because any of those can carry free text. A function that takes free text could be handed content by a
-/// caller; the typed parameters make that impossible. The parameter list is read with its brackets balanced, so
-/// a `)` inside a type does not end it. `code` has its comments and string literals blanked out.
+/// The types a function in `obs.rs` may take (SM9): integers, `bool`, `Duration`, `Option`, and the crate's typed
+/// ids, enums and records that carry no free text. Anything else is rejected, so a new parameter type has to be
+/// added here on purpose. Paths are checked by their last segment, and `mut` is a keyword, not a type.
+const OBS_PARAM_TYPES: &[&str] = &[
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "i32",
+    "i64",
+    "isize",
+    "bool",
+    "Duration",
+    "Option",
+    "mut",
+    "TurnId",
+    "SessionId",
+    "ToolName",
+    "SkillName",
+    "ModelInfo",
+    "Url",
+    "ToolCall",
+    "ErrorKind",
+    "SkillError",
+    "SkillTrust",
+    "SkillHiddenReason",
+    "CatalogueTrim",
+    "LoadReport",
+    "StopReason",
+    "UsageTotals",
+    "Seam",
+    "Unbounded",
+    "HookPoint",
+    "ToolSeam",
+    "PoolSeam",
+    "Recount",
+    "SummaryCause",
+    "FallbackCall",
+];
+
+/// `code` with every `#[cfg(test)]` item blanked out (newlines kept, so line numbers hold): the attribute and the
+/// item after it, to the `;` or to the `}` that closes its first `{`. The braces are balanced, so a module that
+/// holds braces of its own is skipped whole and what follows it is still read.
+fn without_test_items(code: &str) -> String {
+    let mut bytes = code.as_bytes().to_vec();
+    let attribute = "#[cfg(test)]";
+    let mut from = 0;
+    while let Some(found) = code[from..].find(attribute) {
+        let start = from + found;
+        let mut end = start + attribute.len();
+        let mut depth = 0usize;
+        for (at, byte) in bytes.iter().enumerate().skip(end) {
+            match byte {
+                b';' if depth == 0 => {
+                    end = at + 1;
+                    break;
+                }
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = at + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            end = at + 1;
+        }
+        for byte in &mut bytes[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        from = end;
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| code.to_owned())
+}
+
+/// The first part of a parameter type that is not on the allowlist, if any.
+fn disallowed_param_type(ty: &str) -> Option<String> {
+    if let Some(bracket) = ty
+        .chars()
+        .find(|c| matches!(c, '[' | ']' | '*' | '(' | ')'))
+    {
+        return Some(bracket.to_string());
+    }
+    let mut word = String::new();
+    let mut words = Vec::new();
+    for c in ty.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() || c == '_' || c == ':' || c == '\'' {
+            word.push(c);
+        } else if !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+    }
+    words
+        .into_iter()
+        .filter(|word| !word.starts_with('\''))
+        .map(|word| word.rsplit("::").next().unwrap_or("").to_owned())
+        .find(|last| !OBS_PARAM_TYPES.contains(&last.as_str()))
+}
+
+/// The signature rule for `obs.rs` (SM9), failing closed: every `fn` item in the file, of any visibility, takes
+/// only the types on `OBS_PARAM_TYPES` and has no generic parameters. A function that takes free text could be
+/// handed content by a caller; the typed parameters make that impossible. Items under `#[cfg(test)]` are
+/// skipped. The parameter list is read with its brackets balanced, so a `)` inside a type does not end it.
+/// `code` has its comments and string literals blanked out.
 fn obs_signature_problems(label: &str, code: &str) -> Vec<(usize, usize, String)> {
-    let (Ok(function), Ok(untyped)) = (
-        Regex::new(r"pub\s*\(\s*crate\s*\)\s*fn\s+(\w+)\s*"),
-        Regex::new(r"\b(?:str|String|Value|impl|dyn)\b|\bfn\s*\("),
-    ) else {
+    let Ok(function) = Regex::new(r"\bfn\s+(\w+)\s*") else {
         return Vec::new();
     };
+    let code = without_test_items(code);
     let lines: Vec<&str> = code.lines().collect();
     let mut problems = Vec::new();
-    for found in function.captures_iter(code) {
+    for found in function.captures_iter(&code) {
         let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else {
             continue;
         };
@@ -685,23 +787,29 @@ fn obs_signature_problems(label: &str, code: &str) -> Vec<(usize, usize, String)
             Some("generic parameters".to_owned())
         } else if rest.starts_with('(') {
             let mut depth = 0usize;
-            let mut end = rest.len();
+            let mut params = Vec::new();
+            let mut start = 1;
             for (at, c) in rest.char_indices() {
                 match c {
-                    '(' | '[' | '{' => depth += 1,
-                    ')' | ']' | '}' => {
+                    '(' | '[' | '{' | '<' => depth += 1,
+                    ')' | ']' | '}' | '>' => {
                         depth = depth.saturating_sub(1);
                         if depth == 0 {
-                            end = at;
+                            params.push(&rest[start..at]);
                             break;
                         }
+                    }
+                    ',' if depth == 1 => {
+                        params.push(&rest[start..at]);
+                        start = at + 1;
                     }
                     _ => {}
                 }
             }
-            untyped
-                .find(&rest[..end])
-                .map(|bad| format!("a `{}`", bad.as_str()))
+            params.iter().find_map(|param| {
+                let ty = param.split_once(':').map_or(*param, |(_, ty)| ty);
+                disallowed_param_type(ty).map(|bad| format!("the type `{bad}`"))
+            })
         } else {
             None
         };
@@ -1600,19 +1708,49 @@ mod tests {
             "pub(crate) fn a(f: &dyn Fn(u32), n: u32) {}",
             "pub(crate) fn a(pair: (u32, String)) {}",
             "pub(crate) fn a(list: &[String]) {}",
+            // every visibility is covered (the rule was once bypassed by writing `pub` for `pub(crate)`)
+            "fn a(text: &str) {}",
+            "pub fn a(text: &str) {}",
+            "pub(super) fn a(text: &str) {}",
+            "pub(in crate::x) fn a(text: &str) {}",
+            "async fn a(text: &str) {}",
+            // an allowlist: a type that is not on it is refused, whatever it is
+            "fn a(args: std::fmt::Arguments) {}",
+            "fn a(path: &Path) {}",
+            "fn a(bytes: &[u8]) {}",
+            "fn a(bytes: Vec<u8>) {}",
+            "fn a(cause: &dyn Error) {}",
+            "fn a(thing: &NewType) {}",
+            // a violation that follows a test module is still found
+            "#[cfg(test)]\nmod tests {\n    fn ok() { if true { } }\n}\nfn a(text: &str) {}",
+            // and so is one that follows a test item that ends in `;`
+            "#[cfg(test)]\nuse std::fmt;\nfn a(text: &str) {}",
         ] {
             let problems = obs(planted);
             assert_eq!(problems.len(), 1, "not caught: {planted}: {problems:?}");
             assert!(problems[0].contains("(SM9)"), "{problems:?}");
-            assert!(problems[0].contains("obs.rs:1:"), "{problems:?}");
+            // the problem is on the line of the offending `fn a`, whatever comes before it
+            let line = planted
+                .lines()
+                .position(|l| l.contains("fn a") || l.contains("fn  a"))
+                .map_or(1, |n| n + 1);
+            assert!(
+                problems[0].contains(&format!("obs.rs:{line}:")),
+                "{problems:?}"
+            );
         }
         for fine in [
             "pub(crate) fn a(turn: &TurnId, kind: ErrorKind, n: u32) {}",
             "pub(crate) fn a(url: &Url) -> String { String::new() }",
             "pub(crate) fn a() {}",
-            "fn private(text: &str) {}",
             "pub(crate) fn a(name: &SkillName) { let _ = \"&str String Value\"; }",
             "// pub(crate) fn a(text: &str) {}\nfn f() {}",
+            // what the real file takes: ids, enums, numbers, a duration, an optional id, paths ending in one
+            "fn a(s: Option<&SessionId>, d: Duration, n: usize, c: crate::outcome::Seam, k: std::time::Duration) {}",
+            "pub(crate) fn a(m: &ModelInfo, u: &Url) -> &'static str { \"x\" }",
+            // a test module may take anything, braces and all
+            "#[cfg(test)]\npub(crate) mod tests {\n    pub(crate) fn h<T>(t: &str, f: impl Fn(u8)) -> T { loop { } }\n    fn g() { if true { } }\n}",
+            "#[cfg(test)]\nfn helper(text: &str) {}",
         ] {
             assert_eq!(obs(fine), Vec::<String>::new(), "{fine}");
         }
