@@ -1,8 +1,9 @@
 //! Every log call of the crate (TRD 8, D54, D105).
 //!
 //! No other module uses `tracing`, `println!` or `dbg!`; `cargo xtask check-deps` rejects them. Every function
-//! takes typed, content-free parameters: no `&str`, `String` or `Value`. Model-controlled and
-//! server-controlled names pass through `sanitize_display` here, so a caller cannot forget it. No line holds
+//! takes typed, content-free parameters: no `&str`, `String` or `Value`, and no type that carries free text
+//! (a tool call, an error or a stop reason is passed as its kind, `StopCode` or `SkillErrorCode`). A name a
+//! model made up is not logged unless it is a valid `ToolName`. No line holds
 //! message text, reasoning, tool arguments or output, skill bodies, approval reasons or summaries.
 //!
 //! Targets: `llm_discovery_agent::{turn,step,tool,context,store,pool,supervisor,skill}`.
@@ -12,16 +13,15 @@
 
 use std::time::Duration;
 
-use llm_discovery::sanitize_display;
-use llm_discovery_client::{ErrorKind, ModelInfo, ToolCall, Url};
+use llm_discovery_client::{ErrorKind, ModelInfo, Url};
 
 use crate::context::CatalogueTrim;
 use crate::error::echo;
 use crate::event::SkillHiddenReason;
 use crate::ids::{SessionId, ToolName, TurnId};
-use crate::outcome::{Seam, StopReason, UsageTotals};
+use crate::outcome::{Seam, StopCode, UsageTotals};
 use crate::session::LoadReport;
-use crate::skill::{SkillError, SkillName, SkillTrust};
+use crate::skill::{SkillErrorCode, SkillName, SkillTrust};
 
 /// A limit that was left off at build time (a `None` timeout).
 #[non_exhaustive]
@@ -127,17 +127,6 @@ fn error_kind_code(kind: ErrorKind) -> &'static str {
     }
 }
 
-/// A fixed word for a skill validation failure.
-fn skill_error_code(error: &SkillError) -> &'static str {
-    match error {
-        SkillError::Name(_) => "name",
-        SkillError::Description { .. } => "description",
-        SkillError::Triggers { .. } => "triggers",
-        SkillError::TooLarge { .. } => "too_large",
-        _ => "other",
-    }
-}
-
 /// A fixed word for a skill's trust.
 fn trust_code(trust: SkillTrust) -> &'static str {
     match trust {
@@ -181,7 +170,7 @@ pub(crate) fn turn_started(turn: &TurnId, session: Option<&SessionId>, model: &M
 /// The turn ended (INFO).
 pub(crate) fn turn_end(
     turn: &TurnId,
-    stop: &StopReason,
+    stop: StopCode,
     steps: u32,
     elapsed: Duration,
     usage: &UsageTotals,
@@ -189,7 +178,7 @@ pub(crate) fn turn_end(
     tracing::info!(
         target: "llm_discovery_agent::turn",
         turn_id = turn.as_str(),
-        stop = stop_code(stop),
+        stop = stop.as_str(),
         steps,
         elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         input_tokens = usage.input_tokens,
@@ -198,23 +187,6 @@ pub(crate) fn turn_end(
         tool_calls = usage.tool_calls,
         "turn end"
     );
-}
-
-/// A short, fixed code for a stop reason; never content.
-fn stop_code(stop: &StopReason) -> &'static str {
-    match stop {
-        StopReason::Completed => "completed",
-        StopReason::StepLimit { .. } => "step_limit",
-        StopReason::Budget { .. } => "budget",
-        StopReason::Cancelled { .. } => "cancelled",
-        StopReason::ContextOverflow { .. } => "context_overflow",
-        StopReason::ModelFailed { .. } => "model_failed",
-        StopReason::InputRejected { .. } => "input_rejected",
-        StopReason::Hook { .. } => "hook",
-        StopReason::ReplyTooLarge { .. } => "reply_too_large",
-        StopReason::SeamPanicked { .. } => "seam_panicked",
-        _ => "other",
-    }
 }
 
 /// A step began (DEBUG).
@@ -228,12 +200,12 @@ pub(crate) fn step_started(index: u32, attempt: u32, model: &ModelInfo) {
     );
 }
 
-/// A tool call ended (DEBUG).
-pub(crate) fn tool_finished(call: &ToolCall, ok: bool, elapsed: Duration) {
+/// A tool call ended (DEBUG). `tool` is the name when the model's call named a valid one, `None` for any other
+/// text: a name the model made up is not logged, and neither is the call id.
+pub(crate) fn tool_finished(tool: Option<&ToolName>, ok: bool, elapsed: Duration) {
     tracing::debug!(
         target: "llm_discovery_agent::tool",
-        tool = sanitize_display(&call.name).as_ref(),
-        call_id = sanitize_display(&call.id).as_ref(),
+        tool = tool.map_or("", ToolName::as_str),
         ok,
         elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         "tool finished"
@@ -261,8 +233,8 @@ pub(crate) fn skill_loaded(name: &SkillName, trust: SkillTrust) {
 }
 
 /// A listed skill failed validation (WARN).
-pub(crate) fn skill_rejected(error: &SkillError) {
-    tracing::warn!(target: "llm_discovery_agent::skill", error = skill_error_code(error), "skill rejected");
+pub(crate) fn skill_rejected(error: SkillErrorCode) {
+    tracing::warn!(target: "llm_discovery_agent::skill", error = error.as_str(), "skill rejected");
 }
 
 /// An untrusted always-loaded skill became a catalogue entry (WARN).
@@ -609,7 +581,8 @@ pub(crate) mod tests {
     use tracing_subscriber_shim::{Capture, with_default};
 
     use super::*;
-    use crate::ids::ToolName;
+    use crate::outcome::StopReason;
+    use crate::skill::SkillError;
 
     /// A minimal capturing subscriber, so the guard test does not need a dev-dependency.
     pub(crate) mod tracing_subscriber_shim {
@@ -740,11 +713,7 @@ pub(crate) mod tests {
     #[test]
     fn every_function_logs_without_content_and_with_its_target() {
         let hostile = ModelInfo::new("m\u{1b}[31mx");
-        let call = ToolCall::new(
-            "id\u{1b}",
-            "tool\u{202e}",
-            serde_json::json!({"secret": "SECRET-ARGUMENT"}),
-        );
+        let tool = ToolName::new("tool").unwrap();
         let name = SkillName::new("s").unwrap();
         let url = Url::parse("http://host.example:8080/path?q=SECRET").unwrap();
         let turn = TurnId::generate();
@@ -752,13 +721,14 @@ pub(crate) mod tests {
             turn_started(&turn, None, &hostile);
             turn_end(
                 &turn,
-                &StopReason::Completed,
+                StopReason::Completed.code(),
                 2,
                 Duration::from_millis(5),
                 &UsageTotals::default(),
             );
             step_started(0, 1, &hostile);
-            tool_finished(&call, true, Duration::ZERO);
+            tool_finished(Some(&tool), true, Duration::ZERO);
+            tool_finished(None, false, Duration::ZERO);
             skills_selected(3, 1);
             skill_hidden(&name, &SkillHiddenReason::PolicyHidden);
             skill_hidden(
@@ -768,7 +738,7 @@ pub(crate) mod tests {
                 },
             );
             skill_loaded(&name, SkillTrust::Trusted);
-            skill_rejected(&SkillError::duplicate(&name));
+            skill_rejected(SkillError::duplicate(&name).code());
             skill_demoted(&name);
             catalogue_trimmed(&CatalogueTrim::default());
             prompt_truncated(10, 1);
@@ -790,7 +760,7 @@ pub(crate) mod tests {
             unbounded(Unbounded::Deadline);
             consumer_detached(&turn);
         });
-        assert_eq!(lines.len(), 29, "{lines:#?}");
+        assert_eq!(lines.len(), 30, "{lines:#?}");
         let all = lines.join("\n");
         assert!(!all.contains("u:p") && !all.contains("k=v"), "{all}");
         assert!(
@@ -812,14 +782,13 @@ pub(crate) mod tests {
     #[test]
     fn every_obs_function_is_called_once_and_logs() {
         let model = ModelInfo::new("m");
-        let call = ToolCall::new("id", "tool", serde_json::json!({}));
         let name = SkillName::new("s").unwrap();
         let tool = ToolName::new("t").unwrap();
         let url = Url::parse("http://host.example:8080/").unwrap();
         let turn = TurnId::generate();
         let report = LoadReport::new();
         let trim = CatalogueTrim::default();
-        let error = SkillError::duplicate(&name);
+        let error = SkillError::duplicate(&name).code();
 
         type Call<'a> = (&'static str, Box<dyn Fn() + 'a>);
 
@@ -841,7 +810,7 @@ pub(crate) mod tests {
             Box::new(|| {
                 turn_end(
                     &turn,
-                    &StopReason::Completed,
+                    StopReason::Completed.code(),
                     1,
                     Duration::ZERO,
                     &UsageTotals::default(),
@@ -851,7 +820,7 @@ pub(crate) mod tests {
         calls.add("step_started", Box::new(|| step_started(0, 1, &model)));
         calls.add(
             "tool_finished",
-            Box::new(|| tool_finished(&call, true, Duration::ZERO)),
+            Box::new(|| tool_finished(Some(&tool), true, Duration::ZERO)),
         );
         calls.add("skills_selected", Box::new(|| skills_selected(1, 1)));
         calls.add(
@@ -862,7 +831,7 @@ pub(crate) mod tests {
             "skill_loaded",
             Box::new(|| skill_loaded(&name, SkillTrust::Trusted)),
         );
-        calls.add("skill_rejected", Box::new(|| skill_rejected(&error)));
+        calls.add("skill_rejected", Box::new(|| skill_rejected(error)));
         calls.add("skill_demoted", Box::new(|| skill_demoted(&name)));
         calls.add("skill_body_dropped", Box::new(|| skill_body_dropped(&name)));
         calls.add("catalogue_trimmed", Box::new(|| catalogue_trimmed(&trim)));
@@ -992,7 +961,10 @@ pub(crate) mod tests {
 
     #[test]
     fn stop_codes_are_fixed_words() {
-        assert_eq!(stop_code(&StopReason::Completed), "completed");
-        assert_eq!(stop_code(&StopReason::StepLimit { steps: 1 }), "step_limit");
+        assert_eq!(StopReason::Completed.code().as_str(), "completed");
+        assert_eq!(
+            StopReason::StepLimit { steps: 1 }.code().as_str(),
+            "step_limit"
+        );
     }
 }

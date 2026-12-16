@@ -129,6 +129,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             sections.retain(|section| section.name != crate::skill::CATALOGUE_SECTION);
         } else if run.has_loadable() {
             agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
+            run.mark_loader_added();
         }
         self.emitter
             .emit(AgentEvent::SkillsSelected {
@@ -171,6 +172,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         let priority = self.agent.config.skills.catalogue_priority;
         let mut fell_back = false;
+        // Whether the loader can be offered now, asked at most once, with this step's model and deadline: a policy
+        // may hide it for this model although it did not for the one that selected the skills (4.6b LOW 1). A
+        // loader that was added already stays; this asks only when a fall-back would add it.
+        let mut loader_checked = run.loader_added() || !run.has_loader();
         for dropped in &report.sections_dropped {
             let Some(name) = dropped
                 .strip_prefix("skill:")
@@ -179,6 +184,22 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 continue;
             };
             self.sections.retain(|section| section.name != *dropped);
+            if !loader_checked {
+                loader_checked = true;
+                let agent = Arc::clone(&self.agent);
+                let cx = self
+                    .cx
+                    .clone()
+                    .with_deadline(self.deadline)
+                    .with_model(self.info.clone());
+                let tool: Arc<dyn Tool<C>> = Arc::new(LoadSkillTool::new(
+                    agent.config.skills.tool_name.clone(),
+                    Arc::clone(&run),
+                ));
+                if !agent.dispatcher.can_add_loader(&self.prepared, &tool, &cx) {
+                    run.without_loader();
+                }
+            }
             if let Some(listed) = run.fall_back(&name) {
                 add_entry(&mut self.sections, entry_of(&listed), priority);
                 fell_back = true;
@@ -199,6 +220,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 Arc::clone(&run),
             ));
             agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
+            run.mark_loader_added();
         }
     }
 

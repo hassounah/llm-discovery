@@ -665,6 +665,12 @@ pub fn check_logging_source(
 /// The types a function in `obs.rs` may take (SM9): integers, `bool`, `Duration`, `Option`, and the crate's typed
 /// ids, enums and records that carry no free text. Anything else is rejected, so a new parameter type has to be
 /// added here on purpose. Paths are checked by their last segment, and `mut` is a keyword, not a type.
+///
+/// A type that carries free text is not on it, even when its own fields look harmless: `ToolCall` (the model's
+/// name and id), `SkillError` and `StopReason` (their messages) are passed as `ToolName`, `SkillErrorCode` and
+/// `StopCode`. Limit of the rule: it reads the name, not the type behind it, so a `type` alias that gives an
+/// allowed name to a free-text type (`type Url = String;`) is not seen. Keep aliases out of the crate; a review
+/// of a new allowlist entry checks what the name means.
 const OBS_PARAM_TYPES: &[&str] = &[
     "u8",
     "u16",
@@ -684,14 +690,13 @@ const OBS_PARAM_TYPES: &[&str] = &[
     "SkillName",
     "ModelInfo",
     "Url",
-    "ToolCall",
     "ErrorKind",
-    "SkillError",
+    "SkillErrorCode",
     "SkillTrust",
     "SkillHiddenReason",
     "CatalogueTrim",
     "LoadReport",
-    "StopReason",
+    "StopCode",
     "UsageTotals",
     "Seam",
     "Unbounded",
@@ -1725,6 +1730,15 @@ mod tests {
             "#[cfg(test)]\nmod tests {\n    fn ok() { if true { } }\n}\nfn a(text: &str) {}",
             // and so is one that follows a test item that ends in `;`
             "#[cfg(test)]\nuse std::fmt;\nfn a(text: &str) {}",
+            // a function that follows a test-only function is still found
+            "#[cfg(test)]\nfn helper(n: u32) {}\nfn a(text: &str) {}",
+            // `cfg(any(test, ..))` is not test-only: the item is compiled in a normal build, so it is checked
+            "#[cfg(any(test, feature = \"x\"))]\nfn a(text: &str) {}",
+            "#[cfg(all(test, feature = \"x\"))]\nfn a(text: &str) {}",
+            // the types that carry free text are off the list
+            "fn a(call: &ToolCall) {}",
+            "fn a(error: &SkillError) {}",
+            "fn a(stop: &StopReason) {}",
         ] {
             let problems = obs(planted);
             assert_eq!(problems.len(), 1, "not caught: {planted}: {problems:?}");
@@ -1748,6 +1762,7 @@ mod tests {
             // what the real file takes: ids, enums, numbers, a duration, an optional id, paths ending in one
             "fn a(s: Option<&SessionId>, d: Duration, n: usize, c: crate::outcome::Seam, k: std::time::Duration) {}",
             "pub(crate) fn a(m: &ModelInfo, u: &Url) -> &'static str { \"x\" }",
+            "fn a(stop: StopCode, error: SkillErrorCode, tool: Option<&ToolName>) {}",
             // a test module may take anything, braces and all
             "#[cfg(test)]\npub(crate) mod tests {\n    pub(crate) fn h<T>(t: &str, f: impl Fn(u8)) -> T { loop { } }\n    fn g() { if true { } }\n}",
             "#[cfg(test)]\nfn helper(text: &str) {}",

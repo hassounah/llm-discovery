@@ -64,6 +64,8 @@ struct State {
     pending: Vec<(Loaded, Arc<Skill>)>,
     /// The loader cannot be offered this turn (the policy hides it, or its name is taken): nothing is loadable.
     no_loader: bool,
+    /// The loader tool has been added to the turn's tools.
+    loader_added: bool,
 }
 
 /// What one run knows about its skills. Shared between the loop and the loader tool.
@@ -113,6 +115,16 @@ impl SkillRun {
         let mut state = self.lock();
         state.no_loader = true;
         state.loadable.clear();
+    }
+
+    /// Records that the loader tool was added to the turn's tools.
+    pub(crate) fn mark_loader_added(&self) {
+        self.lock().loader_added = true;
+    }
+
+    /// Whether the loader tool was added to the turn's tools.
+    pub(crate) fn loader_added(&self) -> bool {
+        self.lock().loader_added
     }
 
     /// Whether the loader can be offered this turn.

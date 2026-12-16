@@ -939,7 +939,11 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             }
         }
         let ok = matches!(exchange.result, ToolResult::Output { .. });
-        obs::tool_finished(&exchange.call, ok, exchange.duration);
+        obs::tool_finished(
+            ToolName::new(&exchange.call.name).ok().as_ref(),
+            ok,
+            exchange.duration,
+        );
         env.sink.emit(AgentEvent::ToolFinished(exchange.clone()));
         exchange
     }

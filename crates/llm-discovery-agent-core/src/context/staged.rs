@@ -223,6 +223,7 @@ impl StagedContext {
             truncate_input: config.truncate_input,
             notices: input.notices,
             skill_tool,
+            skill_loader: input.skill_loader,
         };
         let meter = measure_with(counter, system_tokens.saturating_add(tool_tokens));
 

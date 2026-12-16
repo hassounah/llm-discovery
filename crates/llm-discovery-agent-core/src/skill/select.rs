@@ -159,7 +159,7 @@ fn validate(
                 valid.push(item);
             }
             Err(error) => {
-                obs::skill_rejected(&error);
+                obs::skill_rejected(error.code());
                 warnings.push(Warning::skill_rejected(
                     item.skill.name.as_str(),
                     &error.to_string(),

@@ -510,6 +510,9 @@ pub struct FitInput<'a> {
     pub(crate) skill_tool: Option<&'a str>,
     /// The catalogue's own token budget and the length a description is cut to (`SkillConfig`, D69).
     pub(crate) catalogue_limits: Option<(u64, usize)>,
+    /// Whether the skill loader is offered this turn. When it is not, the stub of an earlier turn's skill body
+    /// does not name it.
+    pub(crate) skill_loader: bool,
 }
 
 /// What the built-in summary stage reads from the loop (D83): where to find a model, which ones it may use and
@@ -552,7 +555,16 @@ impl<'a> FitInput<'a> {
             summary_env: None,
             skill_tool: None,
             catalogue_limits: None,
+            skill_loader: true,
         }
+    }
+
+    /// Says that the skill loader is not offered this turn, so the stub of an earlier turn's skill body must not
+    /// tell the model to call it.
+    #[must_use]
+    pub(crate) fn without_skill_loader(mut self) -> Self {
+        self.skill_loader = false;
+        self
     }
 
     /// Names the skill loader, for the catalogue instruction and the stub.

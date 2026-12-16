@@ -78,7 +78,12 @@ pub(crate) struct StageParams<'a> {
     pub notices: &'a Notices,
     /// The name of the skill tool, for the stub's `{tool}` placeholder.
     pub skill_tool: &'a str,
+    /// Whether the loader is offered this turn. When it is not, the stub is the neutral text.
+    pub skill_loader: bool,
 }
+
+/// The stub when the loader is not offered: it names nothing the model could call.
+const NEUTRAL_STUB: &str = "[skill '{name}' was loaded in an earlier turn]";
 
 /// What the stages did, for the [`FitReport`]. Re-applying an earlier elision (stage 0) is not counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -368,6 +373,9 @@ fn cut(text: &str, keep: usize) -> Option<String> {
 
 /// The stub that replaces a skill body from an earlier turn (D73).
 fn stub(params: &StageParams<'_>, name: &str) -> String {
+    if !params.skill_loader {
+        return NEUTRAL_STUB.replace("{name}", name);
+    }
     params
         .notices
         .skill_stub
@@ -688,6 +696,7 @@ mod tests {
             truncate_input: true,
             notices,
             skill_tool: "load_skill",
+            skill_loader: true,
         }
     }
 

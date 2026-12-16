@@ -8,7 +8,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use llm_discovery_agent_core::mock::MockChatModel;
 use llm_discovery_agent_core::{
@@ -177,10 +177,28 @@ struct Policy {
     deny_tool: Option<&'static str>,
     unlock: bool,
     seen: std::sync::Mutex<Vec<String>>,
+    /// The loader is visible the first time it is asked about and hidden after that: a policy whose answer
+    /// depends on the model or the deadline, which changed between the selection and a mid-turn fall-back.
+    loader_visible_once: bool,
+    loader_asked: AtomicUsize,
+    /// The loader is hidden while this is set; the test flips it between turns.
+    loader_hidden: Option<Arc<AtomicBool>>,
 }
 
 impl ToolPolicy for Policy {
     fn visible(&self, spec: &ToolSpec, _cx: &TurnContext<()>) -> bool {
+        if spec.name == "load_skill" {
+            if self.loader_visible_once && self.loader_asked.fetch_add(1, Ordering::SeqCst) > 0 {
+                return false;
+            }
+            if self
+                .loader_hidden
+                .as_ref()
+                .is_some_and(|hidden| hidden.load(Ordering::SeqCst))
+            {
+                return false;
+            }
+        }
         self.hide_tool != Some(spec.name.as_str())
     }
 
@@ -1899,6 +1917,100 @@ mod trimming {
             !capture.contains("rules rules"),
             "the warning holds no content"
         );
+    }
+
+    // 4.6b re-re-review LOW 1: the loader was offerable when the skills were selected and is hidden when the fit
+    // drops the body (a policy may depend on the model or the deadline). The fall-back asks again, so it adds
+    // neither the entry nor the loader, and warns.
+    #[tokio::test]
+    async fn a_fall_back_asks_the_policy_again_and_adds_nothing_when_the_loader_is_now_hidden() {
+        let huge = "rules ".repeat(700);
+        let (model, b) = builder_of(
+            MockChatModel::new("m")
+                .reply(asks(vec![use_tool("c1", "base")]))
+                .reply(said("done")),
+        );
+        let runs = Arc::new(AtomicUsize::new(0));
+        let agent = b
+            .context(StagedContext::new(
+                ContextConfig::default().with_window_override(2_048),
+            ))
+            .policy(Policy {
+                loader_visible_once: true,
+                ..Policy::default()
+            })
+            .tool(counting("base", &runs))
+            .skills(trusted(vec![
+                skill("rules", &huge).with_always_loaded(true),
+            ]))
+            .build()
+            .unwrap();
+        let (capture, _guard) = common::capture::Capture::install();
+        let events = ask(&agent, "go").await;
+        assert!(outcome(&events).stop.is_completed());
+        let report = fit_of(&events).expect("a fit report");
+        assert!(report.sections_dropped.iter().any(|n| n == "skill:rules"));
+        for (n, request) in model.requests().iter().enumerate() {
+            let system = system_of(request);
+            assert!(
+                !system.contains("- rules:") && !system.contains("load_skill"),
+                "request {n}: {system}"
+            );
+            assert!(!tool_names(request).contains(&"load_skill".to_owned()));
+        }
+        assert_eq!(
+            capture.warns("skill body dropped").len(),
+            1,
+            "{:?}",
+            capture.all()
+        );
+    }
+
+    // 4.6b re-re-review LOW 2: with the loader hidden, the stub of an earlier turn's body does not tell the model
+    // to call a tool it does not have.
+    #[tokio::test]
+    async fn the_stub_of_an_earlier_body_does_not_name_a_loader_that_is_not_offered() {
+        let big = "line of the big skill ".repeat(215);
+        let hidden = Arc::new(AtomicBool::new(false));
+        let (model, b) = builder_of(
+            MockChatModel::new("m")
+                .reply(asks(vec![load("l1", "big")]))
+                .reply(said("one"))
+                .reply(said("two")),
+        );
+        let agent = b
+            .context(StagedContext::new(
+                ContextConfig::default().with_window_override(2_048),
+            ))
+            .policy(Policy {
+                loader_hidden: Some(Arc::clone(&hidden)),
+                ..Policy::default()
+            })
+            .skills(trusted(vec![
+                skill("big", &big),
+                skill("small", "SMALL-BODY"),
+            ]))
+            .build()
+            .unwrap();
+        let session = Session::transient();
+        drain(agent.chat(&session, "first")).await;
+        hidden.store(true, Ordering::SeqCst);
+        // enough new text that the window is under pressure and the earlier body is stubbed
+        let events = drain(agent.chat(&session, "more words ".repeat(300))).await;
+        invariants::check(&events);
+        let requests = model.requests();
+        let last = requests.last().unwrap();
+        assert!(!tool_names(last).contains(&"load_skill".to_owned()));
+        let seen = format!("{:?}", last.messages);
+        assert!(
+            !seen.contains("line of the big skill"),
+            "the earlier body is stubbed: {seen}"
+        );
+        assert!(
+            seen.contains("[skill 'big' was loaded in an earlier turn]"),
+            "the neutral stub: {seen}"
+        );
+        assert!(!seen.contains("to use it again"), "{seen}");
     }
 
     // 4.6b-A8 (T6 skill parts)

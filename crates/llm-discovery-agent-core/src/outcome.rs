@@ -334,6 +334,58 @@ impl StopReason {
     pub fn is_completed(&self) -> bool {
         matches!(self, Self::Completed)
     }
+
+    /// The kind of the stop, with none of its text, for the log (D105).
+    pub(crate) fn code(&self) -> StopCode {
+        match self {
+            Self::Completed => StopCode::Completed,
+            Self::StepLimit { .. } => StopCode::StepLimit,
+            Self::Budget { .. } => StopCode::Budget,
+            Self::Cancelled { .. } => StopCode::Cancelled,
+            Self::ContextOverflow { .. } => StopCode::ContextOverflow,
+            Self::ModelFailed { .. } => StopCode::ModelFailed,
+            Self::InputRejected { .. } => StopCode::InputRejected,
+            Self::Hook { .. } => StopCode::Hook,
+            Self::ReplyTooLarge { .. } => StopCode::ReplyTooLarge,
+            Self::SeamPanicked { .. } => StopCode::SeamPanicked,
+            _ => StopCode::Other,
+        }
+    }
+}
+
+/// The kind of a [`StopReason`], with no free text: what `obs.rs` may log of a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopCode {
+    Completed,
+    StepLimit,
+    Budget,
+    Cancelled,
+    ContextOverflow,
+    ModelFailed,
+    InputRejected,
+    Hook,
+    ReplyTooLarge,
+    SeamPanicked,
+    Other,
+}
+
+impl StopCode {
+    /// The fixed word for the log.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::StepLimit => "step_limit",
+            Self::Budget => "budget",
+            Self::Cancelled => "cancelled",
+            Self::ContextOverflow => "context_overflow",
+            Self::ModelFailed => "model_failed",
+            Self::InputRejected => "input_rejected",
+            Self::Hook => "hook",
+            Self::ReplyTooLarge => "reply_too_large",
+            Self::SeamPanicked => "seam_panicked",
+            Self::Other => "other",
+        }
+    }
 }
 
 impl fmt::Display for StopReason {

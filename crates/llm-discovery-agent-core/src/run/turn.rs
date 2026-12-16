@@ -244,7 +244,7 @@ pub(crate) async fn run<C: Send + Sync + 'static>(mut setup: TurnSetup<C>, emitt
             let outcome = turn.outcome(stop);
             obs::turn_end(
                 &turn_id,
-                &outcome.stop,
+                outcome.stop.code(),
                 u32::try_from(outcome.steps.len()).unwrap_or(u32::MAX),
                 started.elapsed(),
                 &outcome.usage,
@@ -1126,6 +1126,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
                         config.skills.catalogue_budget,
                         config.skills.description_trim_chars as usize,
                     );
+                // a stub that tells the model to call a loader it is not offered would be an instruction it cannot
+                // follow, so the stub is the neutral text then
+                if !offered
+                    .specs
+                    .iter()
+                    .any(|spec| spec.name == config.skills.tool_name.as_str())
+                {
+                    input = input.without_skill_loader();
+                }
                 if let Some(system) = self.agent.system.as_deref() {
                     input = input.with_system(system);
                 }

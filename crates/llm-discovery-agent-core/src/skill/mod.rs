@@ -187,7 +187,41 @@ pub enum SkillError {
     },
 }
 
+/// The kind of a [`SkillError`], with no free text: what `obs.rs` may log of a rejected skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkillErrorCode {
+    Name,
+    Description,
+    Triggers,
+    TooLarge,
+    Other,
+}
+
+impl SkillErrorCode {
+    /// The fixed word for the log.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Description => "description",
+            Self::Triggers => "triggers",
+            Self::TooLarge => "too_large",
+            Self::Other => "other",
+        }
+    }
+}
+
 impl SkillError {
+    /// The kind of the error, with none of its text, for the log (D105).
+    pub(crate) fn code(&self) -> SkillErrorCode {
+        match self {
+            Self::Name(_) => SkillErrorCode::Name,
+            Self::Description { .. } => SkillErrorCode::Description,
+            Self::Triggers { .. } => SkillErrorCode::Triggers,
+            Self::TooLarge { .. } => SkillErrorCode::TooLarge,
+            _ => SkillErrorCode::Other,
+        }
+    }
+
     fn description(name: &SkillName, limit: usize) -> Self {
         Self::Description {
             name: echo(name.as_str()),
