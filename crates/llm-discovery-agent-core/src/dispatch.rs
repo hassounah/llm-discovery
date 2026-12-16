@@ -199,11 +199,12 @@ pub(crate) struct ActiveSkills {
 /// tools it runs (sub-agents included) read and write it.
 #[derive(Debug, Default)]
 pub(crate) struct TurnState {
-    /// Approvals asked so far (D79).
-    pub(crate) approvals: AtomicU32,
+    /// Approvals asked so far (D79). A limit per user turn: a child turn counts on its parent's counter, whether
+    /// it inherits the approver or has its own.
+    pub(crate) approvals: Arc<AtomicU32>,
     /// Keys of calls the policy or the approver denied, so a repeat is cut short (D79). The dispatcher defines
-    /// the key.
-    pub(crate) denied: Mutex<HashSet<String>>,
+    /// the key. Shared with child turns, for the same reason as `approvals`.
+    pub(crate) denied: Arc<Mutex<HashSet<String>>>,
     /// Sub-agent calls made so far, across every `AgentTool` and depth (D107). A child turn shares its
     /// parent's counter.
     pub(crate) sub_agent_calls: Arc<AtomicU32>,
@@ -226,11 +227,13 @@ impl TurnState {
         self
     }
 
-    /// The state of a child turn: it counts sub-agent calls on its parent's counter, and its own reservations
-    /// are of its own budget.
+    /// The state of a child turn: it counts sub-agent calls, approvals and denied calls on its parent's (all are
+    /// limits per user turn), and its own reservations are of its own budget.
     #[must_use]
     pub(crate) fn child(&self) -> Self {
         Self {
+            approvals: Arc::clone(&self.approvals),
+            denied: Arc::clone(&self.denied),
             sub_agent_calls: Arc::clone(&self.sub_agent_calls),
             sub_agent_limit: self.sub_agent_limit,
             ..Self::default()
