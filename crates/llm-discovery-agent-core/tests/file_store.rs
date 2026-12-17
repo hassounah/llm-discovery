@@ -2324,7 +2324,9 @@ fn the_debug_output_shows_the_root_and_the_settings_and_no_secret() {
             text.contains("Flush") && text.contains("Strict") && text.contains("Current"),
             "{text}"
         );
-        assert!(text.contains(d.root.to_str().unwrap()), "{text}");
+        // `Debug` escapes a Windows path's backslashes, so compare with the path's own `Debug` form
+        let root = format!("{:?}", d.root);
+        assert!(text.contains(root.trim_matches('"')), "{text}");
     }
 }
 
