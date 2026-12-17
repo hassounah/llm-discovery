@@ -13,7 +13,7 @@ pub mod file;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use llm_discovery_client::Message;
@@ -32,6 +32,9 @@ use crate::outcome::{StopReason, UsageTotals};
 use crate::run::Provenance;
 use crate::supervisor::AdmissionError;
 
+/// The source of `Inner::instance`.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 /// The cached state and whether it may be behind the store (D46).
 struct Cache {
     state: SessionState,
@@ -40,6 +43,9 @@ struct Cache {
 
 struct Inner {
     id: SessionId,
+    /// A number no other open session of this process has had, even one with the same id: what a context
+    /// manager keys per-session state by, so a deleted and recreated session starts clean.
+    instance: u64,
     store: Arc<dyn HistoryStore>,
     /// The writer lock, held for the life of the session. `None` for a transient session.
     _lock: Option<StoreLock>,
@@ -100,6 +106,7 @@ impl Session {
         Self {
             inner: Arc::new(Inner {
                 id,
+                instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
                 store,
                 _lock: lock,
                 append: Arc::new(tokio::sync::Mutex::new(())),
@@ -227,6 +234,13 @@ impl Session {
     #[must_use]
     pub fn id(&self) -> &SessionId {
         &self.inner.id
+    }
+
+    /// The process-unique number of this open session (clones share it); a session opened again under the same
+    /// id gets a new one.
+    #[cfg_attr(not(feature = "context"), allow(dead_code))]
+    pub(crate) fn instance(&self) -> u64 {
+        self.inner.instance
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {

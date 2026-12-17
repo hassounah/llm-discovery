@@ -316,6 +316,21 @@ pub struct FitReport {
     /// What that call reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_usage: Option<Usage>,
+    /// What the built-in manager measured of the prompt it fitted, for the loop to hand back with the reply, so
+    /// calibration pairs a reply with its own prompt even when turns share a slot.
+    #[serde(skip)]
+    pub(crate) basis: Option<PromptBasis>,
+}
+
+/// The shape and the heuristic's own count of one fitted prompt (D37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromptBasis {
+    /// The prose share of the unpadded estimate, in basis points (0 to 10 000).
+    pub(crate) prose_share_bp: u32,
+    /// Whether any message has a part that is not text.
+    pub(crate) has_media: bool,
+    /// The heuristic's count of the prompt.
+    pub(crate) heuristic: u64,
 }
 
 impl FitReport {
@@ -335,6 +350,7 @@ impl FitReport {
             sections_dropped: Vec::new(),
             summary_call: false,
             summary_usage: None,
+            basis: None,
         }
     }
 }
@@ -639,6 +655,8 @@ pub struct ReplyObservation {
     pub prompt_truncated: bool,
     /// The window limit parsed from a server overflow reply (D40).
     pub overflow_limit: Option<u64>,
+    /// The prompt this reply answers, as the built-in manager measured it when it fitted that prompt.
+    pub(crate) basis: Option<PromptBasis>,
 }
 
 impl ReplyObservation {
@@ -703,6 +721,12 @@ pub trait ContextManager: Send + Sync {
     fn learned_window(&self, _slot: &ModelSlot) -> Option<u64> {
         None
     }
+
+    /// Forgets the window learned for `slot`, so the next fit starts from what the slot reports again. A learned
+    /// window only ever shrinks (D40), so call this when the server behind the slot changed (a new model loaded
+    /// at the same address, a refreshed record). The default forgets nothing.
+    #[cfg(feature = "context")]
+    fn forget_learned(&self, _slot: &ModelSlot) {}
 }
 
 impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
@@ -726,6 +750,11 @@ impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
     #[cfg(feature = "context")]
     fn learned_window(&self, slot: &ModelSlot) -> Option<u64> {
         (**self).learned_window(slot)
+    }
+
+    #[cfg(feature = "context")]
+    fn forget_learned(&self, slot: &ModelSlot) {
+        (**self).forget_learned(slot);
     }
 }
 

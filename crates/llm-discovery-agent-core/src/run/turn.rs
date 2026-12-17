@@ -289,6 +289,8 @@ struct Turn<C> {
     /// Whether the step now running took the cut-off notice, so a redo can give it back.
     cut_off_taken: bool,
     estimate: u64,
+    /// What the built-in manager measured of the prompt of the step now running, handed back with its reply.
+    basis: Option<crate::context::PromptBasis>,
     /// The index in `view` of the current turn's first item: the stages never drop or elide from it on (D39).
     turn_start: usize,
     /// The window of the last fit, for the silent-truncation guard (D41).
@@ -418,6 +420,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             pending_cut_off: false,
             cut_off_taken: false,
             estimate: 0,
+            basis: None,
             turn_start: 0,
             window: 0,
             refit_used: None,
@@ -1205,6 +1208,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }));
         }
         let context = report.as_ref().map(|r| r.after);
+        self.basis = report.as_ref().and_then(|r| r.basis);
         if let Some(report) = &report {
             self.estimate = report.after.tokens;
             self.window = report.budget.window;
@@ -1461,6 +1465,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             return;
         };
         let mut seen = ReplyObservation::new();
+        seen.basis = self.basis;
         if let Some(reported) = reported
             && self.estimate > 0
         {

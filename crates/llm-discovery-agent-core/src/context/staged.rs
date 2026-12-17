@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use llm_discovery_client::{ChatRequest, ContentPart, Message};
@@ -18,7 +19,8 @@ use super::stages::{Elided, Fit, StageParams, measure_with, prompt_limit, summar
 use super::summary::{self, Applied};
 use super::{
     ContextConfig, ContextManager, ContextOverflowStop, FitInput, FitReport, HeuristicCounter,
-    Origin, ReplyObservation, SummaryOutcome, TokenCounter, TokenEstimate, View, ViewItem,
+    Origin, PromptBasis, ReplyObservation, SummaryOutcome, TokenCounter, TokenEstimate, View,
+    ViewItem,
 };
 use crate::error::ConfigError;
 use crate::ids::BoxFuture;
@@ -27,8 +29,70 @@ use crate::pool::ModelSlot;
 
 /// The skill tool's name when the loop does not pass its own (a manager driven by hand).
 const SKILL_TOOL: &str = "load_skill";
-/// The most slots and sessions the manager remembers; past it the oldest knowledge is dropped wholesale.
-const MAX_TRACKED: usize = 64;
+/// The most slots the manager remembers; past it the least recently used one is forgotten.
+const MAX_SLOTS: usize = 256;
+/// The most sessions the manager remembers state for; past it the least recently used one is forgotten. What is
+/// forgotten is only a saving (an elision is redone, a cool-down ends early), never another session's data.
+const MAX_SESSIONS: usize = 4096;
+
+/// A map that forgets its least recently used entry when it is full, one at a time.
+#[derive(Debug)]
+struct Lru<K, V> {
+    entries: HashMap<K, (u64, V)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> Lru<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    fn touch(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.get_mut(key).map(|value| &*value)
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let tick = self.touch();
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = tick;
+        Some(&mut entry.1)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let tick = self.touch();
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.cap
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seen, _))| *seen)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (tick, value));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(_, value)| value)
+    }
+}
 
 /// What the manager learned about one slot.
 #[derive(Debug, Clone, Copy, Default)]
@@ -37,11 +101,6 @@ struct SlotState {
     learned: Option<u64>,
     /// The learned prose ratio (D37).
     calibration: Calibration,
-    /// What the last prompt held, for calibration.
-    shape: Option<Shape>,
-    /// The heuristic's own count of the last prompt. With a custom counter the loop's estimate is the custom
-    /// count, and calibration must compare the heuristic with what the server reported, not another counter.
-    heuristic: Option<u64>,
 }
 
 /// A cool-down: counted once per turn, and held for every step of a turn it covers.
@@ -55,15 +114,29 @@ struct Cool {
     held: bool,
 }
 
-/// Everything the manager remembers between fits.
-#[derive(Debug, Default)]
+/// Everything the manager remembers between fits. Per-session state is keyed by the open session's own number
+/// (`Session::instance`), not by its id: a session deleted and recreated under the same id, or another tenant's
+/// session with that id, never meets the old one's state.
+#[derive(Debug)]
 struct State {
-    slots: HashMap<String, SlotState>,
-    elided: HashMap<String, Elided>,
+    slots: Lru<String, SlotState>,
+    elided: Lru<u64, Elided>,
     /// The summary stage's cool-down after a failure, per session (D39).
-    cooldown: HashMap<String, Cool>,
-    /// The summary committed in the turn that is running, per session, for its later steps.
-    applied: HashMap<String, Applied>,
+    cooldown: Lru<u64, Cool>,
+    /// The summary committed in the turn that is running, per session, for its later steps: the turn it belongs
+    /// to and the summary. It is read only by a fit of that same turn.
+    applied: Lru<u64, (String, Applied)>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            slots: Lru::new(MAX_SLOTS),
+            elided: Lru::new(MAX_SESSIONS),
+            cooldown: Lru::new(MAX_SESSIONS),
+            applied: Lru::new(MAX_SESSIONS),
+        }
+    }
 }
 
 /// The built-in context manager: elide, summarize, drop turns, truncate the input, fail closed (D39).
@@ -140,9 +213,9 @@ impl StagedContext {
     ) -> Result<(View, Option<FitReport>), ContextOverflowStop> {
         let config = &self.config;
         let slot_key = slot_key(input.slot);
-        let session_key = input.session.map(|s| s.id().as_str().to_owned());
+        let session_key = input.session.map(crate::session::Session::instance);
         let (known, mut elided) = {
-            let state = self.state();
+            let mut state = self.state();
             (
                 state.slots.get(&slot_key).copied().unwrap_or_default(),
                 session_key
@@ -230,8 +303,15 @@ impl StagedContext {
         // a summary committed earlier in this turn: the loop still holds the unfolded view
         let mut rest = rest;
         let mut turn_start = turn_start;
-        if let Some(key) = &session_key {
-            let applied = self.state().applied.get(key).cloned();
+        // (only by a fit of the turn that committed it, in the same open session: a summary is never carried to
+        // another turn or another session)
+        if let (Some(key), Some(env)) = (&session_key, input.summary_env) {
+            let applied = self
+                .state()
+                .applied
+                .get(key)
+                .filter(|(turn, _)| turn == env.turn)
+                .map(|(_, applied)| applied.clone());
             if let Some(applied) = applied
                 && summary::needs_apply(&rest, applied.kept_from)
             {
@@ -312,13 +392,10 @@ impl StagedContext {
                 fit.replace_view(done.view, summarized);
                 if let Some(key) = &session_key {
                     let mut state = self.state();
-                    if state.cooldown.len() >= MAX_TRACKED && !state.cooldown.contains_key(key) {
-                        state.cooldown.clear();
-                    }
                     if outcome == SummaryOutcome::Failed {
                         // the failing turn is cooled too, for its later steps
                         state.cooldown.insert(
-                            key.clone(),
+                            *key,
                             Cool {
                                 left: summary_config.cooldown_turns.max(1),
                                 turn: input
@@ -328,11 +405,8 @@ impl StagedContext {
                             },
                         );
                     }
-                    if let Some(applied) = done.applied {
-                        if state.applied.len() >= MAX_TRACKED && !state.applied.contains_key(key) {
-                            state.applied.clear();
-                        }
-                        state.applied.insert(key.clone(), applied);
+                    if let (Some(applied), Some(env)) = (done.applied, input.summary_env) {
+                        state.applied.insert(*key, (env.turn.to_owned(), applied));
                     }
                 }
             }
@@ -362,6 +436,18 @@ impl StagedContext {
         report.summary_call = summary_call;
         report.summary_usage = summary_usage;
         let heuristic = measured.tokens;
+        // what this prompt held, for its own reply's calibration (D37)
+        let basis = {
+            let mut request = input.request.clone();
+            request.messages = out.messages();
+            let shape = counter.shape(&request);
+            PromptBasis {
+                prose_share_bp: (shape.prose_share.clamp(0.0, 1.0) * 10_000.0).round() as u32,
+                has_media: shape.has_media,
+                heuristic,
+            }
+        };
+        report.basis = Some(basis);
 
         // a custom counter has the last word on the hard limit (D37, D90)
         if let (Some(custom), Some(before_items)) = (&self.counter, before_items) {
@@ -399,24 +485,9 @@ impl StagedContext {
             report.after = estimate;
         }
 
-        // remember what this fit learned about the prompt, and the elisions of the session
-        {
-            let mut request = input.request.clone();
-            request.messages = out.messages();
-            let shape = counter.shape(&request);
-            let mut state = self.state();
-            if state.slots.len() >= MAX_TRACKED && !state.slots.contains_key(&slot_key) {
-                state.slots.clear();
-            }
-            let entry = state.slots.entry(slot_key).or_default();
-            entry.shape = Some(shape);
-            entry.heuristic = Some(heuristic);
-            if let Some(key) = session_key {
-                if state.elided.len() >= MAX_TRACKED && !state.elided.contains_key(&key) {
-                    state.elided.clear();
-                }
-                state.elided.insert(key, elided);
-            }
+        // remember the elisions of the session
+        if let Some(key) = session_key {
+            self.state().elided.insert(key, elided);
         }
         Ok((out, Some(report)))
     }
@@ -488,25 +559,30 @@ impl ContextManager for StagedContext {
     fn observe(&self, slot: &ModelSlot, observation: &ReplyObservation) {
         let key = slot_key(slot);
         let mut state = self.state();
-        if state.slots.len() >= MAX_TRACKED && !state.slots.contains_key(&key) {
-            state.slots.clear();
-        }
-        let entry = state.slots.entry(key).or_default();
+        let mut entry = state.slots.get(&key).copied().unwrap_or_default();
         if let Some(limit) = observation.overflow_limit.filter(|limit| *limit > 0) {
-            // a second report can only lower what was learned (X1)
+            // a second report can only lower what was learned (X1); `forget_learned` starts over
             entry.learned = Some(entry.learned.map_or(limit, |known| known.min(limit)));
         }
+        // the prompt this reply answers, as its own fit measured it (not whichever fit ran last on the slot)
+        let basis = observation.basis;
         // a custom counter's number says nothing about the heuristic: calibrate with the heuristic's own count
         let estimated = if self.counter.is_some() {
-            entry.heuristic
+            basis.map(|basis| basis.heuristic)
         } else {
             observation.estimated_tokens
         };
         if let (Some(reported), Some(estimated)) = (observation.input_tokens, estimated) {
-            let shape = entry.shape.unwrap_or(Shape {
-                prose_share: 0.0,
-                has_media: true,
-            });
+            let shape = basis.map_or(
+                Shape {
+                    prose_share: 0.0,
+                    has_media: true,
+                },
+                |basis| Shape {
+                    prose_share: f64::from(basis.prose_share_bp) / 10_000.0,
+                    has_media: basis.has_media,
+                },
+            );
             entry.calibration.learn(
                 estimated,
                 reported,
@@ -515,6 +591,7 @@ impl ContextManager for StagedContext {
                 shape,
             );
         }
+        state.slots.insert(key, entry);
     }
 
     fn fit<'a>(
@@ -532,6 +609,12 @@ impl ContextManager for StagedContext {
     fn learned_window(&self, slot: &ModelSlot) -> Option<u64> {
         self.state().slots.get(&slot_key(slot))?.learned
     }
+
+    fn forget_learned(&self, slot: &ModelSlot) {
+        if let Some(entry) = self.state().slots.get_mut(&slot_key(slot)) {
+            entry.learned = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -542,6 +625,7 @@ mod tests {
     use crate::config::Notices;
     use crate::context::{PromptSection, SectionPriority, WindowSource};
     use crate::ids::Seq;
+    use crate::session::Session;
     use crate::testing::mock_slot;
 
     fn human(text: &str, seq: u64) -> ViewItem {
@@ -679,6 +763,93 @@ mod tests {
     }
 
     #[test]
+    fn a_full_lru_forgets_the_least_recently_used_entry_only() {
+        let mut lru: Lru<u64, &str> = Lru::new(3);
+        lru.insert(1, "a");
+        lru.insert(2, "b");
+        lru.insert(3, "c");
+        assert_eq!(lru.get(&1), Some(&"a"), "1 is now the most recent");
+        lru.insert(4, "d");
+        assert_eq!(lru.len(), 3, "one went, not all");
+        assert!(lru.get(&2).is_none(), "2 was the least recently used");
+        assert!(lru.get(&1).is_some() && lru.get(&3).is_some() && lru.get(&4).is_some());
+        lru.insert(3, "c2");
+        assert_eq!(lru.len(), 3, "an existing key is replaced, nothing goes");
+    }
+
+    #[tokio::test]
+    async fn the_elisions_of_many_sessions_survive_each_other() {
+        let manager = StagedContext::default();
+        let slot = mock_slot();
+        let request = ChatRequest::new(Vec::new());
+        let notices = Notices::default();
+        let sessions: Vec<Session> = (0..70).map(|_| Session::transient()).collect();
+        for session in &sessions {
+            let view = View::new(vec![human("hello there", 1)]);
+            let mut input = FitInput::new(&slot, &request, &[], &notices);
+            input.session = Some(session);
+            manager.fit(view, input).await.unwrap();
+        }
+        let state = manager.state();
+        assert_eq!(state.elided.len(), 70, "no bulk wipe at 64 sessions");
+        drop(state);
+        // a session opened again under the same id is a different session: nothing of the old one is kept
+        assert!(
+            manager.state().elided.get(&u64::MAX).is_none(),
+            "an unknown session has no state"
+        );
+    }
+
+    #[test]
+    fn a_reply_is_calibrated_with_its_own_prompt_not_the_last_one_fitted() {
+        let manager = StagedContext::default();
+        let slot = mock_slot();
+        let ratio = |m: &StagedContext| {
+            m.state()
+                .slots
+                .get(&slot_key(&mock_slot()))
+                .map(|s| s.calibration.ratio())
+        };
+        let basis = |media: bool| PromptBasis {
+            prose_share_bp: 10_000,
+            has_media: media,
+            heuristic: 1000,
+        };
+        // a reply far below the estimate would raise the ratio; a prompt with media may not raise it, whatever
+        // else ran on the slot, and a prose prompt may
+        let mut media = ReplyObservation::new()
+            .with_input_tokens(500)
+            .with_estimated_tokens(1000);
+        media.basis = Some(basis(true));
+        manager.observe(&slot, &media);
+        assert_eq!(ratio(&manager), Some(4.0));
+        let mut prose = ReplyObservation::new()
+            .with_input_tokens(500)
+            .with_estimated_tokens(1000);
+        prose.basis = Some(basis(false));
+        manager.observe(&slot, &prose);
+        assert!(ratio(&manager).unwrap() > 4.0, "a prose prompt does");
+    }
+
+    #[test]
+    fn forget_learned_lets_a_learned_window_grow_again() {
+        let manager = StagedContext::default();
+        let slot = mock_slot();
+        manager.observe(&slot, &ReplyObservation::new().with_overflow_limit(1000));
+        assert_eq!(manager.learned_window(&slot), Some(1000));
+        manager.observe(&slot, &ReplyObservation::new().with_overflow_limit(4000));
+        assert_eq!(
+            manager.learned_window(&slot),
+            Some(1000),
+            "only ever lowers"
+        );
+        manager.forget_learned(&slot);
+        assert_eq!(manager.learned_window(&slot), None);
+        manager.observe(&slot, &ReplyObservation::new().with_overflow_limit(4000));
+        assert_eq!(manager.learned_window(&slot), Some(4000));
+    }
+
+    #[test]
     fn calibration_learns_from_a_reply_and_skips_a_flagged_one() {
         let manager = StagedContext::default();
         let slot = mock_slot();
@@ -726,32 +897,34 @@ mod tests {
                 m.fit(view, FitInput::new(&slot, &request, &[], &notices)),
             )
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .1
+            .unwrap()
+            .basis
+            .unwrap()
         };
         let custom = StagedContext::default().with_counter(Arc::new(Fixed));
         let plain = StagedContext::default();
-        fit(&custom);
-        fit(&plain);
-        let heuristic = plain.state().slots.values().next().unwrap().heuristic;
+        let custom_basis = fit(&custom);
+        let plain_basis = fit(&plain);
+        let heuristic = plain_basis.heuristic;
         assert_eq!(
-            custom.state().slots.values().next().unwrap().heuristic,
-            heuristic,
+            custom_basis.heuristic, heuristic,
             "the heuristic's own count is kept beside the custom one"
         );
-        assert_ne!(heuristic, Some(500));
-        // the loop hands over the custom counter's number as its estimate; calibration must not use it
-        custom.observe(
-            &slot,
-            &ReplyObservation::new()
-                .with_input_tokens(2000)
-                .with_estimated_tokens(500),
-        );
-        plain.observe(
-            &slot,
-            &ReplyObservation::new()
-                .with_input_tokens(2000)
-                .with_estimated_tokens(heuristic.unwrap()),
-        );
+        assert_ne!(heuristic, 500);
+        // the loop hands over the custom counter's number as its estimate, and the prompt's own basis; calibration
+        // must use the heuristic's count
+        let mut seen = ReplyObservation::new()
+            .with_input_tokens(2000)
+            .with_estimated_tokens(500);
+        seen.basis = Some(custom_basis);
+        custom.observe(&slot, &seen);
+        let mut seen = ReplyObservation::new()
+            .with_input_tokens(2000)
+            .with_estimated_tokens(heuristic);
+        seen.basis = Some(plain_basis);
+        plain.observe(&slot, &seen);
         let ratio =
             |m: &StagedContext| m.state().slots.values().next().unwrap().calibration.ratio();
         assert_eq!(ratio(&custom), ratio(&plain));

@@ -924,3 +924,43 @@ async fn s2_a_turn_at_its_last_model_call_does_not_summarize_and_does_not_exceed
     assert_eq!(fits(&events)[0].summary, SummaryOutcome::NoBudget);
     assert_eq!(session.state().await.generation, 0);
 }
+
+// Gate 3, security H1 ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn h1_a_summary_committed_in_one_session_never_reaches_a_recreated_session_with_the_same_id()
+{
+    let id = SessionId::new("shared-id").unwrap();
+    // session one: a summary is committed
+    let first = seed(&memory(), &id, 4, 150).await;
+    let (model, dynamic) = shared(
+        MockChatModel::new("m")
+            .reply(said("Gist OLD-CONVERSATION-SUMMARY"))
+            .reply(said("final one"))
+            .reply(said("final two")),
+    );
+    let agent = AgentBuilder::new(ModelPool::from(dynamic))
+        .context(summarizing(2048, cfg()))
+        .build()
+        .unwrap();
+    let events = turn(&agent, &first, "and now?").await;
+    assert_eq!(fits(&events)[0].summary, SummaryOutcome::Committed);
+    assert_eq!(model.requests().len(), 2, "one summary call and one step");
+
+    // the session is deleted and created again under the same id (another store, or another tenant): a few short
+    // turns, nothing near the window
+    let second = seed_with(&memory(), &id, 3, 5, "fresh").await;
+    let events = turn(&agent, &second, "hello again").await;
+    assert!(outcome(&events).stop.is_completed());
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3, "no further summary call");
+    let sent = text_of(&requests[2]);
+    assert!(
+        !sent.contains("OLD-CONVERSATION-SUMMARY"),
+        "the old conversation's summary leaked: {sent}"
+    );
+    assert!(
+        sent.contains("fresh0") && sent.contains("hello again"),
+        "the new session's own history is sent whole: {sent}"
+    );
+}
