@@ -1882,6 +1882,10 @@ mod safety {
         ));
     }
 
+    /// Linux only: `rustix` has no `mknodat` on macOS. The refusal itself is the same code path on every unix
+    /// (the open is non-blocking and the file type is checked), and the symlink and hard-link tests above cover
+    /// that path on macOS.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_fifo_in_place_of_a_session_file_is_refused_without_blocking() {
         use rustix::fs::{CWD, FileType, Mode, mknodat};
@@ -2158,9 +2162,12 @@ const QUOTED: &str = "pa\"ss\\word-1234";
 fn bytes_of_all_files(root: &Path) -> String {
     let mut all = String::new();
     for entry in fs::read_dir(root).unwrap() {
-        all.push_str(&String::from_utf8_lossy(
-            &fs::read(entry.unwrap().path()).unwrap(),
-        ));
+        let path = entry.unwrap().path();
+        // `<id>.lock` is the lock file: it holds nothing, and on Windows a held lock makes it unreadable
+        if path.extension().is_some_and(|ext| ext == "lock") {
+            continue;
+        }
+        all.push_str(&String::from_utf8_lossy(&fs::read(path).unwrap()));
     }
     all
 }

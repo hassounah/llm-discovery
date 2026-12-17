@@ -494,6 +494,14 @@ fn files_under(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>
         let path = entry.unwrap().path();
         if path.is_dir() {
             files_under(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "lock") {
+            // `<id>.lock` is the session's lock file: it holds nothing, and on Windows the lock the open
+            // `Session` holds on it makes it unreadable (os error 33). The data files are not locked.
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                0,
+                "a lock file holds nothing"
+            );
         } else {
             let bytes = std::fs::read(&path).unwrap();
             out.push((path, bytes));
