@@ -155,11 +155,22 @@ fn unbounded_code(which: Unbounded) -> &'static str {
     }
 }
 
+/// The turn id as it is logged: a stored id comes from a file or a third-party store and is not validated where
+/// it is read, so it is logged only when it is a plain id (1 to 64 letters, digits, `_ - . :`), else as a fixed
+/// word. Generated ids always pass.
+fn turn_label(turn: &TurnId) -> &str {
+    if CallId::of(turn.as_str()).is_some() {
+        turn.as_str()
+    } else {
+        "invalid-turn-id"
+    }
+}
+
 /// The turn began (DEBUG).
 pub(crate) fn turn_started(turn: &TurnId, session: Option<&SessionId>, model: &ModelInfo) {
     tracing::debug!(
         target: "llm_discovery_agent::turn",
-        turn_id = turn.as_str(),
+        turn_id = turn_label(turn),
         session_id = session.map(SessionId::as_str).unwrap_or(""),
         model = model_label(model).as_str(),
         origin = origin_label(model).as_str(),
@@ -177,7 +188,7 @@ pub(crate) fn turn_end(
 ) {
     tracing::info!(
         target: "llm_discovery_agent::turn",
-        turn_id = turn.as_str(),
+        turn_id = turn_label(turn),
         stop = stop.as_str(),
         steps,
         elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
@@ -335,7 +346,7 @@ pub(crate) fn store_head_skipped() {
 
 /// An open turn was closed with a recovery `TurnEnd` (WARN).
 pub(crate) fn recovered_open_turn(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::store", turn_id = turn.as_str(), "open turn recovered");
+    tracing::warn!(target: "llm_discovery_agent::store", turn_id = turn_label(turn), "open turn recovered");
 }
 
 /// The loop moved to another model (WARN).
@@ -544,40 +555,40 @@ pub(crate) fn no_approver() {
 
 /// A supervised turn was detached because its consumer stalled (WARN).
 pub(crate) fn consumer_detached(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "consumer detached");
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn_label(turn), "consumer detached");
 }
 
 /// The watchdog cancelled a turn that ran past `turn_timeout` (WARN).
 pub(crate) fn watchdog_cancelled(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn timed out; cancelled");
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn_label(turn), "turn timed out; cancelled");
 }
 
 /// The watchdog aborted a turn that ignored its cancel for the whole grace period (WARN).
 pub(crate) fn watchdog_aborted(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn ignored the cancel; aborted");
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn_label(turn), "turn ignored the cancel; aborted");
 }
 
 /// A panic escaped a turn (layer 3, D90). The payload is never logged (WARN).
 pub(crate) fn turn_panicked(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "turn panicked");
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn_label(turn), "turn panicked");
 }
 
 /// The supervisor could not write the closing `TurnEnd` of a turn it stopped (WARN).
 pub(crate) fn close_failed(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "could not close the turn in the store");
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn_label(turn), "could not close the turn in the store");
 }
 
 /// The store did not answer within the grace period while the supervisor closed a turn (WARN). The lease is
 /// released anyway; the next admission closes the turn (D84).
 pub(crate) fn close_timed_out(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn.as_str(), "the store did not answer in time while closing the turn");
+    tracing::warn!(target: "llm_discovery_agent::supervisor", turn_id = turn_label(turn), "the store did not answer in time while closing the turn");
 }
 
 /// Dropping a blocking `RunIter` did not see the turn released within the wait (WARN). The drop returns anyway;
 /// the session may report busy for a moment longer.
 #[cfg_attr(not(feature = "blocking"), allow(dead_code))]
 pub(crate) fn release_wait_timed_out(turn: &TurnId) {
-    tracing::warn!(target: "llm_discovery_agent::blocking", turn_id = turn.as_str(), "the turn was not released in time when its run was dropped");
+    tracing::warn!(target: "llm_discovery_agent::blocking", turn_id = turn_label(turn), "the turn was not released in time when its run was dropped");
 }
 
 #[cfg(test)]
@@ -992,6 +1003,33 @@ pub(crate) mod tests {
             tool_finished(None, CallId::of("c-1").as_ref(), true, Duration::ZERO);
         });
         assert!(lines[0].contains("call_id=c-1"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_stored_turn_id_is_logged_only_when_it_is_plain() {
+        // a turn id read back from a file or a third-party store is not validated where it is read
+        let hostile =
+            TurnId::from_string("t_1\n2026-01-01 ERROR forged line\u{1b}[31m token=SECRET-9");
+        let overlong = TurnId::from_string("x".repeat(65));
+        let lines = capture(|| {
+            recovered_open_turn(&hostile);
+            consumer_detached(&overlong);
+            turn_started(&hostile, None, &ModelInfo::new("m"));
+            recovered_open_turn(&TurnId::from_string("t_1700000000000_7"));
+        });
+        let all = lines.join("\n");
+        for leaked in ["forged", "SECRET", "\u{1b}", "xxxxx"] {
+            assert!(!all.contains(leaked), "{leaked:?} reached the log: {all}");
+        }
+        assert!(lines[0].contains("turn_id=invalid-turn-id"), "{lines:?}");
+        assert!(lines[1].contains("turn_id=invalid-turn-id"), "{lines:?}");
+        assert!(lines[2].contains("turn_id=invalid-turn-id"), "{lines:?}");
+        assert!(
+            lines[3].contains("turn_id=t_1700000000000_7"),
+            "a plain id is kept: {lines:?}"
+        );
+        assert!(TurnId::generate().as_str().len() <= 64);
+        assert_ne!(turn_label(&TurnId::generate()), "invalid-turn-id");
     }
 
     #[test]

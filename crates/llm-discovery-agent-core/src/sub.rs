@@ -484,6 +484,7 @@ impl<P: Send + Sync + 'static, C: Send + Sync + 'static> AgentTool<P, C> {
             approver,
             parent: Arc::clone(&state),
             limits: reservation.limits(),
+            redaction: state.redaction.clone(),
         };
         let mut overrides = RunOverrides::new();
         if let Some(steps) = self.share.max_steps {

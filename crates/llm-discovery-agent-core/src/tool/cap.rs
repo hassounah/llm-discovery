@@ -10,6 +10,10 @@ use crate::fence::fence;
 /// What joins the head and the tail of a cut output.
 const GAP: &str = "\n…\n";
 
+/// What an output of a kind this version cannot read becomes (`ToolOutput` is `non_exhaustive`): a fixed text,
+/// never the output itself, so a future variant is not sent to the model unfenced and uncapped.
+const UNSUPPORTED_OUTPUT: &str = "the tool returned an output this version cannot show";
+
 /// The tool's output cap under the ceiling (D52, D80): the tool's own cap, else the default, never above the
 /// ceiling. `exempt` is `load_skill`, which the library writes itself and which sets its own cap.
 pub(crate) fn effective_cap(
@@ -102,7 +106,7 @@ pub(crate) fn apply_cap(output: ToolOutput, cap: OutputCap) -> (ToolOutput, bool
                 (ToolOutput::text(cut_text(&serialized, cap).0), true)
             }
         }
-        other => (other, false),
+        _ => (ToolOutput::text(UNSUPPORTED_OUTPUT), true),
     }
 }
 
@@ -111,7 +115,7 @@ pub(crate) fn fence_output(output: ToolOutput, source: &str, notices: &Notices) 
     let text = match output {
         ToolOutput::Text { text, .. } => text,
         ToolOutput::Json { value, .. } => serde_json::to_string(&value).unwrap_or_default(),
-        other => return other,
+        _ => UNSUPPORTED_OUTPUT.to_owned(),
     };
     let all = notices.fences();
     let body = format!("source: {}\n{text}", crate::error::echo(source));

@@ -212,6 +212,22 @@ impl Redactor {
             .unwrap_or(0)
     }
 
+    /// A redactor that scrubs everything `self` and `other` scrub: both sets of literals, and the built-in
+    /// patterns when either has them. A sub-agent's turn uses it with its parent's redactor.
+    #[must_use]
+    pub(crate) fn merged(&self, other: &Redactor) -> Redactor {
+        let mut literals = self.literals.clone();
+        for literal in &other.literals {
+            if !literals.contains(literal) {
+                literals.push(literal.clone());
+            }
+        }
+        Redactor {
+            literals,
+            patterns: self.patterns || other.patterns,
+        }
+    }
+
     /// Whether the redactor changes nothing: no literals and no patterns.
     #[must_use]
     pub fn is_empty(&self) -> bool {

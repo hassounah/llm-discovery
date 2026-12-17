@@ -366,6 +366,64 @@ async fn a8_the_childs_events_reach_the_parent_and_its_usage_is_folded_in() {
     assert_eq!(exchanges(&events)[0].usage.map(|u| u.model_calls), Some(1));
 }
 
+// Gate 3, security M2 -------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn m2_a_parents_secret_is_scrubbed_from_the_childs_events_when_the_parent_scrubs_content() {
+    const SECRET: &str = "PARENT-SECRET-12345";
+    // the child agent has no redactor of its own
+    let (_, child) = child_over::<()>(
+        MockChatModel::new("child").reply(said(&format!("the key is {SECRET}, as asked"))),
+        vec![],
+    );
+    let (_, builder) = parent_over(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("done")),
+        vec![unit_tool(child, "sub")],
+    );
+    let parent = builder
+        .redact(SECRET)
+        .redact_content(true)
+        .build()
+        .expect("builds");
+    let events = drain(parent.ask("go")).await;
+    let nested = child_events(&events);
+    assert!(
+        matches!(nested.last(), Some(AgentEvent::Finished(_))),
+        "the child ran and reported"
+    );
+    let shown = format!("{nested:?}");
+    assert!(
+        !shown.contains(SECRET),
+        "the secret reached the child's events: {shown}"
+    );
+    assert!(shown.contains("[redacted]"), "{shown}");
+    // and not the parent's tool result either
+    assert!(!format!("{:?}", exchanges(&events)).contains(SECRET));
+}
+
+#[tokio::test]
+async fn m2_without_redact_content_on_the_parent_the_childs_events_are_left_alone() {
+    const SECRET: &str = "PARENT-SECRET-12345";
+    let (_, child) = child_over::<()>(
+        MockChatModel::new("child").reply(said(&format!("the key is {SECRET}"))),
+        vec![],
+    );
+    let (_, builder) = parent_over(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("done")),
+        vec![unit_tool(child, "sub")],
+    );
+    let parent = builder.redact(SECRET).build().expect("builds");
+    let events = drain(parent.ask("go")).await;
+    assert!(
+        format!("{:?}", child_events(&events)).contains(SECRET),
+        "the default is as documented: content is not scrubbed"
+    );
+}
+
 // 4.2-A9 (D50) --------------------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -886,6 +944,34 @@ async fn m1_a_child_that_inherits_the_approver_shares_the_parents_approval_count
         1,
         "the parent used its one approval"
     );
+    assert_eq!(approver.requests().len(), 1, "the child was not asked");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    match child_tool_exchange(&events).decision {
+        Decision::Denied { reason, .. } => assert_eq!(reason, DenyReason::ApprovalLimit),
+        other => panic!("a denial expected, got {other:?}"),
+    }
+}
+
+/// Gate 3, security L2: the limit that applies is the stricter of the parent's and the child's, so a child whose
+/// own limit is looser cannot outrun the parent's.
+#[tokio::test]
+async fn l2_a_child_with_a_looser_limit_still_stops_at_the_parents() {
+    let (runs, gate_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    // the child's own limit is 5, the parent's is 1
+    let child = danger_child(approval_limited(5), None, &runs);
+    let approver = Arc::new(ScriptedApprover::new(vec![
+        ApprovalDecision::approve(),
+        ApprovalDecision::approve(),
+    ]));
+    let parent = gated_parent(
+        approval_limited(1),
+        unit_tool(child, "sub"),
+        &approver,
+        &gate_runs,
+        "gate",
+    );
+    let events = drain(parent.ask("go")).await;
+    assert!(outcome(&events).stop.is_completed());
     assert_eq!(approver.requests().len(), 1, "the child was not asked");
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     match child_tool_exchange(&events).decision {

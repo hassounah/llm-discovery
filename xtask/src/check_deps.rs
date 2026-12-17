@@ -11,7 +11,8 @@
 //!   only by `file-store`.
 //! - Every `# floor:` marker in the two agent manifests follows D77 (numbers only).
 //! - Logging stays in one file (D105): nothing under `crates/llm-discovery-agent-core/src` except
-//!   `obs.rs` may use `tracing`, a log macro, `println!` and its kin, or `dbg!`.
+//!   `obs.rs` may use `tracing`, a log macro, `println!` and its kin, `dbg!`, or a direct `stderr()` or
+//!   `stdout()` handle.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -243,6 +244,23 @@ pub fn check_facade_pin(metadata: &Value) -> Vec<String> {
         problems.push(format!(
             "{FACADE} requires {AGENT_CORE} `{req}`, but the pin must be exactly `={local}` \
              (the facade and agent-core release together)"
+        ));
+    }
+    // the dependency entry itself: no features turned on behind the feature table's back (a
+    // `features = ["__test-support"]` would ship the test mock through the facade), and the defaults off, so the
+    // facade's own features alone decide what agent-core enables
+    let no_features = dep
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !no_features {
+        problems.push(format!(
+            "{FACADE}'s dependency on {AGENT_CORE} must not name `features`; forward them in [features]"
+        ));
+    }
+    if dep.get("uses_default_features").and_then(Value::as_bool) != Some(false) {
+        problems.push(format!(
+            "{FACADE}'s dependency on {AGENT_CORE} must set `default-features = false`"
         ));
     }
     problems.extend(check_facade_features(facade, core));
@@ -637,6 +655,10 @@ fn logging_rules() -> Result<Vec<Rule>, String> {
         build(
             r"\b(?:println|eprintln|print|eprint|dbg)\s*!\s*[(\[{]",
             "a print or `dbg!` macro",
+        )?,
+        build(
+            r"\b(?:stderr|stdout)\s*\(\s*\)",
+            "a direct handle on stderr or stdout",
         )?,
     ])
 }
@@ -1115,7 +1137,8 @@ mod tests {
     }
 
     fn dep(name: &str, req: &str, kind: Value, optional: bool) -> Value {
-        json!({"name": name, "req": req, "kind": kind, "optional": optional, "path": "/w"})
+        json!({"name": name, "req": req, "kind": kind, "optional": optional, "path": "/w",
+               "features": [], "uses_default_features": false})
     }
 
     /// A `cargo metadata` document with the four packages the agent checks read, in their good state.
@@ -1321,6 +1344,27 @@ mod tests {
         // A pin that differs from agent-core's local version fails.
         let bumped = changed(AGENT_CORE, |p| p["version"] = json!("0.1.1"));
         assert_eq!(check_facade_pin(&bumped).len(), 1);
+    }
+
+    #[test]
+    fn the_facade_dependency_names_no_features_and_turns_the_defaults_off() {
+        // `features = ["__test-support"]` on the dependency entry fails
+        let featured = changed(FACADE, |p| {
+            p["dependencies"][0]["features"] = json!(["__test-support"]);
+        });
+        assert_eq!(check_facade_pin(&featured).len(), 1);
+        // dropping `default-features = false` fails
+        let defaults = changed(FACADE, |p| {
+            p["dependencies"][0]["uses_default_features"] = json!(true);
+        });
+        assert_eq!(check_facade_pin(&defaults).len(), 1);
+        // a missing field is not a pass
+        let unreadable = changed(FACADE, |p| {
+            let entry = p["dependencies"][0].as_object_mut().expect("entry");
+            entry.remove("features");
+            entry.remove("uses_default_features");
+        });
+        assert_eq!(check_facade_pin(&unreadable).len(), 2);
     }
 
     #[test]
@@ -1680,6 +1724,10 @@ mod tests {
             "fn f() { eprint!(\"x\"); }",
             "fn f() { dbg!(1); }",
             "fn f() { std::println!(\"x\"); }",
+            "fn f() { let _ = std::io::stderr().write_all(b\"x\"); }",
+            "fn f() { let _ = io::stdout().write_all(b\"x\"); }",
+            "use std::io::stderr;\nfn f() { let _ = stderr().write_all(b\"x\"); }",
+            "fn f() { let _ = stdout ( ) ; }",
         ] {
             let problems = logging(planted);
             assert!(!problems.is_empty(), "not caught: {planted}");

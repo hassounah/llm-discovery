@@ -19,7 +19,7 @@ use crate::context::{
     ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SummaryEnv,
     SummaryOutcome, View, ViewItem, WindowSource,
 };
-use crate::dispatch::{Dispatched, EventSink, Offered, Prepared, TurnState};
+use crate::dispatch::{Dispatched, EventSink, Offered, Prepared, TurnState, stricter_limit};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, ResetReason, Warning};
 use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
@@ -28,10 +28,11 @@ use crate::outcome::{
     BudgetKind, CancelReason, InputRejection, ModelFailure, RunOutcome, Seam, Step, StopReason,
     UsageTotals,
 };
-use crate::policy::{Checkpoint, DenyReason, Hook, HookAction};
+use crate::policy::{Checkpoint, DenyReason, Hook, HookAction, RepeatDenied};
 use crate::pool::ModelSlot;
 use crate::pool::iface::{RefreshBounds, SelectScope, SlotRef};
 use crate::pool::select::for_step;
+use crate::redact::Redactor;
 use crate::session::project::{self, fenced_content};
 use crate::session::{Busy, NewRecord, RecordFinish, Session, SessionState};
 use crate::skill::{SkillName, SkillRun, section_texts};
@@ -77,6 +78,8 @@ pub(crate) struct ChildSetup<C> {
     pub(crate) parent: Arc<TurnState>,
     /// The limits the child may not exceed: the parent's reserved share, over the child's own.
     pub(crate) limits: ChildLimits,
+    /// The parent's redactor when the parent scrubs content: the child scrubs with it too (Gate 3, security M2).
+    pub(crate) redaction: Option<Arc<crate::redact::Redactor>>,
 }
 
 /// The caps a parent hands to a child; `None` leaves the child's own configuration alone.
@@ -257,6 +260,10 @@ pub(crate) async fn run<C: Send + Sync + 'static>(mut setup: TurnSetup<C>, emitt
 
 struct Turn<C> {
     agent: Arc<AgentInner<C>>,
+    /// What the turn scrubs content with: the agent's redactor, merged with its parent's for a sub-agent.
+    redactor: Arc<Redactor>,
+    /// Whether the turn scrubs content (the agent's `redact_content`, or a parent's).
+    redact_content: bool,
     emitter: Emitter,
     stop: StopHandle,
     cx: TurnContext<C>,
@@ -361,7 +368,14 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let mut tool_state =
             TurnState::new().with_sub_agent_limit(agent.config.max_subagent_calls_per_turn);
         let mut cx = cx;
+        // what this turn scrubs content with: the agent's, and for a sub-agent also its parent's
+        let mut redactor = Arc::clone(&agent.redactor);
+        let mut redact_content = agent.redact_content;
         if let Some(child) = child {
+            if let Some(parent) = &child.redaction {
+                redactor = Arc::new(agent.redactor.merged(parent));
+                redact_content = true;
+            }
             fn cap<T: Ord + Copy>(own: Option<T>, parent: Option<T>) -> Option<T> {
                 match (own, parent) {
                     (Some(a), Some(b)) => Some(a.min(b)),
@@ -377,6 +391,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 .with_depth(child.depth)
                 .with_inherited_approver(child.approver);
         }
+        // the approval rules this turn applies: its agent's, and no looser than its ancestors' (D79)
+        let own_approval = &agent.config.approval;
+        let approval_max =
+            stricter_limit(own_approval.max_approvals_per_turn, tool_state.approval_max);
+        let auto_deny =
+            own_approval.repeat_denied == RepeatDenied::AutoDeny || tool_state.auto_deny;
+        let tool_state = tool_state
+            .with_redaction(redact_content.then(|| Arc::clone(&redactor)))
+            .with_approval_rules(approval_max, auto_deny);
         let budget = &budget;
         let max_steps = input
             .overrides
@@ -392,6 +415,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let limit = Self::limit_for(&agent, &slot);
         Ok(Self {
             agent,
+            redactor,
+            redact_content,
             emitter,
             stop,
             cx,
@@ -628,7 +653,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             record = record.with_retry_of(of);
         }
         binding.wrote = true;
-        let redactor = &self.agent.redactor;
+        let redactor = &self.redactor;
         binding
             .session
             .append(record)
@@ -670,8 +695,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
             return Some(Ending::Fail(error));
         }
         for exchange in exchanges {
-            let shown = if self.agent.redact_content {
-                scrub_exchange(&self.agent.redactor, exchange)
+            let shown = if self.redact_content {
+                scrub_exchange(&self.redactor, exchange)
             } else {
                 exchange.clone()
             };
@@ -697,8 +722,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
     // ---------------------------------------------------------------- scrubbing
 
     fn clean(&self, text: &str) -> String {
-        if self.agent.redact_content {
-            self.agent.redactor.scrub(text).into_owned()
+        if self.redact_content {
+            self.redactor.scrub(text).into_owned()
         } else {
             text.to_owned()
         }
@@ -723,7 +748,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 
     fn clean_ai(&self, message: &AiMessage) -> AiMessage {
-        if !self.agent.redact_content {
+        if !self.redact_content {
             return message.clone();
         }
         let mut out = message.clone();
@@ -732,7 +757,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         out.tool_calls = message
             .tool_calls
             .iter()
-            .map(|call| scrub_call(&self.agent.redactor, call))
+            .map(|call| scrub_call(&self.redactor, call))
             .collect();
         out
     }
@@ -741,7 +766,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     fn stored_size(&self, ai: &AiMessage) -> usize {
         let json_len =
             |message: &AiMessage| serde_json::to_vec(message).map_or(0, |bytes| bytes.len());
-        if self.agent.redact_content {
+        if self.redact_content {
             json_len(&self.clean_ai(ai))
         } else {
             json_len(ai)
@@ -754,8 +779,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let mut limit = RECORD_CAP;
         loop {
             cut_at_boundary(&mut ai.text, limit);
-            if self.agent.redact_content {
-                let hold = self.agent.redactor.hold_from(&ai.text);
+            if self.redact_content {
+                let hold = self.redactor.hold_from(&ai.text);
                 ai.text.truncate(hold);
             }
             let size = serde_json::to_vec(&*ai).map_or(0, |bytes| bytes.len());
@@ -769,11 +794,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
     fn clean_step(&self, step: &Step) -> Step {
         let mut out = step.clone();
         out.message = self.clean_ai(&step.message);
-        if self.agent.redact_content {
+        if self.redact_content {
             out.tools = step
                 .tools
                 .iter()
-                .map(|exchange| scrub_exchange(&self.agent.redactor, exchange))
+                .map(|exchange| scrub_exchange(&self.redactor, exchange))
                 .collect();
         }
         out
@@ -801,8 +826,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     fn hook_stop(&self, stop: HookStop) -> Ending {
         Ending::Stop(StopReason::Hook {
-            code: self.agent.redactor.scrub(&stop.code).into_owned(),
-            message: self.agent.redactor.scrub(&stop.message).into_owned(),
+            code: self.redactor.scrub(&stop.code).into_owned(),
+            message: self.redactor.scrub(&stop.message).into_owned(),
         })
     }
 
@@ -920,7 +945,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         // what is stored: the message with every text-bearing part scrubbed when content is scrubbed (D55). The
         // cap is checked on that copy, because a redactor can make the text longer.
-        let stored_human = if self.agent.redact_content {
+        let stored_human = if self.redact_content {
             let content = human
                 .content
                 .iter()
@@ -1154,7 +1179,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     pool: &self.agent.pool,
                     requirements: &self.agent.requirements,
                     same_tier_only: config.fallback.same_tier_only,
-                    redactor: self.agent.redact_content.then_some(&self.agent.redactor),
+                    redactor: self.redact_content.then_some(&self.redactor),
                     turn: self.turn_id.as_str(),
                     calls_left: config
                         .budget
@@ -1319,8 +1344,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 emitter: &self.emitter,
                 tags: &config.reasoning.think_tags,
                 reasoning_model: self.reasoning_model,
-                redactor: &self.agent.redactor,
-                redact_content: self.agent.redact_content,
+                redactor: &self.redactor,
+                redact_content: self.redact_content,
             };
             call_model(&env, &request).await
         };
@@ -1643,8 +1668,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let (run_calls, extra) = ai.tool_calls.split_at(split);
         let sink = {
             let emitter = self.emitter.clone();
-            let redactor = Arc::clone(&self.agent.redactor);
-            let scrub = self.agent.redact_content;
+            let redactor = Arc::clone(&self.redactor);
+            let scrub = self.redact_content;
             EventSink::new(move |event| {
                 let event = if scrub {
                     scrub_event(&redactor, event)
@@ -1685,8 +1710,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 AgentEvent::ToolFinished(exchange.clone()),
             );
             for event in [started, finished] {
-                let event = if self.agent.redact_content {
-                    scrub_event(&self.agent.redactor, event)
+                let event = if self.redact_content {
+                    scrub_event(&self.redactor, event)
                 } else {
                     event
                 };

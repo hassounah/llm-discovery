@@ -32,7 +32,7 @@ use crate::agent::TurnContext;
 use crate::config::{AgentConfig, Notices, OutputCap, ToolExecution};
 use crate::dispatch::{
     ActiveSkills, Dispatched, Dispatcher, EventSink, Offered, Prepared, ToolEntry, ToolOrigin,
-    TurnState,
+    TurnState, stricter_limit,
 };
 use crate::event::{AgentEvent, Warning};
 use crate::ids::{BoxFuture, CallId, ToolName};
@@ -620,10 +620,17 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
 
     /// Whether the turn has used its approvals (D79).
     fn approval_limit_reached(&self, env: &Env<'_, C>) -> bool {
-        self.config
-            .approval
-            .max_approvals_per_turn
+        self.approval_max(env)
             .is_some_and(|max| env.state.approvals.load(Ordering::SeqCst) >= max)
+    }
+
+    /// The approval limit that applies: this agent's, or an ancestor's when that is stricter (the counter is
+    /// shared with them, so their limit is the one a child may not outrun).
+    fn approval_max(&self, env: &Env<'_, C>) -> Option<u32> {
+        stricter_limit(
+            self.config.approval.max_approvals_per_turn,
+            env.state.approval_max,
+        )
     }
 
     /// Asks the approver (D79). `Err` is a call that is finished without running.
@@ -638,10 +645,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
     ) -> Result<ApprovalDecision, ToolExchange> {
         let approval = &self.config.approval;
         // check and count in one step: the counter is shared with the sub-agents, which ask in parallel
-        if !env
-            .state
-            .try_count_approval(approval.max_approvals_per_turn)
-        {
+        if !env.state.try_count_approval(self.approval_max(env)) {
             return Err(unrun(call.clone(), DenyReason::ApprovalLimit));
         }
         let (shown_call, shown_reason) = if self.config.redact_content {
@@ -705,7 +709,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         }
         let approval = &self.config.approval;
         let key = repeat_key(&call);
-        if approval.repeat_denied == RepeatDenied::AutoDeny && env.state.was_denied(&key) {
+        let auto_deny = approval.repeat_denied == RepeatDenied::AutoDeny || env.state.auto_deny;
+        if auto_deny && env.state.was_denied(&key) {
             return Admission::Done(unrun(call, DenyReason::RepeatDenied));
         }
 

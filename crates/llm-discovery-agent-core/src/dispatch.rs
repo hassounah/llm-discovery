@@ -223,12 +223,46 @@ pub(crate) struct TurnState {
     pub(crate) sub_agent_limit: Option<u32>,
     /// What running children have reserved of this turn's budget (D107).
     pub(crate) reserved: Mutex<crate::sub::Ledger>,
+    /// The redactor this turn scrubs content with, when it scrubs content (`redact_content`): what a sub-agent's
+    /// turn inherits, so a parent's secret never shows in the child's events.
+    pub(crate) redaction: Option<Arc<crate::redact::Redactor>>,
+    /// The most approvals a turn may ask for that the turn's agent and its ancestors allow together: the
+    /// stricter of theirs (D79). A child's dispatcher takes the stricter of this and its own.
+    pub(crate) approval_max: Option<u32>,
+    /// Whether the turn's agent or an ancestor auto-denies a repeat of a denied call (D79).
+    pub(crate) auto_deny: bool,
+}
+
+/// The stricter of two limits: the smaller one, where `None` is no limit.
+pub(crate) fn stricter_limit(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
 }
 
 impl TurnState {
     /// A fresh state.
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the approval rules the turn applies: its agent's, made stricter by its ancestors'.
+    #[must_use]
+    pub(crate) fn with_approval_rules(mut self, max: Option<u32>, auto_deny: bool) -> Self {
+        self.approval_max = max;
+        self.auto_deny = auto_deny;
+        self
+    }
+
+    /// Sets the redactor children inherit.
+    #[must_use]
+    pub(crate) fn with_redaction(
+        mut self,
+        redaction: Option<Arc<crate::redact::Redactor>>,
+    ) -> Self {
+        self.redaction = redaction;
+        self
     }
 
     /// Sets the sub-agent call limit.
@@ -247,6 +281,8 @@ impl TurnState {
             denied: Arc::clone(&self.denied),
             sub_agent_calls: Arc::clone(&self.sub_agent_calls),
             sub_agent_limit: self.sub_agent_limit,
+            approval_max: self.approval_max,
+            auto_deny: self.auto_deny,
             ..Self::default()
         }
     }

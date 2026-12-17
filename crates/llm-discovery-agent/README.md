@@ -249,7 +249,7 @@ tools) that the model loads when it needs it.
 - **Trust.** The app assigns it, never the skill's content. A `SkillSet` or `ListedSkill` is `Untrusted` unless
   you say `Trusted`. A trusted skill is your own instruction: its body is not fenced, it can be always loaded into
   the system prompt, and loading it unlocks its tools. An untrusted skill is data: its metadata is checked, its
-  size is capped lower, its body is fenced, it is never system text, and it unlocks no tool unless your policy
+  size is capped lower, its body is fenced, it never becomes your own instruction (its catalogue line is listed in the system prompt, inside a fence), and it unlocks no tool unless your policy
   allows it. Mark a source trusted only if you would let its authors write your system prompt.
 - **The catalogue.** The model sees a list of names and one-line descriptions, within `catalogue_budget`.
 - **`load_skill`.** The model asks for a skill by name, and gets its body as a tool result. A skill that is hidden
@@ -268,14 +268,15 @@ The library supplies the seams; sandboxing tools and deciding who may do what st
 
 What the library guarantees:
 
-- A marked tool is always asked about, and a missing or silent approver is a denial. An approval timeout is a
-  denial. Approvers see sanitized arguments (`display_arguments`).
+- A tool marked `requires_approval` is asked about, except that with `trust_tool_hints(false)` a local tool's own
+  mark is ignored (a tool from an untrusted source is still asked). A missing or silent approver is a denial. An
+  approval timeout is a denial. Approvers see sanitized arguments (`display_arguments`).
 - The model is untrusted input: only a valid tool name is logged, arguments are never logged, and
   a hidden, gated or unknown tool is refused with the same text.
 - Summaries, tool output marked untrusted, and sub-agent tasks are fenced, and each fence strips its own tags
   from what it encloses.
 - Overriding a fence or notice text weakens the defence: keep the tag pair, and keep the text telling the model that fenced content is data.
-- One `Redactor` holds the registered secrets (at least 8 bytes) and the built-in key patterns, and it is applied in three places, each with its own switch. First, always scrubbed, with no switch: a tool's refusal or failure text, a model failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a turn reports (a third-party store can put anything in it). Notices are your own text and file paths are not secrets, so neither is scrubbed. Second, message text and reasoning in events and outcomes, tool arguments, output and errors, and the human input a store keeps are scrubbed only with `redact_content(true)`, which is off by default. Third, session files are scrubbed only when the `FileStore` is given the agent's redactor (`FileStore::builder(..).redactor(agent.redactor())`), and not otherwise.
+- One `Redactor` holds the registered secrets (at least 8 bytes) and the built-in key patterns, and it is applied in three places, each with its own switch. First, always scrubbed, with no switch: a tool's refusal or failure text, a model failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a turn reports (a third-party store can put anything in it). Notices are your own text and file paths are not secrets, so neither is scrubbed. Second, message text and reasoning in events and outcomes, tool arguments, output and errors, and the human input a store keeps are scrubbed only with `redact_content(true)`, which is off by default. Third, session files are scrubbed only when the `FileStore` is given the agent's redactor (`FileStore::builder(..).redactor(agent.redactor())`), and not otherwise. The built-in patterns are exactly three: `Bearer <token>`; `sk-` followed by 20 or more key characters (not preceded by a letter or digit); and `name=value` where the name ends in `token`, `password`, `passwd`, `secret`, `api_key` or `apikey` (any case). A credential written as JSON (`"password": "..."`) is not matched by a pattern: register it as a literal. A sub-agent scrubs with its parent's redactor too when the parent has `redact_content(true)`, including the events it forwards to the parent.
 - Content is never logged. `Debug` of the agent, pool, session, store and skills prints no key and no content.
 - Context overflow is refused rather than cut silently, and an unknown window is treated as small.
 - Records and keys: the pool takes only records you give it, a refresh is limited to known origins, and new
