@@ -27,7 +27,7 @@ use unix::Root;
 use self::envelope::encode;
 use self::generation::{
     Cause, GenerationHeader, Head, create_generation, gen_name, list_generations, lock_name,
-    parse_head_name, read_head, write_head,
+    new_incarnation, parse_head_name, read_head, write_head,
 };
 use self::recover::{Found, MAX_TRUSTED_SEQ, finish_removal, recover, scan_generation, window_of};
 use super::project::open_turn;
@@ -40,7 +40,7 @@ use crate::redact::Redactor;
 use crate::session::SkipReason;
 
 /// Whether two stats name one file. Without inode numbers (not unix) every pair counts as the same file and
-/// only the size is compared.
+/// only the size is compared; the head's incarnation token then tells a recreated session (`Inner::revalidate`).
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -243,6 +243,16 @@ struct Writer {
     /// The size of the file after our last write. Another store appending to the same file makes the real size
     /// larger, which is how a stale writer is found (`Inner::revalidate`).
     len: u64,
+    /// The session's incarnation token as the head had it when the writer was made: a removed and created again
+    /// session has another one, however alike its files look (no inode numbers off unix). None for a head an
+    /// older version wrote, which is judged by the other checks alone.
+    incarnation: Option<u64>,
+}
+
+/// The generation a switch starts, and the incarnation token its head carries.
+struct NextGeneration {
+    number: u32,
+    incarnation: Option<u64>,
 }
 
 /// A session's slot: the state behind a mutex. Every operation on a session runs inside a blocking closure that
@@ -308,6 +318,11 @@ fn lock_state(slot: &Slot) -> MutexGuard<'_, State> {
 ///
 /// A `FileStore` orders its loads and appends for each session, so a load never reads a half-finished append of
 /// the same session. A [`HistoryStore`] written by someone else has to give the same guarantee itself.
+///
+/// Each session carries a random incarnation token in its head, made when the session is created and again when it
+/// is created after a `remove`. A store that cached a writer checks it before every append, so a session that
+/// another store removed and created again is never written through the old file, on every platform. The token
+/// is not a secret and is not logged.
 ///
 /// `Debug` shows the root and the settings.
 ///
@@ -526,7 +541,7 @@ impl Inner {
         repair: bool,
     ) -> Result<(State, SessionState, LoadReport), StoreError> {
         let found = recover(&self.root, id, self.recovery, self.retention, repair)?;
-        let (generation, scanned, mut report) = match found {
+        let (generation, incarnation, scanned, mut report) = match found {
             Found::Absent => {
                 return Ok((
                     State::Absent,
@@ -536,9 +551,10 @@ impl Inner {
             }
             Found::Present {
                 generation,
+                incarnation,
                 scanned,
                 report,
-            } => (generation, scanned, report),
+            } => (generation, incarnation, scanned, report),
         };
         let name = gen_name(id, generation);
         // Without the lock this is a read: no file is opened for writing and no torn line is ended.
@@ -582,6 +598,7 @@ impl Inner {
                     file,
                     last_seq: scanned.max_seq,
                     len,
+                    incarnation,
                 })
             }
             None => State::Unopened,
@@ -656,7 +673,8 @@ impl Inner {
             State::Open(writer) => {
                 matches!(
                     read_head(&self.root, id)?,
-                    Head::Valid { generation, removed: false } if generation == writer.generation
+                    Head::Valid { generation, removed: false, incarnation }
+                        if generation == writer.generation && incarnation == writer.incarnation
                 ) && self.writer_is_current(id, writer)
             }
             State::Absent | State::Unopened => false,
@@ -729,7 +747,12 @@ impl Inner {
         state: &mut State,
         record: Record,
     ) -> Result<(), StoreError> {
-        self.start_generation(id, state, 1, Cause::Create, 0, vec![record])
+        // a session is created here, and only here (and again after a remove): a new incarnation
+        let to = NextGeneration {
+            number: 1,
+            incarnation: Some(new_incarnation()),
+        };
+        self.start_generation(id, state, to, Cause::Create, 0, vec![record])
     }
 
     /// The atomic switch of D87 for a `Reset` or a `Compaction`: a new generation file with the kept records
@@ -741,9 +764,10 @@ impl Inner {
         cause_record: Record,
         kept_from: Option<Seq>,
     ) -> Result<(), StoreError> {
-        let (current, last_seq) = match state {
-            State::Open(writer) => (writer.generation, writer.last_seq),
-            _ => (0, 0),
+        // a reset or a compaction is the same session: the token goes on unchanged
+        let (current, last_seq, incarnation) = match state {
+            State::Open(writer) => (writer.generation, writer.last_seq, writer.incarnation),
+            _ => (0, 0, None),
         };
         let next = current
             .checked_add(1)
@@ -769,19 +793,27 @@ impl Inner {
             Record::Compaction { .. } => Cause::Compaction,
             _ => Cause::Reset,
         };
-        self.start_generation(id, state, next, cause, last_seq, records)
+        let to = NextGeneration {
+            number: next,
+            incarnation,
+        };
+        self.start_generation(id, state, to, cause, last_seq, records)
     }
 
-    /// Writes generation `next`, points the head at it, and makes it the writer.
+    /// Writes generation `to.number`, points the head at it, and makes it the writer.
     fn start_generation(
         &self,
         id: &SessionId,
         state: &mut State,
-        next: u32,
+        to: NextGeneration,
         cause: Cause,
         prev_last_seq: u64,
         records: Vec<Record>,
     ) -> Result<(), StoreError> {
+        let NextGeneration {
+            number: next,
+            incarnation,
+        } = to;
         let mut lines = Vec::with_capacity(records.len());
         let mut last_seq = prev_last_seq;
         for record in &records {
@@ -791,7 +823,7 @@ impl Inner {
         let header =
             GenerationHeader::new(id, next, cause, prev_last_seq, Timestamp::now().as_millis());
         let file = create_generation(&self.root, id, next, &header, &lines)?;
-        write_head(&self.root, id, next, false)?;
+        write_head(&self.root, id, next, false, incarnation)?;
         let len = file
             .metadata()
             .map_err(|e| StoreError::io("inspect", self.root.file_path(&gen_name(id, next)), e))?
@@ -801,6 +833,7 @@ impl Inner {
             file,
             last_seq,
             len,
+            incarnation,
         });
         if self.retention == Retention::Current {
             // The switch is committed: a failed cleanup is a warning, and the next open finishes it.
@@ -831,7 +864,7 @@ impl Inner {
         let slot = self.slot(id);
         let mut guard = lock_state(&slot);
         *guard = State::Unopened;
-        write_head(&self.root, id, 0, true)?;
+        write_head(&self.root, id, 0, true, None)?;
         finish_removal(&self.root, id)?;
         *guard = State::Absent;
         Ok(())
@@ -854,5 +887,100 @@ impl Inner {
         }
         ids.sort();
         Ok(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_discovery_client::Message;
+
+    use super::*;
+    use crate::ids::TurnId;
+
+    /// The cached writer is dropped when the head names another incarnation, even though the generation, the
+    /// file and its size are all as the writer left them. This is what finds a removed and created again
+    /// session where there are no inode numbers (Windows), and it is checked here on every platform.
+    #[tokio::test]
+    async fn a_head_with_another_incarnation_drops_the_cached_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::builder(dir.path().join("sessions"))
+            .build()
+            .unwrap();
+        let id = SessionId::new("token").unwrap();
+        store
+            .append(
+                &id,
+                NewRecord::message(TurnId::generate(), Message::human("one")),
+            )
+            .await
+            .unwrap();
+        let inner = &store.inner;
+        let slot = inner.slot(&id);
+        let token = match read_head(&inner.root, &id).unwrap() {
+            Head::Valid {
+                incarnation: Some(token),
+                removed: false,
+                ..
+            } => token,
+            other => panic!("a created session has a head with a token, got {other:?}"),
+        };
+
+        {
+            let mut state = lock_state(&slot);
+            assert!(matches!(&*state, State::Open(_)));
+            inner.revalidate(&id, &mut state).unwrap();
+            assert!(
+                matches!(&*state, State::Open(_)),
+                "an unchanged head keeps the writer"
+            );
+        }
+
+        // the same generation, the same file, another token
+        write_head(&inner.root, &id, 1, false, Some(token ^ 1)).unwrap();
+        {
+            let mut state = lock_state(&slot);
+            inner.revalidate(&id, &mut state).unwrap();
+            assert!(
+                matches!(&*state, State::Unopened),
+                "another incarnation forgets the writer"
+            );
+        }
+    }
+
+    /// A head with no token (written by an older version) is judged by the generation, the file and its size
+    /// alone: a writer opened from it stays cached while nothing changes.
+    #[tokio::test]
+    async fn a_head_without_a_token_keeps_the_cached_writer_while_nothing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::builder(dir.path().join("sessions"))
+            .build()
+            .unwrap();
+        let id = SessionId::new("old").unwrap();
+        store
+            .append(
+                &id,
+                NewRecord::message(TurnId::generate(), Message::human("one")),
+            )
+            .await
+            .unwrap();
+        let inner = &store.inner;
+        // rewrite the head as an older version wrote it, then drop the writer and open it again from that head
+        write_head(&inner.root, &id, 1, false, None).unwrap();
+        let slot = inner.slot(&id);
+        *lock_state(&slot) = State::Unopened;
+        store
+            .append(
+                &id,
+                NewRecord::message(TurnId::generate(), Message::human("two")),
+            )
+            .await
+            .unwrap();
+        let mut state = lock_state(&slot);
+        match &*state {
+            State::Open(writer) => assert_eq!(writer.incarnation, None),
+            _ => panic!("the append opened a writer"),
+        }
+        inner.revalidate(&id, &mut state).unwrap();
+        assert!(matches!(&*state, State::Open(_)));
     }
 }

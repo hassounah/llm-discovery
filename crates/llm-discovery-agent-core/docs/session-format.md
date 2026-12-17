@@ -25,11 +25,19 @@ only once the head names it.
 ## The head
 
 ```json
-{"format":"llm-discovery-agent/head","version":1,"session":"demo","generation":2,"crc32":"5e1f0a77"}
+{"format":"llm-discovery-agent/head","version":1,"session":"demo","generation":2,"incarnation":"a9f426b903d5c67a","crc32":"e2e4fe15"}
 ```
 
 The `crc32` covers the exact bytes of the line before `,"crc32"`, as written. A removed session leaves a
 **tombstone** until its files are gone: `"generation":0,"removed":true`.
+
+`incarnation` is an optional field of 16 hex digits: a random token that tells one creation of a session from
+another. A session gets a token when it is created, and again when it is created after a `remove`; new generations
+(a `Reset` or a `Compaction`) carry it on unchanged, and a head rewritten by recovery gets a new one. A store checks
+it, together with the generation, the file and its size, before it writes through a cached writer, so a session that
+another store removed and created again is never written through the old file, on any platform. It is not a secret
+and is not logged. A head with no `incarnation` (written by a version that had none) is valid, and is judged by the
+other checks alone; a reader that does not know the field ignores it, so the head's `version` stays 1.
 
 ## A generation file
 
@@ -80,8 +88,8 @@ deletes every generation below the head. A failed delete after a committed switc
 file stays and the next open tries again.
 
 An append first takes the session's lock for its own length (or uses the one a `Session` holds), then checks that the
-head still names the generation its cached writer holds. If another process or store switched generations, the
-writer is dropped and recovery runs again.
+head still names the generation and the incarnation its cached writer holds. If another process or store switched
+generations, or removed the session and created it again, the writer is dropped and recovery runs again.
 
 ## Reading and recovery
 

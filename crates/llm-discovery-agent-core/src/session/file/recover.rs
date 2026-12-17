@@ -6,8 +6,8 @@ use std::path::Path;
 
 use super::envelope::{Decoded, LineReader, MAX_LINE_BYTES, Next, decode};
 use super::generation::{
-    GenerationHeader, Head, gen_name, head_name, head_tmp_name, list_generations, read_head,
-    write_head,
+    GenerationHeader, Head, gen_name, head_name, head_tmp_name, list_generations, new_incarnation,
+    read_head, write_head,
 };
 use super::{OpenHow, Recovery, Retention, Root, is_not_found};
 use crate::error::StoreError;
@@ -208,6 +208,8 @@ pub(super) enum Found {
     /// A current generation. `report` holds orphans and `head_recovered`; the caller adds the scan's findings.
     Present {
         generation: u32,
+        /// The session's incarnation token, from the head (none for a head an older version wrote).
+        incarnation: Option<u64>,
         scanned: Scanned,
         report: LoadReport,
     },
@@ -282,7 +284,11 @@ pub(super) fn recover(
             }
             Ok(Found::Absent)
         }
-        Head::Valid { generation, .. } => {
+        Head::Valid {
+            generation,
+            incarnation,
+            ..
+        } => {
             if repair {
                 let generations = list_generations(root, id)?;
                 let orphans: Vec<u32> = generations
@@ -318,6 +324,7 @@ pub(super) fn recover(
             })?;
             Ok(Found::Present {
                 generation,
+                incarnation,
                 scanned,
                 report,
             })
@@ -371,12 +378,16 @@ pub(super) fn recover(
                     SkipReason::MissingGeneration,
                 ));
             }
+            // A head written again from the files is a new token: a store that cached a writer under the old
+            // head sees the change and opens the session again.
+            let incarnation = repair.then(new_incarnation);
             if repair {
-                write_head(root, id, generation, false)?;
+                write_head(root, id, generation, false, incarnation)?;
             }
             report.head_recovered = true;
             Ok(Found::Present {
                 generation,
+                incarnation,
                 scanned,
                 report,
             })

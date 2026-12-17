@@ -3,8 +3,12 @@
 //! A session is `<id>.head`, `<id>.lock` and one or more `<id>.g<NNNNNN>.jsonl`. A generation exists only once
 //! the head names it.
 
+use std::collections::hash_map::RandomState;
 use std::fs::File;
+use std::hash::BuildHasher;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -121,8 +125,13 @@ pub(super) enum Head {
     Missing,
     /// There is one, and it does not check out.
     Invalid,
-    /// A valid head. `removed` marks a tombstone.
-    Valid { generation: u32, removed: bool },
+    /// A valid head. `removed` marks a tombstone. `incarnation` is the session's token (none in a head written
+    /// by a version that had no token, and in a tombstone).
+    Valid {
+        generation: u32,
+        removed: bool,
+        incarnation: Option<u64>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -133,16 +142,39 @@ struct HeadFile {
     generation: u32,
     #[serde(default)]
     removed: bool,
+    /// 16 hex digits. Optional: a head from an older version has none, and an older reader ignores it.
+    #[serde(default)]
+    incarnation: Option<String>,
+}
+
+/// A fresh incarnation token: 64 bits from the clock, a counter and the standard library's random hash keys. It
+/// tells one creation of a session from another (a removed and created again session), so a store that cached
+/// a writer of the first never writes through it. It is not a secret and is never logged.
+pub(super) fn new_incarnation() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(0));
+    let salt = nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(40);
+    RandomState::new().hash_one(salt)
 }
 
 /// The head line for `generation` (or a tombstone), with its newline. The CRC covers every byte before
-/// `,"crc32"`, as written.
-pub(super) fn head_line(id: &SessionId, generation: u32, removed: bool) -> Vec<u8> {
+/// `,"crc32"`, as written. `incarnation` is left out of a tombstone.
+pub(super) fn head_line(
+    id: &SessionId,
+    generation: u32,
+    removed: bool,
+    incarnation: Option<u64>,
+) -> Vec<u8> {
     let mut body = format!(
         r#"{{"format":"{HEAD_FORMAT}","version":{FORMAT_VERSION},"session":"{}","generation":{}"#,
         id.as_str(),
         if removed { 0 } else { generation },
     );
+    if let (Some(token), false) = (incarnation, removed) {
+        body.push_str(&format!(r#","incarnation":"{token:016x}""#));
+    }
     if removed {
         body.push_str(r#","removed":true"#);
     }
@@ -185,14 +217,27 @@ pub(super) fn parse_head(id: &SessionId, line: &[u8]) -> Head {
         return Head::Valid {
             generation: 0,
             removed: true,
+            incarnation: None,
         };
     }
     if parsed.generation == 0 {
         return Head::Invalid;
     }
+    let incarnation = match parsed.incarnation.as_deref() {
+        None => None,
+        // exactly the 16 lowercase hex digits this version writes; anything else is not a head of ours
+        Some(hex) if hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            match u64::from_str_radix(hex, 16) {
+                Ok(token) => Some(token),
+                Err(_) => return Head::Invalid,
+            }
+        }
+        Some(_) => return Head::Invalid,
+    };
     Head::Valid {
         generation: parsed.generation,
         removed: false,
+        incarnation,
     }
 }
 
@@ -221,12 +266,13 @@ pub(super) fn write_head(
     id: &SessionId,
     generation: u32,
     removed: bool,
+    incarnation: Option<u64>,
 ) -> Result<(), StoreError> {
     let tmp = head_tmp_name(id);
     root.remove(&tmp)?;
     let mut file = root.open_file(&tmp, OpenHow::CreateNew)?;
     let path = root.file_path(&tmp);
-    file.write_all(&head_line(id, generation, removed))
+    file.write_all(&head_line(id, generation, removed, incarnation))
         .map_err(|e| StoreError::io("write", &path, e))?;
     file.sync_all()
         .map_err(|e| StoreError::io("sync", &path, e))?;
@@ -308,7 +354,8 @@ mod tests {
     #[test]
     fn a_head_line_has_the_documented_shape_and_checks_out() {
         let s = id("demo");
-        let line = String::from_utf8(head_line(&s, 2, false)).unwrap();
+        // a head with no incarnation is what an older version wrote: it still reads
+        let line = String::from_utf8(head_line(&s, 2, false, None)).unwrap();
         assert!(line.starts_with(
             r#"{"format":"llm-discovery-agent/head","version":1,"session":"demo","generation":2,"crc32":""#
         ));
@@ -317,21 +364,52 @@ mod tests {
             parse_head(&s, line.as_bytes()),
             Head::Valid {
                 generation: 2,
-                removed: false
+                removed: false,
+                incarnation: None
             }
         );
     }
 
     #[test]
+    fn an_incarnation_token_round_trips_and_is_checked_by_the_crc() {
+        let s = id("demo");
+        let line = String::from_utf8(head_line(&s, 3, false, Some(0x00ab_cdef_0123_4567))).unwrap();
+        assert!(line.contains(r#""generation":3,"incarnation":"00abcdef01234567","crc32""#));
+        assert_eq!(
+            parse_head(&s, line.as_bytes()),
+            Head::Valid {
+                generation: 3,
+                removed: false,
+                incarnation: Some(0x00ab_cdef_0123_4567)
+            }
+        );
+        // a token changed on disk breaks the CRC; a token that is not 16 hex digits is not a head of ours
+        let forged = line.replace("00abcdef01234567", "00abcdef01234568");
+        assert_eq!(parse_head(&s, forged.as_bytes()), Head::Invalid);
+        let body = r#"{"format":"llm-discovery-agent/head","version":1,"session":"demo","generation":3,"incarnation":"xyz""#;
+        let bad = format!("{body},\"crc32\":\"{}\"}}", crc_hex(body.as_bytes()));
+        assert_eq!(parse_head(&s, bad.as_bytes()), Head::Invalid);
+    }
+
+    #[test]
+    fn a_new_token_differs_from_the_last_and_a_tombstone_carries_none() {
+        assert_ne!(new_incarnation(), new_incarnation());
+        let s = id("demo");
+        let line = String::from_utf8(head_line(&s, 7, true, Some(5))).unwrap();
+        assert!(!line.contains("incarnation"));
+    }
+
+    #[test]
     fn a_tombstone_has_generation_zero_and_removed() {
         let s = id("demo");
-        let line = String::from_utf8(head_line(&s, 7, true)).unwrap();
+        let line = String::from_utf8(head_line(&s, 7, true, None)).unwrap();
         assert!(line.contains(r#""generation":0,"removed":true,"crc32""#));
         assert_eq!(
             parse_head(&s, line.as_bytes()),
             Head::Valid {
                 generation: 0,
-                removed: true
+                removed: true,
+                incarnation: None
             }
         );
     }
@@ -339,9 +417,9 @@ mod tests {
     #[test]
     fn a_damaged_head_is_invalid() {
         let s = id("demo");
-        let good = String::from_utf8(head_line(&s, 2, false)).unwrap();
+        let good = String::from_utf8(head_line(&s, 2, false, None)).unwrap();
         let flipped = good.replace("\"generation\":2", "\"generation\":3");
-        let other_session = String::from_utf8(head_line(&id("other"), 2, false)).unwrap();
+        let other_session = String::from_utf8(head_line(&id("other"), 2, false, None)).unwrap();
         let wrong_version = {
             let body = r#"{"format":"llm-discovery-agent/head","version":2,"session":"demo","generation":2"#;
             format!("{body},\"crc32\":\"{}\"}}", crc_hex(body.as_bytes()))

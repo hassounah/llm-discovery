@@ -108,6 +108,17 @@ fn head(session: &str, generation: u32) -> String {
     )
 }
 
+/// A head line as this version writes it: the generation, the incarnation token, then the CRC.
+fn head_with_token(session: &str, generation: u32, token: &str) -> String {
+    let body = format!(
+        r#"{{"format":"llm-discovery-agent/head","version":1,"session":"{session}","generation":{generation},"incarnation":"{token}""#
+    );
+    format!(
+        r#"{body},"crc32":"{:08x}"}}"#,
+        crc32fast::hash(body.as_bytes())
+    )
+}
+
 fn tombstone(session: &str) -> String {
     let body = format!(
         r#"{{"format":"llm-discovery-agent/head","version":1,"session":"{session}","generation":0,"removed":true"#
@@ -273,7 +284,11 @@ async fn the_line_is_a_crc_envelope_around_the_record() {
     assert_eq!(second, frame(&rec_json(&r)));
     assert!(lines.next().is_none());
     let head_text = fs::read_to_string(head_path(&d.root, "shape")).unwrap();
-    assert_eq!(head_text, format!("{}\n", head("shape", 1)));
+    let token = incarnation_of(&d.root, "shape").expect("a created session has a token");
+    assert_eq!(
+        head_text,
+        format!("{}\n", head_with_token("shape", 1, &token))
+    );
 }
 
 #[tokio::test]
@@ -926,7 +941,19 @@ async fn a_corrupt_head_takes_the_highest_valid_generation_when_tolerant_and_fai
         let (state, report) = load(&store_in(&d.root), "badhead").await;
         assert!(report.head_recovered);
         assert_eq!((state.generation, seqs(&state)), (2, vec![4, 5]));
-        assert_eq!(fs::read(&head_file).unwrap(), good, "the head is rewritten");
+        // the head is rewritten from the files, with a new incarnation token (a store that cached a writer under
+        // the old head opens the session again)
+        let token = incarnation_of(&d.root, "badhead").expect("a rewritten head has a token");
+        assert_eq!(
+            fs::read_to_string(&head_file).unwrap(),
+            format!("{}\n", head_with_token("badhead", 2, &token)),
+            "the head is rewritten"
+        );
+        assert_ne!(
+            fs::read(&head_file).unwrap(),
+            good,
+            "and the token is a new one"
+        );
         let (_, again) = load(&store_in(&d.root), "badhead").await;
         assert!(!again.head_recovered);
     }
@@ -1444,6 +1471,90 @@ async fn m2_a_removed_and_recreated_session_is_not_written_through_a_stale_write
     assert_eq!(seqs(&state), vec![1, 2]);
 }
 
+/// The incarnation token of a session's head, as written (16 hex digits), or none.
+fn incarnation_of(root: &Path, session: &str) -> Option<String> {
+    let head = fs::read_to_string(head_path(root, session)).unwrap();
+    let rest = head.split(r#""incarnation":""#).nth(1)?;
+    Some(rest.split('"').next().unwrap().to_owned())
+}
+
+/// A new session gets a token; appends, a compaction and a reset (new generations of the same session) keep it;
+/// a session removed and created again gets another.
+#[tokio::test]
+async fn the_incarnation_token_is_minted_on_create_and_kept_through_generations() {
+    let d = dir();
+    let store = store_in(&d.root);
+    let s = id("inc");
+    put(&store, &s, "one").await;
+    let token = incarnation_of(&d.root, "inc").expect("a created session has a token");
+    assert_eq!(token.len(), 16);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    put(&store, &s, "two").await;
+    assert_eq!(
+        incarnation_of(&d.root, "inc").as_deref(),
+        Some(token.as_str())
+    );
+    store
+        .append(
+            &s,
+            NewRecord::compaction("summary", Seq(2), CompactionStats::new(1, 10, 3)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        d.root.join("inc.g000002.jsonl").exists(),
+        "a new generation"
+    );
+    assert_eq!(
+        incarnation_of(&d.root, "inc").as_deref(),
+        Some(token.as_str())
+    );
+    store.append(&s, NewRecord::Reset).await.unwrap();
+    assert!(
+        d.root.join("inc.g000003.jsonl").exists(),
+        "another generation"
+    );
+    assert_eq!(
+        incarnation_of(&d.root, "inc").as_deref(),
+        Some(token.as_str())
+    );
+    // another store, and a load, change nothing
+    put(&store_in(&d.root), &s, "three").await;
+    assert_eq!(
+        incarnation_of(&d.root, "inc").as_deref(),
+        Some(token.as_str())
+    );
+    // removed and created again: a different session
+    store.remove(&s).await.unwrap();
+    put(&store, &s, "again").await;
+    let again = incarnation_of(&d.root, "inc").expect("the new session has a token");
+    assert_ne!(again, token);
+}
+
+/// A session an older version wrote (a head with no token) loads and appends, across two stores and a new
+/// generation, and stays without a token: the old checks judge it.
+#[tokio::test]
+async fn a_head_without_a_token_still_loads_and_appends() {
+    let d = laid_dir();
+    lay_out(&d.root, "legacy", 1, &simple_lines("legacy", 2));
+    assert_eq!(incarnation_of(&d.root, "legacy"), None);
+    let (a, b) = (store_in(&d.root), store_in(&d.root));
+    let s = id("legacy");
+    assert_eq!(put(&a, &s, "a3").await.seq(), Seq(3));
+    assert_eq!(put(&b, &s, "b4").await.seq(), Seq(4));
+    assert_eq!(put(&a, &s, "a5").await.seq(), Seq(5));
+    assert_eq!(incarnation_of(&d.root, "legacy"), None);
+    a.append(&s, NewRecord::Reset).await.unwrap();
+    assert_eq!(
+        incarnation_of(&d.root, "legacy"),
+        None,
+        "a new generation carries no token it never had"
+    );
+    let (state, report) = load(&store_in(&d.root), "legacy").await;
+    assert!(undamaged(&report));
+    assert_eq!(state.records.len(), 1, "the reset hides what came before");
+}
+
 /// M3: `remove` and `HistoryStore::lock` ride out a lock that is gone a moment later, and a dropped lock can be
 /// taken again at once.
 #[tokio::test]
@@ -1562,10 +1673,12 @@ async fn retention_all_keeps_old_generations_and_current_deletes_them() {
 async fn an_append_of_reset_or_compaction_returns_only_after_the_head_names_the_new_generation() {
     let d = dir();
     let store = three_messages(&d.root, "atomic").await;
+    let token = incarnation_of(&d.root, "atomic").expect("a created session has a token");
     let reset = store.append(&id("atomic"), NewRecord::Reset).await.unwrap();
+    // the new generation is named by the head, which carries the same incarnation token
     assert_eq!(
         fs::read_to_string(head_path(&d.root, "atomic")).unwrap(),
-        format!("{}\n", head("atomic", 2))
+        format!("{}\n", head_with_token("atomic", 2, &token))
     );
     let on_disk = fs::read_to_string(gen_path(&d.root, "atomic", 2)).unwrap();
     assert!(on_disk.contains(&frame(&rec_json(&reset))));
@@ -1578,7 +1691,7 @@ async fn an_append_of_reset_or_compaction_returns_only_after_the_head_names_the_
         .unwrap();
     assert_eq!(
         fs::read_to_string(head_path(&d.root, "atomic")).unwrap(),
-        format!("{}\n", head("atomic", 3))
+        format!("{}\n", head_with_token("atomic", 3, &token))
     );
     let (state, _) = load(&store, "atomic").await;
     assert_eq!(state.records, vec![reset, compaction]);
@@ -2402,6 +2515,7 @@ fn the_format_page_covers_every_documented_point() {
         "generation",
         "head",
         "tombstone",
+        "incarnation",
         "0600",
         "0700",
         "symbolic link",
