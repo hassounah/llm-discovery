@@ -662,7 +662,7 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                     && (!got.forwarded || env.retry.retry_mid_stream);
                 if !may_retry {
                     let moves = moves_on(env.fallback, error.kind(), false);
-                    let outcome = if moves && is_origin_failure(error.kind(), got.forwarded) {
+                    let outcome = if moves && is_origin_failure(error.kind()) {
                         Outcome::OriginExhausted {
                             cooldown: env.fallback.cooldown,
                         }
@@ -715,15 +715,11 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
     }
 }
 
-/// Whether a failure is the origin's and not the model's: the connection or the TLS handshake failed, or a
-/// timeout came before anything was received. Every model at that origin would fail the same way, so the turn
-/// does not try them and the pool rests them all.
-pub(crate) fn is_origin_failure(kind: ErrorKind, forwarded: bool) -> bool {
-    match kind {
-        ErrorKind::Connect | ErrorKind::Tls => true,
-        ErrorKind::Timeout => !forwarded,
-        _ => false,
-    }
+/// Whether a failure is the origin's and not the model's: the connection or the TLS handshake failed. Every model
+/// at that origin would fail the same way, so the turn does not try them and the pool rests them all. A timeout is
+/// not one: on a gateway that serves many models, one slow model must not rest the others.
+pub(crate) fn is_origin_failure(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::Connect | ErrorKind::Tls)
 }
 
 /// A reply that broke the protocol (no final event, or a tool-call finish with no calls): another attempt, or

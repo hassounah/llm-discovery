@@ -334,6 +334,51 @@ async fn missing_usage_makes_the_totals_incomplete_and_keeps_the_estimate() {
     assert!(usage.estimated_input_tokens > 0);
 }
 
+/// Gate 3, backend L1: with a server that reports no usage, what a step spent is an estimate, and the budget a
+/// sub-agent is granted shrinks by it (the same `spent_input` as the budget check).
+#[cfg(feature = "context")] // the estimate comes from the context manager
+#[tokio::test]
+async fn remaining_input_tokens_shrink_by_the_estimate_when_the_server_reports_none() {
+    use std::sync::Mutex;
+
+    use llm_discovery_agent_core::{Budget, ToolOutput, ToolSet, ToolSpec};
+
+    let seen: Arc<Mutex<Vec<Option<u64>>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let tools = ToolSet::new().function(
+        ToolSpec::new("probe", "d", serde_json::json!({"type": "object"})),
+        move |_: serde_json::Value, cx| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.lock()
+                    .unwrap()
+                    .push(cx.turn().remaining().input_tokens);
+                Ok(ToolOutput::text("probed"))
+            }
+        },
+    );
+    let (_, builder) = builder(
+        MockChatModel::new("m")
+            .reply(asks(vec![call("1", "probe")]))
+            .reply(asks(vec![call("2", "probe")]))
+            .reply(said("done")),
+    );
+    let agent = builder
+        .tools(tools)
+        .budget(Budget::new().with_max_input_tokens(1_000_000))
+        .build()
+        .unwrap();
+    let events = drain(agent.ask("go")).await;
+    assert!(matches!(outcome(&events).stop, StopReason::Completed));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    let (first, second) = (seen[0].unwrap(), seen[1].unwrap());
+    assert!(
+        second < first,
+        "the second step was granted {second}, the first {first}"
+    );
+}
+
 // --------------------------------------------------------------------------------------------- 2.2-A6
 
 #[tokio::test]

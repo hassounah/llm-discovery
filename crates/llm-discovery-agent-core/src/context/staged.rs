@@ -145,7 +145,9 @@ impl Default for State {
 ///
 /// The manager remembers what it elided and summarized per `Session` value, not per session id: keep one `Session`
 /// (and clone it) for the life of a conversation. A session opened again under the same id is a new conversation
-/// to the manager and is fitted from its own stored history, which is correct but costs a new summary.
+/// to the manager and is fitted from its own stored history, which is correct but costs a new summary. The summary
+/// cool-down is forgotten the same way, so with a new `Session` per request a failing summarizer is retried every
+/// turn (and the prompt prefix changes).
 ///
 /// # Example
 ///

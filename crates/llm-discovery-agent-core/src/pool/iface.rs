@@ -43,8 +43,9 @@ pub(crate) enum Outcome {
         /// `FallbackPolicy.cooldown`.
         cooldown: Duration,
     },
-    /// As `Exhausted`, for a failure that is the origin's and not the model's (connect, TLS, or a timeout before
-    /// any byte): every slot at the slot's origin rests, because the next one would fail the same way.
+    /// As `Exhausted`, for a failure that is the origin's and not the model's (connect or TLS; a timeout
+    /// stays the slot's, because one slow model on a gateway must not rest every model there): every slot at the
+    /// slot's origin rests, because the next one would fail the same way.
     OriginExhausted {
         /// `FallbackPolicy.cooldown`.
         cooldown: Duration,

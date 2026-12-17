@@ -570,20 +570,14 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// The failed slot used up its retries on an error that moves on (D32). Finds the next acceptable slot, and
     /// when none is left asks the pool for fresh records, once per turn (D6, D83). On a switch it emits
     /// `ModelSwitched`, arranges for the step to run again on the new slot and returns true.
-    async fn fall_back(
-        &mut self,
-        index: u32,
-        failure: &ModelFailure,
-        tools_offered: bool,
-        forwarded: bool,
-    ) -> bool {
+    async fn fall_back(&mut self, index: u32, failure: &ModelFailure, tools_offered: bool) -> bool {
         let policy = self.agent.config.fallback.clone();
         let source = Arc::clone(self.agent.pool.source());
         let need = for_step(&self.agent.requirements, tools_offered);
         let tier = self.slot.options.tier.clone();
-        // a failure of the origin (connect, TLS, a timeout before any byte) is every slot's there, so none of
-        // them is tried again in this step; a failure of the model is that slot's alone
-        if is_origin_failure(failure.kind, forwarded) {
+        // a failure of the origin (connect, TLS) is every slot's there, so none of them is tried again in this
+        // step; a failure of the model, a timeout included, is that slot's alone
+        if is_origin_failure(failure.kind) {
             for same in source.same_origin(self.slot_ref) {
                 if !self.tried.contains(&same) {
                     self.tried.push(same);
@@ -1399,12 +1393,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 self.redo_count += attempts.saturating_sub(1);
                 if switch
                     && self
-                        .fall_back(
-                            index,
-                            &failure,
-                            !request.tools.is_empty(),
-                            collected.forwarded,
-                        )
+                        .fall_back(index, &failure, !request.tools.is_empty())
                         .await
                 {
                     return None;

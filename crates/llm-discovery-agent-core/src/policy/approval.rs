@@ -219,6 +219,10 @@ impl DenyReason {
 /// (D79).
 ///
 /// `Display` shows the sanitized tool name and the display arguments.
+///
+/// With `redact_content(true)`, `call.arguments` is the scrubbed copy, while the call runs with the raw arguments.
+/// An approver must not parse the arguments to decide what will run: decide on the tool name and the policy, and
+/// show the arguments to a person.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {

@@ -327,6 +327,10 @@ impl StopHandle {
 
 /// A running turn: a `Stream` of events. Dropping it cancels the turn (D23).
 ///
+/// A run makes progress only while it is polled. A UI must poll it from its own task and pass the events on, not
+/// from the render loop: a run nobody polls does not answer an approval, and the consumer-stall timer
+/// (`consumer_stall_timeout`) ends it.
+///
 /// `next` and the `Stream` impl are the event loop; `outcome` drains for you; `outcome_with` observes and drains.
 /// A run needs a tokio runtime. `Debug` prints content (D105).
 ///

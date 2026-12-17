@@ -193,6 +193,29 @@ async fn m1_a_model_failure_leaves_the_slots_at_the_same_origin_alone() {
     assert_eq!(b.requests().len(), 1);
 }
 
+/// A timeout stays the slot's: on a gateway, one slow model must not rest the others at its origin. The
+/// neighbour is tried, and is not cooled for the next turn.
+#[tokio::test(start_paused = true)]
+async fn m1_a_timeout_leaves_the_slots_at_the_same_origin_alone() {
+    let origin = "http://gateway.example:1/";
+    let a = Arc::new(failing_thrice("a", origin, MockFailure::Timeout));
+    let b = Arc::new(
+        MockChatModel::new("b")
+            .with_info(info_at("b", origin))
+            .reply(said("one"))
+            .reply(said("two")),
+    );
+    let agent = AgentBuilder::new(pool_at(vec![Arc::clone(&a), Arc::clone(&b)]))
+        .build()
+        .unwrap();
+    let first = ask(&agent, "go").await;
+    assert_eq!(switched(&first), vec![("a".to_owned(), "b".to_owned())]);
+    assert_eq!(b.requests().len(), 1, "b was tried, not skipped");
+    let second = ask(&agent, "again").await;
+    assert!(switched(&second).is_empty());
+    assert_eq!(b.requests().len(), 2, "b was not cooled with a");
+}
+
 /// An `in_order` pool whose first slot fails for a whole step.
 fn in_order_agent(
     cooldown: Duration,

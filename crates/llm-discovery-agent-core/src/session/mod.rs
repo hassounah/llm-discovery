@@ -63,7 +63,8 @@ struct Inner {
 /// until the last clone is dropped.
 ///
 /// Keep one `Session` (and clone it) for the life of a conversation: the context manager keeps what it summarized
-/// per `Session` value, so a session opened again under the same id starts without it.
+/// per `Session` value, so a session opened again under the same id starts without it. That includes the summary
+/// cool-down: with a new `Session` for every request, a summarizer that is failing is tried again on every turn.
 ///
 /// Open one with `Session::open`, `Session::open_or_create`, `Session::seed` or `Session::transient`.
 #[derive(Clone)]

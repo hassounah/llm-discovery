@@ -223,6 +223,16 @@ Which run API to use:
 | only the reply text, if there is one | `outcome()`, then `reply_text()` |
 | the reply, or an error for any stop that left no usable reply | `outcome()`, then `into_result()?` |
 
+A run makes progress only while it is polled. In a UI, poll it from its own task and pass the events on; do not
+poll it from the render loop. A run nobody polls cannot move on after an approval, and the consumer-stall timer
+(`consumer_stall_timeout`) ends it.
+
+### "Allow always"
+
+A grant such as "allow this tool for the rest of the session" lives in your app (D79), as a `ToolPolicy` that reads
+shared state your approver writes. Do not cache approvals by `ToolCall` equality: the arguments differ from call to
+call, and a cached "yes" for one set of arguments is not a "yes" for the next.
+
 ## Features
 
 | Feature | Default | What it adds |
@@ -235,7 +245,7 @@ Which run API to use:
 ## Stopped is not failed
 
 A run that was stopped (a budget ran out, the model failed after its retries, a hook said stop, you cancelled)
-is an `Ok(RunOutcome)` with a `StopReason`, and keeps its steps, usage and history. Only a run that could not
+is an `Ok(RunOutcome)` with a `StopReason`, and keeps its steps, usage, the model and any reply. Only a run that could not
 start or that broke is an `Err`. When you only want the reply, `into_result()` turns every stop that left no
 usable reply into an error you can `?`, and `reply_text()` reads the reply if there is one. A turn that hit the
 step limit still has a reply, because the loop makes one last call without tools. To tell the stops apart, read

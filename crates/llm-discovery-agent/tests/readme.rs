@@ -314,6 +314,26 @@ fn every_rust_fence_is_a_compiled_snippet_with_no_hidden_lines() {
     }
 }
 
+/// What the README says about a stopped run, polling and "allow always" matches the types (Gate 3, G4, G6, G8).
+#[test]
+fn the_readme_describes_what_a_stopped_outcome_keeps() {
+    // every field the sentence names exists on `RunOutcome`, and there is no history field to claim
+    let outcome = llm_discovery_agent::RunOutcome::new(
+        llm_discovery_agent::TurnId::generate(),
+        llm_discovery_agent::StopReason::Completed,
+    );
+    let _ = (
+        &outcome.steps,
+        &outcome.usage,
+        &outcome.model,
+        &outcome.reply,
+    );
+    assert!(README.contains("keeps its steps, usage, the model and any reply"));
+    assert!(!README.contains("usage and history"));
+    assert!(README.contains("A run makes progress only while it is polled"));
+    assert!(README.contains("### \"Allow always\""));
+}
+
 /// The first line carries the MSRV, the install line and the `mock` example come before the quick start.
 #[test]
 fn the_readme_has_its_checklist_in_order() {
