@@ -633,6 +633,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         )
     }
 
+    /// Whether this turn scrubs content, and with what: the turn's own redactor (a sub-agent's turn has its
+    /// parent's merged into it), or the agent's when the turn state carries none.
+    fn scrubber<'a>(&'a self, state: &'a TurnState) -> (bool, &'a Redactor) {
+        match &state.redaction {
+            Some(redactor) => (true, redactor),
+            None => (self.config.redact_content, &self.redactor),
+        }
+    }
+
     /// Asks the approver (D79). `Err` is a call that is finished without running.
     #[allow(clippy::result_large_err)] // the `Err` is the finished exchange, built once per denied call
     async fn ask(
@@ -648,14 +657,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         if !env.state.try_count_approval(self.approval_max(env)) {
             return Err(unrun(call.clone(), DenyReason::ApprovalLimit));
         }
-        let (shown_call, shown_reason) = if self.config.redact_content {
+        let (scrub, redactor) = self.scrubber(env.state);
+        let (shown_call, shown_reason) = if scrub {
             (
                 ToolCall::new(
                     call.id.clone(),
                     call.name.clone(),
-                    scrub_value(&self.redactor, &call.arguments),
+                    scrub_value(redactor, &call.arguments),
                 ),
-                self.redactor.scrub(reason).into_owned(),
+                redactor.scrub(reason).into_owned(),
             )
         } else {
             (call.clone(), reason.to_owned())
@@ -844,15 +854,20 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
     }
 
     /// The result of a finished tool: scrubbed when asked, capped, fenced when untrusted (D52, D55, D82).
-    fn shape(&self, output: ToolOutput, entry: &ToolEntry<C>, name: &str) -> ToolResult {
-        let output = if self.config.redact_content {
+    fn shape(
+        &self,
+        output: ToolOutput,
+        entry: &ToolEntry<C>,
+        name: &str,
+        state: &TurnState,
+    ) -> ToolResult {
+        let (scrub, redactor) = self.scrubber(state);
+        let output = if scrub {
             match output {
                 ToolOutput::Text { text, .. } => {
-                    ToolOutput::text(self.redactor.scrub(&text).into_owned())
+                    ToolOutput::text(redactor.scrub(&text).into_owned())
                 }
-                ToolOutput::Json { value, .. } => {
-                    ToolOutput::json(scrub_value(&self.redactor, &value))
-                }
+                ToolOutput::Json { value, .. } => ToolOutput::json(scrub_value(redactor, &value)),
                 other => other,
             }
         } else {
@@ -870,7 +885,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
 
     /// The free text of a failure of an untrusted tool, inside the same fence as its output (D82): the text is
     /// the tool's, and it reaches the model.
-    fn fence_error(&self, error: ToolError, name: &str) -> ToolError {
+    fn fence_error(&self, error: ToolError, name: &str, state: &TurnState) -> ToolError {
         let fenced = |text: String| match fence_output(
             ToolOutput::text(text.clone()),
             name,
@@ -879,7 +894,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             ToolOutput::Text { text, .. } => text,
             _ => text,
         };
-        let redactor = &self.redactor;
+        let redactor = self.scrubber(state).1;
         match error {
             ToolError::Failed { mut message } => {
                 trim_cut_secret(redactor, &mut message);
@@ -901,8 +916,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
     ///
     /// The error constructors cap the text at 2,048 bytes before it gets here, so a secret that straddles the cut
     /// no longer matches; a text that ends in the cut mark therefore also loses a trailing start of a secret.
-    fn scrub_errors(&self, exchange: &mut ToolExchange) {
-        let redactor = &self.redactor;
+    fn scrub_errors(&self, exchange: &mut ToolExchange, state: &TurnState) {
+        let redactor = self.scrubber(state).1;
         let clean = |text: &mut String| {
             if let std::borrow::Cow::Owned(scrubbed) = redactor.scrub(text) {
                 *text = scrubbed;
@@ -928,7 +943,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
 
     /// The end of every call, run or not: scrub, `after_tool`, then `ToolFinished` (D55).
     async fn finalize(&self, mut exchange: ToolExchange, env: &Env<'_, C>) -> ToolExchange {
-        self.scrub_errors(&mut exchange);
+        self.scrub_errors(&mut exchange, env.state);
         for hook in &self.hooks {
             match guarded(|| hook.after_tool(&mut exchange, env.cx)).await {
                 Some(HookAction::Stop { code, message }) => {
@@ -1019,9 +1034,9 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             _ => decision,
         };
         let result = match outcome {
-            Ok(output) => self.shape(output, entry, &call.name),
+            Ok(output) => self.shape(output, entry, &call.name, env.state),
             Err(error) if entry.traits.untrusted_output => {
-                ToolResult::error(self.fence_error(error, &call.name))
+                ToolResult::error(self.fence_error(error, &call.name, env.state))
             }
             Err(error) => ToolResult::error(error),
         };

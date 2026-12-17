@@ -62,6 +62,9 @@ struct Inner {
 /// A conversation: an id, a store and the single-writer state (D43). Cheap to clone; the writer lock is held
 /// until the last clone is dropped.
 ///
+/// Keep one `Session` (and clone it) for the life of a conversation: the context manager keeps what it summarized
+/// per `Session` value, so a session opened again under the same id starts without it.
+///
 /// Open one with `Session::open`, `Session::open_or_create`, `Session::seed` or `Session::transient`.
 #[derive(Clone)]
 pub struct Session {

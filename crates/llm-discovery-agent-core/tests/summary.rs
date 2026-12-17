@@ -952,6 +952,8 @@ async fn h1_a_summary_committed_in_one_session_never_reaches_a_recreated_session
     let second = seed_with(&memory(), &id, 3, 5, "fresh").await;
     let events = turn(&agent, &second, "hello again").await;
     assert!(outcome(&events).stop.is_completed());
+    // no fit was reported: nothing was elided or summarized, so the new session's history was sent whole
+    assert!(fits(&events).is_empty(), "{:?}", fits(&events));
     let requests = model.requests();
     assert_eq!(requests.len(), 3, "no further summary call");
     let sent = text_of(&requests[2]);

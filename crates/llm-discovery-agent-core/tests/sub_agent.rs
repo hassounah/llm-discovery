@@ -980,6 +980,79 @@ async fn l2_a_child_with_a_looser_limit_still_stops_at_the_parents() {
     }
 }
 
+/// Gate 3, security L2: a child whose own rule is `Ask` still auto-denies a repeat when its parent does.
+#[tokio::test]
+async fn l2_a_child_inherits_the_parents_auto_deny_of_a_repeated_call() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (_, pool) = shared(
+        MockChatModel::new("child")
+            .reply(asks(vec![plain_call("t1", "danger")]))
+            .reply(asks(vec![plain_call("t2", "danger")]))
+            .reply(said("child done")),
+    );
+    let child = AgentBuilder::<()>::new(pool)
+        .config(AgentConfig::default().with_approval(
+            ApprovalConfig::new().with_repeat_denied(llm_discovery_agent_core::RepeatDenied::Ask),
+        ))
+        .tool(marked_child_tool("danger", &runs))
+        .inherit_approver()
+        .build()
+        .expect("the child builds");
+    let approver = Arc::new(ScriptedApprover::new(vec![
+        ApprovalDecision::deny("no"),
+        ApprovalDecision::deny("no"),
+    ]));
+    let (_, builder) = parent_over(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("done")),
+        vec![unit_tool(child, "sub")],
+    );
+    let parent = builder
+        .approver(Arc::clone(&approver))
+        .build()
+        .expect("builds");
+    let events = drain(parent.ask("go")).await;
+    assert!(outcome(&events).stop.is_completed());
+    assert_eq!(approver.requests().len(), 1, "the repeat was not asked");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+/// Gate 3, security M2: the approver of a child's call sees the parent's secret scrubbed.
+#[tokio::test]
+async fn m2_the_parents_secret_is_scrubbed_from_the_arguments_a_childs_approval_shows() {
+    const SECRET: &str = "PARENT-SECRET-12345";
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (_, child) = child_over::<()>(
+        MockChatModel::new("child")
+            .reply(asks(vec![ToolCall::new(
+                "t",
+                "danger",
+                json!({ "key": SECRET }),
+            )]))
+            .reply(said("child done")),
+        vec![marked_child_tool("danger", &runs)],
+    );
+    let approver = Arc::new(ScriptedApprover::new(vec![ApprovalDecision::approve()]));
+    let (_, builder) = parent_over(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("done")),
+        vec![unit_tool(child, "sub")],
+    );
+    let parent = builder
+        .redact(SECRET)
+        .redact_content(true)
+        .approver(Arc::clone(&approver))
+        .build()
+        .expect("builds");
+    let events = drain(parent.ask("go")).await;
+    assert!(outcome(&events).stop.is_completed());
+    let seen = format!("{:?}", approver.requests());
+    assert!(!seen.contains(SECRET), "the approver saw it: {seen}");
+    assert!(seen.contains("[redacted]"), "{seen}");
+}
+
 #[tokio::test]
 async fn m1_a_child_with_its_own_approver_shares_the_parents_approval_count_too() {
     let (runs, gate_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

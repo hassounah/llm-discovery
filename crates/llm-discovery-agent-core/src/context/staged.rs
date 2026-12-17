@@ -143,6 +143,10 @@ impl Default for State {
 ///
 /// Clones share what the manager has learned (windows, calibration, elisions).
 ///
+/// The manager remembers what it elided and summarized per `Session` value, not per session id: keep one `Session`
+/// (and clone it) for the life of a conversation. A session opened again under the same id is a new conversation
+/// to the manager and is fitted from its own stored history, which is correct but costs a new summary.
+///
 /// # Example
 ///
 /// ```
@@ -442,6 +446,7 @@ impl StagedContext {
             request.messages = out.messages();
             let shape = counter.shape(&request);
             PromptBasis {
+                // clamped to 0..=1 first, so the product is in 0..=10_000 and the cast cannot truncate
                 prose_share_bp: (shape.prose_share.clamp(0.0, 1.0) * 10_000.0).round() as u32,
                 has_media: shape.has_media,
                 heuristic,

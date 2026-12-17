@@ -1,7 +1,6 @@
 //! Fences (TRD 4.21, D81): a tag pair around untrusted data that strips its own tags, and every other
 //! configured fence's tags, from the text it encloses.
 
-use llm_discovery::sanitize_multiline;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Notices;
@@ -108,37 +107,84 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// A character a reader does not see: a Unicode Default_Ignorable_Code_Point (soft hyphen, combining grapheme
+/// joiner, Hangul fillers, Mongolian and variation selectors, zero-width and bidirectional format characters,
+/// word joiner and the invisible operators, the tag characters) or a control character.
+fn is_invisible(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace())
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// The index of the first character at or after `from` that is not invisible (and, with `blanks`, not a
+/// whitespace character either).
+fn skip(text: &str, from: usize, blanks: bool) -> usize {
+    let rest = &text[from..];
+    let kept = rest
+        .char_indices()
+        .find(|(_, c)| !(is_invisible(*c) || blanks && c.is_whitespace()))
+        .map_or(rest.len(), |(at, _)| at);
+    from + kept
+}
+
+/// The end of `tag` (ASCII case-insensitive) at `from`, with invisible characters allowed between its letters.
+fn match_name(text: &str, from: usize, tag: &str) -> Option<usize> {
+    let mut at = from;
+    for expected in tag.chars() {
+        at = skip(text, at, false);
+        let c = text[at..].chars().next()?;
+        if !c.eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        at += c.len_utf8();
+    }
+    Some(at)
+}
+
 /// The end (exclusive) of the tag that starts at `start` (a `<`), when it is one of `tags` (D81): `<`, optional
 /// whitespace, an optional `/` or `\`, optional whitespace, the tag name (ASCII case-insensitive), a non-word
 /// character or the end of the text, then everything up to the next `>` (or nothing more, when there is none).
 fn match_tag_at(text: &str, start: usize, tags: &[&str]) -> Option<TagMatch> {
-    let mut rest = text[start + 1..].trim_start_matches(char::is_whitespace);
+    let mut at = skip(text, start + 1, true);
     let mut closing = false;
-    if let Some(stripped) = rest.strip_prefix(['/', '\\']) {
+    if let Some(c) = text[at..].chars().next()
+        && matches!(c, '/' | '\\')
+    {
         closing = true;
-        rest = stripped.trim_start_matches(char::is_whitespace);
+        at = skip(text, at + 1, true);
     }
     let name_end = tags.iter().find_map(|tag| {
-        let head = rest.get(..tag.len())?;
-        if !head.eq_ignore_ascii_case(tag) {
-            return None;
-        }
-        let after = &rest[tag.len()..];
+        let end = match_name(text, at, tag)?;
         // A non-word character or the end of the text must follow (so `<summaryx>` is not the `summary` tag,
-        // and an unclosed `</summary` at the end is one).
-        match after.chars().next() {
+        // and an unclosed `</summary` at the end is one). A character a reader cannot see does not count.
+        match text[skip(text, end, false)..].chars().next() {
             Some(c) if is_word(c) => None,
-            _ => Some(tag.len()),
+            _ => Some(end),
         }
     })?;
-    let after_name = &rest[name_end..];
-    let rest_offset = text.len() - rest.len();
     // Up to the next `>`; an unclosed tag ends after its name, so a missing `>` does not save it.
-    let consumed_from_rest_start = match after_name.find('>') {
+    let end = match text[name_end..].find('>') {
         Some(close) => name_end + close + 1,
         None => name_end,
     };
-    let end = rest_offset + consumed_from_rest_start;
     Some(TagMatch {
         start,
         end,
@@ -174,17 +220,18 @@ fn strip_once(text: &str, tags: &[&str]) -> String {
     out
 }
 
-/// Normalizes newlines, removes the characters a reader cannot see (control characters other than a newline
-/// or a tab, zero-width and bidirectional format characters, line and paragraph separators), and strips every
-/// open and close tag of every fence in `all`, until the text stops changing (D81).
+/// Normalizes newlines and strips every open and close tag of every fence in `all`, until the text stops
+/// changing (D81).
 ///
-/// The invisible characters go first so that a tag cannot be hidden from the matcher while a model still reads
-/// it: `<` + U+200B + `/tool_output>` is a closing tag to a model and is stripped here.
+/// The matcher skips the characters a reader cannot see (Default_Ignorable_Code_Point and control characters)
+/// inside a tag candidate, so a tag cannot be hidden from it while a model still reads it: `<` + U+200B +
+/// `/tool_output>` is a closing tag to a model and is stripped here. Text outside a tag is left as it is, so a
+/// joined emoji or a variation selector in the content survives.
 #[must_use]
 pub fn strip_tags(text: &str, all: &[&Fence]) -> String {
     let tags: Vec<&str> = all.iter().map(|f| f.tag.as_str()).collect();
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut current = sanitize_multiline(&normalized).into_owned();
+    let mut current = normalized;
     loop {
         let next = strip_once(&current, &tags);
         if next == current {
@@ -289,6 +336,10 @@ mod tests {
             "a <\u{2060}/tool_output> b",
             "a </summary\u{202e}> b",
             "a <\u{0}/summary> b",
+            "a </su\u{34f}mmary> b",
+            "a <\u{fe0f}/summary> b",
+            "a </\u{3164}summary> b",
+            "a </summary\u{34f}> b",
         ];
         for case in cases {
             let rendered = fence(&n.fence_summary, &n.fences(), case);
@@ -308,6 +359,17 @@ mod tests {
                 "{inner:?}"
             );
         }
+    }
+
+    #[test]
+    fn invisible_characters_outside_a_tag_are_left_alone() {
+        let emoji = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f} caf\u{e9}\u{ad}";
+        assert_eq!(
+            body(&run(&format!("{emoji} </summary> {emoji}"))),
+            format!("{emoji}  {emoji}")
+        );
+        // a name continued past an invisible character is another word, so not the tag
+        assert_eq!(body(&run("<summary\u{34f}x>")), "<summary\u{34f}x>");
     }
 
     #[test]

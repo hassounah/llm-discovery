@@ -1352,12 +1352,16 @@ mod tests {
         let featured = changed(FACADE, |p| {
             p["dependencies"][0]["features"] = json!(["__test-support"]);
         });
-        assert_eq!(check_facade_pin(&featured).len(), 1);
+        let found = check_facade_pin(&featured);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("must not name `features`"), "{found:?}");
         // dropping `default-features = false` fails
         let defaults = changed(FACADE, |p| {
             p["dependencies"][0]["uses_default_features"] = json!(true);
         });
-        assert_eq!(check_facade_pin(&defaults).len(), 1);
+        let found = check_facade_pin(&defaults);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("default-features = false"), "{found:?}");
         // a missing field is not a pass
         let unreadable = changed(FACADE, |p| {
             let entry = p["dependencies"][0].as_object_mut().expect("entry");
@@ -1373,26 +1377,38 @@ mod tests {
         let missing = changed(FACADE, |p| {
             p["features"].as_object_mut().expect("f").remove("blocking");
         });
-        assert_eq!(check_facade_pin(&missing).len(), 1);
+        assert_one(
+            &check_facade_pin(&missing),
+            "must forward feature `blocking`",
+        );
         // A feature that forwards something else fails.
         let wrong = changed(FACADE, |p| p["features"]["context"] = json!([]));
-        assert_eq!(check_facade_pin(&wrong).len(), 1);
+        assert_one(&check_facade_pin(&wrong), "must forward feature `context`");
         // A forward plus an extra entry fails.
         let extra = changed(FACADE, |p| {
             p["features"]["blocking"] = json!(["llm-discovery-agent-core/blocking", "dep:tokio"]);
         });
-        assert_eq!(check_facade_pin(&extra).len(), 1);
+        assert_one(&check_facade_pin(&extra), "must forward feature `blocking`");
         // A different default set fails.
         let default = changed(FACADE, |p| p["features"]["default"] = json!(["context"]));
-        assert_eq!(check_facade_pin(&default).len(), 1);
+        assert_one(&check_facade_pin(&default), "default features must equal");
         // `__test-support` on the facade fails.
         let internal = changed(FACADE, |p| {
             p["features"]["__test-support"] = json!(["llm-discovery-agent-core/__test-support"]);
         });
-        assert_eq!(check_facade_pin(&internal).len(), 1);
+        assert_one(
+            &check_facade_pin(&internal),
+            "must not have a `__test-support`",
+        );
         // A facade feature agent-core lacks fails.
         let invented = changed(FACADE, |p| p["features"]["extra"] = json!([]));
-        assert_eq!(check_facade_pin(&invented).len(), 1);
+        assert_one(&check_facade_pin(&invented), "has feature `extra`");
+    }
+
+    /// Exactly one problem, and it is the one `needle` names.
+    fn assert_one(found: &[String], needle: &str) {
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains(needle), "{found:?} lacks `{needle}`");
     }
 
     #[test]

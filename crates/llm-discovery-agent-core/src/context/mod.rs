@@ -725,6 +725,9 @@ pub trait ContextManager: Send + Sync {
     /// Forgets the window learned for `slot`, so the next fit starts from what the slot reports again. A learned
     /// window only ever shrinks (D40), so call this when the server behind the slot changed (a new model loaded
     /// at the same address, a refreshed record). The default forgets nothing.
+    ///
+    /// To call it, keep a handle: build the manager first, pass a clone to `AgentBuilder::context` (clones share
+    /// what was learned), and keep the other. Take the slot from `ModelPool::slots()`.
     #[cfg(feature = "context")]
     fn forget_learned(&self, _slot: &ModelSlot) {}
 }
