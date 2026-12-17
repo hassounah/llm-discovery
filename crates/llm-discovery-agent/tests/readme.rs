@@ -107,10 +107,11 @@ fn the_security_section_has_its_statements() {
 #[test]
 fn the_redaction_statements_say_what_the_defaults_are() {
     for statement in [
-        "always scrubbed, with no switch: a tool's refusal or failure text, a model failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a turn reports",
+        // the table rows: what, when it is scrubbed, and the switch
+        "a tool's refusal or failure text, a model failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a turn reports (a third-party store can put anything in it) | always | none |",
         "Notices are your own text and file paths are not secrets, so neither is scrubbed",
-        "tool arguments, output and errors, and the human input a store keeps are scrubbed only with `redact_content(true)`, which is off by default",
-        "session files are scrubbed only when the `FileStore` is given the agent's redactor (`FileStore::builder(..).redactor(agent.redactor())`), and not otherwise",
+        "tool arguments, output and errors, and the human input a store keeps | only with `redact_content(true)` | off by default |",
+        "| session files | only when the `FileStore` is given the agent's redactor: `agent.file_store(dir)`, or `FileStore::builder(..).redactor(agent.redactor())` | off unless given |",
         "without either nothing is scrubbed",
     ] {
         assert!(README.contains(statement), "Security lacks: {statement}");
@@ -192,10 +193,12 @@ async fn stored_by_a_store(give_the_redactor: bool) -> String {
         .redact(SECRET)
         .build()
         .expect("an agent");
-    let mut builder = FileStore::builder(&root);
-    if give_the_redactor {
-        builder = builder.redactor(agent.redactor());
-    }
+    // `agent.file_store(..)` is `FileStore::builder(..).redactor(agent.redactor())`
+    let builder = if give_the_redactor {
+        agent.file_store(&root)
+    } else {
+        FileStore::builder(&root)
+    };
     let store = Arc::new(builder.build().expect("a file store"));
     let opened = Session::open_or_create(store as _, SessionId::new("leak").expect("an id"))
         .await
@@ -227,6 +230,88 @@ async fn the_file_store_scrubs_only_with_the_agents_redactor() {
         "the store given the redactor wrote the secret"
     );
     assert!(scrubbed.contains("[redacted]"));
+}
+
+/// Every Rust fence in the README, as (info string, body).
+fn rust_fences() -> Vec<(String, String)> {
+    let mut fences = Vec::new();
+    let mut open: Option<(String, String)> = None;
+    for line in README.lines() {
+        match (&mut open, line.strip_prefix("```")) {
+            (None, Some(info)) if info.starts_with("rust") => {
+                open = Some((info.to_owned(), String::new()));
+            }
+            (Some(_), Some("")) => fences.extend(open.take()),
+            (Some((_, body)), _) => {
+                body.push_str(line);
+                body.push('\n');
+            }
+            _ => {}
+        }
+    }
+    assert!(open.is_none(), "a Rust fence is never closed");
+    fences
+}
+
+/// The files the README's Rust fences are copied from. Each is compiled by this test file, so a snippet that no
+/// longer builds fails here (H1: no hidden `# ` lines, what the reader sees is what compiles).
+const SNIPPETS: [(&str, &str); 4] = [
+    (
+        "quick_start",
+        include_str!("readme_snippets/quick_start.rs"),
+    ),
+    (
+        "own_context",
+        include_str!("readme_snippets/own_context.rs"),
+    ),
+    ("from_scan", include_str!("readme_snippets/from_scan.rs")),
+    ("stopped", include_str!("readme_snippets/stopped.rs")),
+];
+
+#[allow(dead_code, clippy::all, clippy::pedantic, unused)]
+mod snippets {
+    #[cfg(feature = "file-store")]
+    pub mod quick_start {
+        include!("readme_snippets/quick_start.rs");
+    }
+    pub mod own_context {
+        include!("readme_snippets/own_context.rs");
+    }
+    pub mod from_scan {
+        include!("readme_snippets/from_scan.rs");
+    }
+    pub mod stopped {
+        include!("readme_snippets/stopped.rs");
+    }
+}
+
+#[test]
+fn every_rust_fence_is_a_compiled_snippet_with_no_hidden_lines() {
+    let fences = rust_fences();
+    assert_eq!(
+        fences.len(),
+        SNIPPETS.len(),
+        "a Rust fence without a snippet file, or a snippet the README does not show"
+    );
+    for (info, body) in &fences {
+        assert_eq!(info, "rust,ignore", "the fences are compiled elsewhere");
+        for line in body.lines() {
+            assert!(
+                line != "#" && !line.starts_with("# "),
+                "a hidden line in a Rust fence: {line}"
+            );
+        }
+        assert!(
+            SNIPPETS.iter().any(|(_, text)| text == body),
+            "a fence is not the text of any snippet file:\n{body}"
+        );
+    }
+    for (name, text) in SNIPPETS {
+        assert!(
+            fences.iter().any(|(_, body)| body == text),
+            "the README does not show {name}"
+        );
+    }
 }
 
 /// The first line carries the MSRV, the install line and the `mock` example come before the quick start.

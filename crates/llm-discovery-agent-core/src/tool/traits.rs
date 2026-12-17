@@ -470,12 +470,32 @@ impl ToolError {
         }
     }
 
-    /// A failure; the message is sanitized and capped.
+    /// A failure. **The model sees this text** (scrubbed by the agent's redactor, sanitized and capped at 2 KiB),
+    /// so write what you would tell the model about the failure and keep file paths, SQL, and other internals out
+    /// of it. Anything that is `Display` works: a `&str`, a `String`, `format_args!`, or an error.
+    ///
+    /// ```
+    /// use llm_discovery_agent_core::ToolError;
+    ///
+    /// fn read(path: &str) -> Result<String, ToolError> {
+    ///     std::fs::read_to_string(path).map_err(|_| ToolError::failed("the file could not be read"))
+    /// }
+    /// assert!(read("/no/such/file").is_err());
+    /// ```
     #[must_use]
-    pub fn failed(message: &str) -> Self {
+    pub fn failed(message: impl std::fmt::Display) -> Self {
         Self::Failed {
-            message: cap_multiline(message, MAX_ERROR_TEXT),
+            message: cap_multiline(&message.to_string(), MAX_ERROR_TEXT),
         }
+    }
+
+    /// A failure whose text is `error`'s `Display`: the one-liner `.map_err(|e| ToolError::from_display(&e))?`.
+    /// **The model sees that text**, so use it only for errors whose
+    /// message you are happy to show it (a parse error: yes; an I/O error naming a path: usually not). There is
+    /// deliberately no blanket `From` impl for errors, so a `?` never sends one to the model unread.
+    #[must_use]
+    pub fn from_display<E: std::fmt::Display + ?Sized>(error: &E) -> Self {
+        Self::failed(error)
     }
 }
 
@@ -484,7 +504,7 @@ impl From<ClientError> for ToolError {
         match error {
             // a fixed text: the decode reason can quote what the model sent (D24)
             ClientError::Decode { .. } => Self::invalid_arguments(SCHEMA_MISMATCH),
-            other => Self::failed(&other.to_string()),
+            other => Self::failed(other.to_string()),
         }
     }
 }
@@ -645,9 +665,25 @@ mod tests {
     }
 
     #[test]
+    fn failed_takes_anything_displayable_and_from_display_says_what_the_model_sees() {
+        let parse = "x".parse::<u32>().unwrap_err();
+        let by_value = ToolError::failed(&parse);
+        let by_helper = ToolError::from_display(&parse);
+        let owned = ToolError::failed(parse.to_string());
+        assert_eq!(by_value.to_string(), by_helper.to_string());
+        assert_eq!(by_value.to_string(), owned.to_string());
+        assert!(by_helper.to_string().contains("invalid digit"));
+        // the helper sanitizes like `failed`
+        let ToolError::Failed { message } = ToolError::from_display("a\u{1b}[31m b") else {
+            unreachable!("a failure")
+        };
+        assert!(!message.contains('\u{1b}'));
+    }
+
+    #[test]
     fn error_text_is_capped_and_sanitized() {
         let ToolError::Failed { message } =
-            ToolError::failed(&format!("a\u{1b}[31m{}", "x".repeat(5000)))
+            ToolError::failed(format!("a\u{1b}[31m{}", "x".repeat(5000)))
         else {
             unreachable!("a failure")
         };

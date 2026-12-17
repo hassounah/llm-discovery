@@ -82,7 +82,7 @@ impl CancelReason {
 impl fmt::Display for CancelReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::User => f.write_str("cancelled by the caller"),
+            Self::User => f.write_str("by the caller"),
             Self::Timeout => f.write_str("the turn timed out"),
             Self::Watchdog => f.write_str("the watchdog aborted the turn"),
             Self::Shutdown => f.write_str("shutting down"),
@@ -115,6 +115,20 @@ pub enum BudgetKind {
     /// A budget this version does not know, read from a record a newer version wrote.
     #[serde(other)]
     Unknown,
+}
+
+impl BudgetKind {
+    /// The `Budget` field this limit is, for the text that tells the reader what to raise.
+    fn field(self) -> &'static str {
+        match self {
+            Self::ModelCalls => "max_model_calls",
+            Self::InputTokens => "max_input_tokens",
+            Self::OutputTokens => "max_output_tokens",
+            Self::ToolCalls => "max_tool_calls",
+            Self::Deadline => "deadline",
+            Self::Unknown => "",
+        }
+    }
 }
 
 impl fmt::Display for BudgetKind {
@@ -396,10 +410,16 @@ impl fmt::Display for StopReason {
                 f,
                 "the step limit was reached after {steps} steps; raise Budget::max_steps or ask for a narrower task"
             ),
+            Self::Budget {
+                kind: BudgetKind::Unknown,
+            } => f.write_str(
+                "a budget this version does not know ran out; upgrade the library to read which",
+            ),
             Self::Budget { kind } => {
                 write!(
                     f,
-                    "the {kind} budget ran out; raise the limit in Budget or split the task"
+                    "the {kind} budget ran out; raise Budget::{} or split the task",
+                    kind.field()
                 )
             }
             Self::Cancelled { reason } => write!(f, "the turn was cancelled: {reason}"),
@@ -425,7 +445,7 @@ impl fmt::Display for StopReason {
             Self::ModelFailed { failure } => {
                 write!(
                     f,
-                    "the model call failed ({:?}): {}",
+                    "the model call failed ({}): {}",
                     failure.kind,
                     echo(&failure.message)
                 )

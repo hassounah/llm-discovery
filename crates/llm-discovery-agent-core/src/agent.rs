@@ -11,7 +11,7 @@ use std::time::Duration;
 use llm_discovery::CancelToken;
 use llm_discovery_client::{Message, ModelInfo};
 
-use crate::config::{AgentConfig, Priority, Sampling};
+use crate::config::{AgentConfig, Budget, Priority, Sampling, ToolExecution};
 #[cfg(feature = "context")]
 use crate::context::{ContextBudget, FixedCost, WindowSource};
 use crate::context::{ContextManager, PromptSource, TokenCounter};
@@ -501,6 +501,18 @@ impl<C: Send + Sync + 'static> Agent<C> {
         Arc::clone(&self.inner.redactor)
     }
 
+    /// A `FileStore` builder for `root` that already has this agent's redactor, so the session files are scrubbed
+    /// of every secret the agent knows. This is the safe way to open a store for an agent:
+    /// `agent.file_store("./sessions").build()?`. (`FileStore::builder(root)` alone scrubs nothing.)
+    #[cfg(feature = "file-store")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "file-store")))]
+    pub fn file_store(
+        &self,
+        root: impl Into<std::path::PathBuf>,
+    ) -> crate::session::file::FileStoreBuilder {
+        crate::session::file::FileStore::builder(root).redactor(self.redactor())
+    }
+
     /// The model requirements of this agent.
     #[must_use]
     pub fn requirements(&self) -> &ModelRequirements {
@@ -534,6 +546,7 @@ impl<C> std::fmt::Debug for Agent<C> {
 pub struct AgentBuilder<C = ()> {
     pool: ModelPool,
     config: AgentConfig,
+    overrides: Overrides,
     system: Option<String>,
     prompt_sources: Vec<Arc<dyn PromptSource<C>>>,
     tools: ToolSet<C>,
@@ -554,6 +567,51 @@ pub struct AgentBuilder<C = ()> {
     redactor: Option<Arc<Redactor>>,
 }
 
+/// What the shortcut setters of the builder ask for. They are kept apart from the configuration and applied over
+/// it in `build()`, so `.config(c)` never drops one, whatever the order of the calls.
+#[derive(Default)]
+struct Overrides {
+    budget: Option<Budget>,
+    max_steps: Option<NonZeroU32>,
+    deadline: Option<Duration>,
+    tool_timeout: Option<Option<Duration>>,
+    tool_execution: Option<ToolExecution>,
+    sampling: Option<Sampling>,
+    gating: Option<ToolGating>,
+    approval_timeout: Option<Option<Duration>>,
+}
+
+impl Overrides {
+    /// `config` with every override applied: the whole budget first, then the single budget fields over it.
+    fn apply(self, mut config: AgentConfig) -> AgentConfig {
+        if let Some(budget) = self.budget {
+            config.budget = budget;
+        }
+        if let Some(n) = self.max_steps {
+            config.budget.max_steps = n;
+        }
+        if let Some(d) = self.deadline {
+            config.budget.deadline = Some(d);
+        }
+        if let Some(d) = self.tool_timeout {
+            config.tool_timeout = d;
+        }
+        if let Some(execution) = self.tool_execution {
+            config.tool_execution = execution;
+        }
+        if let Some(sampling) = self.sampling {
+            config.sampling = sampling;
+        }
+        if let Some(gating) = self.gating {
+            config.skills.gating = gating;
+        }
+        if let Some(d) = self.approval_timeout {
+            config.approval.timeout = d;
+        }
+        config
+    }
+}
+
 impl<C: Send + Sync + 'static> AgentBuilder<C> {
     /// A builder. For a non-unit `C`: `AgentBuilder::<App>::new(pool)`.
     #[must_use]
@@ -561,6 +619,7 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         Self {
             pool: models.into(),
             config: AgentConfig::default(),
+            overrides: Overrides::default(),
             system: None,
             prompt_sources: Vec::new(),
             tools: ToolSet::new(),
@@ -719,58 +778,70 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     }
 
     /// Sets the whole configuration.
+    ///
+    /// The shortcut setters (`max_steps`, `deadline`, `budget`, `tool_timeout`, `parallel_tools`, `sampling`,
+    /// `skill_gating`, `approval_timeout`) are applied over it when the agent is built, so the order of the
+    /// calls does not matter: `.deadline(d).config(c)` and `.config(c).deadline(d)` both keep the deadline.
     #[must_use]
     pub fn config(mut self, c: AgentConfig) -> Self {
         self.config = c;
         self
     }
 
+    /// Shortcut: the whole `budget` (steps, model calls, tokens, tool calls, deadline). `max_steps` and
+    /// `deadline` set on the builder win over the same field here, in either order.
+    #[must_use]
+    pub fn budget(mut self, b: Budget) -> Self {
+        self.overrides.budget = Some(b);
+        self
+    }
+
     /// Shortcut: `budget.max_steps`.
     #[must_use]
     pub fn max_steps(mut self, n: NonZeroU32) -> Self {
-        self.config.budget.max_steps = n;
+        self.overrides.max_steps = Some(n);
         self
     }
 
     /// Shortcut: `budget.deadline`.
     #[must_use]
     pub fn deadline(mut self, d: Duration) -> Self {
-        self.config.budget.deadline = Some(d);
+        self.overrides.deadline = Some(d);
         self
     }
 
     /// Shortcut: `tool_timeout`.
     #[must_use]
     pub fn tool_timeout(mut self, d: Option<Duration>) -> Self {
-        self.config.tool_timeout = d;
+        self.overrides.tool_timeout = Some(d);
         self
     }
 
     /// Shortcut: parallel tool execution with at most `max` calls at once.
     #[must_use]
     pub fn parallel_tools(mut self, max: NonZeroUsize) -> Self {
-        self.config.tool_execution = crate::config::ToolExecution::Parallel { max };
+        self.overrides.tool_execution = Some(ToolExecution::Parallel { max });
         self
     }
 
     /// Shortcut: `sampling`.
     #[must_use]
     pub fn sampling(mut self, s: Sampling) -> Self {
-        self.config.sampling = s;
+        self.overrides.sampling = Some(s);
         self
     }
 
     /// Shortcut: `skills.gating`.
     #[must_use]
     pub fn skill_gating(mut self, g: ToolGating) -> Self {
-        self.config.skills.gating = g;
+        self.overrides.gating = Some(g);
         self
     }
 
     /// Shortcut: `approval.timeout`.
     #[must_use]
     pub fn approval_timeout(mut self, d: Option<Duration>) -> Self {
-        self.config.approval.timeout = d;
+        self.overrides.approval_timeout = Some(d);
         self
     }
 
@@ -798,7 +869,8 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     /// (D104). The three build checks of outcome 9 run here too: a marked tool with no way to approve it (D78),
     /// source prefixes and the names they could collide with (D80), and a static skill set that names a tool
     /// nothing provides (D97).
-    pub fn build(self) -> Result<Agent<C>, AgentError> {
+    pub fn build(mut self) -> Result<Agent<C>, AgentError> {
+        self.config = std::mem::take(&mut self.overrides).apply(std::mem::take(&mut self.config));
         self.config.notices.validate()?;
         self.config.fallback.validate()?;
         check_limits(&self.config)?;

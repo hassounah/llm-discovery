@@ -9,6 +9,9 @@ use llm_discovery_agent::{
 use serde::Deserialize;
 use serde_json::json;
 
+/// The server's context window (`num_ctx`). Without it the window is assumed to be 4096 tokens.
+const WINDOW: u64 = 8192;
+
 #[derive(Deserialize)]
 struct Topic {
     topic: String,
@@ -22,13 +25,13 @@ fn pool_for(
         // One limit per origin, shared by the parent and the child: together they never open more requests to
         // the server than the limit allows, however deep the sub-agents go.
         .origin_limits(limits)
-        .record_with(record, None, SlotOptions::new())?
+        .record_with(record, None, SlotOptions::new().with_window(WINDOW))?
         .build()
 }
 
 #[tokio::main]
 async fn main() {
-    // an error is printed with `Display`, which never carries more than its message
+    // print the error with `Display`: it is for the person running this (a store error can name a file path)
     if let Err(error) = run().await {
         eprintln!("error: {error}");
         std::process::exit(1);

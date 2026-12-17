@@ -15,7 +15,7 @@ struct Greeting {
 
 #[tokio::main]
 async fn main() {
-    // an error is printed with `Display`, which never carries more than its message
+    // print the error with `Display`: it is for the person running this (a store error can name a file path)
     if let Err(error) = run().await {
         eprintln!("error: {error}");
         std::process::exit(1);

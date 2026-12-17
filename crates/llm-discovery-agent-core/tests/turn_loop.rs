@@ -914,16 +914,50 @@ fn a_short_secret_is_refused_without_echoing_it() {
     assert!(!format!("{error} {error:?}").contains("abcdefg"));
 }
 
+/// Gate 3, UX M3: a shortcut survives `config()` in either order.
 #[test]
-fn config_after_a_shortcut_replaces_it() {
+fn a_shortcut_survives_config_in_either_order() {
+    let five = NonZeroU32::new(5).unwrap();
+    let minute = Duration::from_secs(60);
     let (_, b) = builder(MockChatModel::new("m"));
-    let config = AgentConfig::default();
-    let agent = b
-        .max_steps(NonZeroU32::new(5).unwrap())
-        .config(config.clone())
+    let before = b
+        .max_steps(five)
+        .deadline(minute)
+        .config(AgentConfig::default())
         .build()
         .unwrap();
-    assert_eq!(agent.config(), &config);
+    let (_, b) = builder(MockChatModel::new("m"));
+    let after = b
+        .config(AgentConfig::default())
+        .max_steps(five)
+        .deadline(minute)
+        .build()
+        .unwrap();
+    for agent in [&before, &after] {
+        assert_eq!(agent.config().budget.max_steps, five);
+        assert_eq!(agent.config().budget.deadline, Some(minute));
+    }
+    assert_eq!(before.config(), after.config());
+}
+
+/// `budget()` sets the whole budget, and the single-field shortcuts win over it, in either order.
+#[test]
+fn budget_sets_the_whole_budget_and_the_field_shortcuts_win_over_it() {
+    let (_, b) = builder(MockChatModel::new("m"));
+    let whole = llm_discovery_agent_core::Budget::new()
+        .with_max_model_calls(7)
+        .with_deadline(Duration::from_secs(10));
+    let agent = b
+        .deadline(Duration::from_secs(60))
+        .budget(whole)
+        .config(AgentConfig::default())
+        .build()
+        .unwrap();
+    assert_eq!(agent.config().budget.max_model_calls, Some(7));
+    assert_eq!(
+        agent.config().budget.deadline,
+        Some(Duration::from_secs(60))
+    );
 }
 
 // -------------------------------------------------------------------------------------------- 2.2-A20

@@ -28,10 +28,11 @@ Each of these is a `StopReason`, read from `outcome.stop`.
 `StopReason::StepLimit`. The model kept calling tools until `Budget::max_steps` ran out. The loop ran one more,
 forced step so that the turn ends with a reply. Raise the limit, or give the model a narrower task.
 
-### the {kind} budget ran out; raise the limit in Budget or split the task
+### the {kind} budget ran out; raise Budget::{field} or split the task
 
 `StopReason::Budget`. A limit in `Budget` was reached: model calls, input or output tokens, tool calls, or the
-deadline. `kind` is a [`BudgetKind`](#which-budget-ran-out) and says which one.
+deadline. `kind` is a [`BudgetKind`](#which-budget-ran-out) and says which one, and `{field}` is the `Budget` field
+to raise (`max_model_calls`, `max_input_tokens`, `max_output_tokens`, `max_tool_calls` or `deadline`).
 
 ### the turn was cancelled: {reason}
 

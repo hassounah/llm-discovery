@@ -6,13 +6,12 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 
 use llm_discovery_agent::{
-    Agent, AgentEvent, DiscoveredModel, FileStore, ModelPool, Opened, Session, SessionId,
-    SlotOptions,
+    Agent, AgentEvent, DiscoveredModel, ModelPool, Opened, Session, SessionId, SlotOptions,
 };
 
 #[tokio::main]
 async fn main() {
-    // an error is printed with `Display`, which never carries more than its message
+    // print the error with `Display`: it is for the person running this (a store error can name a file path)
     if let Err(error) = run().await {
         eprintln!("error: {error}");
         std::process::exit(1);
@@ -20,6 +19,8 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // The server's context window (`num_ctx`). Without it the window is assumed to be 4096 tokens.
+    const WINDOW: u64 = 8192;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [base_url, model, rest @ ..] = args.as_slice() else {
         eprintln!(
@@ -29,21 +30,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let session_name = rest.first().map_or("chat", String::as_str);
 
-    // Without `with_window` the window is assumed to be 4096 tokens; set the server's real one.
     let record = DiscoveredModel::at(base_url, model)?;
     let pool = ModelPool::builder()
-        .record_with(&record, None, SlotOptions::new())?
+        .record_with(&record, None, SlotOptions::new().with_window(WINDOW))?
         .build()?;
     let agent = Agent::builder(pool)
         .system("You are a helpful assistant. Answer briefly.")
         .build()?;
 
     // The store scrubs every secret the agent's redactor knows, so a registered secret never reaches the files.
-    let store = Arc::new(
-        FileStore::builder("./sessions")
-            .redactor(agent.redactor())
-            .build()?,
-    );
+    let store = Arc::new(agent.file_store("./sessions").build()?);
     let Opened {
         session, report, ..
     } = Session::open_or_create(store, SessionId::new(session_name)?).await?;

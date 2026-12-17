@@ -16,32 +16,32 @@ expression: rows
   [
     "{\"type\":\"budget\",\"kind\":\"model_calls\"}",
     false,
-    "the model-call budget ran out; raise the limit in Budget or split the task"
+    "the model-call budget ran out; raise Budget::max_model_calls or split the task"
   ],
   [
     "{\"type\":\"budget\",\"kind\":\"input_tokens\"}",
     false,
-    "the input-token budget ran out; raise the limit in Budget or split the task"
+    "the input-token budget ran out; raise Budget::max_input_tokens or split the task"
   ],
   [
     "{\"type\":\"budget\",\"kind\":\"output_tokens\"}",
     false,
-    "the output-token budget ran out; raise the limit in Budget or split the task"
+    "the output-token budget ran out; raise Budget::max_output_tokens or split the task"
   ],
   [
     "{\"type\":\"budget\",\"kind\":\"tool_calls\"}",
     false,
-    "the tool-call budget ran out; raise the limit in Budget or split the task"
+    "the tool-call budget ran out; raise Budget::max_tool_calls or split the task"
   ],
   [
     "{\"type\":\"budget\",\"kind\":\"deadline\"}",
     false,
-    "the deadline budget ran out; raise the limit in Budget or split the task"
+    "the deadline budget ran out; raise Budget::deadline or split the task"
   ],
   [
     "{\"type\":\"cancelled\",\"reason\":{\"type\":\"user\"}}",
     false,
-    "the turn was cancelled: cancelled by the caller"
+    "the turn was cancelled: by the caller"
   ],
   [
     "{\"type\":\"cancelled\",\"reason\":{\"type\":\"timeout\"}}",
@@ -96,7 +96,7 @@ expression: rows
   [
     "{\"type\":\"model_failed\",\"failure\":{\"kind\":\"timeout\",\"status\":504,\"transient\":true,\"retry_after_ms\":1500,\"message\":\"timed out\",\"model\":{\"model_id\":\"m\",\"provider\":null,\"origin\":null,\"protocol\":null}}}",
     false,
-    "the model call failed (Timeout): timed out"
+    "the model call failed (timeout): timed out"
   ],
   [
     "{\"type\":\"input_rejected\",\"reason\":{\"type\":\"too_large\",\"bytes\":2000000,\"limit\":1048576}}",

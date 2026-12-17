@@ -13,6 +13,22 @@ use llm_discovery_agent::{
     TurnHandle, Url, session_format, troubleshooting,
 };
 
+/// Discovery is reachable from the facade under the names `llm-discovery` gives it, so a user needs one dependency
+/// for a scan and the types it returns are the same types.
+#[test]
+fn discovery_paths_resolve_to_the_discovery_crates_items() {
+    use llm_discovery_agent::{Providers, Target, scan};
+
+    let _: Option<Providers> = None;
+    let _: Option<Target> = None;
+    // `scan` takes the facade's `Providers` and `Target` (a compile-time check; the future is not run)
+    let providers = Providers::builtin();
+    let _scan = scan(&providers, Target::host("localhost").expect("a host"));
+    // the same items, not look-alikes
+    let _: Option<llm_discovery::Providers> = None::<Providers>;
+    let _: Option<llm_discovery::Target> = None::<Target>;
+}
+
 #[test]
 fn default_paths_resolve() {
     let _ = ProviderId::OLLAMA;

@@ -1894,7 +1894,7 @@ fn redactor() -> Redactor {
 #[tokio::test]
 async fn a13_error_messages_are_always_scrubbed() {
     let leaky = FnTool::new(spec("leaky"), |_: Value, _cx| async {
-        Err(ToolError::failed(&format!(
+        Err(ToolError::failed(format!(
             "failed with {SECRET} and api_key=abcdef0123456789"
         )))
     });
@@ -1916,7 +1916,7 @@ async fn a13_error_messages_are_always_scrubbed() {
 #[tokio::test]
 async fn a13_without_redact_content_only_the_library_written_text_is_scrubbed() {
     let leaky = FnTool::new(spec("leaky"), |_: Value, _cx| async {
-        Err(ToolError::failed(&format!("failed with {SECRET}")))
+        Err(ToolError::failed(format!("failed with {SECRET}")))
     });
     let chatty = answering(
         "chatty",

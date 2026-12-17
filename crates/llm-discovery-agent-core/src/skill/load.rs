@@ -216,7 +216,7 @@ impl SkillRun {
     fn load(&self, name: &SkillName, call_id: &str) -> Result<ToolOutput, ToolError> {
         let mut state = self.lock();
         let Some(listed) = state.loadable.get(name).cloned() else {
-            return Err(ToolError::failed(&not_found(name.as_str())));
+            return Err(ToolError::failed(not_found(name.as_str())));
         };
         if state.loaded.contains(name) {
             return Ok(ToolOutput::text(ALREADY_LOADED));

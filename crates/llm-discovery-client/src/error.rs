@@ -929,6 +929,24 @@ pub enum ErrorKind {
     Output,
 }
 
+/// A fixed lowercase word for the class (`"timeout"`, `"connect"`), safe to put in a message.
+impl std::fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Config => "config",
+            Self::Auth => "auth",
+            Self::Connect => "connect",
+            Self::Tls => "tls",
+            Self::Timeout => "timeout",
+            Self::Server => "server",
+            Self::Protocol => "protocol",
+            Self::Unsupported => "unsupported",
+            Self::Limit => "limit",
+            Self::Output => "output",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

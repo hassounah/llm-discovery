@@ -98,7 +98,7 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
     );
     let failing = FnTool::<()>::new(
         ToolSpec::new("failing", "d", serde_json::json!({"type": "object"})),
-        |_: serde_json::Value, _cx| async { Err(ToolError::failed(&format!("bad {CANARY}"))) },
+        |_: serde_json::Value, _cx| async { Err(ToolError::failed(format!("bad {CANARY}"))) },
     );
     let marked = FnTool::<()>::new(
         ToolSpec::new("marked", "d", serde_json::json!({"type": "object"})),
@@ -534,7 +534,7 @@ async fn combined_scenario() {
     );
     let failing = FnTool::<()>::new(
         ToolSpec::new("failing", "d", serde_json::json!({"type": "object"})),
-        |_: serde_json::Value, _cx| async { Err(ToolError::failed(&format!("bad {CANARY}"))) },
+        |_: serde_json::Value, _cx| async { Err(ToolError::failed(format!("bad {CANARY}"))) },
     );
     let marked = FnTool::<()>::new(
         ToolSpec::new("marked", "d", serde_json::json!({"type": "object"})),

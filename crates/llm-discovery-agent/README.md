@@ -4,8 +4,8 @@ A typed agent loop for self-hosted LLMs found by
 [`llm-discovery`](https://crates.io/crates/llm-discovery): tools, skills, approvals, budgets, context fitting
 and durable sessions.
 
-- Semver: the crate is 0.x. A breaking release of `llm-discovery-agent-core` or `llm-discovery-client` is also a
-  breaking release of this crate, because it re-exports their types.
+- Semver: the crate is 0.x. A breaking release of `llm-discovery-agent-core`, `llm-discovery-client` or
+  `llm-discovery` is also a breaking release of this crate, because it re-exports their types.
 - The agent opens no connection of its own. Every request goes through the client's transport.
 
 ## Install
@@ -33,7 +33,7 @@ examples take a server's base URL and a model id, and print how to use them when
 |---|---|
 | `mock` | a tool that needs approval, over a scripted model |
 | `chat` | a multi-turn chat on a durable session |
-| `tools` | tools, and an approval prompt on the terminal |
+| `tools` | tools (one that can fail), and an approval prompt on the terminal |
 | `approval_channel` | an approver that sends its questions to another task |
 | `app_context` | the app's own context type, a generic tool, a policy per principal |
 | `autonomous` | an unattended run under a deadline and a budget |
@@ -46,35 +46,30 @@ examples take a server's base URL and a model id, and print how to use them when
 
 ## Quick start
 
-```rust,no_run
-# #[cfg(feature = "file-store")]
+The code below is compiled by the crate's tests (`tests/readme_snippets/`), so it builds with the crate.
+
+```rust,ignore
 use std::io::Write;
 
-# #[cfg(feature = "file-store")]
 use llm_discovery_agent::{
-    Agent, AgentEvent, ApprovalDecision, ApproverFn, DiscoveredModel, FileStore, ModelPool, Opened,
+    Agent, AgentEvent, ApprovalDecision, ApproverFn, DiscoveredModel, ModelPool, Opened,
     ProviderId, RunContext, Session, SessionId, Skill, SkillName, SkillSet, SkillTrust, SlotOptions,
     ToolName, ToolOutput, ToolSet, ToolSpec, ToolTraits, TurnInput,
 };
-# #[cfg(feature = "file-store")]
 use serde::Deserialize;
-# #[cfg(feature = "file-store")]
 use serde_json::json;
 
-# #[cfg(feature = "file-store")]
 #[derive(Deserialize)]
 struct Weather {
     city: String,
 }
 
-# #[cfg(feature = "file-store")]
 #[derive(Deserialize)]
 struct Alert {
     city: String,
     text: String,
 }
 
-# #[cfg(feature = "file-store")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A model found by `llm-discovery` (or written by hand, as here).
@@ -130,10 +125,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }))
         .build()?;
 
-    // The store scrubs what the agent's redactor knows, so the two must share it.
-    let store = std::sync::Arc::new(
-        FileStore::builder("./sessions").redactor(agent.redactor()).build()?,
-    );
+    // `agent.file_store(..)` gives the store the agent's redactor, so it scrubs what the agent knows.
+    let store = std::sync::Arc::new(agent.file_store("./sessions").build()?);
     let Opened { session, report, .. } =
         Session::open_or_create(store, SessionId::new("demo")?).await?;
     if !report.is_clean() {
@@ -157,8 +150,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
-# #[cfg(not(feature = "file-store"))]
-# fn main() {}
 ```
 
 `ask` and `chat` exist only on `Agent<()>`, an agent without an app context. For your own context type, build the
@@ -166,23 +157,44 @@ agent with `AgentBuilder::<YourContext>::new(pool)` and start turns with `agent.
 `agent.run_in(&session, input, cx)`, where `cx` is a `RunContext::new(your_context)`. Your tools and policy then
 receive it as `cx.app()`.
 
-```rust,no_run
-# use llm_discovery_agent::{Agent, AgentBuilder, AgentError, ModelPool, RunContext, TurnInput};
+```rust,ignore
+use llm_discovery_agent::{Agent, AgentBuilder, AgentError, ModelPool, RunContext, TurnInput};
+
 struct YourContext {
     user: String,
 }
 
-# async fn demo(pool: ModelPool) -> Result<(), AgentError> {
-let agent: Agent<YourContext> = AgentBuilder::<YourContext>::new(pool).build()?;
-let cx = RunContext::new(YourContext { user: "ada".into() });
-let outcome = agent
-    .run(Vec::new(), TurnInput::text("hello"), cx)
-    .outcome()
-    .await?;
-# let _ = outcome;
-# Ok(())
-# }
-# fn main() {}
+async fn demo(pool: ModelPool) -> Result<(), AgentError> {
+    let agent: Agent<YourContext> = AgentBuilder::<YourContext>::new(pool).build()?;
+    let cx = RunContext::new(YourContext { user: "ada".into() });
+    let outcome = agent
+        .run(Vec::new(), TurnInput::text("hello"), cx)
+        .outcome()
+        .await?;
+    println!("{:?}", outcome.reply_text());
+    Ok(())
+}
+```
+
+### From a scan
+
+`llm-discovery` finds the models on a server. `scan`, `Providers` and `Target` are re-exported here under the same
+names, so one dependency is enough:
+
+```rust,ignore
+use llm_discovery_agent::{Agent, ModelPool, Providers, SlotOptions, Target, scan};
+
+async fn from_a_scan(host: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // Find the models a server offers, then put the first one in a pool.
+    let records = scan(&Providers::builtin(), Target::host(host)?).await?;
+    let record = records.first().ok_or("the server offers no model")?;
+    let pool = ModelPool::builder()
+        .record_with(record, None, SlotOptions::new().with_window(8192))?
+        .build()?;
+    let agent = Agent::builder(pool).build()?;
+    println!("{:?}", agent.ask("hello").outcome().await?.reply_text());
+    Ok(())
+}
 ```
 
 ## Configurations
@@ -191,11 +203,15 @@ let outcome = agent
 |---|---|
 | Single-shot | `agent.ask(text)`, or `agent.run(vec![], input, cx)` with `Budget::max_steps = 1` and no tools |
 | Multi-turn chat | `Session::open_or_create` or `Session::transient()`, then one `chat` or `run_in` per message |
-| Budgeted autonomous | `Budget { max_model_calls, max_input_tokens, max_output_tokens, max_tool_calls, deadline }`; the turn stops with `StopReason::Budget` |
+| Budgeted autonomous | `.budget(Budget { max_model_calls, max_input_tokens, max_output_tokens, max_tool_calls, deadline, .. })`; the turn stops with `StopReason::Budget` |
 | Human approval | mark tools `requires_approval` and set `.approver(a)` (`ApproverFn` for a closure); a custom `ToolPolicy` can add `Ask` for others |
 | Background or scheduled | `Supervisor::start_background`; your scheduler decides when |
 | Sub-agents | `AgentTool::new(child, spec, map)` in the parent's tool set; the child inherits the parent's approver |
 | Skills | `.skills(set)` or `.skill_source(src)` with a trust level, a selector, and optional `SkillScoped` gating |
+
+The builder's shortcuts (`.max_steps`, `.deadline`, `.budget`, `.tool_timeout`, `.parallel_tools`, `.sampling`,
+`.skill_gating`, `.approval_timeout`) are applied over `.config(c)` when the agent is built, so the order of the
+calls does not matter.
 
 Which run API to use:
 
@@ -204,6 +220,8 @@ Which run API to use:
 | to render events as they come (a UI) | `next()` on the run, or its `Stream` impl |
 | only the result | `outcome()` |
 | to watch events and still get the result | `outcome_with(f)` |
+| only the reply text, if there is one | `outcome()`, then `reply_text()` |
+| the reply, or an error for any stop that left no usable reply | `outcome()`, then `into_result()?` |
 
 ## Features
 
@@ -218,17 +236,37 @@ Which run API to use:
 
 A run that was stopped (a budget ran out, the model failed after its retries, a hook said stop, you cancelled)
 is an `Ok(RunOutcome)` with a `StopReason`, and keeps its steps, usage and history. Only a run that could not
-start or that broke is an `Err`. Read the reason, do not treat every stop as an error:
+start or that broke is an `Err`. When you only want the reply, `into_result()` turns every stop that left no
+usable reply into an error you can `?`, and `reply_text()` reads the reply if there is one. A turn that hit the
+step limit still has a reply, because the loop makes one last call without tools. To tell the stops apart, read
+`outcome.stop` and do not treat every stop as an error:
 
-```rust,no_run
-# use llm_discovery_agent::{RunOutcome, StopReason};
-# fn show(outcome: RunOutcome) {
-match outcome.stop {
-    StopReason::Completed => println!("{}", outcome.reply.map(|reply| reply.text).unwrap_or_default()),
-    other => eprintln!("stopped: {other}"),
+```rust,ignore
+use llm_discovery_agent::{Agent, AgentError, Stopped};
+
+// `into_result` is `Ok` for a reply you can use and `Err(Stopped)` for any other stop, so `?` works in a function
+// that returns `Box<dyn std::error::Error>`.
+async fn answer(agent: &Agent<()>) -> Result<String, Box<dyn std::error::Error>> {
+    let outcome = agent.ask("What is 2 + 2?").outcome().await?;
+    let reply = outcome.into_result()?;
+    Ok(reply.text)
 }
-# }
-# fn main() {}
+
+// To tell the stops apart, keep the outcome and read `stop`. A turn that reached the step limit still has a
+// reply, because the loop makes one last call without tools; `reply_text` returns it.
+async fn explain(agent: &Agent<()>) -> Result<(), AgentError> {
+    let outcome = agent.ask("What is 2 + 2?").outcome().await?;
+    match outcome.reply_text() {
+        Some(text) if outcome.stop.is_completed() => println!("{text}"),
+        Some(text) => println!("{text}\n[partial: {}]", outcome.stop),
+        None => eprintln!("stopped with no reply: {}", outcome.stop),
+    }
+    Ok(())
+}
+
+fn what_went_wrong(error: &Stopped) -> String {
+    format!("{} (steps: {})", error.stop, error.outcome.steps.len())
+}
 ```
 
 ## Error handling in an app
@@ -238,6 +276,9 @@ both are `Error + Send + Sync`, so `main` can return `Result<(), AgentError>`, o
 `AgentError::kind()` gives a class to match on. The text of an error says what to do next. The
 [troubleshooting page](https://docs.rs/llm-discovery-agent/latest/llm_discovery_agent/troubleshooting/index.html)
 lists them. A store error can name a file path, so do not show it to an end user.
+
+In a tool, `ToolError::failed(message)` and `ToolError::from_display(&error)` make a failure the model can read.
+The model sees that text, so pass only messages you are happy to show it.
 
 ## Skills
 
@@ -276,11 +317,19 @@ What the library guarantees:
 - Summaries, tool output marked untrusted, and sub-agent tasks are fenced, and each fence strips its own tags
   from what it encloses.
 - Overriding a fence or notice text weakens the defence: keep the tag pair, and keep the text telling the model that fenced content is data.
-- One `Redactor` holds the registered secrets (at least 8 bytes) and the built-in key patterns, and it is applied in three places, each with its own switch. First, always scrubbed, with no switch: a tool's refusal or failure text, a model failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a turn reports (a third-party store can put anything in it). Notices are your own text and file paths are not secrets, so neither is scrubbed. Second, message text and reasoning in events and outcomes, tool arguments, output and errors, and the human input a store keeps are scrubbed only with `redact_content(true)`, which is off by default. Third, session files are scrubbed only when the `FileStore` is given the agent's redactor (`FileStore::builder(..).redactor(agent.redactor())`), and not otherwise. The built-in patterns are exactly three: `Bearer <token>`; `sk-` followed by 20 or more key characters (not preceded by a letter or digit); and `name=value` where the name ends in `token`, `password`, `passwd`, `secret`, `api_key` or `apikey` (any case). A credential written as JSON (`"password": "..."`) is not matched by a pattern: register it as a literal. A sub-agent scrubs with its parent's redactor too when the parent has `redact_content(true)`, including the events it forwards to the parent.
+- Redaction. One `Redactor` holds the registered secrets (at least 8 bytes) and the built-in key patterns, and it is applied in three places, each with its own switch (the table below). Notices are your own text and file paths are not secrets, so neither is scrubbed. The built-in patterns are exactly three: `Bearer <token>`; `sk-` followed by 20 or more key characters (not preceded by a letter or digit); and `name=value` where the name ends in `token`, `password`, `passwd`, `secret`, `api_key` or `apikey` (any case). A credential written as JSON (`"password": "..."`) is not matched by a pattern: register it as a literal. A sub-agent scrubs with its parent's redactor too when the parent has `redact_content(true)`, including the events it forwards to the parent.
 - Content is never logged. `Debug` of the agent, pool, session, store and skills prints no key and no content.
 - Context overflow is refused rather than cut silently, and an unknown window is treated as small.
 - Records and keys: the pool takes only records you give it, a refresh is limited to known origins, and new
   origins are quarantined until you promote them. Bind each API key to one origin in the `records` closure.
+
+What is scrubbed, and what turns it on:
+
+| What | Scrubbed | Switch |
+|---|---|---|
+| a tool's refusal or failure text, a model failure's message, a `Hook` stop's code and message, and the reason of a `StoreError::Backend` that a turn reports (a third-party store can put anything in it) | always | none |
+| message text and reasoning in events and outcomes, tool arguments, output and errors, and the human input a store keeps | only with `redact_content(true)` | off by default |
+| session files | only when the `FileStore` is given the agent's redactor: `agent.file_store(dir)`, or `FileStore::builder(..).redactor(agent.redactor())` | off unless given |
 
 The file store (`FileStore`):
 
@@ -290,7 +339,7 @@ The file store (`FileStore`):
 - On Windows the session files inherit the directory's ACL: use Windows ACLs to protect them.
 - The CRC guards against a crash, not against tampering: protect the directory.
 - Session ids are not secrets and must not be used as access tokens.
-- The files are plain text and hold the conversation as the agent saw it. Give the store the agent's redactor to scrub every record before it is written; `redact_content(true)` alone scrubs the text before it reaches the store, and without either nothing is scrubbed.
+- The files are plain text and hold the conversation as the agent saw it. Give the store the agent's redactor (`agent.file_store(dir)`) to scrub every record before it is written; `redact_content(true)` alone scrubs the text before it reaches the store, and without either nothing is scrubbed.
 
 What stays yours: the tools' own sandboxing, who may use which tool (`ToolPolicy`), what to show an end user,
 what to log, and which skill sources are trusted.

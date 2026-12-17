@@ -4,7 +4,7 @@
 
 use llm_discovery_agent::{
     Agent, AgentEvent, ApprovalDecision, ApproverFn, DiscoveredModel, ModelPool, SlotOptions,
-    ToolOutput, ToolSet, ToolSpec, ToolTraits,
+    ToolError, ToolOutput, ToolSet, ToolSpec, ToolTraits,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -15,13 +15,18 @@ struct City {
 }
 
 #[derive(Deserialize)]
+struct Number {
+    value: String,
+}
+
+#[derive(Deserialize)]
 struct Note {
     text: String,
 }
 
 #[tokio::main]
 async fn main() {
-    // an error is printed with `Display`, which never carries more than its message
+    // print the error with `Display`: it is for the person running this (a store error can name a file path)
     if let Err(error) = run().await {
         eprintln!("error: {error}");
         std::process::exit(1);
@@ -29,6 +34,8 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // The server's context window (`num_ctx`). Without it the window is assumed to be 4096 tokens.
+    const WINDOW: u64 = 8192;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [base_url, model, ..] = args.as_slice() else {
         eprintln!("usage: cargo run -p llm-discovery-agent --example tools -- <base-url> <model>");
@@ -36,15 +43,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let record = DiscoveredModel::at(base_url, model)?;
     let pool = ModelPool::builder()
-        .record_with(&record, None, SlotOptions::new())?
+        .record_with(&record, None, SlotOptions::new().with_window(WINDOW))?
         .build()?;
 
     let city = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]});
+    let number =
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]});
     let note = json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]});
     let tools = ToolSet::new()
         .function(
             ToolSpec::new("weather", "The weather in a city", city),
             |args: City, _cx| async move { Ok(ToolOutput::text(format!("Sunny in {}", args.city))) },
+        )
+        // A tool that can fail. `ToolError::from_display` makes the error's text the tool's result, and the model
+        // sees that text: it reads "invalid digit found in string" and can try again with a number. Pass only
+        // errors whose message you are happy to show it (an I/O error that names a path is usually not).
+        .function(
+            ToolSpec::new("double", "Doubles a whole number", number),
+            |args: Number, _cx| async move {
+                let value: i64 = args.value.parse().map_err(|e| ToolError::from_display(&e))?;
+                Ok(ToolOutput::text((value * 2).to_string()))
+            },
         )
         // Marked: the library asks the approver before every call, whatever the policy says.
         .function_with(

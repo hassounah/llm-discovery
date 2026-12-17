@@ -5,7 +5,7 @@
 
 pub use llm_discovery::{
     CancelToken, DiscoveredEndpoint, DiscoveredModel, EndpointUrlError, LoadState, ModelCard,
-    ModelFeature, ProviderId,
+    ModelFeature, ProviderId, Providers, Target, scan,
 };
 pub use llm_discovery_client::mock;
 pub use llm_discovery_client::{

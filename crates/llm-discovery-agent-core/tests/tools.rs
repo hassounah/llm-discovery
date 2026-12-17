@@ -280,7 +280,7 @@ fn error_texts_for_the_model_use_the_notices_and_are_capped() {
     assert_eq!(text_of(ToolError::Cancelled), notices.outcome_unknown);
     // free text is sanitized and capped at 2,048 bytes
     let ToolError::Failed { message, .. } =
-        ToolError::failed(&format!("a\u{1b}[31m{}", "x".repeat(5000)))
+        ToolError::failed(format!("a\u{1b}[31m{}", "x".repeat(5000)))
     else {
         panic!("a failure")
     };
