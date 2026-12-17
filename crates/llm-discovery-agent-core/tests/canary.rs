@@ -231,6 +231,7 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
     config_errors_carry_no_secret();
     debug_sweep();
     sub_agent_canary().await;
+    skill_body_canary().await;
     #[cfg(all(feature = "context", feature = "file-store"))]
     combined_scenario().await;
 
@@ -242,6 +243,7 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
             KEY_CANARY,
             "sk_live_ABCDEF0123456789",
             SUB_CANARY,
+            SKILL_CANARY,
         ] {
             assert!(
                 !entry.text.contains(needle),
@@ -254,6 +256,39 @@ async fn the_canary_never_reaches_the_logs_and_the_warnings_are_logged() {
 const QUOTED: &str = "pa\"ss-word-1234";
 const KEY_CANARY: &str = "sk-keycanary-0123456789-abcdef";
 const SUB_CANARY: &str = "SUB-CANARY-9034-QQ";
+const SKILL_CANARY: &str = "SKILL-LOG-CANARY-6620-KK";
+
+/// 4.6a-A13 (logs): a canary in a skill's body, loaded with `load_skill`, never reaches the logs; the load
+/// itself happened.
+async fn skill_body_canary() {
+    let skill = Skill::new(
+        SkillName::new("logged").unwrap(),
+        "a skill",
+        format!("body with {SKILL_CANARY}"),
+    );
+    let skills = SkillSet::new()
+        .with_trust(SkillTrust::Trusted)
+        .with(skill)
+        .unwrap();
+    let (_, b) = builder(
+        MockChatModel::new("m")
+            .reply(asks(vec![ToolCall::new(
+                "s1",
+                "load_skill",
+                serde_json::json!({"name": "logged"}),
+            )]))
+            .reply(said("loaded")),
+    );
+    let agent = b.skills(skills).build().unwrap();
+    let events = drain(agent.ask("go")).await;
+    invariants::check(&events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SkillLoaded { .. })),
+        "the skill was loaded"
+    );
+}
 
 /// 4.4-A3: a sweep over the `ConfigError`s the builders return with a secret registered: none holds the secret.
 fn config_errors_carry_no_secret() {

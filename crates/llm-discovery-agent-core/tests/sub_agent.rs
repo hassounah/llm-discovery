@@ -537,6 +537,57 @@ async fn a6_a_policy_deny_in_the_child_is_not_asked() {
     ));
 }
 
+struct AllowAll;
+
+impl ToolPolicy for AllowAll {
+    fn check<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+        _spec: &'a ToolSpec,
+        _cx: &'a TurnContext<()>,
+    ) -> BoxFuture<'a, Verdict> {
+        Box::pin(std::future::ready(Verdict::Allow))
+    }
+}
+
+/// The approval floor (D78) holds in a sub-agent: a policy that allows a marked tool does not skip the ask, and
+/// the ask reaches the parent's approver.
+#[tokio::test]
+async fn a6_a_marked_tool_in_a_child_under_an_allow_policy_is_still_sent_to_the_approver() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (_, pool) = shared(
+        MockChatModel::new("child")
+            .reply(asks(vec![plain_call("t", "danger")]))
+            .reply(said("child done")),
+    );
+    let child = AgentBuilder::<()>::new(pool)
+        .inherit_approver()
+        .policy(AllowAll)
+        .tool(marked_child_tool("danger", &runs))
+        .build()
+        .expect("builds");
+    let approver = Arc::new(ScriptedApprover::new(vec![ApprovalDecision::deny("no")]));
+    let (_, builder) = parent_over(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("done")),
+        vec![unit_tool(child, "sub")],
+    );
+    let parent = builder
+        .approver(Arc::clone(&approver))
+        .build()
+        .expect("builds");
+    let events = drain(parent.ask("go")).await;
+    let seen = approver.requests();
+    assert_eq!(seen.len(), 1, "the allow policy did not skip the ask");
+    assert_eq!(seen[0].call.name, "danger");
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the approver denied it");
+    assert!(matches!(
+        child_tool_exchange(&events).decision,
+        Decision::Denied { .. }
+    ));
+}
+
 #[test]
 fn a13_a_marked_agent_tool_with_no_approver_is_a_build_error_naming_it() {
     let (_, child) = child_over::<()>(MockChatModel::new("child").reply(said("x")), vec![]);
