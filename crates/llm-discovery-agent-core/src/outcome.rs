@@ -402,6 +402,24 @@ impl StopCode {
     }
 }
 
+/// A fixed lowercase word for a client error class, for the text of a stop (the client's `ErrorKind` has no
+/// `Display`, and the published client cannot be changed from here).
+fn kind_word(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Config => "config",
+        ErrorKind::Auth => "auth",
+        ErrorKind::Connect => "connect",
+        ErrorKind::Tls => "tls",
+        ErrorKind::Timeout => "timeout",
+        ErrorKind::Server => "server",
+        ErrorKind::Protocol => "protocol",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::Limit => "limit",
+        ErrorKind::Output => "output",
+        _ => "other",
+    }
+}
+
 impl fmt::Display for StopReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -446,7 +464,7 @@ impl fmt::Display for StopReason {
                 write!(
                     f,
                     "the model call failed ({}): {}",
-                    failure.kind,
+                    kind_word(failure.kind),
                     echo(&failure.message)
                 )
             }
