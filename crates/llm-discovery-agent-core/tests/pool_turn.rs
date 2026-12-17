@@ -120,6 +120,79 @@ async fn a2_the_turn_moves_to_the_secondary_the_primary_rests_and_is_preferred_a
     assert_eq!(secondary.requests().len(), 2);
 }
 
+fn failing_thrice(id: &str, origin: &str, failure: MockFailure) -> MockChatModel {
+    MockChatModel::new(id)
+        .with_info(info_at(id, origin))
+        .fail(failure)
+        .fail(failure)
+        .fail(failure)
+}
+
+fn pool_at(models: Vec<Arc<MockChatModel>>) -> ModelPool {
+    pool_of(
+        models
+            .into_iter()
+            .map(|m| m as Arc<dyn ChatModel>)
+            .collect(),
+    )
+}
+
+/// Gate 3, backend M1: a connect failure is the origin's, so its other slots are skipped and rest too.
+#[tokio::test(start_paused = true)]
+async fn m1_a_connect_failure_skips_and_cools_every_slot_at_the_origin() {
+    let down = "http://down.example:1/";
+    let up = "http://up.example:1/";
+    let a = Arc::new(failing_thrice("a", down, MockFailure::Connect));
+    let b = Arc::new(
+        MockChatModel::new("b")
+            .with_info(info_at("b", down))
+            .reply(said("b")),
+    );
+    let c = Arc::new(
+        MockChatModel::new("c")
+            .with_info(info_at("c", up))
+            .reply(said("one"))
+            .reply(said("two")),
+    );
+    let agent = AgentBuilder::new(pool_at(vec![
+        Arc::clone(&a),
+        Arc::clone(&b),
+        Arc::clone(&c),
+    ]))
+    .build()
+    .unwrap();
+    let first = ask(&agent, "go").await;
+    assert_eq!(
+        switched(&first),
+        vec![("a".to_owned(), "c".to_owned())],
+        "b shares a's dead origin and is skipped"
+    );
+    assert!(b.requests().is_empty(), "b was not asked");
+    // the next turn: b rests with a, so c is asked first
+    let second = ask(&agent, "again").await;
+    assert!(switched(&second).is_empty());
+    assert!(b.requests().is_empty());
+    assert_eq!(a.requests().len(), 3, "a was not asked again either");
+}
+
+/// A failure of the model (here a 500) stays that slot's: its neighbour at the same origin is still tried.
+#[tokio::test(start_paused = true)]
+async fn m1_a_model_failure_leaves_the_slots_at_the_same_origin_alone() {
+    let origin = "http://one.example:1/";
+    let a = Arc::new(failing_thrice("a", origin, MockFailure::Status(500)));
+    let b = Arc::new(
+        MockChatModel::new("b")
+            .with_info(info_at("b", origin))
+            .reply(said("b")),
+    );
+    let agent = AgentBuilder::new(pool_at(vec![Arc::clone(&a), Arc::clone(&b)]))
+        .build()
+        .unwrap();
+    let events = ask(&agent, "go").await;
+    assert_eq!(switched(&events), vec![("a".to_owned(), "b".to_owned())]);
+    assert_eq!(b.requests().len(), 1);
+}
+
 /// An `in_order` pool whose first slot fails for a whole step.
 fn in_order_agent(
     cooldown: Duration,
@@ -934,6 +1007,66 @@ async fn m3_concurrent_turns_share_one_refresh() {
         calls.load(Ordering::SeqCst),
         1,
         "three turns, one call of the source"
+    );
+}
+
+/// Gate 3, backend M3: a refresh that failed is single flight too: the turns behind it do not each wait out
+/// the source's timeout, and a turn right after does not start a fresh scan.
+#[tokio::test(start_paused = true)]
+async fn m3_a_hanging_source_is_waited_for_once_not_once_per_turn() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (_, p) = shared(
+        MockChatModel::new("primary")
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500))
+            .fail(MockFailure::Status(500)),
+    );
+    let pool = ModelPool::builder()
+        .model(p, None)
+        .record_source(Slow {
+            calls: Arc::clone(&calls),
+            delay: None,
+        })
+        .refresh(
+            RefreshPolicy::default()
+                .with_scope(RefreshScope::Any)
+                .with_timeout(Duration::from_secs(10)),
+        )
+        .build()
+        .unwrap();
+    let agents: Vec<_> = (0..3)
+        .map(|_| AgentBuilder::new(pool.clone()).build().unwrap())
+        .collect();
+    let started = Instant::now();
+    let (a, b, c) = tokio::join!(
+        ask(&agents[0], "one"),
+        ask(&agents[1], "two"),
+        ask(&agents[2], "three")
+    );
+    for events in [&a, &b, &c] {
+        assert!(!outcome(events).stop.is_completed());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one call of the source");
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "the timeout was waited once, not three times: {:?}",
+        started.elapsed()
+    );
+    // a turn right after does not start another scan
+    let _ = ask(&agents[0], "four").await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "inside the negative window"
     );
 }
 

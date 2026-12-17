@@ -53,7 +53,9 @@ impl<C: Send + Sync + 'static> FnTool<C> {
     /// cannot be stopped, so it gets no cancel token, progress sink or approver, only the app data.
     ///
     /// A call whose future is dropped (a timeout, a cancel after the grace period) leaves the closure running
-    /// to completion: it cannot be stopped. Use `ToolSet::function` and `cx.cancel()` for work that must stop.
+    /// to completion: it cannot be stopped. It keeps its side effects and holds a thread of the blocking pool
+    /// (512 by default) until it returns, while the model is told the call timed out or was cancelled. Make the
+    /// closure idempotent, and use `ToolSet::function` and `cx.cancel()` for work that must stop.
     pub fn blocking<A, F>(spec: ToolSpec, f: F) -> Self
     where
         A: DeserializeOwned + Send + 'static,

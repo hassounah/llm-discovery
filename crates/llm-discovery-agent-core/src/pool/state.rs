@@ -122,6 +122,12 @@ pub(crate) struct PoolState {
     pub(super) refresh_gate: tokio::sync::Mutex<()>,
     /// How many refreshes have answered; a waiter that sees it move takes that refresh's result.
     pub(super) refresh_done: AtomicU64,
+    /// How many refreshes have failed (the source panicked or ran out of its time); a waiter that sees it move
+    /// returns at once instead of waiting out the same failure again.
+    pub(super) refresh_failed: AtomicU64,
+    /// When the last refresh failed, until a refresh answers: a turn that comes within `REFRESH_RETRY_AFTER`
+    /// of it does not start another.
+    pub(super) refresh_failed_at: Mutex<Option<Instant>>,
     pub(super) limits: OriginLimits,
     pub(super) selector: Option<Arc<dyn ModelSelector>>,
     pub(super) record_source: Option<Arc<dyn RecordSource>>,
@@ -147,6 +153,8 @@ impl PoolState {
             cleartext_warned: Mutex::new(BTreeSet::new()),
             refresh_gate: tokio::sync::Mutex::new(()),
             refresh_done: AtomicU64::new(0),
+            refresh_failed: AtomicU64::new(0),
+            refresh_failed_at: Mutex::new(None),
             limits: parts.limits,
             selector: parts.selector,
             record_source: parts.record_source,

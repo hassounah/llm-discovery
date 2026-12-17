@@ -41,7 +41,7 @@ use crate::step::merge::{merge_system, needs_notice};
 use crate::step::repair::IdRepair;
 use crate::step::{
     CallEnv, Collected, Cut, HookStop, ModelResult, Recheck, StreamCheckpoint, call_model, guarded,
-    scrub_call, scrub_event, scrub_exchange, until,
+    is_origin_failure, scrub_call, scrub_event, scrub_exchange, until,
 };
 use crate::supervisor::AdmissionError;
 use crate::tool::{ToolError, ToolExchange, ToolResult};
@@ -570,12 +570,29 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// The failed slot used up its retries on an error that moves on (D32). Finds the next acceptable slot, and
     /// when none is left asks the pool for fresh records, once per turn (D6, D83). On a switch it emits
     /// `ModelSwitched`, arranges for the step to run again on the new slot and returns true.
-    async fn fall_back(&mut self, index: u32, failure: &ModelFailure, tools_offered: bool) -> bool {
+    async fn fall_back(
+        &mut self,
+        index: u32,
+        failure: &ModelFailure,
+        tools_offered: bool,
+        forwarded: bool,
+    ) -> bool {
         let policy = self.agent.config.fallback.clone();
         let source = Arc::clone(self.agent.pool.source());
         let need = for_step(&self.agent.requirements, tools_offered);
         let tier = self.slot.options.tier.clone();
-        self.tried.push(self.slot_ref);
+        // a failure of the origin (connect, TLS, a timeout before any byte) is every slot's there, so none of
+        // them is tried again in this step; a failure of the model is that slot's alone
+        if is_origin_failure(failure.kind, forwarded) {
+            for same in source.same_origin(self.slot_ref) {
+                if !self.tried.contains(&same) {
+                    self.tried.push(same);
+                }
+            }
+        }
+        if !self.tried.contains(&self.slot_ref) {
+            self.tried.push(self.slot_ref);
+        }
         let pick = |tried: &[SlotRef]| {
             let scope = SelectScope {
                 exclude: tried,
@@ -843,10 +860,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
         {
             return Some(BudgetKind::ModelCalls);
         }
-        let input = usage
-            .input_tokens
-            .saturating_add(usage.estimated_input_tokens);
-        if budget.max_input_tokens.is_some_and(|max| input >= max) {
+        if budget
+            .max_input_tokens
+            .is_some_and(|max| self.spent_input() >= max)
+        {
             return Some(BudgetKind::InputTokens);
         }
         if budget
@@ -864,6 +881,14 @@ impl<C: Send + Sync + 'static> Turn<C> {
         None
     }
 
+    /// The input tokens spent so far: what the servers reported, plus the estimate for a call that reported none.
+    /// The budget check and `BudgetRemaining` both use it, so a child is never granted tokens already spent.
+    fn spent_input(&self) -> u64 {
+        self.usage
+            .input_tokens
+            .saturating_add(self.usage.estimated_input_tokens)
+    }
+
     fn remaining(&self, step: u32) -> BudgetRemaining {
         let budget = &self.budget;
         let mut left = BudgetRemaining::new(self.max_steps.saturating_sub(step));
@@ -872,7 +897,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .map(|max| max.saturating_sub(self.usage.model_calls));
         left.input_tokens = budget
             .max_input_tokens
-            .map(|max| max.saturating_sub(self.usage.input_tokens));
+            .map(|max| max.saturating_sub(self.spent_input()));
         left.output_tokens = budget
             .max_output_tokens
             .map(|max| max.saturating_sub(self.usage.output_tokens));
@@ -1374,7 +1399,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 self.redo_count += attempts.saturating_sub(1);
                 if switch
                     && self
-                        .fall_back(index, &failure, !request.tools.is_empty())
+                        .fall_back(
+                            index,
+                            &failure,
+                            !request.tools.is_empty(),
+                            collected.forwarded,
+                        )
                         .await
                 {
                     return None;

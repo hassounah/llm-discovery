@@ -1,8 +1,9 @@
 //! Record refresh (D6, D83): the app's `RecordSource` is asked once when every model failed, under
 //! `min(timeout, the turn's deadline)` and the turn's cancel token. The pool never widens trust on its own.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use llm_discovery::DiscoveredModel;
 use llm_discovery_client::{ApiKey, ChatModel, ModelInfo, Url, chat_model_with};
@@ -16,7 +17,27 @@ use crate::event::Warning;
 use crate::obs;
 use crate::step::guarded;
 
+/// How long after a failed refresh the next turn does not start one.
+const REFRESH_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 impl PoolState {
+    /// Notes that the source failed: waiters return at once, and the next turn waits `REFRESH_RETRY_AFTER`.
+    fn note_refresh_failed(&self) {
+        *self
+            .refresh_failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.refresh_failed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether a refresh failed less than `REFRESH_RETRY_AFTER` ago.
+    fn failed_recently(&self) -> bool {
+        self.refresh_failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < REFRESH_RETRY_AFTER)
+    }
+
     /// Calls the `RecordSource` once and takes in what the refresh policy accepts.
     ///
     /// Nothing is added when the source is missing, panics, is cancelled or runs out of time. A record outside
@@ -33,6 +54,7 @@ impl PoolState {
         };
         // single flight: a turn that finds a refresh in flight waits for it, and takes its result when it answered
         let seen = self.refresh_done.load(Ordering::SeqCst);
+        let seen_failed = self.refresh_failed.load(Ordering::SeqCst);
         // the turn's time is fixed before the wait: the wait counts against it
         let limit = bounds.remaining.map(|left| Instant::now() + left);
         let _gate = tokio::select! {
@@ -58,6 +80,11 @@ impl PoolState {
                 ..RefreshReport::default()
             };
         }
+        // a refresh that failed while this turn waited, or a moment ago, is not tried again at once: the turns
+        // behind it would otherwise wait out the source's timeout one after another
+        if self.refresh_failed.load(Ordering::SeqCst) != seen_failed || self.failed_recently() {
+            return RefreshReport::default();
+        }
         // what is left of the turn's time after the wait
         let budget = limit.map_or(self.refresh.timeout, |at| {
             at.saturating_duration_since(Instant::now())
@@ -78,10 +105,15 @@ impl PoolState {
                     Ok(Some(records)) => Some(records),
                     Ok(None) => {
                         obs::pool_seam_panicked(obs::PoolSeam::RecordSource);
+                        self.note_refresh_failed();
                         None
                     }
                     Err(_elapsed) => {
                         obs::refresh_cut_short(false);
+                        // the turn's own deadline cutting the wait short says nothing about the source
+                        if budget >= self.refresh.timeout {
+                            self.note_refresh_failed();
+                        }
                         None
                     }
                 }
@@ -95,6 +127,10 @@ impl PoolState {
             ..RefreshReport::default()
         };
         self.refresh_done.fetch_add(1, Ordering::SeqCst);
+        *self
+            .refresh_failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         for (record, key) in records.into_iter().take(self.refresh.max_records as usize) {
             self.take_in(&record, key, &mut report);
         }
@@ -470,6 +506,10 @@ mod tests {
             Duration::from_secs(30),
             "the policy's timeout"
         );
+        // a fresh pool: the failure above would otherwise keep this refresh from starting (the negative window)
+        let mut slow = Counting::new(vec![record("http://known:1", "late")]);
+        slow.delay = Some(Duration::from_secs(3600));
+        let state = pool_state(Arc::new(slow), RefreshPolicy::default());
         let cancel = CancelToken::new();
         let started = tokio::time::Instant::now();
         let report = state

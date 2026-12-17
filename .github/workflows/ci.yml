@@ -437,6 +437,8 @@ jobs:
   dep-floors:
     name: dep-floors
     runs-on: ubuntu-latest
+    # Advisory by design off release PRs, and on a push to main (head_ref is empty there): the release PR is the
+    # real gate, so do not "fix" the prefix test.
     continue-on-error: ${{ !startsWith(github.head_ref, 'release-plz-') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

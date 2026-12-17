@@ -43,6 +43,12 @@ pub(crate) enum Outcome {
         /// `FallbackPolicy.cooldown`.
         cooldown: Duration,
     },
+    /// As `Exhausted`, for a failure that is the origin's and not the model's (connect, TLS, or a timeout before
+    /// any byte): every slot at the slot's origin rests, because the next one would fail the same way.
+    OriginExhausted {
+        /// `FallbackPolicy.cooldown`.
+        cooldown: Duration,
+    },
 }
 
 /// What a turn may not use: slots it already tried, and, with `same_tier_only`, other tiers (D32, D83).
@@ -142,6 +148,11 @@ pub(crate) trait SlotSource: Send + Sync {
 
     /// Reports how a call to `slot` went.
     fn report(&self, slot: SlotRef, outcome: Outcome);
+
+    /// Every slot at the same origin as `slot`, `slot` included. The default knows no origins.
+    fn same_origin(&self, slot: SlotRef) -> Vec<SlotRef> {
+        vec![slot]
+    }
 
     /// Asks the app's `RecordSource` for fresh records, once per turn (D6, D83). The loop calls it when every
     /// candidate failed. The default has no source.

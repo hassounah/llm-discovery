@@ -246,9 +246,14 @@ struct Writer {
 }
 
 /// A session's slot: the state behind a mutex. Every operation on a session runs inside a blocking closure that
-/// holds this mutex, so a dropped append still finishes before the next operation starts (D46, D85).
+/// holds this mutex, so an append that has started still finishes before the next operation starts (D46, D85).
 struct Slot {
     state: Mutex<State>,
+    /// The order of loads and appends. A caller takes it before it queues its blocking closure and the closure owns
+    /// it until it returns. The blocking pool and the state mutex above are not fair, so without it a closure that
+    /// is queued but not yet running could be overtaken by the next operation; and a caller dropped while it waits
+    /// here queues nothing, so no write lands after the one that came next.
+    order: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Inner {
@@ -396,7 +401,14 @@ impl HistoryStore for FileStore {
     ) -> BoxFuture<'a, Result<(SessionState, LoadReport), StoreError>> {
         let inner = Arc::clone(&self.inner);
         let id = id.clone();
-        Box::pin(blocking(move || inner.load(&id)))
+        Box::pin(async move {
+            let turn = inner.order(&id).lock_owned().await;
+            blocking(move || {
+                let _turn = turn;
+                inner.load(&id)
+            })
+            .await
+        })
     }
 
     fn append<'a>(
@@ -406,7 +418,16 @@ impl HistoryStore for FileStore {
     ) -> BoxFuture<'a, Result<Record, StoreError>> {
         let inner = Arc::clone(&self.inner);
         let id = id.clone();
-        Box::pin(blocking(move || inner.append(&id, record)))
+        Box::pin(async move {
+            // no await between the lock and the queueing of the closure: the caller is dropped before it, and
+            // nothing is written, or after it, and the closure finishes before the next operation starts
+            let turn = inner.order(&id).lock_owned().await;
+            blocking(move || {
+                let _turn = turn;
+                inner.append(&id, record)
+            })
+            .await
+        })
     }
 
     fn lock<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<StoreLock, StoreError>> {
@@ -432,8 +453,14 @@ impl Inner {
         Arc::clone(held(&self.slots).entry(id.clone()).or_insert_with(|| {
             Arc::new(Slot {
                 state: Mutex::new(State::Unopened),
+                order: Arc::new(tokio::sync::Mutex::new(())),
             })
         }))
+    }
+
+    /// The order lock of a session's loads and appends.
+    fn order(&self, id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.slot(id).order)
     }
 
     /// An exclusive advisory lock on `<id>.lock`, at once or `Locked` (D47).

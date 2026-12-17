@@ -662,7 +662,11 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                     && (!got.forwarded || env.retry.retry_mid_stream);
                 if !may_retry {
                     let moves = moves_on(env.fallback, error.kind(), false);
-                    let outcome = if moves {
+                    let outcome = if moves && is_origin_failure(error.kind(), got.forwarded) {
+                        Outcome::OriginExhausted {
+                            cooldown: env.fallback.cooldown,
+                        }
+                    } else if moves {
                         Outcome::Exhausted {
                             cooldown: env.fallback.cooldown,
                         }
@@ -708,6 +712,17 @@ pub(crate) async fn call_model(env: &CallEnv<'_>, request: &ChatRequest) -> Mode
                 };
             }
         }
+    }
+}
+
+/// Whether a failure is the origin's and not the model's: the connection or the TLS handshake failed, or a
+/// timeout came before anything was received. Every model at that origin would fail the same way, so the turn
+/// does not try them and the pool rests them all.
+pub(crate) fn is_origin_failure(kind: ErrorKind, forwarded: bool) -> bool {
+    match kind {
+        ErrorKind::Connect | ErrorKind::Tls => true,
+        ErrorKind::Timeout => !forwarded,
+        _ => false,
     }
 }
 

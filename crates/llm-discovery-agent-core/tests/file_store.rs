@@ -1289,6 +1289,72 @@ async fn l5_appends_racing_a_remove_leave_a_consistent_session() {
     assert_eq!(all, expected, "consecutive");
 }
 
+/// Gate 3, backend M2: an append whose caller is dropped after it started finishes before the next load, and one
+/// dropped before it started (still waiting its turn) is never written, so no write lands after the load that
+/// came next and leaves a session cache behind the disk.
+#[cfg(feature = "__test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m2_a_dropped_append_never_lands_after_the_load_that_came_next() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let d = dir();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    let calls = AtomicUsize::new(0);
+    let store = FileStore::builder(&d.root)
+        .before_write(move || {
+            // the first append stops inside the store until the test lets it go
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.lock().unwrap().send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+        })
+        .build()
+        .unwrap();
+    let s = id("dropped");
+
+    let first = {
+        let (store, s) = (store.clone(), s.clone());
+        tokio::spawn(async move { store.append(&s, human("one")).await })
+    };
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    // a second append waits behind the first, and its caller gives up
+    let second = {
+        let (store, s) = (store.clone(), s.clone());
+        tokio::spawn(async move { store.append(&s, human("two")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    // the caller of the first gives up too, while its write is under way
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    // a load that comes next waits for the write under way
+    let next = {
+        let (store, s) = (store.clone(), s.clone());
+        tokio::spawn(async move { store.load(&s).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!next.is_finished(), "the load waits for the append");
+    release_tx.send(()).unwrap();
+    let (state, _) = next.await.unwrap().unwrap();
+    assert_eq!(seqs(&state), vec![1], "the first landed, before the load");
+    // nothing lands late: the second was never written
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (state, _) = load(&store, "dropped").await;
+    assert_eq!(
+        seqs(&state),
+        vec![1],
+        "a dropped append that had not started stays unwritten"
+    );
+}
+
 #[cfg(feature = "__test-support")]
 #[tokio::test]
 async fn l7_a_panic_inside_an_append_leaves_the_store_usable() {

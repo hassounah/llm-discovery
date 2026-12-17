@@ -40,6 +40,11 @@ pub(crate) fn moves_on(policy: &FallbackPolicy, kind: ErrorKind, overflow: bool)
 impl PoolState {
     /// Notes how a call to `slot` went.
     pub(crate) fn record(&self, slot: SlotRef, outcome: Outcome) {
+        // read before the cooling map is locked, so the two locks are never held together
+        let same = match outcome {
+            Outcome::OriginExhausted { .. } => self.same_origin(slot),
+            _ => Vec::new(),
+        };
         let mut cooling = self.cooling();
         match outcome {
             Outcome::Success => {
@@ -51,8 +56,31 @@ impl PoolState {
                 let until = now.checked_add(cooldown.min(MAX_COOLDOWN)).unwrap_or(now);
                 cooling.insert(slot.index(), until);
             }
+            Outcome::OriginExhausted { cooldown } => {
+                let now = Instant::now();
+                let until = now.checked_add(cooldown.min(MAX_COOLDOWN)).unwrap_or(now);
+                for each in same {
+                    cooling.insert(each.index(), until);
+                }
+            }
             Outcome::Failure | Outcome::AuthFailure => {}
         }
+    }
+
+    /// Every live slot at `slot`'s origin, `slot` included. A slot with no known origin is alone.
+    pub(crate) fn same_origin(&self, slot: SlotRef) -> Vec<SlotRef> {
+        let Some(origin) = self.slot(slot.index()).and_then(|s| slot_origin(&s)) else {
+            return vec![slot];
+        };
+        (0..self.slots().len())
+            .filter(|at| {
+                *at == slot.index()
+                    || self
+                        .slot(*at)
+                        .is_some_and(|other| slot_origin(&other).as_ref() == Some(&origin))
+            })
+            .map(SlotRef::new)
+            .collect()
     }
 
     /// Whether `slot` is resting now.
@@ -105,6 +133,10 @@ impl SlotSource for PoolSource {
 
     fn report(&self, slot: SlotRef, outcome: Outcome) {
         self.state.record(slot, outcome);
+    }
+
+    fn same_origin(&self, slot: SlotRef) -> Vec<SlotRef> {
+        self.state.same_origin(slot)
     }
 
     fn refresh<'a>(
