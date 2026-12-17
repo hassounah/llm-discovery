@@ -307,7 +307,7 @@ fn lock_state(slot: &Slot) -> MutexGuard<'_, State> {
 /// Appends run on the blocking pool and finish even when the caller drops the future (D46).
 ///
 /// A `FileStore` orders its loads and appends for each session, so a load never reads a half-finished append of
-/// the same session. A third-party `SessionStore` has to give the same guarantee itself (D46).
+/// the same session. A [`HistoryStore`] written by someone else has to give the same guarantee itself.
 ///
 /// `Debug` shows the root and the settings.
 ///

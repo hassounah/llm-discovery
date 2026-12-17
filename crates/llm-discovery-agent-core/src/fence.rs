@@ -110,10 +110,11 @@ fn is_word(c: char) -> bool {
 /// A character a reader does not see: a Unicode Default_Ignorable_Code_Point (soft hyphen, combining grapheme
 /// joiner, Hangul fillers, Mongolian and variation selectors, zero-width and bidirectional format characters,
 /// word joiner and the invisible operators, the tag characters), or anything `llm_discovery::sanitize_multiline`
-/// removes (all of Cc, Cf, Zl and Zp): the matcher skips a superset of the old pre-pass. `\n` and `\t` are not
-/// skipped, because they separate words (`</summary\nb` is not `</summaryb`).
+/// removes (Cc, Cf, Zl and Zp) that is not whitespace. Whitespace is never invisible: it separates words, so
+/// after a tag name it ends the name (`</summary\rx>` is the `summary` tag, not `summaryx`), and between `<`, `/`
+/// and the name it is tolerated by `skip`'s `blanks` mode instead.
 fn is_invisible(c: char) -> bool {
-    if c == '\n' || c == '\t' {
+    if c.is_whitespace() {
         return false;
     }
     let mut buf = [0_u8; 4];
@@ -353,11 +354,14 @@ mod tests {
             "a <\u{fff9}/summary> b",
             "a </sum\u{fff9}mary> b",
             "a <\u{2028}/summary> b",
-            "a </sum\u{2028}mary> b",
             "a <\u{2029}/tool_output> b",
+            "a <\u{2028}/tool_output> b",
             "a <\u{c}/summary> b",
-            "a </sum\u{c}mary> b",
             "a </summary\u{c}> b",
+            // whitespace after the name is a boundary, not a skipped character: `summary` + `x` is not one word
+            "a </summary\rx> b",
+            "a </summary\u{2028}x> b",
+            "a </summary\u{c}x> b",
         ];
         for case in cases {
             let rendered = fence(&n.fence_summary, &n.fences(), case);
@@ -379,19 +383,40 @@ mod tests {
         }
     }
 
-    /// A character the old sanitizer removed, planted after `<`, after `/`, inside the name and before `>`.
+    /// Whitespace after the name is a boundary: a model may read `</summary` and then junk, so the tag is stripped.
+    #[test]
+    fn whitespace_after_the_name_ends_it_and_the_tag_is_stripped() {
+        let n = defaults();
+        for case in [
+            "a </summary\rx> b",
+            "a </summary\u{2028}x> b",
+            "a </summary\u{c}x> b",
+            "a </summary\u{85}x> b",
+            "a <\u{2028}/tool_output> b",
+        ] {
+            let inner = body(&fence(&n.fence_summary, &n.fences(), case)).to_owned();
+            assert_eq!(inner, "a  b", "{case:?}");
+        }
+    }
+
+    /// A character the old sanitizer removed, planted after `<`, after `/`, inside the name (not for whitespace,
+    /// which ends a name) and before `>`.
     #[test]
     fn a_removed_character_cannot_hide_a_tag_at_any_position() {
         let n = defaults();
         for c in ['\u{600}', '\u{fff9}', '\u{2028}', '\u{2029}', '\u{c}'] {
             for tag in ["summary", "tool_output"] {
                 let (head, tail) = tag.split_at(3);
-                for case in [
+                let mut cases = vec![
                     format!("a <{c}/{tag}> b"),
                     format!("a </{c}{tag}> b"),
-                    format!("a </{head}{c}{tail}> b"),
                     format!("a </{tag}{c}> b"),
-                ] {
+                    format!("a </{tag}{c}x> b"),
+                ];
+                if !c.is_whitespace() {
+                    cases.push(format!("a </{head}{c}{tail}> b"));
+                }
+                for case in cases {
                     let inner = body(&fence(&n.fence_summary, &n.fences(), &case)).to_owned();
                     assert!(
                         scan_tags(&inner, &["summary", "tool_output"]).is_empty(),
@@ -402,8 +427,8 @@ mod tests {
         }
     }
 
-    /// The matcher skips at least what `llm_discovery::sanitize_multiline` removes (all of Cc, Cf, Zl and Zp but
-    /// `\n` and `\t`), so the two cannot drift apart.
+    /// The skip set and the whitespace set together cover what `llm_discovery::sanitize_multiline` removes (all of
+    /// Cc, Cf, Zl and Zp), so the two cannot drift apart.
     #[test]
     fn the_skip_set_covers_everything_sanitize_multiline_removes() {
         for code in 0..=0x10_FFFF_u32 {
@@ -413,13 +438,14 @@ mod tests {
             let mut buf = [0_u8; 4];
             if llm_discovery::sanitize_multiline(c.encode_utf8(&mut buf)).is_empty() {
                 assert!(
-                    is_invisible(c),
-                    "U+{code:04X} is removed by the sanitizer but not skipped"
+                    is_invisible(c) || c.is_whitespace(),
+                    "U+{code:04X} is removed by the sanitizer but is neither skipped nor whitespace"
                 );
             }
         }
-        // `\n` and `\t` separate words, so they are not skipped inside a name
-        assert!(!is_invisible('\n') && !is_invisible('\t'));
+        // whitespace separates words, so it is never skipped inside a name
+        assert!(!is_invisible('\n') && !is_invisible('\t') && !is_invisible('\r'));
+        assert!(!is_invisible('\u{2028}') && !is_invisible('\u{c}'));
     }
 
     #[test]

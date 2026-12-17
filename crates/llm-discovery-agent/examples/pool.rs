@@ -8,7 +8,11 @@ use llm_discovery::{Providers, Target, scan};
 use llm_discovery_agent::{
     Agent, AgentConfig, ApiKey, BoxFuture, DiscoveredModel, FallbackPolicy, ModelFeature,
     ModelInfo, ModelPool, ModelRequirements, RecordSource, RefreshPolicy, RefreshScope,
+    SlotOptions,
 };
+
+/// The server's context window (`num_ctx`). Without it the window is assumed to be 4096 tokens.
+const WINDOW: u64 = 8192;
 
 /// Re-probes the hosts the first scan covered. It is asked only when every model in the pool has failed.
 struct Reprobe {
@@ -81,14 +85,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let trusted = ModelPool::send_origin(&records[0])?;
-    let pool = ModelPool::builder()
-        .records(&records, |_record, origin| {
-            if origin.origin() == trusted.origin() {
-                key.clone()
-            } else {
-                None
-            }
-        })?
+    let mut builder = ModelPool::builder();
+    for record in &records {
+        let origin = ModelPool::send_origin(record)?;
+        let key = if origin.origin() == trusted.origin() {
+            key.clone()
+        } else {
+            None
+        };
+        builder = builder.record_with(record, key, SlotOptions::new().with_window(WINDOW))?;
+    }
+    let pool = builder
         .record_source(Reprobe {
             hosts: vec![host.clone()],
         })

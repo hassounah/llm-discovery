@@ -203,7 +203,7 @@ async fn from_a_scan(host: &str) -> Result<(), Box<dyn std::error::Error>> {
 |---|---|
 | Single-shot | `agent.ask(text)`, or `agent.run(vec![], input, cx)` with `Budget::max_steps = 1` and no tools |
 | Multi-turn chat | `Session::open_or_create` or `Session::transient()`, then one `chat` or `run_in` per message |
-| Budgeted autonomous | `.budget(Budget { max_model_calls, max_input_tokens, max_output_tokens, max_tool_calls, deadline, .. })`; the turn stops with `StopReason::Budget` |
+| Budgeted autonomous | `.budget(Budget::new().with_max_model_calls(n).with_max_input_tokens(n).with_max_output_tokens(n).with_max_tool_calls(n).with_deadline(d))`; the turn stops with `StopReason::Budget` |
 | Human approval | mark tools `requires_approval` and set `.approver(a)` (`ApproverFn` for a closure); a custom `ToolPolicy` can add `Ask` for others |
 | Background or scheduled | `Supervisor::start_background`; your scheduler decides when |
 | Sub-agents | `AgentTool::new(child, spec, map)` in the parent's tool set; the child inherits the parent's approver |
@@ -229,7 +229,7 @@ poll it from the render loop. A run nobody polls cannot move on after an approva
 
 ### "Allow always"
 
-A grant such as "allow this tool for the rest of the session" lives in your app (D79), as a `ToolPolicy` that reads
+A grant such as "allow this tool for the rest of the session" lives in your app, as a `ToolPolicy` that reads
 shared state your approver writes. Do not cache approvals by `ToolCall` equality: the arguments differ from call to
 call, and a cached "yes" for one set of arguments is not a "yes" for the next.
 
