@@ -238,14 +238,59 @@ pub fn check_facade_pin(metadata: &Value) -> Vec<String> {
         .get("version")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if req == format!("={local}") {
-        Vec::new()
-    } else {
-        vec![format!(
+    let mut problems = Vec::new();
+    if req != format!("={local}") {
+        problems.push(format!(
             "{FACADE} requires {AGENT_CORE} `{req}`, but the pin must be exactly `={local}` \
              (the facade and agent-core release together)"
-        )]
+        ));
     }
+    problems.extend(check_facade_features(facade, core));
+    problems
+}
+
+/// Checks that the facade forwards every public agent-core feature one to one (`name = ["agent-core/name"]`),
+/// has the same default set, and has no `__test-support` feature (1.1-A7).
+fn check_facade_features(facade: &Value, core: &Value) -> Vec<String> {
+    const INTERNAL: &str = "__test-support";
+    let features_of = |p: &Value| -> serde_json::Map<String, Value> {
+        p.get("features")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (facade_features, core_features) = (features_of(facade), features_of(core));
+    let mut problems = Vec::new();
+    if facade_features.contains_key(INTERNAL) {
+        problems.push(format!("{FACADE} must not have a `{INTERNAL}` feature"));
+    }
+    for name in core_features.keys() {
+        if name == INTERNAL {
+            continue;
+        }
+        if name == "default" {
+            if facade_features.get(name) != core_features.get(name) {
+                problems.push(format!(
+                    "{FACADE}'s default features must equal {AGENT_CORE}'s"
+                ));
+            }
+            continue;
+        }
+        let want = Value::Array(vec![Value::String(format!("{AGENT_CORE}/{name}"))]);
+        if facade_features.get(name) != Some(&want) {
+            problems.push(format!(
+                "{FACADE} must forward feature `{name}` as exactly [\"{AGENT_CORE}/{name}\"]"
+            ));
+        }
+    }
+    for name in facade_features.keys() {
+        if name != "default" && name != INTERNAL && !core_features.contains_key(name) {
+            problems.push(format!(
+                "{FACADE} has feature `{name}`, which {AGENT_CORE} lacks"
+            ));
+        }
+    }
+    problems
 }
 
 /// Checks that `rustix` and `crc32fast` are optional dependencies of agent-core and that only the
@@ -1104,7 +1149,12 @@ mod tests {
                     dep("llm-discovery-agent-core", "=0.1.0", Value::Null, false),
                     dep("tokio", "^1.54", json!("dev"), false)
                  ],
-                 "features": {}}
+                 "features": {
+                    "default": ["context", "file-store"],
+                    "context": ["llm-discovery-agent-core/context"],
+                    "file-store": ["llm-discovery-agent-core/file-store"],
+                    "blocking": ["llm-discovery-agent-core/blocking"]
+                 }}
             ]
         })
     }
@@ -1271,6 +1321,34 @@ mod tests {
         // A pin that differs from agent-core's local version fails.
         let bumped = changed(AGENT_CORE, |p| p["version"] = json!("0.1.1"));
         assert_eq!(check_facade_pin(&bumped).len(), 1);
+    }
+
+    #[test]
+    fn the_facade_forwards_every_core_feature_one_to_one_and_has_no_test_support() {
+        // A feature agent-core has and the facade lacks fails.
+        let missing = changed(FACADE, |p| {
+            p["features"].as_object_mut().expect("f").remove("blocking");
+        });
+        assert_eq!(check_facade_pin(&missing).len(), 1);
+        // A feature that forwards something else fails.
+        let wrong = changed(FACADE, |p| p["features"]["context"] = json!([]));
+        assert_eq!(check_facade_pin(&wrong).len(), 1);
+        // A forward plus an extra entry fails.
+        let extra = changed(FACADE, |p| {
+            p["features"]["blocking"] = json!(["llm-discovery-agent-core/blocking", "dep:tokio"]);
+        });
+        assert_eq!(check_facade_pin(&extra).len(), 1);
+        // A different default set fails.
+        let default = changed(FACADE, |p| p["features"]["default"] = json!(["context"]));
+        assert_eq!(check_facade_pin(&default).len(), 1);
+        // `__test-support` on the facade fails.
+        let internal = changed(FACADE, |p| {
+            p["features"]["__test-support"] = json!(["llm-discovery-agent-core/__test-support"]);
+        });
+        assert_eq!(check_facade_pin(&internal).len(), 1);
+        // A facade feature agent-core lacks fails.
+        let invented = changed(FACADE, |p| p["features"]["extra"] = json!([]));
+        assert_eq!(check_facade_pin(&invented).len(), 1);
     }
 
     #[test]
