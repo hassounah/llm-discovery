@@ -278,6 +278,8 @@ pub(super) fn recover(
     let mut report = LoadReport::new();
     let head_path = || root.file_path(&head_name(id));
     match head {
+        // `read_head` has turned this into an error; this arm keeps the match whole
+        Head::CaseClash => Err(StoreError::corrupt(head_path(), 1, SkipReason::Head)),
         Head::Valid { removed: true, .. } => {
             if repair {
                 finish_removal(root, id)?;

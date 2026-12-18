@@ -1028,6 +1028,44 @@ async fn a_missing_current_generation_fails_in_both_modes_and_never_falls_back()
     assert!(gen_path(&d.root, "gone", 1).exists(), "nothing was deleted");
 }
 
+/// Security review M3: on a filesystem that does not tell `Demo` from `demo`, the head of `demo` is what `Demo`
+/// reads. That is a hard error in every recovery mode for a load, an append and a remove, and nothing of `demo` is
+/// touched. (Here the second head is a copy under the other name; on such a filesystem it is the same file.)
+#[tokio::test]
+async fn an_id_that_differs_only_by_case_never_overwrites_the_other_session() {
+    let d = dir();
+    let store = store_in(&d.root);
+    put(&store, &id("demo"), "mine").await;
+    // a copy keeps the file's private mode, which the store insists on
+    let alias = d.root.join("Demo.head");
+    if !alias.exists() {
+        fs::copy(d.root.join("demo.head"), &alias).unwrap();
+    }
+    let before = fs::read(gen_path(&d.root, "demo", 1)).unwrap();
+    for recovery in [Recovery::Tolerant, Recovery::Strict] {
+        let store = FileStore::builder(&d.root)
+            .recovery(recovery)
+            .build()
+            .unwrap();
+        let other = id("Demo");
+        for error in [
+            store.load(&other).await.unwrap_err(),
+            store.append(&other, human("theirs")).await.unwrap_err(),
+            store.remove(&other).await.unwrap_err(),
+        ] {
+            match error {
+                StoreError::Corrupt { why, .. } => {
+                    assert_eq!(why, SkipReason::Head, "{recovery:?}")
+                }
+                other => panic!("{recovery:?}: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(fs::read(gen_path(&d.root, "demo", 1)).unwrap(), before);
+    let (state, _) = store_in(&d.root).load(&id("demo")).await.unwrap();
+    assert_eq!(state.records.len(), 1, "demo is as it was");
+}
+
 #[tokio::test]
 async fn a_head_naming_a_generation_with_the_wrong_header_is_corrupt() {
     for (case, header_line) in [

@@ -179,10 +179,15 @@ These are known and not handled in this version:
 - There is no cap on the size of a generation file or on the number of records in it. A load reads the whole file.
 - `FileStore::list` and every recovery list the whole directory, so opening many sessions in a directory with many
   sessions costs time that grows with the square of their number.
-- The in-memory slot of a session and its `.lock` file are never removed, so a program that opens an unbounded number
-  of different session ids grows both without bound.
+- A `FileStore` keeps at most 128 files open for appends: the session that has gone longest unused loses its writer
+  when another opens one, and its next use runs recovery again (a scan of its current generation). The slot of a
+  session with no writer is dropped when no task is on it. The `.lock` file of a session is never removed, so a
+  program that opens an unbounded number of different session ids still grows the directory without bound.
 - A compaction copies only the records it can read and understand into the new generation (`kept_from` and later).
   A damaged line, or a record type this version does not know, in the part being kept is not carried over; the
   old generation is the only place it was, and `Retention::Current` deletes that.
-- On a case-insensitive filesystem `Demo` and `demo` name the same files but get separate slots. The header check is
-  case-sensitive, so the second one most likely fails with `StoreError::Corrupt` rather than reading the first.
+- On a case-insensitive filesystem `Demo` and `demo` name the same files but get separate slots. A head that names
+  the other id (the two differ only by ASCII case) is refused in every recovery mode: a load, an append and a remove
+  of the second one fail with `StoreError::Corrupt` and leave the first untouched. Use ids that differ by more than
+  case, or only lowercase ids, when the directory may be on such a filesystem. If no session of the other id exists,
+  the filesystem treats both as one name and the first to write owns it.

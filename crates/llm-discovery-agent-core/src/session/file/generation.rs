@@ -16,6 +16,7 @@ use super::envelope::crc_hex;
 use super::{OpenHow, Root, is_not_found};
 use crate::error::StoreError;
 use crate::ids::SessionId;
+use crate::session::SkipReason;
 
 pub(super) const SESSION_FORMAT: &str = "llm-discovery-agent/session";
 pub(super) const HEAD_FORMAT: &str = "llm-discovery-agent/head";
@@ -125,6 +126,9 @@ pub(super) enum Head {
     Missing,
     /// There is one, and it does not check out.
     Invalid,
+    /// There is one, valid, and it names a session whose id differs from this one only by ASCII case: the
+    /// filesystem does not tell the two apart. `read_head` turns it into an error.
+    CaseClash,
     /// A valid head. `removed` marks a tombstone. `incarnation` is the session's token (none in a head written
     /// by a version that had no token, and in a tombstone).
     Valid {
@@ -207,11 +211,17 @@ pub(super) fn parse_head(id: &SessionId, line: &[u8]) -> Head {
     let Ok(parsed) = serde_json::from_str::<HeadFile>(&format!("{body}}}")) else {
         return Head::Invalid;
     };
-    if parsed.format != HEAD_FORMAT
-        || parsed.version != FORMAT_VERSION
-        || parsed.session != id.as_str()
-    {
+    if parsed.format != HEAD_FORMAT || parsed.version != FORMAT_VERSION {
         return Head::Invalid;
+    }
+    if parsed.session != id.as_str() {
+        // a head of another session that this id reached through a case-insensitive filesystem is not debris to
+        // recover from: the files belong to the session that differs only by case
+        return if parsed.session.eq_ignore_ascii_case(id.as_str()) {
+            Head::CaseClash
+        } else {
+            Head::Invalid
+        };
     }
     if parsed.removed {
         return Head::Valid {
@@ -256,7 +266,15 @@ pub(super) fn read_head(root: &Root, id: &SessionId) -> Result<Head, StoreError>
     if bytes.len() as u64 > MAX_HEAD_BYTES {
         return Ok(Head::Invalid);
     }
-    Ok(parse_head(id, &bytes))
+    match parse_head(id, &bytes) {
+        // in every recovery mode: reading on as a missing or invalid head would write over the other session
+        Head::CaseClash => Err(StoreError::corrupt(
+            root.file_path(&name),
+            1,
+            SkipReason::Head,
+        )),
+        head => Ok(head),
+    }
 }
 
 /// Points the head at `generation` (or writes a tombstone): a temporary file, `fsync`, rename over the head,

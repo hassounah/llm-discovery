@@ -11,7 +11,7 @@ mod recover;
 #[cfg(unix)]
 mod unix;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{File, Metadata, TryLockError};
 use std::io::{self, Write};
@@ -206,6 +206,7 @@ impl FileStoreBuilder {
                 retention: self.retention,
                 redactor: self.redactor,
                 slots: Mutex::new(HashMap::new()),
+                open: Mutex::new(VecDeque::new()),
                 locked: Arc::new(Mutex::new(HashSet::new())),
                 #[cfg(feature = "__test-support")]
                 hook: self.hook,
@@ -225,6 +226,11 @@ impl fmt::Debug for FileStoreBuilder {
             .finish()
     }
 }
+
+/// The most sessions of one `FileStore` that keep a file open for appends. A session over the limit loses its
+/// writer, least recently used first, and its next use runs recovery again, so a process that touches many
+/// sessions stays within its descriptor limit.
+const MAX_OPEN_WRITERS: usize = 128;
 
 /// One session's append state.
 enum State {
@@ -273,6 +279,9 @@ struct Inner {
     retention: Retention,
     redactor: Option<Arc<Redactor>>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
+    /// The sessions that have an open writer, least recently used first. At most `MAX_OPEN_WRITERS`: the one that
+    /// has gone longest unused has its file closed (its slot goes back to `Unopened`) when another opens.
+    open: Mutex<VecDeque<SessionId>>,
     /// Sessions whose lock this store hands out through `HistoryStore::lock`.
     locked: Arc<Mutex<HashSet<SessionId>>>,
     #[cfg(feature = "__test-support")]
@@ -630,6 +639,89 @@ impl Inner {
     }
 
     fn load(&self, id: &SessionId) -> Result<(SessionState, LoadReport), StoreError> {
+        let result = self.load_now(id);
+        self.settle(id);
+        result
+    }
+
+    fn append(&self, id: &SessionId, new: NewRecord) -> Result<Record, StoreError> {
+        let result = self.append_now(id, new);
+        self.settle(id);
+        result
+    }
+
+    fn remove(&self, id: &SessionId) -> Result<(), StoreError> {
+        let result = self.remove_now(id);
+        self.settle(id);
+        result
+    }
+
+    /// Called after every operation on `id`, with no state lock held: a session with an open writer is the most
+    /// recently used, and the one that has gone longest unused loses its writer when there are too many; a
+    /// session with no writer and no task on it gives up its slot. Both keep a long-lived store from holding a
+    /// file descriptor and a map entry for every session it has ever touched.
+    fn settle(&self, id: &SessionId) {
+        let slot = held(&self.slots).get(id).cloned();
+        let is_open = match slot.as_deref().map(|slot| slot.state.try_lock()) {
+            Some(Ok(state)) => matches!(*state, State::Open(_)),
+            Some(Err(std::sync::TryLockError::Poisoned(_))) | None => false,
+            // another task is on the session: it settles when it is done
+            Some(Err(std::sync::TryLockError::WouldBlock)) => return,
+        };
+        drop(slot);
+        let mut open = held(&self.open);
+        open.retain(|queued| queued != id);
+        if is_open {
+            open.push_back(id.clone());
+        }
+        let mut evicted = Vec::new();
+        while open.len() > MAX_OPEN_WRITERS {
+            let Some(oldest) = open.pop_front() else {
+                break;
+            };
+            let slot = held(&self.slots).get(&oldest).cloned();
+            match slot.as_deref().map(|slot| slot.state.try_lock()) {
+                Some(Ok(mut state)) => {
+                    *state = State::Unopened;
+                    evicted.push(oldest);
+                }
+                // a task is using it right now: it is not the least recently used after all
+                Some(Err(std::sync::TryLockError::WouldBlock)) => open.push_back(oldest),
+                Some(Err(std::sync::TryLockError::Poisoned(poisoned))) => {
+                    *poisoned.into_inner() = State::Unopened;
+                    evicted.push(oldest);
+                }
+                None => {}
+            }
+            // everything may be in use: stop rather than spin
+            if open.len() > MAX_OPEN_WRITERS && evicted.is_empty() {
+                break;
+            }
+        }
+        drop(open);
+        for gone in evicted.iter().chain((!is_open).then_some(id)) {
+            self.forget_if_idle(gone);
+        }
+    }
+
+    /// Drops the slot of `id` from the map when it holds no writer and no task is on it (nobody holds the slot or
+    /// its order lock): a later operation makes a new one.
+    fn forget_if_idle(&self, id: &SessionId) {
+        let mut slots = held(&self.slots);
+        let idle = slots.get(id).is_some_and(|slot| {
+            Arc::strong_count(slot) == 1
+                && Arc::strong_count(&slot.order) == 1
+                && slot
+                    .state
+                    .try_lock()
+                    .is_ok_and(|state| !matches!(*state, State::Open(_)))
+        });
+        if idle {
+            slots.remove(id);
+        }
+    }
+
+    fn load_now(&self, id: &SessionId) -> Result<(SessionState, LoadReport), StoreError> {
         let slot = self.slot(id);
         let mut guard = lock_state(&slot);
         let access = self.access(id, false)?;
@@ -645,7 +737,7 @@ impl Inner {
         }
     }
 
-    fn append(&self, id: &SessionId, new: NewRecord) -> Result<Record, StoreError> {
+    fn append_now(&self, id: &SessionId, new: NewRecord) -> Result<Record, StoreError> {
         let slot = self.slot(id);
         let mut guard = lock_state(&slot);
         let _access = self.access(id, true)?;
@@ -856,12 +948,19 @@ impl Inner {
         Ok(())
     }
 
-    fn remove(&self, id: &SessionId) -> Result<(), StoreError> {
+    fn remove_now(&self, id: &SessionId) -> Result<(), StoreError> {
         if held(&self.locked).contains(id) {
             return Err(StoreError::locked(id.clone()));
         }
         let _lock = self.try_lock_briefly(id)?;
-        // The slot stays in the map, so that a task queued on it and a later caller share one mutex.
+        // a session whose id differs from this one only by case, on a filesystem that does not tell them apart,
+        // is not this one's to delete (`read_head` refuses it); any other trouble with the head is for the
+        // removal to clear
+        if let Err(error @ StoreError::Corrupt { .. }) = read_head(&self.root, id) {
+            return Err(error);
+        }
+        // The slot stays in the map while a task is queued on it (`settle` drops it only when nobody is), so that
+        // a task queued on it and a later caller share one mutex.
         let slot = self.slot(id);
         let mut guard = lock_state(&slot);
         *guard = State::Unopened;
@@ -983,5 +1082,53 @@ mod tests {
         }
         inner.revalidate(&id, &mut state).unwrap();
         assert!(matches!(&*state, State::Open(_)));
+    }
+
+    /// A store that touches more sessions than the limit keeps no more than the limit of files open and no slot
+    /// for a session nobody is using, and a session that lost its writer appends and loads as before
+    /// (security review M4).
+    #[tokio::test]
+    async fn many_sessions_keep_a_bounded_number_of_files_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::builder(dir.path().join("sessions"))
+            .build()
+            .unwrap();
+        let count = MAX_OPEN_WRITERS * 2 + 10;
+        let turn = TurnId::generate();
+        for n in 0..count {
+            let id = SessionId::new(format!("s{n}")).unwrap();
+            store
+                .append(&id, NewRecord::message(turn.clone(), Message::human("one")))
+                .await
+                .unwrap();
+        }
+        let inner = &store.inner;
+        let open_writers = held(&inner.slots)
+            .values()
+            .filter(|slot| matches!(*lock_state(slot), State::Open(_)))
+            .count();
+        assert!(
+            open_writers <= MAX_OPEN_WRITERS,
+            "{open_writers} files are open"
+        );
+        assert!(held(&inner.open).len() <= MAX_OPEN_WRITERS);
+        assert!(
+            held(&inner.slots).len() <= MAX_OPEN_WRITERS,
+            "a slot for every session that was ever touched: {}",
+            held(&inner.slots).len()
+        );
+
+        // the first sessions lost their writers: they still load, and the next append continues their numbering
+        let first = SessionId::new("s0").unwrap();
+        let (state, _) = store.load(&first).await.unwrap();
+        assert_eq!(state.records.len(), 1);
+        let record = store
+            .append(&first, NewRecord::message(turn, Message::ai("two")))
+            .await
+            .unwrap();
+        assert_eq!(record.seq(), Seq(2));
+        let (state, report) = store.load(&first).await.unwrap();
+        assert_eq!(state.records.len(), 2);
+        assert!(report.skipped.is_empty() && !report.torn_tail);
     }
 }
