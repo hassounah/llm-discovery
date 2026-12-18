@@ -34,7 +34,7 @@ implementation can serve `Agent<()>` and `Agent<YourApp>`.
 - Do not log arguments, tool output or message text. Log names and counts.
 - A seam that panics stops the turn; it never allows anything. Do not rely on that: return an error instead.
 - Trust is set by the app and never read from content. A source that anyone can write to lists its skills as
-  untrusted and marks its tools as untrusted output.
+  untrusted. A tool's output is untrusted by default; a tool that returns only its own text opts out.
 - Overriding a fence or notice text weakens the defence it gives. Keep the tag pair, and keep the text that tells
   the model fenced content is data.
 

@@ -321,11 +321,16 @@ What the library guarantees:
 
 - A tool marked `requires_approval` is asked about, except that with `trust_tool_hints(false)` a local tool's own
   mark is ignored (a tool from an untrusted source is still asked). A missing or silent approver is a denial. An
-  approval timeout is a denial. Approvers see sanitized arguments (`display_arguments`).
+  approval timeout is a denial. Approvers see sanitized arguments (`display_arguments`); a long one is cut in the
+  middle, and a text that ends with the `[truncated: ...]` marker is not the whole request, so an approver should
+  deny it or show the full arguments before it approves.
 - The model is untrusted input: only a valid tool name is logged, arguments are never logged, and
   a hidden, gated or unknown tool is refused with the same text.
-- Summaries, tool output marked untrusted, and sub-agent tasks are fenced, and each fence strips its own tags
-  from what it encloses.
+- Summaries, tool output, and sub-agent tasks are fenced, and each fence strips its own tags from what it
+  encloses. A tool's output is fenced by default (`ToolTraits::untrusted_output` is on); turn it off with
+  `.with_untrusted_output(false)` only for a tool that returns text it made itself, such as a calculator. A text
+  document in an input from an untrusted producer is fenced too; a URL, an encoded document and media are not, so do
+  not pass those from a source you do not trust.
 - Overriding a fence or notice text weakens the defence: keep the tag pair, and keep the text telling the model that fenced content is data.
 - Redaction. One `Redactor` holds the registered secrets (at least 8 bytes) and the built-in key patterns, and it is applied in three places, each with its own switch (the table below). Notices are your own text and file paths are not secrets, so neither is scrubbed. The built-in patterns are exactly three: `Bearer <token>`; `sk-` followed by 20 or more key characters (not preceded by a letter or digit); and `name=value` where the name ends in `token`, `password`, `passwd`, `secret`, `api_key` or `apikey` (any case). A credential written as JSON (`"password": "..."`) is not matched by a pattern: register it as a literal. A sub-agent always scrubs the text that is always scrubbed (failure and refusal text) with its parent's redactor too, so the parent's secrets stay out of the events it forwards to the parent; it also scrubs content with it when the parent has `redact_content(true)`.
 - Content is never logged. `Debug` of the agent, pool, session, store and skills prints no key and no content.

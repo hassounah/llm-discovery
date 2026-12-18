@@ -76,9 +76,12 @@ impl<C, T: Tool<C> + ?Sized> Tool<C> for Arc<T> {
 ///
 /// let traits = ToolTraits::new().with_read_only(true).with_parallel_safe(true);
 /// assert!(traits.read_only && !traits.requires_approval);
+/// // the output is fenced as untrusted data unless the tool says it is only its own text
+/// assert!(traits.untrusted_output);
+/// assert!(!ToolTraits::new().with_untrusted_output(false).untrusted_output);
 /// ```
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolTraits {
     /// The tool changes nothing.
     pub read_only: bool,
@@ -86,7 +89,9 @@ pub struct ToolTraits {
     pub parallel_safe: bool,
     /// A floor the library enforces: the call is at least `Ask` (D78).
     pub requires_approval: bool,
-    /// The loop fences the output (D82).
+    /// The loop fences the output as untrusted data (D82). On by default: a tool that reads a page, a file or
+    /// anything a third party can write returns text that must not read as an instruction. Turn it off with
+    /// `with_untrusted_output(false)` for a tool that returns only text it made itself, such as a calculator.
     pub untrusted_output: bool,
     /// The tool's timeout, clamped to `max_tool_timeout` (D80).
     pub timeout: Option<Duration>,
@@ -94,8 +99,22 @@ pub struct ToolTraits {
     pub output_cap: Option<OutputCap>,
 }
 
+impl Default for ToolTraits {
+    /// No claims, and the output is fenced as untrusted data.
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            parallel_safe: false,
+            requires_approval: false,
+            untrusted_output: true,
+            timeout: None,
+            output_cap: None,
+        }
+    }
+}
+
 impl ToolTraits {
-    /// No claims.
+    /// No claims, and the output is fenced as untrusted data (see `untrusted_output`).
     #[must_use]
     pub fn new() -> Self {
         Self::default()

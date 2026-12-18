@@ -21,7 +21,8 @@ use llm_discovery_agent_core::{
     ContextOverflowStop, FinishReason, FitInput, FitReport, FnTool, HistoryStore, MemoryStore,
     Message, ModelFeature, ModelInfo, ModelPool, ModelRequirements, OriginLimits, ProviderId,
     ReplyObservation, Session, SessionId, SlotOptions, SlotTier, StagedContext, SummaryConfig,
-    SummaryOutcome, Support, TokenCounter, TokenEstimate, ToolOutput, ToolSpec, Url, View, Warning,
+    SummaryOutcome, Support, TokenCounter, TokenEstimate, ToolOutput, ToolSpec, ToolTraits, Url,
+    View, Warning,
 };
 use serde_json::json;
 
@@ -47,6 +48,8 @@ fn echo() -> FnTool<()> {
         ToolSpec::new("echo", "echoes", json!({"type": "object"})),
         |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("echoed")) },
     )
+    // the fence adds text, and the windows of these tests are tight
+    .with_traits(ToolTraits::new().with_untrusted_output(false))
 }
 
 /// Stores `turns` finished turns (about `words` words each) through an agent with no context manager. The

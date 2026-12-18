@@ -58,8 +58,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // A tool that can fail. `ToolError::from_display` makes the error's text the tool's result, and the model
         // sees that text: it reads "invalid digit found in string" and can try again with a number. Pass only
         // errors whose message you are happy to show it (an I/O error that names a path is usually not).
-        .function(
+        // A tool's output is fenced as untrusted data by default. This one returns only a number it computed, so it
+        // opts out; the tools that return what a page or a file says should not.
+        .function_with(
             ToolSpec::new("double", "Doubles a whole number", number),
+            ToolTraits::new().with_untrusted_output(false),
             |args: Number, _cx| async move {
                 let value: i64 = args.value.parse().map_err(|e| ToolError::from_display(&e))?;
                 Ok(ToolOutput::text((value * 2).to_string()))

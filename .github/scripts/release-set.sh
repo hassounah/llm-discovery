@@ -60,12 +60,23 @@ URL_LOG=
 WORK=
 
 # Ambient state that could redirect or weaken a network or git call: proxies, curl and CA settings, git
-# location overrides and exported shell functions that shadow a tool. Cleared at startup.
-unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
-  CURL_HOME CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR \
-  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
-  GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
-unset -f curl git tar jq cargo sleep
+# location and config overrides (including a config passed through the environment), the ssh command git runs,
+# the options tar and gzip read, the cargo and rustup locations, and exported shell functions that shadow a tool.
+# Cleared at startup.
+AMBIENT_VARS=(
+  http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+  CURL_HOME CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+  GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_CONFIG_PARAMETERS
+  GIT_SSH_COMMAND GIT_EXEC_PATH TAR_OPTIONS GZIP CARGO_HOME RUSTUP_TOOLCHAIN
+)
+
+# clear_ambient: unsets every variable above and every function that shadows a tool.
+clear_ambient() {
+  unset "${AMBIENT_VARS[@]}"
+  unset -f curl git tar jq cargo sleep
+}
+clear_ambient
 
 # die <message>: prints a workflow error and exits. `%`, CR and LF are escaped so that no value can end
 # the annotation and start another workflow command.
@@ -1060,6 +1071,20 @@ run_self_test() {
   git -C "$FIX/repo" tag -d "$AGENT_TAG" >/dev/null
   run_case "$CASE" ok pending
   expect_out "skip=false"
+
+  # The ambient variables that can redirect a tool are all in the list, and clearing removes them (L9).
+  CASE="29 every variable that can redirect a tool is cleared"
+  for name in GIT_CONFIG_PARAMETERS GIT_SSH_COMMAND GIT_EXEC_PATH GIT_CONFIG_NOSYSTEM TAR_OPTIONS GZIP CARGO_HOME RUSTUP_TOOLCHAIN; do
+    printf '%s\n' "${AMBIENT_VARS[@]}" | grep -qx "$name" || die "self-test $CASE: $name is not cleared"
+  done
+  for name in "${AMBIENT_VARS[@]}"; do
+    export "$name=planted"
+  done
+  clear_ambient
+  for name in "${AMBIENT_VARS[@]}"; do
+    [ -z "${!name+set}" ] || die "self-test $CASE: $name is still set"
+  done
+  SELF_TEST_PASSED=$((SELF_TEST_PASSED + 1))
 
   cases=$SELF_TEST_PASSED
   echo "self-test: $cases checks passed" >&2

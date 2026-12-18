@@ -291,8 +291,10 @@ impl<C> Tool<C> for LoadSkillTool {
     }
 
     fn traits(&self) -> ToolTraits {
-        // the library writes this tool, so the ceilings do not apply (D53, D80): a body is never cut
+        // the library writes this tool, so the ceilings do not apply (D53, D80): a body is never cut. The tool
+        // fences the body in the skill-data fence itself, so it is not fenced again as a tool output.
         ToolTraits::new()
+            .with_untrusted_output(false)
             .with_read_only(true)
             .with_parallel_safe(true)
             .with_output_cap(OutputCap::new(MAX_SKILL_BYTES + FENCE_SLACK))
