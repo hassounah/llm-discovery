@@ -223,9 +223,12 @@ pub(crate) struct TurnState {
     pub(crate) sub_agent_limit: Option<u32>,
     /// What running children have reserved of this turn's budget (D107).
     pub(crate) reserved: Mutex<crate::sub::Ledger>,
-    /// The redactor this turn scrubs content with, when it scrubs content (`redact_content`): what a sub-agent's
-    /// turn inherits, so a parent's secret never shows in the child's events.
+    /// The redactor of this turn: its agent's, with every ancestor's merged in. It scrubs the text that is always
+    /// scrubbed (failure text, hook stop text), and a sub-agent's turn inherits it, so a parent's secret never
+    /// shows in the child's events whatever `redact_content` is. `None` before the loop sets it.
     pub(crate) redaction: Option<Arc<crate::redact::Redactor>>,
+    /// Whether the turn scrubs content too (`redact_content`, or an ancestor's): kept apart from the redactor.
+    pub(crate) redact_content: bool,
     /// The most approvals a turn may ask for that the turn's agent and its ancestors allow together: the
     /// stricter of theirs (D79). A child's dispatcher takes the stricter of this and its own.
     pub(crate) approval_max: Option<u32>,
@@ -255,13 +258,15 @@ impl TurnState {
         self
     }
 
-    /// Sets the redactor children inherit.
+    /// Sets the redactor children inherit, and whether the turn scrubs content with it.
     #[must_use]
     pub(crate) fn with_redaction(
         mut self,
-        redaction: Option<Arc<crate::redact::Redactor>>,
+        redaction: Arc<crate::redact::Redactor>,
+        redact_content: bool,
     ) -> Self {
-        self.redaction = redaction;
+        self.redaction = Some(redaction);
+        self.redact_content = redact_content;
         self
     }
 

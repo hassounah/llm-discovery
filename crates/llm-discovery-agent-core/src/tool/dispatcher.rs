@@ -637,7 +637,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
     /// parent's merged into it), or the agent's when the turn state carries none.
     fn scrubber<'a>(&'a self, state: &'a TurnState) -> (bool, &'a Redactor) {
         match &state.redaction {
-            Some(redactor) => (true, redactor),
+            Some(redactor) => (state.redact_content, redactor),
             None => (self.config.redact_content, &self.redactor),
         }
     }
@@ -876,7 +876,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         let cap = entry.traits.output_cap.unwrap_or(self.config.output_cap);
         let (output, truncated) = apply_cap(output, cap);
         let output = if entry.traits.untrusted_output {
-            fence_output(output, name, &self.config.notices)
+            let fenced = fence_output(output, name, &self.config.notices);
+            // the fence removes tags, which can join the two halves of a secret that a tag split: scrub the text
+            // that goes back to the model once more, after the strip
+            match fenced {
+                ToolOutput::Text { text, .. } if scrub => {
+                    ToolOutput::text(redactor.scrub(&text).into_owned())
+                }
+                other => other,
+            }
         } else {
             output
         };
@@ -959,9 +967,18 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             }
         }
         let ok = matches!(exchange.result, ToolResult::Output { .. });
+        // the name and the id are text the model chose: the name is logged only when the call named a tool that
+        // was offered, and both go through the redactor first (a text that is changed no longer has the shape)
+        let redactor = self.scrubber(env.state).1;
+        let offered = env.offered.entry(&exchange.call.name).is_some();
+        let name = redactor.scrub(&exchange.call.name);
+        let id = redactor.scrub(&exchange.call.id);
         obs::tool_finished(
-            ToolName::new(&exchange.call.name).ok().as_ref(),
-            CallId::of(&exchange.call.id).as_ref(),
+            offered
+                .then(|| ToolName::new(name.as_ref()).ok())
+                .flatten()
+                .as_ref(),
+            CallId::of(&id).as_ref(),
             ok,
             exchange.duration,
         );

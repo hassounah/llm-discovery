@@ -424,6 +424,68 @@ async fn m2_without_redact_content_on_the_parent_the_childs_events_are_left_alon
     );
 }
 
+/// Security review M2: the text that is always scrubbed (a tool's failure) is scrubbed with the parent's redactor
+/// in a child's events, whatever the parent's `redact_content` is. The child does not know the secret.
+#[tokio::test]
+async fn m2_a_parents_secret_is_scrubbed_from_a_childs_failure_text_without_redact_content() {
+    const SECRET: &str = "PARENT-SECRET-12345";
+    let failing = FnTool::<()>::new(spec("fetch"), |_: Value, _cx| async {
+        Err(ToolError::failed(format!("request failed: token {SECRET}")))
+    });
+    let (_, child) = child_over::<()>(
+        MockChatModel::new("child")
+            .reply(asks(vec![plain_call("k", "fetch")]))
+            .reply(said("could not")),
+        vec![failing],
+    );
+    let (_, builder) = parent_over(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("done")),
+        vec![unit_tool(child, "sub")],
+    );
+    let parent = builder.redact(SECRET).build().expect("builds");
+    let events = drain(parent.ask("go")).await;
+    let nested = child_events(&events);
+    assert!(
+        matches!(nested.last(), Some(AgentEvent::Finished(_))),
+        "the child ran and reported"
+    );
+    let shown = format!("{nested:?}");
+    assert!(shown.contains("request failed"), "{shown}");
+    assert!(
+        !shown.contains(SECRET),
+        "the secret reached the child's events: {shown}"
+    );
+    assert!(!format!("{:?}", exchanges(&events)).contains(SECRET));
+}
+
+/// Security review L1: a child's reply is capped by the output tokens its parent granted it, not only by its own
+/// configuration (which here sets none).
+#[tokio::test]
+async fn l1_a_childs_max_tokens_follows_the_parents_grant() {
+    let (child_model, child) =
+        child_over::<()>(MockChatModel::new("child").reply(said("ok")), vec![]);
+    let (_, builder) = parent_over(
+        MockChatModel::new("parent")
+            .reply(asks(vec![task_call("c", "sub", "x")]))
+            .reply(said("done")),
+        vec![unit_tool(child, "sub")],
+    );
+    let parent = builder
+        .config(AgentConfig::default().with_budget(Budget::new().with_max_output_tokens(1000)))
+        .build()
+        .expect("builds");
+    let events = drain(parent.ask("go")).await;
+    assert!(outcome(&events).stop.is_completed());
+    let requests = child_model.requests();
+    let granted = requests[0].max_tokens;
+    assert!(
+        granted.is_some_and(|max| (1..=500).contains(&max)),
+        "the child was granted half of 1000: {granted:?}"
+    );
+}
+
 // 4.2-A9 (D50) --------------------------------------------------------------------------------------------
 
 #[tokio::test]

@@ -78,8 +78,11 @@ pub(crate) struct ChildSetup<C> {
     pub(crate) parent: Arc<TurnState>,
     /// The limits the child may not exceed: the parent's reserved share, over the child's own.
     pub(crate) limits: ChildLimits,
-    /// The parent's redactor when the parent scrubs content: the child scrubs with it too (Gate 3, security M2).
+    /// The parent's redactor, always: the child merges it into its own, so the text that is always scrubbed
+    /// (failure text, hook stop text) never shows the parent's secret in the child's events.
     pub(crate) redaction: Option<Arc<crate::redact::Redactor>>,
+    /// Whether the parent scrubs content: then the child does too.
+    pub(crate) redact_content: bool,
 }
 
 /// The caps a parent hands to a child; `None` leaves the child's own configuration alone.
@@ -372,10 +375,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let mut redactor = Arc::clone(&agent.redactor);
         let mut redact_content = agent.redact_content;
         if let Some(child) = child {
+            // the parent's redactor always goes in; whether the child scrubs content is a separate flag
             if let Some(parent) = &child.redaction {
                 redactor = Arc::new(agent.redactor.merged(parent));
-                redact_content = true;
             }
+            redact_content |= child.redact_content;
             fn cap<T: Ord + Copy>(own: Option<T>, parent: Option<T>) -> Option<T> {
                 match (own, parent) {
                     (Some(a), Some(b)) => Some(a.min(b)),
@@ -398,7 +402,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let auto_deny =
             own_approval.repeat_denied == RepeatDenied::AutoDeny || tool_state.auto_deny;
         let tool_state = tool_state
-            .with_redaction(redact_content.then(|| Arc::clone(&redactor)))
+            .with_redaction(Arc::clone(&redactor), redact_content)
             .with_approval_rules(approval_max, auto_deny);
         let budget = &budget;
         let max_steps = input
@@ -1078,9 +1082,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     fn request_with(&self, messages: Vec<Message>, tools: Vec<ToolSpec>) -> ChatRequest {
         let sampling = &self.agent.config.sampling;
+        // this turn's budget, with what a parent granted a sub-agent
         let left = self
-            .agent
-            .config
             .budget
             .max_output_tokens
             .map(|max| max.saturating_sub(self.usage.output_tokens).max(1));
@@ -1200,7 +1203,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     same_tier_only: config.fallback.same_tier_only,
                     redactor: self.redact_content.then_some(&self.redactor),
                     turn: self.turn_id.as_str(),
-                    calls_left: config
+                    calls_left: self
                         .budget
                         .max_model_calls
                         .map(|max| max.saturating_sub(self.usage.model_calls)),
