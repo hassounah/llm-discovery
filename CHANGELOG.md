@@ -10,6 +10,12 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/hassounah/llm-discovery/compare/v0.1.2...v0.1.3) - 2026-12-18
+
+### Added
+
+- The agent loop (llm-discovery-agent-core and llm-discovery-agent) ([#28](https://github.com/hassounah/llm-discovery/pull/28))
+
 ## [0.1.2](https://github.com/hassounah/llm-discovery/compare/v0.1.1...v0.1.2) - 2026-12-12
 
 ### Added
