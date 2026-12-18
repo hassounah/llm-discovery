@@ -383,22 +383,29 @@ mod literal_with_breaks {
 
     #[test]
     fn literals_with_a_space_comma_or_quote_split_at_the_break_are_scrubbed() {
-        for secret in [
+        // the messages name the case by index, never the secret or text that may hold part of it
+        for (case, secret) in [
             "hunter two pass",
             "alpha,beta-gamma",
             "it's-a-secret!",
             "a&b&c&d&e&f",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let r = Redactor::new().with_secret(secret).unwrap();
             let at = secret.find([' ', ',', '\'', '&']).unwrap();
             for cut in [at, at + 1] {
                 let (a, b) = secret.split_at(cut);
                 let text = format!("x {a}");
                 let out = run(&r, &[&text, &format!("{b} y")]);
-                assert_eq!(out, "x [redacted] y", "{secret:?} cut at {cut}");
+                assert!(out == "x [redacted] y", "case {case} cut at {cut}");
                 let mut s = DeltaScrubber::default();
                 let first = s.feed(&r, &text);
-                assert!(!first.contains(a) || a.is_empty(), "{first:?}");
+                assert!(
+                    !first.contains(a) || a.is_empty(),
+                    "case {case} cut at {cut}: the first delta shows the head"
+                );
             }
         }
     }
