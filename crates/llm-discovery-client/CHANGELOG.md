@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/hassounah/llm-discovery/compare/llm-discovery-client-v0.1.0...llm-discovery-client-v0.1.1) - 2026-12-18
+
+### Added
+
+- The agent loop (llm-discovery-agent-core and llm-discovery-agent) ([#28](https://github.com/hassounah/llm-discovery/pull/28))
+
 ## [0.1.0](https://github.com/hassounah/llm-discovery/releases/tag/llm-discovery-client-v0.1.0) - 2026-12-12
 
 ### Added
