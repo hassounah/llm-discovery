@@ -1531,6 +1531,32 @@ async fn the_incarnation_token_is_minted_on_create_and_kept_through_generations(
     assert_ne!(again, token);
 }
 
+/// A caller that writes a `Reset` or a `Compaction` first (the agent never does, a `HistoryStore` caller can)
+/// creates the session with that record, and it gets a token like any other new session.
+#[tokio::test]
+async fn a_session_whose_first_record_is_a_reset_or_a_compaction_gets_a_token() {
+    let d = dir();
+    let store = store_in(&d.root);
+    store.append(&id("rfirst"), NewRecord::Reset).await.unwrap();
+    let token =
+        incarnation_of(&d.root, "rfirst").expect("a session created by a reset has a token");
+    assert_eq!(token.len(), 16);
+    store
+        .append(
+            &id("cfirst"),
+            NewRecord::compaction("summary", Seq(1), CompactionStats::new(1, 10, 3)),
+        )
+        .await
+        .unwrap();
+    assert!(incarnation_of(&d.root, "cfirst").is_some());
+    // and the token stays through the next generation
+    store.append(&id("rfirst"), NewRecord::Reset).await.unwrap();
+    assert_eq!(
+        incarnation_of(&d.root, "rfirst").as_deref(),
+        Some(token.as_str())
+    );
+}
+
 /// A session an older version wrote (a head with no token) loads and appends, across two stores and a new
 /// generation, and stays without a token: the old checks judge it.
 #[tokio::test]
@@ -2278,6 +2304,11 @@ fn bytes_of_all_files(root: &Path) -> String {
         let path = entry.unwrap().path();
         // `<id>.lock` is the lock file: it holds nothing, and on Windows a held lock makes it unreadable
         if path.extension().is_some_and(|ext| ext == "lock") {
+            assert_eq!(
+                fs::metadata(&path).unwrap().len(),
+                0,
+                "a lock file holds no data"
+            );
             continue;
         }
         all.push_str(&String::from_utf8_lossy(&fs::read(path).unwrap()));

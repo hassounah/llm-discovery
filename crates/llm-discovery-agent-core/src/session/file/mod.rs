@@ -767,7 +767,8 @@ impl Inner {
         // a reset or a compaction is the same session: the token goes on unchanged
         let (current, last_seq, incarnation) = match state {
             State::Open(writer) => (writer.generation, writer.last_seq, writer.incarnation),
-            _ => (0, 0, None),
+            // no files yet: this record creates the session, so it gets a new incarnation like `create`
+            _ => (0, 0, Some(new_incarnation())),
         };
         let next = current
             .checked_add(1)
