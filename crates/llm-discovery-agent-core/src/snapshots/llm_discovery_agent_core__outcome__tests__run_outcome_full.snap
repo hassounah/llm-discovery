@@ -1,0 +1,61 @@
+---
+source: crates/llm-discovery-agent-core/src/outcome.rs
+expression: outcome
+---
+{
+  "turn_id": "t_1_0",
+  "stop": {
+    "type": "completed"
+  },
+  "reply": {
+    "text": "sunny"
+  },
+  "steps": [
+    {
+      "index": 0,
+      "model": {
+        "model_id": "m",
+        "provider": null,
+        "origin": null,
+        "protocol": null
+      },
+      "message": {
+        "text": "sunny",
+        "tool_calls": [
+          {
+            "id": "c1",
+            "name": "weather",
+            "arguments": {
+              "city": "Oslo"
+            }
+          }
+        ]
+      },
+      "finish_reason": "stop",
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "reasoning_tokens": null
+      },
+      "attempts": 1
+    }
+  ],
+  "usage": {
+    "input_tokens": 10,
+    "output_tokens": 5,
+    "reasoning_tokens": 0,
+    "estimated_input_tokens": 0,
+    "model_calls": 1,
+    "tool_calls": 0,
+    "complete": true
+  },
+  "model": {
+    "model_id": "m",
+    "provider": null,
+    "origin": null,
+    "protocol": null
+  },
+  "skills_loaded": [
+    "forecast"
+  ]
+}

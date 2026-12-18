@@ -1,0 +1,35 @@
+---
+source: crates/llm-discovery-agent-core/src/context/mod.rs
+expression: report
+---
+{
+  "before": {
+    "tokens": 100,
+    "exact": false
+  },
+  "after": {
+    "tokens": 100,
+    "exact": false
+  },
+  "budget": {
+    "window": 4096,
+    "source": "assumed",
+    "hard_limit": 3584,
+    "threshold": 3405
+  },
+  "elided": 2,
+  "skills_elided": 0,
+  "summary": "cooling_down",
+  "dropped_turns": 0,
+  "input_truncated": false,
+  "catalogue": {
+    "triggers_dropped": true,
+    "descriptions_trimmed": false,
+    "dropped": [
+      "old"
+    ]
+  },
+  "sections_dropped": [
+    "extra"
+  ]
+}

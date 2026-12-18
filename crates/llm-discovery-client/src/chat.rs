@@ -524,6 +524,76 @@ impl fmt::Debug for ModelInfo {
     }
 }
 
+/// The wire form of [`ModelInfo`]: the origin is only ever `scheme://host:port`.
+#[derive(Serialize)]
+struct ModelInfoOut<'a> {
+    model_id: &'a str,
+    provider: Option<&'a ProviderId>,
+    origin: Option<String>,
+    protocol: Option<Protocol>,
+}
+
+#[derive(Deserialize)]
+struct ModelInfoIn {
+    model_id: String,
+    #[serde(default)]
+    provider: Option<ProviderId>,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    protocol: Option<Protocol>,
+}
+
+impl Serialize for ModelInfo {
+    /// Writes the origin as `scheme://host:port`: userinfo, path, query and fragment never reach the
+    /// output. An origin that has no host form (an opaque one) is written as absent.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ModelInfoOut {
+            model_id: &self.model_id,
+            provider: self.provider.as_ref(),
+            origin: self
+                .origin
+                .as_ref()
+                .map(origin_text)
+                .filter(|text| text != "null"),
+            protocol: self.protocol,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelInfo {
+    /// Reads the origin back into a `Url`. A value with a path other than `/`, a query, a fragment or
+    /// userinfo is rejected: a stored file must not smuggle a secret into a later log line.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ModelInfoIn::deserialize(deserializer)?;
+        let origin = wire
+            .origin
+            .map(|text| parse_origin(&text).map_err(serde::de::Error::custom))
+            .transpose()?;
+        Ok(Self {
+            model_id: wire.model_id,
+            provider: wire.provider,
+            origin,
+            protocol: wire.protocol,
+        })
+    }
+}
+
+/// Parses a bare `scheme://host[:port]` origin; anything more is an error that does not echo it.
+fn parse_origin(text: &str) -> Result<Url, &'static str> {
+    const BAD: &str =
+        "invalid origin: expected scheme://host[:port] with no userinfo, path, query or fragment";
+    let url = Url::parse(text).map_err(|_| BAD)?;
+    let bare = url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host().is_some();
+    if bare { Ok(url) } else { Err(BAD) }
+}
+
 /// A chat model: the object-safe trait that [`ChatClient`] and the [mock](crate::mock) implement, and
 /// that you can implement for your own fakes.
 ///
@@ -533,8 +603,8 @@ impl fmt::Debug for ModelInfo {
 ///
 /// # Wrapping a client
 ///
-/// A wrapper that holds a [`ChatClient`] (a logging layer, say) must forward `scrub_server_text` and
-/// `describe` as well as the three calls. `scrub_server_text` is a hidden method: it is how errors raised
+/// A wrapper that holds a [`ChatClient`] (a logging layer, say) must forward `scrub_server_text`,
+/// `describe` and `count_tokens` as well as the three calls. `scrub_server_text` is a hidden method: it is how errors raised
 /// from a reply (`structured`, `tool_arguments`) remove the client's API key from server text. A wrapper
 /// that keeps the default one loses that scrub, and a key a server echoed into a reply can then reach
 /// those errors.
@@ -565,6 +635,89 @@ pub trait ChatModel: Send + Sync {
     #[doc(hidden)]
     fn scrub_server_text(&self, text: &str, cap: usize) -> String {
         Scrubber::none().clean(text, cap)
+    }
+
+    /// How many tokens the server counts in `request`, when it can say. The count is **advisory**: it is
+    /// taken over the request flattened to text (the messages, the tool calls and results, and the tool
+    /// schemas), not over the server's chat template; [`TokenCount::templated`] says whether the server
+    /// applied its template. Media parts are not counted.
+    ///
+    /// The default is `Ok(None)`, which means "this model cannot count". A [`ChatClient`] counts on
+    /// llama.cpp, vLLM and SGLang, through the server's `/tokenize` route at the bound origin, and
+    /// answers `Ok(None)` for every other provider and for the native Ollama protocol. A server that has no
+    /// such route (a 404) gives `Ok(None)` too.
+    ///
+    /// # Errors
+    ///
+    /// Any other failure of the call, with the same scrubbing as a chat call.
+    fn count_tokens(
+        &self,
+        request: &ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_>> {
+        let _ = request;
+        Box::pin(std::future::ready(Ok(None)))
+    }
+}
+
+/// A token count from a server (`ChatModel::count_tokens`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenCount {
+    /// How many tokens the server counted.
+    pub tokens: u64,
+    /// Whether the count includes the server's chat template. When it does not, the real prompt is longer by
+    /// the template's own tokens.
+    pub templated: bool,
+}
+
+impl TokenCount {
+    /// A count.
+    #[must_use]
+    pub fn new(tokens: u64, templated: bool) -> Self {
+        Self { tokens, templated }
+    }
+}
+
+impl ChatRequest {
+    /// The request as plain text, for a server that counts tokens over text: every text part, tool call
+    /// (name and arguments), tool result and tool schema, one per line. Media parts are left out.
+    pub(crate) fn flattened_text(&self) -> String {
+        use crate::message::{ContentPart, ToolOutput};
+        let mut out = String::new();
+        let mut line = |text: &str| {
+            out.push_str(text);
+            out.push('\n');
+        };
+        let parts = |content: &[ContentPart], line: &mut dyn FnMut(&str)| {
+            for part in content {
+                if let ContentPart::Text { text } = part {
+                    line(text);
+                }
+            }
+        };
+        for message in &self.messages {
+            match message {
+                Message::System(m) => parts(&m.content, &mut line),
+                Message::Human(m) => parts(&m.content, &mut line),
+                Message::Ai(m) => {
+                    line(&m.text);
+                    for call in &m.tool_calls {
+                        line(&call.name);
+                        line(&call.arguments.to_string());
+                    }
+                }
+                Message::Tool(m) => match &m.result {
+                    ToolOutput::Text { text } => line(text),
+                    ToolOutput::Json { value } => line(&value.to_string()),
+                },
+            }
+        }
+        for tool in &self.tools {
+            line(&tool.name);
+            line(&tool.description);
+            line(&tool.parameters.to_string());
+        }
+        out
     }
 }
 
@@ -802,6 +955,24 @@ impl ChatClient {
         }
     }
 
+    /// How many tokens the server counts in `request`; see [`ChatModel::count_tokens`]. The request is
+    /// validated first, as a chat call's is.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InvalidRequest`] for a request that cannot be sent, otherwise whatever the call
+    /// returns.
+    pub fn count_tokens(
+        &self,
+        request: impl Into<ChatRequest>,
+    ) -> impl Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_ {
+        let request = request.into();
+        async move {
+            request.validate()?;
+            self.inner.backend.count_tokens(&request).await
+        }
+    }
+
     /// The provider, when the record named one.
     #[must_use]
     pub fn provider(&self) -> Option<&ProviderId> {
@@ -865,10 +1036,18 @@ impl ChatModel for ChatClient {
     fn scrub_server_text(&self, text: &str, cap: usize) -> String {
         Scrubber::new(self.inner.key.as_ref()).clean(text, cap)
     }
+
+    fn count_tokens(
+        &self,
+        request: &ChatRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_>> {
+        Box::pin(ChatClient::count_tokens(self, request.clone()))
+    }
 }
 
-/// Forwards every method, including the hidden `scrub_server_text`, so a wrapper never loses the key
-/// scrub. A hand-written wrapper of a [`ChatModel`] must forward `scrub_server_text` and `describe` too.
+/// Forwards every method, including the hidden `scrub_server_text` and `count_tokens`, so a wrapper never
+/// loses the key scrub or the count. A hand-written wrapper of a [`ChatModel`] must forward
+/// `scrub_server_text`, `describe` and `count_tokens` too.
 macro_rules! forward_chat_model {
     ($($ty:ty),+) => {$(
         impl<M: ChatModel + ?Sized> ChatModel for $ty {
@@ -898,6 +1077,13 @@ macro_rules! forward_chat_model {
             fn scrub_server_text(&self, text: &str, cap: usize) -> String {
                 (**self).scrub_server_text(text, cap)
             }
+
+            fn count_tokens(
+                &self,
+                request: &ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<TokenCount>, ClientError>> + Send + '_>> {
+                (**self).count_tokens(request)
+            }
         }
     )+};
 }
@@ -924,6 +1110,86 @@ mod tests {
     fn roundtrip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(v: &T) {
         let json = serde_json::to_string(v).unwrap();
         assert_eq!(&serde_json::from_str::<T>(&json).unwrap(), v, "{json}");
+    }
+
+    const DIRTY_ORIGIN: &str =
+        "https://user:secret@host:8443/v1/chat?api_key=sk-abcdefghijklmnopqrstu";
+
+    fn info_with_origin(origin: &str) -> ModelInfo {
+        let mut info = ModelInfo::new("tiny");
+        info.provider = Some(ProviderId::VLLM);
+        info.origin = Some(Url::parse(origin).unwrap());
+        info.protocol = Some(Protocol::OpenAiCompatible);
+        info
+    }
+
+    #[test]
+    fn model_info_serializes_only_the_origin_and_round_trips() {
+        let info = info_with_origin(DIRTY_ORIGIN);
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(json.contains(r#""origin":"https://host:8443""#), "{json}");
+        for leak in ["user", "secret", "v1", "api_key", "sk-"] {
+            assert!(!json.contains(leak), "{leak} in {json}");
+        }
+        let back: ModelInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.model_id, "tiny");
+        assert_eq!(back.provider, Some(ProviderId::VLLM));
+        assert_eq!(back.protocol, Some(Protocol::OpenAiCompatible));
+        assert_eq!(back.origin.unwrap().as_str(), "https://host:8443/");
+        // A second trip is stable.
+        let again = serde_json::to_string(&info_with_origin("https://host:8443")).unwrap();
+        assert_eq!(again, json);
+    }
+
+    #[test]
+    fn model_info_without_optionals_round_trips() {
+        let info = ModelInfo::new("tiny");
+        let json = serde_json::to_string(&info).unwrap();
+        assert_eq!(
+            json,
+            r#"{"model_id":"tiny","provider":null,"origin":null,"protocol":null}"#
+        );
+        assert_eq!(serde_json::from_str::<ModelInfo>(&json).unwrap(), info);
+        // The optional keys may be missing.
+        let sparse: ModelInfo = serde_json::from_str(r#"{"model_id":"tiny"}"#).unwrap();
+        assert_eq!(sparse, info);
+    }
+
+    #[test]
+    fn model_info_origin_with_default_port_and_opaque_origin() {
+        let json = serde_json::to_string(&info_with_origin("http://localhost/x")).unwrap();
+        assert!(json.contains(r#""origin":"http://localhost""#), "{json}");
+        let opaque = serde_json::to_string(&info_with_origin("data:text/plain,hi")).unwrap();
+        assert!(opaque.contains(r#""origin":null"#), "{opaque}");
+    }
+
+    #[test]
+    fn model_info_deserialize_rejects_an_origin_with_more_than_scheme_host_port() {
+        for bad in [
+            "https://host:8443/v1",
+            "https://host:8443?x=1",
+            "https://host:8443/#frag",
+            "https://user@host:8443",
+            "https://user:pw@host:8443",
+            "not a url",
+            "",
+        ] {
+            let json = format!(r#"{{"model_id":"tiny","origin":"{bad}"}}"#);
+            let error = serde_json::from_str::<ModelInfo>(&json)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid origin"), "{bad:?}: {error}");
+            // The message never echoes the rejected value.
+            assert!(!error.contains("pw") && !error.contains("host:"), "{error}");
+        }
+        for good in [
+            "https://host:8443",
+            "https://host:8443/",
+            "http://127.0.0.1:11434",
+        ] {
+            let json = format!(r#"{{"model_id":"tiny","origin":"{good}"}}"#);
+            serde_json::from_str::<ModelInfo>(&json).expect(good);
+        }
     }
 
     fn full_request() -> ChatRequest {

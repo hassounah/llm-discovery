@@ -6,6 +6,8 @@ or across a network range, and list the models they serve.
 - Semver: the crate is 0.x. Minor releases may contain breaking changes. JSON-shape and provider-table
   changes count as behavioural changes (see the changelog).
 - MSRV: Rust 1.85.
+- To chat with the models this crate finds, see [`llm-discovery-client`](https://crates.io/crates/llm-discovery-client);
+  to run an agent loop over them, see [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent).
 
 ## Quick start
 

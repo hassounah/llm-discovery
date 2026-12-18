@@ -29,6 +29,15 @@ condition = "AND"
 paths = ['''^crates/llm-discovery-client/''']
 regexes = ['''^sk-canary-0123456789abcdef$''']
 
+# The agent core's tests plant canary secrets on purpose, to prove that scrubbing removes them from events,
+# logs and session files. Every literal is made up (none is a real key). Only these exact literals, only under
+# the agent core crate.
+[[allowlists]]
+description = "Agent core test canaries"
+condition = "AND"
+paths = ['''^crates/llm-discovery-agent-core/''']
+regexes = ['''^(?:sk_live_ABCDEF0123456789|sk-RECORD-SECRET-0123456789|ABCDEFGH12345678|abcdef0123456789)$''']
+
 # Step 0.3a value patterns: things the recorder's scrubber replaces, searched for again in committed
 # fixtures. The one allowed address is the synthetic LiteLLM `api_base` placeholder.
 

@@ -2,8 +2,10 @@
 //!
 //! It builds rustdoc JSON for a published crate on a pinned nightly, then walks every publicly
 //! reachable item and checks the crate of each type it mentions. The allow-list keeps third-party
-//! 0.x types out of the public API (TRD 3.3.2). Each [`Scope`] (`llm-discovery`, and the client
-//! `llm-discovery-client`) has its own passes, canaries and allow-list (D36).
+//! 0.x types out of the public API (TRD 3.3.2). Each [`Scope`] (`llm-discovery`, the client
+//! `llm-discovery-client` and the agent crate `llm-discovery-agent-core`) has its own passes, canaries
+//! and allow-list (D36). The facade `llm-discovery-agent` is not scanned: it only re-exports `-core`, and
+//! its `tests/paths.rs` covers its paths.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -23,6 +25,10 @@ const EXPECTED_FORMAT_VERSION: u64 = 61;
 /// Whether `run` scans the client crate. It was off until step 2.1c gave the client a public surface (B-M9).
 const SCAN_CLIENT: bool = true;
 
+/// Whether `run` scans `llm-discovery-agent-core`. It was off until the vocabulary of step 2.1 gave it the
+/// canary items; the MP3 review commit turned it on.
+const SCAN_AGENT: bool = true;
+
 /// Public items of `llm-discovery` that must appear in the rustdoc JSON. If none of the usual ones
 /// is seen the document was not read correctly, and an empty result would mean nothing.
 const CORE_CANARIES: &[&str] = &[
@@ -40,6 +46,17 @@ const CLIENT_CANARIES: &[&str] = &[
     "ClientError",
     "ApiKey",
     "Message",
+];
+
+/// The same, for `llm-discovery-agent-core`.
+const AGENT_CANARIES: &[&str] = &[
+    "Agent",
+    "AgentRun",
+    "AgentEvent",
+    "RunOutcome",
+    "HistoryStore",
+    "Skill",
+    "OriginLimits",
 ];
 
 /// Crates whose types are always allowed.
@@ -85,6 +102,10 @@ const CLIENT_ALLOWED_WITH_SCHEMARS: &[(&str, &str)] = &[
 /// Whole crates the client may expose: its own core crate.
 const CLIENT_ALLOWED_CRATES: &[&str] = &["llm_discovery"];
 
+/// Whole crates the agent crate may expose: the core and the client, whose types it re-exports. Tokio,
+/// `rustix`, `crc32fast` and rig are in no list, so a public item that mentions one fails the scan.
+const AGENT_ALLOWED_CRATES: &[&str] = &["llm_discovery", "llm_discovery_client"];
+
 /// Which published crate a scan covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -92,6 +113,8 @@ pub enum Scope {
     Core,
     /// `llm-discovery-client`.
     Client,
+    /// `llm-discovery-agent-core`, the crate that holds the agent code (D113).
+    Agent,
 }
 
 impl Scope {
@@ -99,6 +122,7 @@ impl Scope {
         match self {
             Self::Core => "llm-discovery",
             Self::Client => "llm-discovery-client",
+            Self::Agent => "llm-discovery-agent-core",
         }
     }
 
@@ -106,6 +130,7 @@ impl Scope {
         match self {
             Self::Core => "target/doc/llm_discovery.json",
             Self::Client => "target/doc/llm_discovery_client.json",
+            Self::Agent => "target/doc/llm_discovery_agent_core.json",
         }
     }
 
@@ -113,6 +138,7 @@ impl Scope {
         match self {
             Self::Core => CORE_CANARIES,
             Self::Client => CLIENT_CANARIES,
+            Self::Agent => AGENT_CANARIES,
         }
     }
 
@@ -120,6 +146,13 @@ impl Scope {
         match self {
             Self::Core => &[Pass::Default, Pass::AllFeatures],
             Self::Client => &[Pass::Default, Pass::Blocking, Pass::Schemars],
+            Self::Agent => &[
+                Pass::Default,
+                Pass::NoDefault,
+                Pass::Blocking,
+                Pass::Schemars,
+                Pass::AllFeatures,
+            ],
         }
     }
 
@@ -135,6 +168,12 @@ impl Scope {
                     || CLIENT_ALLOWED_TYPES.contains(&key)
                     || (pass == Pass::Schemars && CLIENT_ALLOWED_WITH_SCHEMARS.contains(&key))
             }
+            Self::Agent => {
+                AGENT_ALLOWED_CRATES.contains(&key.0)
+                    || CLIENT_ALLOWED_TYPES.contains(&key)
+                    || (matches!(pass, Pass::Schemars | Pass::AllFeatures)
+                        && CLIENT_ALLOWED_WITH_SCHEMARS.contains(&key))
+            }
         }
     }
 }
@@ -146,9 +185,12 @@ pub enum Pass {
     Default,
     /// All features (core): `serde_json::Value` is additionally allowed.
     AllFeatures,
-    /// The client with `--features blocking`.
+    /// The agent crate with `--no-default-features`.
+    NoDefault,
+    /// The client or the agent crate with `--features blocking`.
     Blocking,
-    /// The client with `--features schemars`: the `JsonSchema` bound is additionally allowed.
+    /// The client or the agent crate with `--features schemars`: the `JsonSchema` bound is additionally
+    /// allowed.
     Schemars,
 }
 
@@ -156,9 +198,20 @@ impl Pass {
     fn cargo_args(self) -> &'static [&'static str] {
         match self {
             Self::Default => &[],
+            Self::NoDefault => &["--no-default-features"],
             Self::AllFeatures => &["--all-features"],
             Self::Blocking => &["--features", "blocking"],
             Self::Schemars => &["--features", "schemars"],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::NoDefault => "no-default",
+            Self::AllFeatures => "all-features",
+            Self::Blocking => "blocking",
+            Self::Schemars => "schemars",
         }
     }
 }
@@ -188,9 +241,13 @@ pub fn run(workspace_root: &Path) -> Result<Vec<Violation>, String> {
     if SCAN_CLIENT {
         scopes.push(Scope::Client);
     }
+    if SCAN_AGENT {
+        scopes.push(Scope::Agent);
+    }
     let mut all = Vec::new();
     for scope in scopes {
         for &pass in scope.passes() {
+            println!("api-scan: {} [{}]", scope.package(), pass.name());
             all.extend(run_pass(workspace_root, scope, pass)?);
         }
     }
@@ -933,5 +990,160 @@ mod tests {
             index.insert((50 + i).to_string(), public_struct(name));
         }
         assert!(check_doc(&d, Scope::Client, Pass::Default).is_ok());
+    }
+
+    fn agent_scan(items: Value, paths: Value, pass: Pass) -> Vec<Violation> {
+        let mut d = doc(items, paths);
+        d["external_crates"]["7"] = json!({"name": "tokio"});
+        d["external_crates"]["8"] = json!({"name": "schemars"});
+        d["external_crates"]["9"] = json!({"name": "llm_discovery"});
+        d["external_crates"]["10"] = json!({"name": "llm_discovery_client"});
+        d["external_crates"]["11"] = json!({"name": "rustix"});
+        d["external_crates"]["12"] = json!({"name": "crc32fast"});
+        d["external_crates"]["13"] = json!({"name": "rig_core"});
+        d["external_crates"]["14"] = json!({"name": "futures_core"});
+        super::scan_doc(&d, Scope::Agent, pass)
+    }
+
+    #[test]
+    fn the_agent_scope_has_five_named_passes_and_the_no_default_flag() {
+        assert_eq!(Scope::Agent.package(), "llm-discovery-agent-core");
+        assert!(
+            Scope::Agent
+                .json_file()
+                .ends_with("llm_discovery_agent_core.json")
+        );
+        assert_eq!(
+            Scope::Agent.passes(),
+            &[
+                Pass::Default,
+                Pass::NoDefault,
+                Pass::Blocking,
+                Pass::Schemars,
+                Pass::AllFeatures
+            ]
+        );
+        let names: Vec<&str> = Scope::Agent.passes().iter().map(|p| p.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "default",
+                "no-default",
+                "blocking",
+                "schemars",
+                "all-features"
+            ]
+        );
+        assert_eq!(Pass::NoDefault.cargo_args(), &["--no-default-features"]);
+        for name in [
+            "Agent",
+            "AgentRun",
+            "AgentEvent",
+            "RunOutcome",
+            "HistoryStore",
+            "Skill",
+            "OriginLimits",
+        ] {
+            assert!(Scope::Agent.canaries().contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_planted_tokio_type_in_an_agent_signature_fails_every_pass() {
+        let paths = json!({
+            "100": {"crate_id": 7, "path": ["tokio", "sync", "Semaphore"]},
+            "101": {"crate_id": 7, "path": ["tokio", "task", "JoinHandle"]}
+        });
+        for pass in Scope::Agent.passes() {
+            for id in [100, 101] {
+                let sig = agent_scan(json!({"10": public_fn("go", id)}), paths.clone(), *pass);
+                assert_eq!(sig.len(), 1, "{pass:?} {id}");
+                assert!(sig[0].foreign.starts_with("tokio::"), "{sig:?}");
+                let re = agent_scan(json!({"10": public_reexport(id)}), paths.clone(), *pass);
+                assert_eq!(re.len(), 1, "{pass:?} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn rustix_crc32fast_and_rig_never_appear_in_an_agent_signature() {
+        let paths = json!({
+            "100": {"crate_id": 11, "path": ["rustix", "fd", "OwnedFd"]},
+            "101": {"crate_id": 12, "path": ["crc32fast", "Hasher"]},
+            "102": {"crate_id": 13, "path": ["rig_core", "agent", "Agent"]}
+        });
+        for pass in Scope::Agent.passes() {
+            for id in [100, 101, 102] {
+                let sig = agent_scan(json!({"10": public_fn("go", id)}), paths.clone(), *pass);
+                assert_eq!(sig.len(), 1, "{pass:?} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_agent_scope_allows_its_documented_foreign_types() {
+        let paths = json!({
+            "100": {"crate_id": 9, "path": ["llm_discovery", "CancelToken"]},
+            "101": {"crate_id": 10, "path": ["llm_discovery_client", "ChatModel"]},
+            "102": {"crate_id": 5, "path": ["serde_json", "value", "Value"]},
+            "103": {"crate_id": 5, "path": ["serde_json", "map", "Map"]},
+            "104": {"crate_id": 14, "path": ["futures_core", "stream", "Stream"]},
+            "105": {"crate_id": 2, "path": ["url", "Url"]}
+        });
+        for pass in Scope::Agent.passes() {
+            for id in 100..=105 {
+                let found = agent_scan(json!({"10": public_fn("f", id)}), paths.clone(), *pass);
+                assert_eq!(found, vec![], "{pass:?} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn agent_schemars_is_allowed_only_in_the_schemars_and_all_features_passes() {
+        let paths = json!({
+            "100": {"crate_id": 8, "path": ["schemars", "JsonSchema"]},
+            "101": {"crate_id": 8, "path": ["schemars"]}
+        });
+        for (item, id) in [(public_fn("a", 100), 100), (public_reexport(101), 101)] {
+            let items = json!({"10": item});
+            for pass in [Pass::Default, Pass::NoDefault, Pass::Blocking] {
+                assert_eq!(
+                    agent_scan(items.clone(), paths.clone(), pass).len(),
+                    1,
+                    "{id} {pass:?}"
+                );
+            }
+            for pass in [Pass::Schemars, Pass::AllFeatures] {
+                assert_eq!(
+                    agent_scan(items.clone(), paths.clone(), pass),
+                    vec![],
+                    "{id} {pass:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_core_and_client_scopes_do_not_allow_the_client_crate_the_agent_scope_does() {
+        let mut d = doc(
+            json!({"10": public_fn("f", 100)}),
+            json!({"100": {"crate_id": 10, "path": ["llm_discovery_client", "ChatModel"]}}),
+        );
+        d["external_crates"]["10"] = json!({"name": "llm_discovery_client"});
+        assert_eq!(super::scan_doc(&d, Scope::Core, Pass::Default).len(), 1);
+        assert_eq!(super::scan_doc(&d, Scope::Client, Pass::Default).len(), 1);
+        assert_eq!(super::scan_doc(&d, Scope::Agent, Pass::Default), vec![]);
+    }
+
+    #[test]
+    fn agent_check_doc_requires_the_agent_canaries() {
+        let mut d = checkable_doc();
+        let err = check_doc(&d, Scope::Agent, Pass::Default).expect_err("core canaries only");
+        assert!(err.contains("AgentRun"), "{err}");
+        let index = d["index"].as_object_mut().unwrap();
+        for (i, name) in Scope::Agent.canaries().iter().enumerate() {
+            index.insert((50 + i).to_string(), public_struct(name));
+        }
+        assert!(check_doc(&d, Scope::Agent, Pass::NoDefault).is_ok());
     }
 }

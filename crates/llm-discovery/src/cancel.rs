@@ -32,9 +32,33 @@ impl CancelToken {
         Self(self.0.child_token())
     }
 
-    /// Completes when the token is cancelled.
-    pub(crate) async fn cancelled(&self) {
-        self.0.cancelled().await;
+    /// Completes when the token is cancelled, or at once if it already is.
+    ///
+    /// The returned future is `Send` (a documented promise, not an accident of the implementation), and
+    /// cancel-safe: dropping it loses nothing.
+    ///
+    /// ```
+    /// # async fn demo() {
+    /// use llm_discovery::CancelToken;
+    ///
+    /// fn assert_send<T: Send>(_: &T) {}
+    ///
+    /// let token = CancelToken::new();
+    /// let fut = token.cancelled();
+    /// assert_send(&fut);
+    /// drop(fut);
+    ///
+    /// let remote = token.clone();
+    /// tokio::spawn(async move { remote.cancel() });
+    /// tokio::select! {
+    ///     () = token.cancelled() => {}
+    ///     () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("not cancelled"),
+    /// }
+    /// # }
+    /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(demo());
+    /// ```
+    pub fn cancelled(&self) -> impl std::future::Future<Output = ()> + Send + '_ {
+        self.0.cancelled()
     }
 }
 

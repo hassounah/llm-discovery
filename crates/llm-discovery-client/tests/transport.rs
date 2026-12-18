@@ -8,10 +8,12 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
+use std::time::Duration;
 
 use llm_discovery_client::{
     ApiKey, ChatRequest, ClientError, ClientOptions, DiscoveredEndpoint, DiscoveredModel,
-    ModelCard, NoEndpointReason, ProviderId, Url, chat_model, chat_model_with, endpoint_client,
+    ErrorKind, ModelCard, NoEndpointReason, ProviderId, Url, chat_model, chat_model_with,
+    embedding_model, endpoint_client,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -386,4 +388,120 @@ async fn a_key_in_the_error_body_is_redacted_in_every_form() {
 
     // A body that is not JSON at all.
     assert_no_key(&shown_for(format!("plain text with {KEY} inside")).await);
+}
+
+// ---- Retry-After and context-window rejections (A-3, A-4) ----
+
+/// A record for an Ollama server (native wire) at `base`.
+fn ollama_record(base: &str) -> DiscoveredModel {
+    let mut record = DiscoveredModel::at(base, "tiny").expect("a record");
+    record.endpoint = record.endpoint.with_provider(ProviderId::OLLAMA);
+    record
+}
+
+/// A 429 that carries `Retry-After: value`.
+fn rate_limited(value: &str) -> ResponseTemplate {
+    ResponseTemplate::new(429)
+        .insert_header("Retry-After", value)
+        .set_body_raw(r#"{"error":"slow down"}"#, "application/json")
+}
+
+/// The `retry_after()` of a unary and a streamed call on each wire, for a 429 with `value`.
+async fn retry_afters(value: &str) -> Vec<(&'static str, Option<Duration>)> {
+    let server = serving(rate_limited(value)).await;
+    let wires = [
+        ("openai", record(&server.uri(), &server.uri())),
+        ("ollama", ollama_record(&server.uri())),
+    ];
+    let mut out = Vec::new();
+    for (wire, record) in wires {
+        let client = chat_model(&record, None).expect("a client");
+        let unary = client.chat("hi").await.expect_err("a 429");
+        assert_eq!(unary.status(), Some(429), "{wire}: {unary:?}");
+        out.push((wire, unary.retry_after()));
+        let streamed = client
+            .stream("hi")
+            .collect_response()
+            .await
+            .expect_err("a 429");
+        assert_eq!(streamed.status(), Some(429), "{wire}: {streamed:?}");
+        out.push((wire, streamed.retry_after()));
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_429_with_retry_after_seconds_is_read_on_both_wires_unary_and_streamed() {
+    let got = retry_afters("3").await;
+    assert_eq!(got.len(), 4);
+    for (wire, retry_after) in got {
+        assert_eq!(retry_after, Some(Duration::from_secs(3)), "{wire}");
+    }
+}
+
+#[tokio::test]
+async fn a_hostile_retry_after_is_none_and_never_panics() {
+    let http_date = "Wed, 21 Oct 2026 07:28:00 GMT";
+    for value in [
+        http_date,
+        "-1",
+        "+5",
+        "abc",
+        "1e3",
+        "2.5",
+        "",
+        "99999999999999999999999",
+    ] {
+        for (wire, retry_after) in retry_afters(value).await {
+            assert_eq!(retry_after, None, "{wire}: {value:?}");
+        }
+    }
+    for (wire, retry_after) in retry_afters("18446744073709551615").await {
+        assert_eq!(
+            retry_after,
+            Some(Duration::from_secs(u64::MAX)),
+            "{wire}: the agent caps it, the client reports it"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_429_without_the_header_has_no_retry_after() {
+    let server = serving(ResponseTemplate::new(429).set_body_string("slow down")).await;
+    let client = chat_model(&record(&server.uri(), &server.uri()), None).expect("a client");
+    let error = client.chat("hi").await.expect_err("a 429");
+    assert_eq!(error.retry_after(), None);
+    assert!(error.is_transient());
+}
+
+#[tokio::test]
+async fn embed_reads_retry_after_on_both_wires() {
+    let server = serving(rate_limited("7")).await;
+    for record in [
+        record(&server.uri(), &server.uri()),
+        ollama_record(&server.uri()),
+    ] {
+        let embedder = embedding_model(&record, None).expect("an embedder");
+        let error = embedder
+            .embed(vec!["a".to_owned()])
+            .await
+            .expect_err("a 429");
+        assert_eq!(
+            error.retry_after(),
+            Some(Duration::from_secs(7)),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_context_overflow_reply_is_classified_through_the_client() {
+    let body = r#"{"error":{"message":"This model's maximum context length is 4096 tokens. However, your request has 5000 input tokens.","type":"BadRequestError","code":400}}"#;
+    let server = serving(ResponseTemplate::new(400).set_body_raw(body, "application/json")).await;
+    let client = chat_model(&record(&server.uri(), &server.uri()), None).expect("a client");
+    let error = client.chat("hi").await.expect_err("a 400");
+    let overflow = error.context_overflow().expect("classified");
+    assert_eq!(overflow.limit, Some(4096));
+    assert_eq!(overflow.requested, Some(5000));
+    assert_eq!(error.kind(), ErrorKind::Server);
 }

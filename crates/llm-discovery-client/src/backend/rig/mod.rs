@@ -18,6 +18,7 @@ mod quiet;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod tokenize;
 
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 
 use super::{Backend, BoxFuture};
-use crate::chat::{ChatRequest, ChatResponse, ChatStream};
+use crate::chat::{ChatRequest, ChatResponse, ChatStream, TokenCount};
 use crate::dispatch::Target;
 use crate::embed::{EmbeddingRequest, Embeddings};
 use crate::error::ClientError;
@@ -149,6 +150,17 @@ impl Backend for RigBackend {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<String>, ClientError>> {
         Box::pin(list::list(&self.transport, &self.target, self.context()))
+    }
+
+    fn count_tokens(
+        &self,
+        request: &ChatRequest,
+    ) -> BoxFuture<'_, Result<Option<TokenCount>, ClientError>> {
+        // the text is built here so that the future does not borrow the request
+        let text = request.flattened_text();
+        Box::pin(async move {
+            tokenize::count(&self.transport, &self.target, self.context(), &text).await
+        })
     }
 
     fn with_model(&self, model_id: &str) -> Arc<dyn Backend> {

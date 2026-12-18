@@ -1,0 +1,25 @@
+---
+source: crates/llm-discovery-agent-core/src/context/stages.rs
+expression: fit.report.unwrap()
+---
+{
+  "before": {
+    "tokens": 2888,
+    "exact": false
+  },
+  "after": {
+    "tokens": 1710,
+    "exact": false
+  },
+  "budget": {
+    "window": 1988,
+    "source": "slot_override",
+    "hard_limit": 1988,
+    "threshold": 1924
+  },
+  "elided": 2,
+  "skills_elided": 1,
+  "summary": "not_needed",
+  "dropped_turns": 0,
+  "input_truncated": false
+}

@@ -26,7 +26,7 @@ use crate::backend::{MediaClass, is_pdf, utf8_from_base64};
 use crate::chat::{
     ChatRequest, ChatResponse, FinishReason, ReasoningEffort, ResponseFormat, Usage,
 };
-use crate::error::{ClientError, MAX_TEXT_BYTES, Scrubber, StallPhase};
+use crate::error::{ClientError, MAX_TEXT_BYTES, Scrubber, StallPhase, parse_retry_after};
 use crate::key::ApiKey;
 use crate::message::{
     AiMessage, ContentPart, DocumentSource, MediaSource, Message, ToolCall, ToolChoice, ToolOutput,
@@ -63,7 +63,15 @@ pub(crate) fn map_error(error: &ProviderError, ctx: &ErrorContext<'_>) -> Client
                     ClientError::unauthorized(origin, model, status, ctx.key.is_some())
                 }
                 Some(status) => {
-                    ClientError::status_error(origin, model, status, &reply.body, scrub)
+                    let retry_after = reply.headers.as_ref().and_then(parse_retry_after);
+                    ClientError::status_error(
+                        origin,
+                        model,
+                        status,
+                        &reply.body,
+                        retry_after,
+                        scrub,
+                    )
                 }
                 None => ClientError::backend(origin, &reply.body, scrub),
             }

@@ -1,0 +1,11 @@
+---
+source: crates/llm-discovery-agent-core/tests/agent_tools.rs
+expression: "seen.join(\"\\n\")"
+---
+d78: [approver] the tool 'danger' requires approval and the agent has no approver; set `AgentBuilder::approver`, call `inherit_approver()` for a sub-agent, or `allow_unapproved_marked_tools()` in tests (the call is still denied at run time)
+d80 prefix: [tool_source_prefix] the source prefix 'a__b' is not valid; use 1-16 ASCII letters, digits or '-' (no '_', which starts the '__' separator)
+d80 twice: [tool_source_prefix] two sources use the prefix 'mcp'; give each source its own prefix
+d80 collision: [tool_source_prefix] the tool 'mcp__read' is named like a tool of the source 'mcp'; rename it or change the prefix
+d80 loader: [tools] a tool is named 'load_skill', like skills.tool_name; rename the tool or set another skills.tool_name
+d97: [skills] the skill 'forecast' requires the tool 'weather', which is neither registered nor under a source prefix; register the tool, or remove it from the skill's `required_tools`
+skill scoped base: [skills.gating] the base tool 'typo' of SkillScoped gating names no tool; register it, or remove it from the base

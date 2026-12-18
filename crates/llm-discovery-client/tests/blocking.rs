@@ -422,6 +422,7 @@ fn the_endpoint_client_lists_and_hands_out_clients() {
 const CHAT_CLIENT: &[&str] = &[
     "chat",
     "stream",
+    "count_tokens",
     "model_id",
     "describe",
     "supports",
@@ -517,6 +518,7 @@ fn parity_compiles(
 ) {
     let _ = chat.chat("x");
     let _: blocking::ChatIter = chat.stream("x");
+    let _ = chat.count_tokens("x");
     let _: &str = chat.model_id();
     let _ = chat.describe();
     let _ = chat.supports(&ModelFeature::Chat);
@@ -624,4 +626,29 @@ fn a_stream_that_ends_without_a_final_event_is_an_error() {
     )]);
     let client = blocking::chat_model(&record(&server.uri()), None).expect("client");
     assert!(client.stream("hi").collect_response().is_err());
+}
+
+#[test]
+fn count_tokens_blocks_and_equals_the_async_answer() {
+    let server = Server::start(vec![(
+        "/tokenize",
+        ResponseTemplate::new(200).set_body_raw(r#"{"count":9}"#, "application/json"),
+    )]);
+    let mut record = DiscoveredModel::at(&server.uri(), "tiny").expect("record");
+    record.endpoint = record.endpoint.with_provider(ProviderId::VLLM);
+    let sync = blocking::chat_model(&record, None).expect("client");
+    let got = sync.count_tokens("hello").expect("a count");
+    assert_eq!(got, Some(llm_discovery_client::TokenCount::new(9, false)));
+    let runtime = Runtime::new().expect("runtime");
+    let async_got = runtime.block_on(async {
+        chat_model(&record, None)
+            .expect("client")
+            .count_tokens("hello")
+            .await
+            .expect("a count")
+    });
+    assert_eq!(got, async_got);
+    // a provider with no tokenize route is None on both
+    let ollama = blocking::chat_model(&self::record(&server.uri()), None).expect("client");
+    assert_eq!(ollama.count_tokens("hello").expect("ok"), None);
 }

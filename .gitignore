@@ -5,3 +5,6 @@
 
 # Rust
 /target/
+
+# The compile-fail fixtures get a copy of the workspace lockfile when `cargo xtask check-diagnostics` runs.
+/crates/llm-discovery-agent-core/tests/compile_fail/*/Cargo.lock

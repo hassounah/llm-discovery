@@ -1,0 +1,3 @@
+{"format":"llm-discovery-agent/session","version":1,"session":"demo","generation":1,"cause":"create","prev_last_seq":0,"created_ms":1765612800000}
+{"crc32":"97bc7ba2","rec":{"type":"message","seq":1,"at_ms":1765612801000,"turn":"t_1","message":{"role":"tool","tool_call_id":"call_1","result":{"type":"text","text":"Check the diff."}},"provenance":{"type":"user"},"idempotency_key":"msg-42","finish":"truncated","skill":"review"}}
+{"crc32":"3dd4ccbe","rec":{"type":"turn_end","seq":2,"at_ms":1765612802000,"turn":"t_1","stop":{"type":"completed"},"usage":{"input_tokens":0,"output_tokens":0,"reasoning_tokens":0,"estimated_input_tokens":0,"model_calls":0,"tool_calls":0,"complete":true}}}

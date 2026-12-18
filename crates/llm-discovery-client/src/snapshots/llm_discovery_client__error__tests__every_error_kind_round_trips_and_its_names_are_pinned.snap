@@ -1,0 +1,14 @@
+---
+source: crates/llm-discovery-client/src/error.rs
+expression: "names.join(\"\\n\")"
+---
+"config"
+"auth"
+"connect"
+"tls"
+"timeout"
+"server"
+"protocol"
+"unsupported"
+"limit"
+"output"

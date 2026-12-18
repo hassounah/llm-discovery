@@ -70,44 +70,13 @@ jobs:
       # release PR would rewrite the already-tagged version's changelog entry, so skip until every
       # tagged crate is out. Only a 404 counts as "not published yet". Any other answer, or a failed
       # request, fails the step: a lookup that cannot tell must not look like "published" or "pending".
-      # Each of the three crates is checked on its own, with its tag prefix and its own version from
-      # `cargo metadata`: the core and the TUI share the `v` tags, the client has its own.
+      # Each of the five crates is checked on its own, with its tag prefix and its own version from
+      # `cargo metadata`: the core and the TUI share the `v` tags, the client has its own, and the two
+      # agent crates share `llm-discovery-agent-v`. The check lives in release-set.sh, where its
+      # self-test covers it (`release-set.sh pending`).
       - name: Skip while a tagged version awaits publication
         id: pending
-        run: |
-          skip=false
-          for entry in "llm-discovery v" "llm-discovery-tui v" "llm-discovery-client llm-discovery-client-v"; do
-            read -r crate prefix <<<"$entry"
-            version=$(cargo metadata --no-deps --format-version 1 --locked \
-              | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
-            if [ -z "$version" ]; then
-              echo "::error::$crate is not in this workspace"
-              exit 1
-            fi
-            tag="$prefix$version"
-            if ! git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
-              continue
-            fi
-            status=$(curl -sS --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
-              -o /dev/null -w '%{http_code}' \
-              -H 'User-Agent: llm-discovery-release (github.com/hassounah/llm-discovery)' \
-              "https://crates.io/api/v1/crates/$crate/$version") || {
-              echo "::error::could not ask crates.io about $crate $version"
-              exit 1
-            }
-            case "$status" in
-              200) ;;
-              404)
-                skip=true
-                echo "::notice::$tag is tagged but $crate $version is not on crates.io; approve release.yml. If the publish was rejected, see RELEASING.md 'Re-runs and failures'."
-                ;;
-              *)
-                echo "::error::crates.io answered HTTP $status for $crate $version"
-                exit 1
-                ;;
-            esac
-          done
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+        run: bash .github/scripts/release-set.sh pending >> "$GITHUB_OUTPUT"
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         if: steps.pending.outputs.skip != 'true'
         id: app-token

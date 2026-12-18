@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 
-use crate::chat::{ChatRequest, ChatResponse, ChatStream};
+use crate::chat::{ChatRequest, ChatResponse, ChatStream, TokenCount};
 use crate::embed::{EmbeddingRequest, Embeddings};
 use crate::error::{ClientError, PartKind};
 use crate::message::{ContentPart, DocumentSource, MediaSource, Message};
@@ -42,6 +42,16 @@ pub(crate) trait Backend: Send + Sync {
                 "this backend cannot list models",
             ))
         })
+    }
+
+    /// How many tokens the server counts in `request`, when it has a route for it; `Ok(None)` when it has
+    /// none or the backend does not know one. The future does not borrow `request`.
+    fn count_tokens(
+        &self,
+        request: &ChatRequest,
+    ) -> BoxFuture<'_, Result<Option<TokenCount>, ClientError>> {
+        let _ = request;
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// The same endpoint and transport, bound to another model id.

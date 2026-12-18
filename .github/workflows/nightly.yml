@@ -120,6 +120,13 @@ jobs:
           key: live-llama-${{ hashFiles('.github/scripts/live-llama.sh') }}
       - name: Start the server
         run: bash .github/scripts/live-llama.sh start "$RUNNER_TEMP/llama-cache" "$RUNNER_TEMP/llama"
+      # The agent's live suite checks plumbing (a turn ends, events are well formed, a store round-trips), not what
+      # the tiny model says. The test lives in the core crate, which holds the loop.
+      - name: The agent live suite
+        env:
+          LLM_DISCOVERY_AGENT_LIVE: http://127.0.0.1:18081
+          LLM_DISCOVERY_AGENT_LIVE_MODEL: stories260K
+        run: cargo test -p llm-discovery-agent-core --all-features --test live -- --ignored
       - name: The live suite
         env:
           LLM_DISCOVERY_CLIENT_LIVE: http://127.0.0.1:18081

@@ -1,0 +1,112 @@
+---
+source: crates/llm-discovery-agent-core/tests/file_store.rs
+expression: "serde_json::json!({ \"state\": state, \"report\": report })"
+---
+{
+  "report": {
+    "gaps": [
+      {
+        "after": 2,
+        "next": 7
+      }
+    ],
+    "skipped": [],
+    "torn_tail": false
+  },
+  "state": {
+    "generation": 1,
+    "id": "demo",
+    "last_seq": 9,
+    "records": [
+      {
+        "at_ms": 1765612801000,
+        "message": {
+          "content": [
+            {
+              "text": "first",
+              "type": "text"
+            }
+          ],
+          "role": "human"
+        },
+        "provenance": {
+          "type": "user"
+        },
+        "seq": 1,
+        "turn": "t_1",
+        "type": "message"
+      },
+      {
+        "at_ms": 1765612802000,
+        "message": {
+          "role": "ai",
+          "text": "second"
+        },
+        "provenance": {
+          "type": "user"
+        },
+        "seq": 2,
+        "turn": "t_1",
+        "type": "message"
+      },
+      {
+        "at_ms": 1765612807000,
+        "message": {
+          "content": [
+            {
+              "text": "after a gap",
+              "type": "text"
+            }
+          ],
+          "role": "human"
+        },
+        "provenance": {
+          "type": "user"
+        },
+        "seq": 7,
+        "turn": "t_1",
+        "type": "message"
+      },
+      {
+        "at_ms": 1765612808000,
+        "message": {
+          "role": "ai",
+          "text": "reply"
+        },
+        "provenance": {
+          "type": "user"
+        },
+        "seq": 8,
+        "turn": "t_1",
+        "type": "message"
+      },
+      {
+        "at_ms": 1765612809000,
+        "seq": 9,
+        "stop": {
+          "type": "completed"
+        },
+        "turn": "t_1",
+        "type": "turn_end",
+        "usage": {
+          "complete": true,
+          "estimated_input_tokens": 0,
+          "input_tokens": 0,
+          "model_calls": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": 0,
+          "tool_calls": 0
+        }
+      }
+    ],
+    "usage": {
+      "complete": true,
+      "estimated_input_tokens": 0,
+      "input_tokens": 0,
+      "model_calls": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "tool_calls": 0
+    }
+  }
+}

@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::HeaderMap;
 use llm_discovery::ProviderId;
+use rig_core::ProviderResponseError;
 use rig_core::driver::DynModel;
 use rig_core::error::ProviderError;
 use rig_core::http_client::{Error as HttpError, StatusCode};
@@ -444,6 +446,32 @@ fn another_status_keeps_the_scrubbed_body_and_message() {
     assert_eq!(status, 400);
     assert!(!body.contains(CANARY), "{body}");
     assert!(!message.expect("message").contains(CANARY));
+}
+
+#[test]
+fn map_error_reads_retry_after_from_the_reply_headers() {
+    let reply = |value: Option<&str>| {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert("retry-after", value.parse().expect("a header value"));
+        }
+        ProviderError::ProviderResponse(
+            ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, "slow down")
+                .with_headers(Some(headers)),
+        )
+    };
+    assert_eq!(
+        mapped(&reply(Some("3"))).retry_after(),
+        Some(Duration::from_secs(3))
+    );
+    assert_eq!(
+        mapped(&reply(Some("Wed, 21 Oct 2026 07:28:00 GMT"))).retry_after(),
+        None
+    );
+    assert_eq!(mapped(&reply(None)).retry_after(), None);
+    // Headers that were not captured at all.
+    let bare = ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, "slow down");
+    assert_eq!(mapped(&bare).retry_after(), None);
 }
 
 #[test]

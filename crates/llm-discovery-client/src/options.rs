@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ClientError;
 
@@ -20,15 +21,21 @@ const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_BYTES: usize = 32 * MIB;
 
 /// Which wire protocol to speak.
+///
+/// The serde names are `auto`, `openai_compatible` and `ollama_native`. They are pinned: a stored
+/// session file carries them.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Protocol {
     /// Choose from the provider: Ollama native for Ollama, OpenAI-compatible otherwise.
     #[default]
+    #[serde(rename = "auto")]
     Auto,
     /// The OpenAI-compatible `/v1` API.
+    #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
     /// Ollama's native `/api` API.
+    #[serde(rename = "ollama_native")]
     OllamaNative,
 }
 
@@ -424,6 +431,19 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn protocol_round_trips_with_pinned_wire_names() {
+        for (protocol, name) in [
+            (Protocol::Auto, "\"auto\""),
+            (Protocol::OpenAiCompatible, "\"openai_compatible\""),
+            (Protocol::OllamaNative, "\"ollama_native\""),
+        ] {
+            assert_eq!(serde_json::to_string(&protocol).unwrap(), name);
+            assert_eq!(serde_json::from_str::<Protocol>(name).unwrap(), protocol);
+        }
+        assert!(serde_json::from_str::<Protocol>("\"open_ai_compatible\"").is_err());
+    }
 
     fn pem() -> Vec<u8> {
         // A well-formed PEM certificate block (the bytes need only be valid base64; the

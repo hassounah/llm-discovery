@@ -24,7 +24,7 @@ use crate::error::Scrubber;
 use crate::{
     ApiKey, ChatEvent, ChatModel, ChatRequest, ChatResponse, ClientError, ClientOptions,
     DiscoveredEndpoint, DiscoveredModel, EmbeddingModel, EmbeddingRequest, Embeddings, ModelCard,
-    ModelFeature, ModelInfo, ProbeReport, Protocol, ProviderId, Support, Url,
+    ModelFeature, ModelInfo, ProbeReport, Protocol, ProviderId, Support, TokenCount, Url,
 };
 
 /// Events buffered between the stream and a [`ChatIter`]. A slow consumer pauses the forwarder.
@@ -189,6 +189,20 @@ impl ChatClient {
         let request = request.into();
         let client = self.inner.clone();
         run(async move { client.chat(request).await })
+    }
+
+    /// How many tokens the server counts in `request`, when it can say.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::ChatClient::count_tokens`].
+    pub fn count_tokens(
+        &self,
+        request: impl Into<ChatRequest>,
+    ) -> Result<Option<TokenCount>, ClientError> {
+        let request = request.into();
+        let client = self.inner.clone();
+        run(async move { client.count_tokens(request).await })
     }
 
     /// One streamed call. Dropping the iterator cancels the request at once.

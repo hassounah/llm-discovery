@@ -3,10 +3,16 @@
 # Design: D38 (candidate list), D61 (published crates are verified, never trusted), TRD section 9.3.
 #
 #   release-set.sh candidates
-#       Prints "<name> <version> <tag>" per candidate, in the order core, client, TUI. A candidate is a
-#       package whose version is not on crates.io, or whose own tag points at $GITHUB_SHA. Each candidate's
-#       tag must be at $GITHUB_SHA (a bounded wait covers tags that are not visible yet), core and TUI must
-#       have the same version, and the package of the triggering tag ($GITHUB_REF_NAME) must be a candidate.
+#       Prints "<name> <version> <tag>" per candidate, in the order core, client, TUI, agent-core, agent. A
+#       candidate is a package whose version is not on crates.io, or whose own tag points at $GITHUB_SHA.
+#       Each candidate's tag must be at $GITHUB_SHA (a bounded wait covers tags that are not visible yet),
+#       core and TUI must have the same version, the two agent crates must have the same version (they
+#       share the tag llm-discovery-agent-v<version>), the facade must require agent-core with exactly
+#       `=<version>`, and the package of the triggering tag ($GITHUB_REF_NAME) must be a candidate.
+#   release-set.sh pending
+#       Prints "skip=true" when a package's tag exists and its version is not on crates.io yet (the
+#       release PR waits for the publish), else "skip=false". Checks the same five packages, each with its
+#       own tag prefix. Any answer from crates.io but a 200 or a 404 fails.
 #   release-set.sh is-published <name> <version>
 #       Prints "yes" or "no". Anything but a 200 or a 404 from crates.io fails.
 #   release-set.sh verify-published <name> <version> <expected-digest>
@@ -33,6 +39,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CORE=llm-discovery
 CLIENT=llm-discovery-client
 TUI=llm-discovery-tui
+AGENT_CORE=llm-discovery-agent-core
+AGENT=llm-discovery-agent
 
 # --- Production configuration (overridden only by the self-test) ---
 CRATES_IO_API=https://crates.io
@@ -52,12 +60,23 @@ URL_LOG=
 WORK=
 
 # Ambient state that could redirect or weaken a network or git call: proxies, curl and CA settings, git
-# location overrides and exported shell functions that shadow a tool. Cleared at startup.
-unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
-  CURL_HOME CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR \
-  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
-  GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
-unset -f curl git tar jq cargo sleep
+# location and config overrides (including a config passed through the environment), the ssh command git runs,
+# the options tar and gzip read, the cargo and rustup locations, and exported shell functions that shadow a tool.
+# Cleared at startup.
+AMBIENT_VARS=(
+  http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+  CURL_HOME CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+  GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_CONFIG_PARAMETERS
+  GIT_SSH_COMMAND GIT_EXEC_PATH TAR_OPTIONS GZIP CARGO_HOME RUSTUP_TOOLCHAIN
+)
+
+# clear_ambient: unsets every variable above and every function that shadows a tool.
+clear_ambient() {
+  unset "${AMBIENT_VARS[@]}"
+  unset -f curl git tar jq cargo sleep
+}
+clear_ambient
 
 # die <message>: prints a workflow error and exits. `%`, CR and LF are escaped so that no value can end
 # the annotation and start another workflow command.
@@ -201,17 +220,33 @@ package_version() {
   echo "$version"
 }
 
-# The three packages as "<name> <version> <tag>", in release order.
+# The requirement that $2 (a package) has on $3 (a dependency), from the metadata in $1. Empty when there
+# is none.
+dependency_req() {
+  jq -r --arg p "$2" --arg d "$3" \
+    '[.packages[] | select(.name == $p) | .dependencies[]? | select(.name == $d and (.kind == null)) | .req] | if length == 1 then .[0] else empty end' <<<"$1" || exit 1
+}
+
+# The five packages as "<name> <version> <tag>", in release order (D58). The two agent crates share one
+# tag, as core and the TUI do.
 packages() {
-  local meta core client tui
+  local meta core client tui agent_core agent req
   meta=$(metadata) || exit 1
   core=$(package_version "$meta" "$CORE") || exit 1
   client=$(package_version "$meta" "$CLIENT") || exit 1
   tui=$(package_version "$meta" "$TUI") || exit 1
+  agent_core=$(package_version "$meta" "$AGENT_CORE") || exit 1
+  agent=$(package_version "$meta" "$AGENT") || exit 1
   [ "$core" = "$tui" ] || die "$CORE is $core but $TUI is $tui; they release together"
+  [ "$agent_core" = "$agent" ] || die "$AGENT_CORE is $agent_core but $AGENT is $agent; they release together"
+  # The facade's pin keeps its `=` (D113): a requirement that is not exactly `=<version>` is a defect.
+  req=$(dependency_req "$meta" "$AGENT" "$AGENT_CORE") || exit 1
+  [ "$req" = "=$agent_core" ] || die "$AGENT requires $AGENT_CORE ${req:-nothing}, not exactly =$agent_core"
   echo "$CORE $core v$core"
   echo "$CLIENT $client $CLIENT-v$client"
   echo "$TUI $tui v$tui"
+  echo "$AGENT_CORE $agent_core $AGENT-v$agent_core"
+  echo "$AGENT $agent $AGENT-v$agent"
 }
 
 # The commit a tag points at, or nothing when there is no such tag. `rev-parse --verify --quiet` exits 1
@@ -285,6 +320,35 @@ candidates() {
   done <<<"$list"
   [ "$found" = yes ] || die "the triggering tag $GITHUB_REF_NAME does not belong to any candidate"
   printf '%s\n' "${chosen[@]}"
+}
+
+# pending: prints skip=true when a package is tagged but its version is not on crates.io yet. release-plz
+# treats "on crates.io" as released, so between the tag and the approved publish a release PR would rewrite
+# the tagged version's changelog entry. Every package is looked at on its own, with its own tag prefix and
+# its own version from `cargo metadata`: core and the TUI share the `v` tags, the client has its own, and
+# the two agent crates share `llm-discovery-agent-v` (§M9). A package whose tag does not exist is skipped.
+pending() {
+  local meta entry crate prefix version tag present skip=false
+  meta=$(metadata) || exit 1
+  for entry in \
+    "$CORE v" \
+    "$TUI v" \
+    "$CLIENT $CLIENT-v" \
+    "$AGENT_CORE $AGENT-v" \
+    "$AGENT $AGENT-v"; do
+    read -r crate prefix <<<"$entry"
+    version=$(package_version "$meta" "$crate") || exit 1
+    tag="$prefix$version"
+    if [ -z "$(tag_commit "$tag")" ]; then
+      continue
+    fi
+    present=$(is_published "$crate" "$version") || exit 1
+    if [ "$present" = no ]; then
+      skip=true
+      echo "::notice::$tag is tagged but $crate $version is not on crates.io; approve release.yml. If the publish was rejected, see RELEASING.md 'Re-runs and failures'." >&2
+    fi
+  done
+  echo "skip=$skip"
 }
 
 # --- Self-test ---
@@ -438,14 +502,33 @@ world_reset() {
     git -C "$FIX/repo" tag -d "$existing" >/dev/null
   done
   write_meta 0.1.2 0.1.0 0.1.2
+  # The baseline has the agent pair published and tagged at the old commit, so it is not a candidate and
+  # the cases of the first three crates read as they did. The agent cases change this.
+  world_publish "$AGENT_CORE" 0.1.0
+  world_publish "$AGENT" 0.1.0
+  world_tag "$AGENT_TAG" "$OLD_SHA"
   export GITHUB_SHA=$NEW_SHA
   export GITHUB_REF_NAME=v0.1.2
 }
 
+# write_meta <core> <client> <tui> [agent-core [agent [facade-req]]]: the workspace metadata. The agent
+# versions default to 0.1.0 and the facade's requirement to `=<agent-core version>`, as `cargo metadata`
+# prints them.
 write_meta() {
-  jq -n --arg c "$1" --arg l "$2" --arg t "$3" \
-    '{packages: [{name: "llm-discovery", version: $c}, {name: "llm-discovery-client", version: $l}, {name: "llm-discovery-tui", version: $t}]}' \
-    >"$WORK/meta.json"
+  local agent_core=${4:-0.1.0} agent=${5:-${4:-0.1.0}}
+  local req=${6:-"=$agent_core"}
+  jq -n --arg c "$1" --arg l "$2" --arg t "$3" --arg ac "$agent_core" --arg a "$agent" --arg r "$req" \
+    '{packages: [
+       {name: "llm-discovery", version: $c},
+       {name: "llm-discovery-client", version: $l},
+       {name: "llm-discovery-tui", version: $t},
+       {name: "llm-discovery-agent-core", version: $ac, dependencies: [
+         {name: "llm-discovery", req: "^0.1.2", kind: null},
+         {name: "llm-discovery-client", req: "^0.1.0", kind: null}]},
+       {name: "llm-discovery-agent", version: $a, dependencies: [
+         {name: "llm-discovery-agent-core", req: $r, kind: null},
+         {name: "llm-discovery", req: "^0.1.2", kind: "dev"}]}
+     ]}' >"$WORK/meta.json"
 }
 
 world_owners() {
@@ -507,8 +590,34 @@ expect_server_saw() {
   grep -qF "$1" "$WORK/server.log" || die "self-test $CASE: the server never saw $1"
 }
 
+# The first three crates as candidates, with the agent pair published and tagged at the old commit (the
+# baseline world), and all five with the agent pair unpublished and tagged too.
 ALL_THREE=$'llm-discovery 0.1.2 v0.1.2\nllm-discovery-client 0.1.0 llm-discovery-client-v0.1.0\nllm-discovery-tui 0.1.2 v0.1.2'
+AGENT_TAG=llm-discovery-agent-v0.1.0
+AGENT_PAIR=$'llm-discovery-agent-core 0.1.0 llm-discovery-agent-v0.1.0\nllm-discovery-agent 0.1.0 llm-discovery-agent-v0.1.0'
+ALL_FIVE="$ALL_THREE"$'\n'"$AGENT_PAIR"
 CASE=
+
+# world_unpublish <name> <version>: the crate is not on crates.io.
+world_unpublish() {
+  rm -f "$WORLD/api/v1/crates/$1/$2" "$WORLD/crates/$1/$1-$2.crate"
+}
+
+# world_agent_unpublished: the agent pair is not on crates.io and its tag does not exist.
+world_agent_unpublished() {
+  world_unpublish "$AGENT_CORE" 0.1.0
+  world_unpublish "$AGENT" 0.1.0
+  git -C "$FIX/repo" tag -d "$AGENT_TAG" >/dev/null
+}
+
+# world_rest_published: core, client and TUI are published and tagged at the old commit.
+world_rest_published() {
+  world_publish "$CORE" 0.1.2
+  world_publish "$CLIENT" 0.1.0
+  world_publish "$TUI" 0.1.2
+  world_tag "$tag_core" "$OLD_SHA"
+  world_tag "$tag_client" "$OLD_SHA"
+}
 
 run_self_test() {
   local cases tag_core=v0.1.2 tag_client=llm-discovery-client-v0.1.0 status path d_core d_client d_tui kind
@@ -547,13 +656,17 @@ run_self_test() {
   d_core=$(digest_of "$FIX/$CORE-0.1.2.crate")
   d_client=$(digest_of "$FIX/$CLIENT-0.1.0.crate")
   d_tui=$(digest_of "$FIX/$TUI-0.1.2.crate")
+  build_crate "$FIX/$AGENT_CORE-0.1.0.crate" "$AGENT_CORE" 0.1.0 plain
+  build_crate "$FIX/$AGENT-0.1.0.crate" "$AGENT" 0.1.0 plain
 
-  CASE="1 first release (3 candidates)"
+  CASE="1 first release (5 candidates)"
   world_reset
+  world_agent_unpublished
   world_tag "$tag_core" "$NEW_SHA"
   world_tag "$tag_client" "$NEW_SHA"
+  world_tag "$AGENT_TAG" "$NEW_SHA"
   run_case "$CASE" ok candidates
-  expect_out "$ALL_THREE"
+  expect_out "$ALL_FIVE"
 
   CASE="2 partial release (core published)"
   world_reset
@@ -846,12 +959,139 @@ run_self_test() {
   [ "$(wc -l <"$WORK/err")" = 1 ] || die "self-test $CASE: the annotation spans lines"
   expect_err "one%0Atwo%25three%0Dfour"
 
+  # The agent pair (D113): the matrix is hand-picked, not every state of five crates.
+  CASE="27a an agent-only tag"
+  world_reset
+  world_rest_published
+  world_agent_unpublished
+  world_tag "$AGENT_TAG" "$NEW_SHA"
+  export GITHUB_REF_NAME=$AGENT_TAG
+  run_case "$CASE" ok candidates
+  expect_out "$AGENT_PAIR"
+
+  CASE="27b an agent tag together with a client tag"
+  world_reset
+  world_rest_published
+  git -C "$FIX/repo" tag -d "$tag_client" >/dev/null
+  world_unpublish "$CLIENT" 0.1.0
+  world_tag "$tag_client" "$NEW_SHA"
+  world_agent_unpublished
+  world_tag "$AGENT_TAG" "$NEW_SHA"
+  export GITHUB_REF_NAME=$tag_client
+  run_case "$CASE" ok candidates
+  expect_out $'llm-discovery-client 0.1.0 llm-discovery-client-v0.1.0\n'"$AGENT_PAIR"
+  export GITHUB_REF_NAME=$AGENT_TAG
+  run_case "$CASE (the agent tag triggers it too)" ok candidates
+  expect_out $'llm-discovery-client 0.1.0 llm-discovery-client-v0.1.0\n'"$AGENT_PAIR"
+
+  CASE="27c the agent pair is unpublished and untagged while the rest is published"
+  world_reset
+  world_rest_published
+  world_agent_unpublished
+  run_case "$CASE" fail candidates
+  expect_err "not visible"
+
+  CASE="27d agent-core is published and the facade is not"
+  world_reset
+  world_rest_published
+  world_unpublish "$AGENT" 0.1.0
+  git -C "$FIX/repo" tag -d "$AGENT_TAG" >/dev/null
+  world_tag "$AGENT_TAG" "$NEW_SHA"
+  export GITHUB_REF_NAME=$AGENT_TAG
+  run_case "$CASE" ok candidates
+  expect_out "$AGENT_PAIR"
+  run_case "$CASE (agent-core is published)" ok is_published "$AGENT_CORE" 0.1.0
+  expect_out yes
+  run_case "$CASE (the facade is not)" ok is_published "$AGENT" 0.1.0
+  expect_out no
+
+  CASE="27e unequal agent versions are rejected"
+  world_reset
+  write_meta 0.1.2 0.1.0 0.1.2 0.1.0 0.1.1
+  run_case "$CASE" fail candidates
+  expect_err "$AGENT_CORE is 0.1.0 but $AGENT is 0.1.1; they release together"
+
+  CASE="27f a facade pin that is not exact is rejected"
+  world_reset
+  write_meta 0.1.2 0.1.0 0.1.2 0.1.0 0.1.0 '^0.1.0'
+  run_case "$CASE" fail candidates
+  expect_err "not exactly =0.1.0"
+  CASE="27g a facade pin on another version is rejected"
+  write_meta 0.1.2 0.1.0 0.1.2 0.1.0 0.1.0 '=0.1.1'
+  run_case "$CASE" fail candidates
+  expect_err "not exactly =0.1.0"
+  CASE="27h a facade with no requirement on agent-core is rejected"
+  jq '(.packages[] | select(.name == "llm-discovery-agent") | .dependencies) = []' "$WORK/meta.json" >"$WORK/meta2.json"
+  mv "$WORK/meta2.json" "$WORK/meta.json"
+  run_case "$CASE" fail candidates
+  expect_err "requires $AGENT_CORE nothing"
+
+  # `pending`: tagged but not yet on crates.io means the release PR waits.
+  CASE="28a pending: nothing tagged and unpublished"
+  world_reset
+  run_case "$CASE" ok pending
+  expect_out "skip=false"
+  CASE="28b pending: core tagged and unpublished"
+  world_reset
+  world_tag "$tag_core" "$NEW_SHA"
+  run_case "$CASE" ok pending
+  expect_out "skip=true"
+  expect_err "is tagged but $CORE 0.1.2 is not on crates.io"
+  CASE="28c pending: the agent pair tagged and both unpublished"
+  world_reset
+  world_unpublish "$AGENT_CORE" 0.1.0
+  world_unpublish "$AGENT" 0.1.0
+  run_case "$CASE" ok pending
+  expect_out "skip=true"
+  CASE="28d pending: agent-core published, the facade not"
+  world_reset
+  world_unpublish "$AGENT" 0.1.0
+  run_case "$CASE" ok pending
+  expect_out "skip=true"
+  expect_err "$AGENT 0.1.0 is not on crates.io"
+  CASE="28e pending: the facade published, agent-core not"
+  world_reset
+  world_unpublish "$AGENT_CORE" 0.1.0
+  run_case "$CASE" ok pending
+  expect_out "skip=true"
+  expect_err "$AGENT_CORE 0.1.0 is not on crates.io"
+  CASE="28f pending: both agent crates published"
+  world_reset
+  run_case "$CASE" ok pending
+  expect_out "skip=false"
+  CASE="28g pending: a 500 from the lookup fails"
+  world_reset
+  echo 500 >"$WORLD/api/v1/crates/$AGENT_CORE/0.1.0.status"
+  run_case "$CASE" fail pending
+  expect_err "crates.io answered 500 for $AGENT_CORE 0.1.0"
+  CASE="28h pending: an unpublished version with no tag does not wait"
+  world_reset
+  world_unpublish "$AGENT_CORE" 0.1.0
+  world_unpublish "$AGENT" 0.1.0
+  git -C "$FIX/repo" tag -d "$AGENT_TAG" >/dev/null
+  run_case "$CASE" ok pending
+  expect_out "skip=false"
+
+  # The ambient variables that can redirect a tool are all in the list, and clearing removes them (L9).
+  CASE="29 every variable that can redirect a tool is cleared"
+  for name in GIT_CONFIG_PARAMETERS GIT_SSH_COMMAND GIT_EXEC_PATH GIT_CONFIG_NOSYSTEM TAR_OPTIONS GZIP CARGO_HOME RUSTUP_TOOLCHAIN; do
+    printf '%s\n' "${AMBIENT_VARS[@]}" | grep -qx "$name" || die "self-test $CASE: $name is not cleared"
+  done
+  for name in "${AMBIENT_VARS[@]}"; do
+    export "$name=planted"
+  done
+  clear_ambient
+  for name in "${AMBIENT_VARS[@]}"; do
+    [ -z "${!name+set}" ] || die "self-test $CASE: $name is still set"
+  done
+  SELF_TEST_PASSED=$((SELF_TEST_PASSED + 1))
+
   cases=$SELF_TEST_PASSED
   echo "self-test: $cases checks passed" >&2
 }
 
 usage() {
-  echo "usage: release-set.sh candidates | is-published <name> <version> | verify-published <name> <version> <digest> | --self-test" >&2
+  echo "usage: release-set.sh candidates | pending | is-published <name> <version> | verify-published <name> <version> <digest> | --self-test" >&2
   exit 2
 }
 
@@ -862,6 +1102,10 @@ main() {
     candidates)
       [ $# -eq 1 ] || usage
       candidates
+      ;;
+    pending)
+      [ $# -eq 1 ] || usage
+      pending
       ;;
     is-published)
       [ $# -eq 3 ] || usage
