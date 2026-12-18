@@ -980,8 +980,15 @@ impl Inner {
                 Ok(Head::Valid { removed: true, .. } | Head::Missing) => {}
                 Ok(_) => ids.push(id),
                 Err(error) if is_not_found(&error) => {}
-                // one unusable head must not hide every other session
-                Err(StoreError::Unsafe { .. }) => obs::store_head_skipped(),
+                // one unusable head must not hide every other session: an unsafe one, and one that names a session
+                // whose id differs from its file name only by case (a rename on a case-insensitive filesystem)
+                Err(
+                    StoreError::Unsafe { .. }
+                    | StoreError::Corrupt {
+                        why: SkipReason::Head,
+                        ..
+                    },
+                ) => obs::store_head_skipped(),
                 Err(error) => return Err(error),
             }
         }

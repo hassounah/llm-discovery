@@ -1066,6 +1066,22 @@ async fn an_id_that_differs_only_by_case_never_overwrites_the_other_session() {
     assert_eq!(state.records.len(), 1, "demo is as it was");
 }
 
+/// A head that names another session by case (a rename on a case-insensitive filesystem leaves one) is skipped
+/// by `list`, like an unsafe head: it must not fail the listing of every other session.
+#[tokio::test]
+async fn list_skips_a_head_that_clashes_by_case_and_lists_the_rest() {
+    let d = dir();
+    let store = store_in(&d.root);
+    put(&store, &id("demo"), "mine").await;
+    put(&store, &id("other"), "also mine").await;
+    let alias = d.root.join("Demo.head");
+    if !alias.exists() {
+        fs::copy(d.root.join("demo.head"), &alias).unwrap();
+    }
+    let listed = store.list().await.unwrap();
+    assert_eq!(listed, vec![id("demo"), id("other")]);
+}
+
 #[tokio::test]
 async fn a_head_naming_a_generation_with_the_wrong_header_is_corrupt() {
     for (case, header_line) in [
