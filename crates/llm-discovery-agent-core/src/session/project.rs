@@ -11,7 +11,7 @@ use llm_discovery_client::{
 use super::record::{Record, RecordFinish, SessionState};
 use crate::config::Notices;
 use crate::context::{Origin, ViewItem};
-use crate::fence::fence;
+use crate::fence::{fence, strip_json};
 use crate::ids::{IdempotencyKey, Seq, TurnId};
 use crate::outcome::StopReason;
 use crate::run::Provenance;
@@ -99,7 +99,8 @@ fn fenced_tool(mut tool: ToolMessage, provenance: &Provenance, notices: &Notices
     }
     let text = match &tool.result {
         ToolOutput::Text { text, .. } => text.clone(),
-        ToolOutput::Json { value, .. } => value.to_string(),
+        // strip before encoding: see `strip_json`
+        ToolOutput::Json { value, .. } => strip_json(value, &notices.fences()).to_string(),
         _ => return tool,
     };
     tool.result = ToolOutput::text(fence(&notices.fence_external, &notices.fences(), &text));
@@ -340,6 +341,7 @@ mod tests {
     use llm_discovery_client::ToolCall;
 
     use super::*;
+    use crate::fence::{HIDDEN_CLOSERS, strings_of, strip_tags};
     use crate::ids::{SessionId, Timestamp};
     use crate::outcome::{CancelReason, UsageTotals};
     use crate::session::record::{CompactionStats, NewRecord};
@@ -740,6 +742,32 @@ mod tests {
             panic!("no human");
         };
         assert_eq!(format!("{second:?}").matches(&open).count(), 0);
+    }
+
+    /// A seeded JSON tool result of a non-user producer loses hidden tags in every string and key before it is
+    /// encoded and fenced (security review follow-up).
+    #[test]
+    fn a_seeded_json_result_loses_hidden_tags_before_it_is_encoded() {
+        let notices = Notices::new();
+        let fences = notices.fences();
+        for closer in HIDDEN_CLOSERS {
+            let tool = ToolMessage::new(
+                "c1",
+                ToolOutput::json(
+                    serde_json::json!({ format!("k {closer}"): [format!("v {closer}")] }),
+                ),
+            );
+            let shown = fenced_tool(tool, &Provenance::external("import"), &notices);
+            let ToolOutput::Text { text, .. } = shown.result else {
+                panic!("text expected")
+            };
+            let start = text.find('{').unwrap();
+            let end = text.rfind('}').unwrap();
+            let decoded: serde_json::Value = serde_json::from_str(&text[start..=end]).unwrap();
+            for leaf in strings_of(&decoded) {
+                assert_eq!(strip_tags(&leaf, &fences), leaf, "{closer:?} -> {leaf:?}");
+            }
+        }
     }
 
     /// A document that holds its text is fenced like a text part, in every projection (security review M1).

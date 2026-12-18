@@ -35,6 +35,7 @@ use crate::dispatch::{
     TurnState, stricter_limit,
 };
 use crate::event::{AgentEvent, Warning};
+use crate::fence::strip_json;
 use crate::ids::{BoxFuture, CallId, ToolName};
 use crate::obs::{self, HookPoint, ToolSeam};
 use crate::policy::{
@@ -888,6 +889,13 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             }
         } else {
             output
+        };
+        // an output that will be fenced loses its tags before the cap can serialize it: encoded JSON hides them
+        let output = match output {
+            ToolOutput::Json { value, .. } if entry.traits.untrusted_output => {
+                ToolOutput::json(strip_json(&value, &self.config.notices.fences()))
+            }
+            other => other,
         };
         let cap = entry.traits.output_cap.unwrap_or(self.config.output_cap);
         let (output, truncated) = apply_cap(output, cap);

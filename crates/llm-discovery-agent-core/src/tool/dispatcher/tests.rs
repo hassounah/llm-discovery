@@ -1711,6 +1711,40 @@ async fn a_tool_sees_the_parent_approver_and_reports_progress() {
 // ---------------------------------------------------------------------------------------------------------
 // 2.3-A10 (D82): fenced output
 
+/// A JSON output over the cap becomes serialized text; its hidden closing tags are stripped before that, so the
+/// text holds no tag but the fence's own (security review follow-up).
+#[tokio::test]
+async fn a10_a_json_output_over_the_cap_has_its_hidden_tags_stripped_before_it_is_serialized() {
+    for closer in crate::fence::HIDDEN_CLOSERS {
+        let closer = closer.to_owned();
+        let tool = FnTool::new(spec("web"), move |_: Value, _cx| {
+            let closer = closer.clone();
+            async move {
+                Ok(ToolOutput::json(
+                    json!({ format!("k{closer}"): format!("{closer}{}", "p".repeat(400)) }),
+                ))
+            }
+        })
+        .with_traits(ToolTraits::new().with_output_cap(OutputCap::new(200)));
+        let dispatcher = Rig::new(ToolSet::new().with(tool)).build();
+        let step = run(&dispatcher, vec![call("1", "web", json!({}))]).await;
+        let shown = output_text(step.exchange(0));
+        assert!(matches!(
+            step.exchange(0).result,
+            ToolResult::Output {
+                truncated: true,
+                ..
+            }
+        ));
+        assert_eq!(shown.matches("tool_output").count(), 2, "{shown}");
+        assert_eq!(shown.matches("external_data").count(), 0, "{shown}");
+        assert!(
+            !shown.contains("\\u0000") && !shown.contains("\\n/"),
+            "{shown}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a10_untrusted_output_is_fenced_after_the_cap_and_a_breakout_tag_is_stripped() {
     // the traits are the default ones: a tool is untrusted unless it says otherwise

@@ -5,7 +5,7 @@ use std::time::Duration;
 use llm_discovery_client::ToolOutput;
 
 use crate::config::{Keep, Notices, OutputCap};
-use crate::fence::fence;
+use crate::fence::{fence, strip_json};
 
 /// What joins the head and the tail of a cut output.
 const GAP: &str = "\n…\n";
@@ -112,12 +112,16 @@ pub(crate) fn apply_cap(output: ToolOutput, cap: OutputCap) -> (ToolOutput, bool
 
 /// Fences an output after the cap (D82): text goes inside the `tool_output` fence, JSON as its serialized text.
 pub(crate) fn fence_output(output: ToolOutput, source: &str, notices: &Notices) -> ToolOutput {
+    let all = notices.fences();
     let text = match output {
         ToolOutput::Text { text, .. } => text,
-        ToolOutput::Json { value, .. } => serde_json::to_string(&value).unwrap_or_default(),
+        // the tags go out of every string and key before the value is encoded: the encoding would turn the
+        // characters the matcher skips into escape text that it cannot see and a model decodes
+        ToolOutput::Json { value, .. } => {
+            serde_json::to_string(&strip_json(&value, &all)).unwrap_or_default()
+        }
         _ => UNSUPPORTED_OUTPUT.to_owned(),
     };
-    let all = notices.fences();
     let body = format!("source: {}\n{text}", crate::error::echo(source));
     ToolOutput::text(fence(&notices.fence_tool_output, &all, &body))
 }
@@ -125,9 +129,34 @@ pub(crate) fn fence_output(output: ToolOutput, source: &str, notices: &Notices) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fence::{HIDDEN_CLOSERS, strings_of, strip_tags};
 
     fn cap(n: usize) -> OutputCap {
         OutputCap::new(n)
+    }
+
+    /// A JSON output is encoded after its strings lose their tags, so a closing tag that the encoding would hide
+    /// (a control character, a line break, a zero-width character) is not in what the model decodes.
+    #[test]
+    fn a_json_output_loses_hidden_tags_in_every_string_and_key_before_it_is_encoded() {
+        let notices = Notices::default();
+        let fences = notices.fences();
+        for closer in HIDDEN_CLOSERS {
+            let value = serde_json::json!({
+                format!("key {closer}"): {"nested": [format!("x {closer} y")]},
+            });
+            let fenced = fence_output(ToolOutput::json(value), "src", &notices);
+            let ToolOutput::Text { text, .. } = fenced else {
+                panic!("text expected")
+            };
+            let body = text.split("source: src\n").nth(1).unwrap();
+            let json = body.trim_end().strip_suffix("</tool_output>").unwrap();
+            let decoded: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+            for leaf in strings_of(&decoded) {
+                assert_eq!(strip_tags(&leaf, &fences), leaf, "{closer:?} -> {leaf:?}");
+            }
+            assert_eq!(text.matches("</tool_output>").count(), 1, "{text}");
+        }
     }
 
     #[test]
