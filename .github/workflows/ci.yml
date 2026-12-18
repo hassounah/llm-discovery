@@ -432,14 +432,13 @@ jobs:
           fi
           echo "$count agent examples checked"
 
-  # D62: every dependency requirement's lower bound must still build. Blocking on a release PR,
-  # advisory elsewhere (the first release PR is what raises the floors). It asks crates.io and uses no secret.
+  # D62: every dependency requirement's lower bound must still build. The check blocks on a
+  # release PR and is advisory elsewhere (the first release PR is what raises the floors). It asks crates.io and
+  # uses no secret. The job itself is never advisory: it is a required check, and a job-level
+  # `continue-on-error` still records the check run as failed, which blocks the merge.
   dep-floors:
     name: dep-floors
     runs-on: ubuntu-latest
-    # Advisory by design off release PRs, and on a push to main (head_ref is empty there): the release PR is the
-    # real gate, so do not "fix" the prefix test.
-    continue-on-error: ${{ !startsWith(github.head_ref, 'release-plz-') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -448,7 +447,10 @@ jobs:
       - name: Advisory outside a release PR
         if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
         run: echo "::warning::dep-floors is advisory here; it blocks on release-plz-* branches"
+      # Advisory by design off release PRs, and on a push to main (head_ref is empty there): the release PR is the
+      # real gate, so do not "fix" the prefix test. The step carries `continue-on-error`, not the job (see above).
       - run: cargo xtask check-floors
+        continue-on-error: ${{ !startsWith(github.head_ref, 'release-plz-') }}
 
   # The release script's own tests: shellcheck, then the full D38 matrix against local stubs.
   release-set:
