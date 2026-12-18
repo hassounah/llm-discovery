@@ -210,6 +210,10 @@ impl TurnInput {
     }
 
     /// An input from an untrusted producer: `External` provenance and no overrides (D112).
+    ///
+    /// The model sees the text parts, and the text of a document given as text, inside the external-data fence. A
+    /// document given as a URL or as encoded bytes, and an image, audio or video part, cannot be fenced: the model
+    /// reads them as they are, so do not pass such a part from a source you do not trust.
     #[must_use]
     pub fn from_untrusted(message: HumanMessage, producer: impl Into<String>) -> Self {
         Self::new(message).with_provenance(Provenance::external(producer))

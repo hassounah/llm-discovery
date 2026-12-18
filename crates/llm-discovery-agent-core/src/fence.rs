@@ -8,6 +8,9 @@ use crate::error::{ConfigError, echo};
 
 /// The placeholder for the enclosed text in a fence template.
 const SLOT: &str = "{text}";
+/// The most bytes after a tag's name that a tag may run on to its `>`. A tag with no `>` in that reach, or with a
+/// line break before it, ends after its name, so text that opens a tag cannot delete what follows it.
+const TAG_TAIL: usize = 64;
 
 /// A tag pair around data (D81). `template` holds a header and `<tag>\n{text}\n</tag>`.
 ///
@@ -187,11 +190,18 @@ fn match_tag_at(text: &str, start: usize, tags: &[&str]) -> Option<TagMatch> {
             _ => Some(end),
         }
     })?;
-    // Up to the next `>`; an unclosed tag ends after its name, so a missing `>` does not save it.
-    let end = match text[name_end..].find('>') {
-        Some(close) => name_end + close + 1,
-        None => name_end,
-    };
+    // Up to the next `>`, when it comes before a line break and within `TAG_TAIL` bytes of the name; an unclosed
+    // tag ends after its name, so a missing `>` does not save it, and does not delete the text that follows it.
+    let mut end = name_end;
+    for (at, c) in text[name_end..].char_indices() {
+        if at >= TAG_TAIL || matches!(c, '\n' | '\r') {
+            break;
+        }
+        if c == '>' {
+            end = name_end + at + 1;
+            break;
+        }
+    }
     Some(TagMatch {
         start,
         end,
@@ -383,12 +393,37 @@ mod tests {
         }
     }
 
+    /// An open tag with no `>` near it removes the tag and nothing else: the text that follows stays, however far
+    /// the next `>` is (security review L5).
+    #[test]
+    fn an_unclosed_tag_does_not_delete_the_text_after_it() {
+        let n = defaults();
+        let kept = "WARNING: the tool says this output is unverified";
+        // a line break before any `>`, and a `>` farther than the reach
+        let far = format!("x <tool_output {} > y", "a".repeat(200));
+        for (case, want) in [
+            (
+                format!("x <tool_output\n{kept} > y"),
+                format!("x \n{kept} > y"),
+            ),
+            (format!("x <tool_output {kept}"), format!("x  {kept}")),
+            (far.clone(), format!("x  {} > y", "a".repeat(200))),
+        ] {
+            let inner = body(&fence(&n.fence_summary, &n.fences(), &case)).to_owned();
+            assert_eq!(inner, want, "{case:?}");
+        }
+        // a tag with attributes on one line still goes whole
+        assert_eq!(body(&run("a <tool_output x=\"1\" y=\"2\"> b")), "a  b");
+    }
+
     /// Whitespace after the name is a boundary: a model may read `</summary` and then junk, so the tag is stripped.
     #[test]
     fn whitespace_after_the_name_ends_it_and_the_tag_is_stripped() {
         let n = defaults();
+        // a line break ends the tag at its name, so the junk after it is left as text
+        let inner = body(&run("a </summary\rx> b")).to_owned();
+        assert_eq!(inner, "a \nx> b");
         for case in [
-            "a </summary\rx> b",
             "a </summary\u{2028}x> b",
             "a </summary\u{c}x> b",
             "a </summary\u{85}x> b",

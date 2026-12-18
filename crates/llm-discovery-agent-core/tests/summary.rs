@@ -231,6 +231,14 @@ async fn a6_the_next_summary_is_rolling_and_the_old_turns_stay_folded() {
         "the previous summary goes into the next one: {}",
         text_of(second)
     );
+    // the previous summary is data to the summarizer: inside its own fence, apart from the conversation's fence
+    let sent = text_of(second);
+    assert_eq!(sent.matches("<external_data>").count(), 2, "{sent}");
+    let before_fence = sent.split("<external_data>").next().unwrap();
+    assert!(
+        !before_fence.contains("FIRST-SUMMARY"),
+        "the previous summary is not outside a fence: {sent}"
+    );
     let state = session.state().await;
     assert_eq!(state.summary.as_deref(), Some("SECOND-SUMMARY"));
     assert_eq!(state.generation, 2);
