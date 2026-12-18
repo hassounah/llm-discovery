@@ -76,11 +76,6 @@ impl Capture {
 }
 
 impl Subscriber for Capture {
-    /// Always interested: a thread of the same test binary that has no subscriber must not cache a callsite as
-    /// disabled for the thread that has this one.
-    fn register_callsite(&self, _: &'static Metadata<'static>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::always()
-    }
     fn enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }

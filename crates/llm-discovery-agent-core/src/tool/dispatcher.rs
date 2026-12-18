@@ -263,6 +263,22 @@ impl<C> ToolEntry<C> {
     }
 }
 
+/// The tool name and the call id that may go in the log for `call`. Both are text the model chose: the name is
+/// kept only when the call named a tool that was offered, and both go through the redactor first, so a text that
+/// held a secret no longer has the shape of a name or an id and is left out.
+fn logged_identity(
+    redactor: &Redactor,
+    offered: bool,
+    call: &ToolCall,
+) -> (Option<ToolName>, Option<CallId>) {
+    let name = redactor.scrub(&call.name);
+    let id = redactor.scrub(&call.id);
+    (
+        offered.then(|| ToolName::new(name.as_ref()).ok()).flatten(),
+        CallId::of(&id),
+    )
+}
+
 /// Drops the start of a registered secret from the end of an error text that was cut at the cap (it ends in `…`):
 /// the constructors cap before the scrub runs, so the cut half no longer matches the secret (D55, D85).
 fn trim_cut_secret(redactor: &Redactor, text: &mut String) {
@@ -969,19 +985,9 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         let ok = matches!(exchange.result, ToolResult::Output { .. });
         // the name and the id are text the model chose: the name is logged only when the call named a tool that
         // was offered, and both go through the redactor first (a text that is changed no longer has the shape)
-        let redactor = self.scrubber(env.state).1;
         let offered = env.offered.entry(&exchange.call.name).is_some();
-        let name = redactor.scrub(&exchange.call.name);
-        let id = redactor.scrub(&exchange.call.id);
-        obs::tool_finished(
-            offered
-                .then(|| ToolName::new(name.as_ref()).ok())
-                .flatten()
-                .as_ref(),
-            CallId::of(&id).as_ref(),
-            ok,
-            exchange.duration,
-        );
+        let (name, id) = logged_identity(self.scrubber(env.state).1, offered, &exchange.call);
+        obs::tool_finished(name.as_ref(), id.as_ref(), ok, exchange.duration);
         env.sink.emit(AgentEvent::ToolFinished(exchange.clone()));
         exchange
     }
@@ -1200,5 +1206,41 @@ impl<C: Send + Sync + 'static> Dispatcher<C> for ToolDispatcher<C> {
         state: &'a Arc<TurnState>,
     ) -> BoxFuture<'a, Dispatched> {
         Box::pin(self.dispatch_all(calls, offered, cx, sink, state))
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const SECRET: &str = "hunter2-hunter2-hunter2";
+
+    fn redactor() -> Redactor {
+        Redactor::new().with_secret(SECRET).unwrap()
+    }
+
+    /// Security review L3: a name or an id the model chose can have the shape of a valid one and still be a
+    /// secret it saw; it is never logged then, and a name that was not offered is never logged at all.
+    #[test]
+    fn a_name_or_an_id_with_a_secret_is_left_out_of_the_log_fields() {
+        let redactor = redactor();
+        let call = ToolCall::new("c1", SECRET, json!({}));
+        assert_eq!(logged_identity(&redactor, true, &call).0, None, "scrubbed");
+        assert_eq!(logged_identity(&redactor, false, &call).0, None);
+
+        let call = ToolCall::new(SECRET, "echo", json!({}));
+        assert_eq!(logged_identity(&redactor, true, &call).1, None, "the id");
+
+        let call = ToolCall::new("c1", "echo", json!({}));
+        let (name, id) = logged_identity(&redactor, true, &call);
+        assert_eq!(name.as_ref().map(ToolName::as_str), Some("echo"));
+        assert_eq!(id.as_ref().map(CallId::as_str), Some("c1"));
+        assert_eq!(
+            logged_identity(&redactor, false, &call).0,
+            None,
+            "an unknown name is not logged, whatever it looks like"
+        );
     }
 }

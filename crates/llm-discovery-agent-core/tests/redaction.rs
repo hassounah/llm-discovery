@@ -221,34 +221,6 @@ async fn redact_content_alone_scrubs_what_reaches_the_store() {
     assert!(held[1].contains("[redacted]"));
 }
 
-/// Security review L3: a tool name or a call id the model chose, with the shape of a valid one, is not put in the
-/// DEBUG log when it holds a secret: an unknown name is never logged, an id goes through the redactor first.
-#[tokio::test]
-async fn a_name_or_an_id_the_model_chose_does_not_put_a_secret_in_the_log() {
-    let (capture, _guard) = common::capture::Capture::install();
-    let tool = FnTool::<()>::new(
-        ToolSpec::new("t", "a tool", json!({"type": "object"})),
-        |_: serde_json::Value, _cx| async { Ok(ToolOutput::text("fine")) },
-    );
-    let (_, agent) = builder(
-        MockChatModel::new("m")
-            .reply(asks(vec![call("c1", SECRET), call(SECRET, "t")]))
-            .reply(said("done")),
-    );
-    let agent = agent.redact(SECRET).tool(tool).build().unwrap();
-    let events = drain(agent.ask("go")).await;
-    assert!(outcome(&events).stop.is_completed());
-    assert!(
-        capture.contains("tool finished"),
-        "the calls were logged at all"
-    );
-    assert!(!capture.contains(SECRET), "a secret reached the log");
-    assert!(
-        capture.contains("tool=\"t\""),
-        "an offered tool's name is still logged"
-    );
-}
-
 /// Security review L2: a fence tag that splits a secret in an untrusted tool's output is removed by the fence, which
 /// joins the secret again; the text that goes back to the model is scrubbed after that.
 #[tokio::test]
