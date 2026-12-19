@@ -741,12 +741,10 @@ async fn a_long_history_in_a_small_window_leaves_the_older_turns_out() {
 }
 
 #[tokio::test]
-#[ignore = "library defect: the re-count ignores the learned calibration the fit used (investigate-trimming.md)"]
 async fn a_server_that_reports_few_tokens_does_not_make_the_history_too_long() {
     // The scripted replies report 3 input tokens, far below the agent's estimate. The fit learns that and
-    // counts the history low, so it leaves nothing out; the re-count after it counts with the plain estimate
-    // and stops the turn: "too long (about 1244 of 1024 tokens)". Remove the ignore when the library's
-    // re-count uses the same counter as the fit.
+    // counts the history low; the re-count after it must count the same way (D130), or it would stop the
+    // turn with "too long (about 1244 of 1024 tokens)".
     const TURNS: usize = 6;
     let mut script = MockChatModel::new("tiny");
     for _ in 0..TURNS {
