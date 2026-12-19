@@ -1,0 +1,711 @@
+//! One test per row of the mapping table (§3.7) and per wording (§3.8).
+
+use std::time::Duration;
+
+use llm_discovery::{CredentialTier, ProviderId};
+use llm_discovery_agent::{
+    AiMessage, ApiKey, ChatRequest, ChatResponse, ClientOptions, ContextBudgetSummary, FitReport,
+    Phase, Seam, TokenEstimate, ToolCall, TurnId,
+};
+use serde_json::json;
+
+use super::*;
+
+const KEY_CANARY: &str = "sk-tui-wording-canary-5e2d91";
+
+fn model_for(provider: ProviderId, tier: Option<CredentialTier>) -> DiscoveredModel {
+    let mut model = DiscoveredModel::at("http://127.0.0.1:9", "tiny").expect("record");
+    model.endpoint = model.endpoint.with_provider(provider);
+    model.endpoint.credential_tier = tier;
+    model
+}
+
+/// A conversation with a vLLM server whose key came from the provider's variable.
+fn ctx(key_sent: bool) -> Ctx {
+    Ctx::new(
+        &model_for(ProviderId::VLLM, Some(CredentialTier::Provider)),
+        key_sent,
+        3,
+    )
+}
+
+fn info(id: &str) -> ModelInfo {
+    ModelInfo::new(id)
+}
+
+fn failure(kind: ErrorKind, message: &str) -> ModelFailure {
+    ModelFailure::new(kind, false, message, info("tiny"))
+}
+
+fn stop(value: serde_json::Value) -> StopReason {
+    serde_json::from_value(value).expect("a stop reason")
+}
+
+fn done(reason: FinishReason) -> AgentEvent {
+    AgentEvent::Model(ChatEvent::Done(ChatResponse::new(
+        AiMessage::new("x"),
+        reason,
+    )))
+}
+
+// ---- the mapping table ----
+
+#[test]
+fn text_and_reasoning_deltas_pass_through_unchanged() {
+    let c = ctx(false);
+    assert_eq!(
+        raw_event(AgentEvent::Model(ChatEvent::TextDelta("hi".into())), &c),
+        Some(RawEvent::Text("hi".into()))
+    );
+    assert_eq!(
+        raw_event(
+            AgentEvent::Model(ChatEvent::ReasoningDelta("hm".into())),
+            &c
+        ),
+        Some(RawEvent::Reasoning("hm".into()))
+    );
+}
+
+#[test]
+fn a_reply_that_hit_the_token_limit_or_ended_oddly_gets_a_note() {
+    let c = ctx(false);
+    assert_eq!(
+        raw_event(done(FinishReason::Length), &c),
+        Some(RawEvent::Note("truncated (max tokens)".into()))
+    );
+    assert_eq!(
+        raw_event(done(FinishReason::Other("weird".into())), &c),
+        Some(RawEvent::Note("finished: weird".into()))
+    );
+    assert_eq!(
+        raw_event(done(FinishReason::ContentFilter), &c),
+        Some(RawEvent::Note("finished: content_filter".into()))
+    );
+}
+
+#[test]
+fn an_ordinary_end_of_a_reply_and_other_model_events_show_nothing() {
+    let c = ctx(false);
+    assert_eq!(raw_event(done(FinishReason::Stop), &c), None);
+    assert_eq!(raw_event(done(FinishReason::ToolCalls), &c), None);
+    let call = ToolCall::new("c1", "f", json!({}));
+    assert_eq!(
+        raw_event(AgentEvent::Model(ChatEvent::ToolCallEnd(call)), &c),
+        None
+    );
+}
+
+#[test]
+fn events_the_pane_does_not_draw_in_phase_a_map_to_nothing() {
+    let c = ctx(false);
+    assert_eq!(raw_event(AgentEvent::Status(Phase::Summarizing), &c), None);
+}
+
+#[test]
+fn a_step_reset_names_its_cause() {
+    assert_eq!(
+        reset_note(ResetReason::Refit, 2),
+        "the reply started over to fit the model's window"
+    );
+    assert_eq!(
+        reset_note(ResetReason::Retry, 2),
+        "the reply started over after an error (attempt 2)"
+    );
+    assert_eq!(
+        reset_note(ResetReason::Fallback, 2),
+        "the reply started over on another model"
+    );
+}
+
+#[test]
+fn a_retry_says_what_failed_when_the_next_try_is_and_how_many_there_are() {
+    assert_eq!(
+        retry_note(2, Duration::from_millis(1500), ErrorKind::Timeout, 3),
+        "no reply yet: timeout; trying again in 2s (attempt 2 of 3)"
+    );
+    assert_eq!(
+        retry_note(3, Duration::from_secs(4), ErrorKind::Connect, 3),
+        "no reply yet: connection; trying again in 4s (attempt 3 of 3)"
+    );
+    assert_eq!(
+        retry_note(2, Duration::ZERO, ErrorKind::Server, 3),
+        "no reply yet: server error; trying again in 0s (attempt 2 of 3)"
+    );
+}
+
+#[test]
+fn a_model_switch_names_the_new_model() {
+    assert_eq!(switched_note(&info("big")), "switched to big");
+}
+
+#[test]
+fn every_error_class_has_its_own_word() {
+    let words: Vec<_> = [
+        ErrorKind::Config,
+        ErrorKind::Auth,
+        ErrorKind::Connect,
+        ErrorKind::Tls,
+        ErrorKind::Timeout,
+        ErrorKind::Server,
+        ErrorKind::Protocol,
+        ErrorKind::Unsupported,
+        ErrorKind::Limit,
+        ErrorKind::Output,
+    ]
+    .into_iter()
+    .map(kind_word)
+    .collect();
+    let mut unique = words.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), words.len(), "{words:?}");
+}
+
+fn report(source: WindowSource) -> FitReport {
+    FitReport::unchanged(
+        TokenEstimate::new(100, false),
+        ContextBudgetSummary::new(4096, source, 4000, 3000),
+    )
+}
+
+#[test]
+fn a_context_fit_is_noted_once_per_conversation_and_names_the_window() {
+    let c = ctx(false);
+    assert_eq!(
+        raw_event(AgentEvent::ContextFitted(report(WindowSource::Served)), &c),
+        Some(RawEvent::Note(
+            "older messages were left out to fit the 4096-token window".into()
+        ))
+    );
+    assert_eq!(
+        raw_event(AgentEvent::ContextFitted(report(WindowSource::Served)), &c),
+        None,
+        "the second fit is silent"
+    );
+}
+
+#[test]
+fn an_assumed_window_in_a_fit_note_points_at_context_length() {
+    let c = ctx(false);
+    let Some(RawEvent::Note(note)) =
+        raw_event(AgentEvent::ContextFitted(report(WindowSource::Assumed)), &c)
+    else {
+        panic!("a note");
+    };
+    assert!(
+        note.contains("(assumed; --context-length sets it)"),
+        "{note}"
+    );
+}
+
+#[test]
+fn the_assumed_window_warning_is_noted_once_and_points_at_context_length() {
+    let c = ctx(false);
+    let warning = || AgentEvent::Warning(Warning::window_assumed("tiny", 4096));
+    assert_eq!(
+        raw_event(warning(), &c),
+        Some(RawEvent::Note(
+            "the server did not report its window; assuming 4096 tokens (--context-length sets it)"
+                .into()
+        ))
+    );
+    assert_eq!(raw_event(warning(), &c), None);
+}
+
+#[test]
+fn the_two_window_notes_do_not_silence_each_other() {
+    let c = ctx(false);
+    assert!(
+        raw_event(
+            AgentEvent::Warning(Warning::window_assumed("tiny", 4096)),
+            &c
+        )
+        .is_some()
+    );
+    assert!(raw_event(AgentEvent::ContextFitted(report(WindowSource::Assumed)), &c).is_some());
+}
+
+#[test]
+fn warnings_map_to_their_notes() {
+    let c = ctx(false);
+    let note = |w: Warning| raw_event(AgentEvent::Warning(w), &c);
+    assert_eq!(
+        note(Warning::prompt_truncated(100, 10)),
+        Some(RawEvent::Note(
+            "the server may have cut the conversation short".into()
+        ))
+    );
+    let tool = Some(RawEvent::Note(
+        "the model asked for a tool; this chat has none".into(),
+    ));
+    assert_eq!(note(Warning::tool_calls_dropped(2)), tool);
+    assert_eq!(note(Warning::tool_calls_truncated(1)), tool);
+    assert_eq!(
+        note(Warning::reply_truncated(2_000_000, 1_048_576)),
+        Some(RawEvent::Note("the reply was cut at 1048576 bytes".into()))
+    );
+    assert_eq!(
+        note(Warning::skill_rejected("s", "too large")),
+        None,
+        "other warnings show nothing"
+    );
+}
+
+fn outcome(stop: StopReason) -> RunOutcome {
+    RunOutcome::new(TurnId::generate(), stop)
+}
+
+fn totals(input: u64, output: u64, calls: u32) -> UsageTotals {
+    let mut totals = UsageTotals::new();
+    totals.input_tokens = input;
+    totals.output_tokens = output;
+    totals.model_calls = calls;
+    totals
+}
+
+#[test]
+fn a_finished_turn_ends_with_its_stop_and_its_usage() {
+    let c = ctx(false);
+    let finished = outcome(StopReason::Completed).with_usage(totals(12, 34, 1));
+    assert_eq!(
+        raw_event(AgentEvent::Finished(finished), &c),
+        Some(RawEvent::Done {
+            stop: RawStop::Completed,
+            usage: Some(Usage {
+                input: 12,
+                output: 34
+            }),
+        })
+    );
+}
+
+#[test]
+fn usage_is_shown_only_for_a_turn_that_called_a_model_and_counted_something() {
+    let with = |usage| usage_of(&outcome(StopReason::Completed).with_usage(usage));
+    assert_eq!(with(totals(0, 0, 1)), None);
+    assert_eq!(with(totals(5, 6, 0)), None);
+    assert_eq!(
+        with(totals(0, 6, 1)),
+        Some(Usage {
+            input: 0,
+            output: 6
+        })
+    );
+    assert_eq!(
+        with(totals(5, 0, 2)),
+        Some(Usage {
+            input: 5,
+            output: 0
+        })
+    );
+    assert_eq!(usage_of(&outcome(StopReason::Completed)), None);
+}
+
+#[test]
+fn a_failed_turn_is_an_error_event() {
+    let c = ctx(false);
+    let event = AgentEvent::Failed(AdmissionError::SessionBusy.into());
+    assert_eq!(
+        raw_event(event, &c),
+        Some(RawEvent::Error(
+            "the last reply is still stopping; try again".into()
+        ))
+    );
+}
+
+// ---- how a turn ended (§3.8) ----
+
+#[test]
+fn completed_is_silent() {
+    assert_eq!(
+        describe_stop(&StopReason::Completed, &ctx(false)),
+        RawStop::Completed
+    );
+}
+
+#[test]
+fn a_user_cancel_is_stopped_and_other_cancels_give_their_reason() {
+    let c = ctx(false);
+    let cancelled = |reason| stop(json!({"type": "cancelled", "reason": reason}));
+    assert_eq!(
+        describe_stop(&cancelled(json!({"type": "user"})), &c),
+        RawStop::Stopped
+    );
+    assert_eq!(
+        describe_stop(&cancelled(json!({"type": "consumer_stalled"})), &c),
+        RawStop::Note("stopped: the display fell behind".into())
+    );
+    assert_eq!(
+        describe_stop(&cancelled(json!({"type": "timeout"})), &c),
+        RawStop::Note("stopped: the turn timed out".into())
+    );
+}
+
+#[test]
+fn a_context_overflow_is_an_error_that_says_how_to_start_over() {
+    let c = ctx(false);
+    let overflow = |source| {
+        stop(json!({
+            "type": "context_overflow", "tokens": 5000, "limit": 4000,
+            "exact": false, "window_source": source,
+        }))
+    };
+    assert_eq!(
+        describe_stop(&overflow(json!("served")), &c),
+        RawStop::Failure(
+            "this conversation is too long for the model (about 5000 of 4000 tokens); Alt-X starts a new one"
+                .into()
+        )
+    );
+    let RawStop::Failure(assumed) = describe_stop(&overflow(json!("assumed")), &c) else {
+        panic!("a failure");
+    };
+    assert!(
+        assumed.ends_with(". The server did not report its window; --context-length sets it"),
+        "{assumed}"
+    );
+    let RawStop::Failure(unknown) = describe_stop(&overflow(json!(null)), &c) else {
+        panic!("a failure");
+    };
+    assert!(!unknown.contains("did not report"), "{unknown}");
+}
+
+#[test]
+fn a_model_failure_ends_the_turn_with_its_wording() {
+    let c = ctx(false);
+    let model_failed = stop(json!({
+        "type": "model_failed",
+        "failure": serde_json::to_value(failure(ErrorKind::Timeout, "slow")).expect("json"),
+    }));
+    assert_eq!(
+        describe_stop(&model_failed, &c),
+        RawStop::Failure("no reply in time; the model may still be loading. Alt-A retries".into())
+    );
+}
+
+#[test]
+fn a_refused_input_says_why() {
+    let c = ctx(false);
+    let rejected = |reason| stop(json!({"type": "input_rejected", "reason": reason}));
+    assert_eq!(
+        describe_stop(
+            &rejected(json!({"type": "too_large", "bytes": 2_000_000, "limit": 1_048_576})),
+            &c
+        ),
+        RawStop::Failure(
+            "the message was refused: it is 2000000 bytes and the limit is 1048576".into()
+        )
+    );
+    assert_eq!(
+        describe_stop(&rejected(json!({"type": "no_such_record", "seq": 3})), &c),
+        RawStop::Failure("the message was refused: there is nothing to retry".into())
+    );
+    assert_eq!(
+        describe_stop(&rejected(json!({"type": "duplicate", "seq": 3})), &c),
+        RawStop::Failure("the message was refused: it was already sent".into())
+    );
+    assert_eq!(
+        describe_stop(&rejected(json!({"type": "something_new"})), &c),
+        RawStop::Failure("the message was refused: it was not accepted".into())
+    );
+}
+
+#[test]
+fn an_oversized_reply_and_limits_are_notes() {
+    let c = ctx(false);
+    assert_eq!(
+        describe_stop(
+            &stop(json!({"type": "reply_too_large", "bytes": 9, "limit": 8})),
+            &c
+        ),
+        RawStop::Note("the reply was cut at 8 bytes".into())
+    );
+    let limit = RawStop::Note("a limit was reached".into());
+    assert_eq!(
+        describe_stop(&stop(json!({"type": "step_limit", "steps": 20})), &c),
+        limit
+    );
+    assert_eq!(
+        describe_stop(&stop(json!({"type": "budget", "kind": "model_calls"})), &c),
+        limit
+    );
+}
+
+#[test]
+fn a_hook_stop_names_its_code_and_a_panicked_seam_is_an_internal_error() {
+    let c = ctx(false);
+    assert_eq!(
+        describe_stop(
+            &stop(json!({"type": "hook", "code": "no_secrets", "message": "x"})),
+            &c
+        ),
+        RawStop::Note("stopped by a hook (no_secrets)".into())
+    );
+    assert_eq!(
+        describe_stop(
+            &stop(json!({"type": "seam_panicked", "seam": "context_manager"})),
+            &c
+        ),
+        RawStop::Failure(format!(
+            "internal error in {}; please report it",
+            Seam::ContextManager
+        ))
+    );
+}
+
+#[test]
+fn an_unknown_stop_falls_back_to_the_library_text_as_a_note() {
+    let unknown = stop(json!({"type": "from_the_future"}));
+    assert_eq!(
+        describe_stop(&unknown, &ctx(false)),
+        RawStop::Note(unknown.to_string())
+    );
+}
+
+// ---- model failures ----
+
+#[test]
+fn an_auth_failure_with_a_key_names_the_variable_and_never_the_key() {
+    let text = describe_failure(&failure(ErrorKind::Auth, KEY_CANARY), &ctx(true));
+    assert_eq!(text, "the key from LLM_DISCOVERY_TOKEN_VLLM was refused");
+    assert!(!text.contains(KEY_CANARY));
+}
+
+#[test]
+fn an_auth_failure_with_a_key_that_has_no_variable_does_not_name_one() {
+    let c = Ctx::new(
+        &model_for(ProviderId::VLLM, Some(CredentialTier::Host)),
+        true,
+        3,
+    );
+    assert_eq!(
+        describe_failure(&failure(ErrorKind::Auth, "no"), &c),
+        "the key was refused"
+    );
+}
+
+#[test]
+fn an_auth_failure_without_a_key_gives_the_required_notice() {
+    assert_eq!(
+        describe_failure(&failure(ErrorKind::Auth, "no"), &ctx(false)),
+        key_choice::required_notice(Some(&ProviderId::VLLM))
+    );
+}
+
+#[test]
+fn a_timeout_says_the_model_may_be_loading() {
+    let text = describe_failure(&failure(ErrorKind::Timeout, "x"), &ctx(false));
+    assert_eq!(
+        text,
+        "no reply in time; the model may still be loading. Alt-A retries"
+    );
+}
+
+#[test]
+fn a_tls_failure_says_to_start_the_tui_with_ca_file() {
+    let text = describe_failure(&failure(ErrorKind::Tls, "bad certificate"), &ctx(true));
+    assert_eq!(
+        text,
+        "TLS failed: bad certificate; start the TUI with --ca-file <file> to trust this server"
+    );
+}
+
+#[test]
+fn every_other_failure_is_its_class_word_and_the_message() {
+    assert_eq!(
+        describe_failure(&failure(ErrorKind::Server, "boom"), &ctx(false)),
+        "server error: boom"
+    );
+    assert_eq!(
+        describe_failure(&failure(ErrorKind::Connect, "refused"), &ctx(false)),
+        "connection: refused"
+    );
+}
+
+// ---- errors before the turn ran ----
+
+#[test]
+fn a_busy_session_asks_to_try_again() {
+    let error = AgentError::from(AdmissionError::SessionBusy);
+    assert_eq!(
+        describe_error(&error, &ctx(false)),
+        "the last reply is still stopping; try again"
+    );
+}
+
+#[test]
+fn other_admission_errors_are_internal() {
+    for error in [AdmissionError::NoSlot, AdmissionError::Closed] {
+        let text = describe_error(&AgentError::from(error), &ctx(false));
+        assert_eq!(text, "internal error; please report it");
+    }
+}
+
+#[test]
+fn a_refused_record_cannot_be_used_for_chat() {
+    let record_error = DiscoveredModel::at("not a url", "m").expect_err("a bad url");
+    let text = describe_error(&AgentError::from(record_error.clone()), &ctx(false));
+    assert_eq!(
+        text,
+        format!("this model cannot be used for chat: {record_error}")
+    );
+}
+
+// ---- real client errors, from small raw servers (UX-H1) ----
+
+/// A server that answers its first request with `reply` (when given) and then, if `hold`, keeps the
+/// connection open and silent for a few seconds. Returns `host:port`.
+fn raw_server(reply: Option<&'static str>, hold: bool) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0_u8; 4096];
+        let _ = socket.read(&mut buf);
+        if let Some(reply) = reply {
+            let _ = socket.write_all(reply.as_bytes());
+            let _ = socket.flush();
+        }
+        if hold {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    });
+    format!("127.0.0.1:{port}")
+}
+
+/// A record for the server at `host_port`, on the OpenAI-compatible wire, with `scheme`.
+fn record_for(scheme: &str, host_port: &str, tier: Option<CredentialTier>) -> DiscoveredModel {
+    let base = format!("{scheme}://{host_port}");
+    let mut record = DiscoveredModel::at(&base, "tiny").expect("record");
+    record.endpoint = record.endpoint.with_provider(ProviderId::VLLM);
+    record.endpoint.credential_tier = tier;
+    record.endpoint.openai_base_url =
+        Some(llm_discovery_agent::Url::parse(&format!("{base}/v1")).expect("url"));
+    record
+}
+
+/// The error a chat on `record` returns, with `key` and `options`.
+async fn error_of(
+    record: &DiscoveredModel,
+    key: Option<&str>,
+    options: &ClientOptions,
+) -> ClientError {
+    let key = key.map(|k| ApiKey::new(k).expect("a key"));
+    let client = llm_discovery_client::chat_model_with(record, key, options).expect("a client");
+    client
+        .chat(ChatRequest::from("hi"))
+        .await
+        .expect_err("the call fails")
+}
+
+fn wording(error: ClientError, record: &DiscoveredModel, key_sent: bool) -> String {
+    describe_error(&AgentError::from(error), &Ctx::new(record, key_sent, 3))
+}
+
+const UNAUTHORIZED: &str =
+    "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn a_stall_before_the_first_byte_says_the_model_may_be_loading() {
+    let record = record_for("http", &raw_server(None, true), None);
+    let options = ClientOptions::builder()
+        .first_byte_timeout(Some(Duration::from_millis(300)))
+        .build()
+        .expect("options");
+    let error = error_of(&record, None, &options).await;
+    assert!(matches!(error, ClientError::Stalled { .. }), "{error:?}");
+    let text = wording(error, &record, false);
+    assert!(text.starts_with("no reply after "), "{text}");
+    assert!(
+        text.ends_with("the model may still be loading. Alt-A retries"),
+        "{text}"
+    );
+    for library_advice in ["first_byte_timeout", "stream()", "raise"] {
+        assert!(!text.contains(library_advice), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_401_without_a_key_names_the_variable_and_the_rescan() {
+    let record = record_for("http", &raw_server(Some(UNAUTHORIZED), false), None);
+    let error = error_of(&record, None, &ClientOptions::default()).await;
+    assert!(
+        matches!(
+            error,
+            ClientError::Unauthorized {
+                key_sent: false,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let text = wording(error, &record, false);
+    assert_eq!(text, key_choice::required_notice(Some(&ProviderId::VLLM)));
+    assert!(text.contains("LLM_DISCOVERY_TOKEN_VLLM"), "{text}");
+    assert!(!text.contains("pass one to the factory"), "{text}");
+}
+
+#[tokio::test]
+async fn a_401_with_a_key_names_the_variable_it_came_from_and_never_the_key() {
+    let record = record_for(
+        "http",
+        &raw_server(Some(UNAUTHORIZED), false),
+        Some(CredentialTier::Provider),
+    );
+    let error = error_of(&record, Some(KEY_CANARY), &ClientOptions::default()).await;
+    assert!(
+        matches!(error, ClientError::Unauthorized { key_sent: true, .. }),
+        "{error:?}"
+    );
+    let text = wording(error, &record, true);
+    assert_eq!(text, "the key from LLM_DISCOVERY_TOKEN_VLLM was refused");
+    assert!(!text.contains(KEY_CANARY));
+
+    // A key with no variable behind it (set in code) is refused without naming one.
+    let programmatic = record_for(
+        "http",
+        &raw_server(Some(UNAUTHORIZED), false),
+        Some(CredentialTier::Host),
+    );
+    let error = error_of(&programmatic, Some(KEY_CANARY), &ClientOptions::default()).await;
+    assert_eq!(wording(error, &programmatic, true), "the key was refused");
+}
+
+#[tokio::test]
+async fn a_client_tls_failure_says_to_start_the_tui_with_ca_file() {
+    // An https URL on a server that speaks plain HTTP: the handshake cannot succeed.
+    let record = record_for("https", &raw_server(Some(UNAUTHORIZED), false), None);
+    let error = error_of(&record, Some(KEY_CANARY), &ClientOptions::default()).await;
+    assert!(matches!(error, ClientError::Tls { .. }), "{error:?}");
+    let text = wording(error, &record, true);
+    assert!(text.contains("--ca-file <file>"), "{text}");
+    assert!(
+        !text.contains("pass the server's CA with ca_file"),
+        "{text}"
+    );
+    assert!(!text.contains(KEY_CANARY));
+}
+
+#[tokio::test]
+async fn every_other_client_error_keeps_the_library_text() {
+    let record = record_for(
+        "http",
+        &raw_server(
+            Some(
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ),
+            false,
+        ),
+        None,
+    );
+    let error = error_of(&record, None, &ClientOptions::default()).await;
+    assert!(
+        matches!(error, ClientError::Status { status: 500, .. }),
+        "{error:?}"
+    );
+    let want = error.to_string();
+    assert_eq!(wording(error, &record, false), want);
+}
