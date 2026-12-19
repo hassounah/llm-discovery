@@ -112,12 +112,30 @@ enum Kind {
     Reasoning,
 }
 
+/// Where the current model step's output starts, so a reset can drop exactly that (§3.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepMark {
+    /// The absolute index of the first entry of the step: it counts the entries trimmed from the
+    /// front, so trimming does not move the mark.
+    index: usize,
+    /// How many bytes of the turn's reply text were there before the step.
+    assistant_len: usize,
+}
+
 /// The chat for one model.
 #[derive(Debug)]
 pub struct ChatState {
     entries: Vec<Entry>,
     bytes: usize,
     trimmed: bool,
+    /// The last message sent, for retry and for giving it back when a turn cannot start.
+    last_user: Option<String>,
+    /// What `last_user` was before the turn that is starting, to restore on a failed start.
+    previous_user: Option<String>,
+    /// Entries removed from the front of `entries` to stay under the cap.
+    trimmed_entries: usize,
+    step_mark: Option<StepMark>,
+    /// Temporary: the client backend still reads the whole history until step 8 deletes it.
     history: Vec<ChatTurn>,
     input: TextInput,
     show_reasoning: bool,
@@ -153,6 +171,10 @@ impl ChatState {
             entries: Vec::new(),
             bytes: 0,
             trimmed: false,
+            last_user: None,
+            previous_user: None,
+            trimmed_entries: 0,
+            step_mark: None,
             history: Vec::new(),
             input: TextInput::default(),
             show_reasoning: false,
@@ -182,7 +204,14 @@ impl ChatState {
         &self.entries
     }
 
-    /// The turns to send, oldest first.
+    /// The last message sent: what retry runs again.
+    #[must_use]
+    pub fn last_user(&self) -> Option<&str> {
+        self.last_user.as_deref()
+    }
+
+    /// The turns to send, oldest first. Temporary: only the client backend uses it, and it goes
+    /// with that backend (step 8).
     #[must_use]
     pub fn history(&self) -> &[ChatTurn] {
         &self.history
@@ -408,6 +437,10 @@ impl ChatState {
                 }
                 self.entries.clear();
                 self.history.clear();
+                self.last_user = None;
+                self.previous_user = None;
+                self.trimmed_entries = 0;
+                self.step_mark = None;
                 self.bytes = 0;
                 self.trimmed = false;
                 self.pending = None;
@@ -446,6 +479,7 @@ impl ChatState {
                 self.input = TextInput::default();
                 self.history.push(ChatTurn::user(text.clone()));
                 self.push_entry(Entry::User(SafeText::multiline(&text)));
+                self.previous_user = self.last_user.replace(text);
                 self.begin(now, false)
             }
         }
@@ -460,6 +494,7 @@ impl ChatState {
         if cancel {
             self.discard_partial();
         }
+        self.previous_user.clone_from(&self.last_user);
         self.history.truncate(last_user + 1);
         if let Some(at) = self
             .entries
@@ -478,6 +513,7 @@ impl ChatState {
         self.streaming = true;
         self.started = Some(now);
         self.first_byte = None;
+        self.step_mark = None;
         self.pending = None;
         self.assistant.clear();
         self.usage = None;
@@ -498,6 +534,7 @@ impl ChatState {
         }
         self.streaming = false;
         self.generation += 1;
+        self.last_user = self.previous_user.take();
         if let Some(turn) = self.history.pop()
             && turn.role == Role::User
         {
@@ -538,21 +575,34 @@ impl ChatState {
         if envelope.generation != self.generation || !self.streaming {
             return false;
         }
-        if self.first_byte.is_none() {
-            self.first_byte = Some(now);
-        }
         match envelope.msg {
-            ChatMsg::Text(t) => self.coalesce(Kind::Text, t),
-            ChatMsg::Reasoning(t) => self.coalesce(Kind::Reasoning, t),
+            ChatMsg::Text(t) => {
+                self.first_byte.get_or_insert(now);
+                self.coalesce(Kind::Text, t)
+            }
+            ChatMsg::Reasoning(t) => {
+                self.first_byte.get_or_insert(now);
+                self.coalesce(Kind::Reasoning, t)
+            }
             ChatMsg::ToolCall { name, arguments } => {
                 self.flush();
                 self.push_entry(Entry::Tool { name, arguments });
                 true
             }
-            // Step 4 gives the step marks their meaning; until then a step start changes nothing and a
-            // reset only shows its note.
-            ChatMsg::StepStarted => false,
-            ChatMsg::StepReset { note } | ChatMsg::Note(note) => {
+            ChatMsg::StepStarted => {
+                self.flush();
+                self.step_mark = Some(StepMark {
+                    index: self.trimmed_entries + self.entries.len(),
+                    assistant_len: self.assistant.len(),
+                });
+                false
+            }
+            ChatMsg::StepReset { note } => {
+                self.reset_step();
+                self.push_entry(Entry::Note(note));
+                true
+            }
+            ChatMsg::Note(note) => {
                 self.flush();
                 self.push_entry(Entry::Note(note));
                 true
@@ -644,6 +694,22 @@ impl ChatState {
         true
     }
 
+    /// The step starts over: drops what it held back, what it said and every entry from its mark on.
+    /// With no mark (a reset before any step started), only what is held back goes.
+    fn reset_step(&mut self) {
+        self.pending = None;
+        let Some(mark) = self.step_mark else {
+            return;
+        };
+        self.assistant.truncate(mark.assistant_len);
+        let from = mark.index.saturating_sub(self.trimmed_entries);
+        if from < self.entries.len() {
+            for gone in self.entries.drain(from..) {
+                self.bytes = self.bytes.saturating_sub(gone.len());
+            }
+        }
+    }
+
     /// The reply ended well: its text becomes a history turn.
     fn finish_turn(&mut self) {
         if !self.assistant.is_empty() {
@@ -684,6 +750,7 @@ impl ChatState {
         while self.bytes > TRANSCRIPT_CAP && self.entries.len() > 1 {
             let gone = self.entries.remove(0);
             self.bytes = self.bytes.saturating_sub(gone.len());
+            self.trimmed_entries += 1;
             self.trimmed = true;
         }
         if self.bytes > TRANSCRIPT_CAP
@@ -1396,6 +1463,172 @@ mod tests {
             panic!("no user entry");
         };
         assert!(!u.as_str().contains('\u{1b}'));
+    }
+
+    fn step_started(chat: &mut ChatState, now: Instant) {
+        assert!(!chat.on_msg(env(chat, ChatMsg::StepStarted), now));
+    }
+
+    fn reset(chat: &mut ChatState, note: &str, now: Instant) {
+        assert!(chat.on_msg(
+            env(
+                chat,
+                ChatMsg::StepReset {
+                    note: SafeText::line(note)
+                }
+            ),
+            now
+        ));
+    }
+
+    #[test]
+    fn the_last_user_message_follows_send_retry_and_clear() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        assert_eq!(chat.last_user(), None);
+        assert_eq!(chat.apply(Action::ChatRetry, now), Outcome::None);
+        assert_eq!(chat.flash(now), Some(FLASH_NO_RETRY));
+        send(&mut chat, "first", now);
+        chat.on_msg(done(&chat), now);
+        send(&mut chat, "second", now);
+        assert_eq!(chat.last_user(), Some("second"));
+        chat.on_msg(done(&chat), now);
+        assert!(matches!(
+            chat.apply(Action::ChatRetry, now),
+            Outcome::Start {
+                cancel_previous: false,
+                ..
+            }
+        ));
+        assert_eq!(chat.last_user(), Some("second"));
+        chat.on_msg(done(&chat), now);
+        chat.apply(Action::ChatNew, now);
+        chat.apply(Action::Insert('y'), now);
+        assert_eq!(chat.last_user(), None);
+    }
+
+    #[test]
+    fn a_failed_start_puts_the_previous_last_user_back() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "first", now);
+        chat.on_msg(done(&chat), now);
+        send(&mut chat, "second", now);
+        chat.start_failed("no");
+        assert_eq!(chat.last_user(), Some("first"));
+        assert_eq!(chat.input().text(), "second");
+        // A retry that cannot start keeps its message as the one to retry.
+        chat.input = TextInput::default();
+        chat.apply(Action::ChatRetry, now);
+        chat.start_failed("no");
+        assert_eq!(chat.last_user(), Some("first"));
+    }
+
+    #[test]
+    fn a_step_reset_drops_the_step_and_keeps_what_came_before() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "q", now);
+        step_started(&mut chat, now);
+        chat.on_msg(env(&chat, text("bad ")), now);
+        chat.on_msg(env(&chat, ChatMsg::Reasoning(SafeText::line("hmm"))), now);
+        chat.tick(now);
+        reset(&mut chat, "the reply started over", now);
+        let before = chat.transcript_bytes();
+        let sum: usize = chat.entries().iter().map(Entry::len).sum();
+        assert_eq!(before, sum);
+        assert_eq!(chat.entries().len(), 2);
+        assert!(matches!(chat.entries()[0], Entry::User(_)));
+        assert_eq!(notes(&chat), ["the reply started over"]);
+        // The new step's text is the whole reply.
+        step_started(&mut chat, now);
+        chat.on_msg(env(&chat, text("good")), now);
+        chat.on_msg(done(&chat), now);
+        assert_eq!(
+            chat.history(),
+            [ChatTurn::user("q"), ChatTurn::assistant("good")]
+        );
+    }
+
+    #[test]
+    fn a_step_reset_keeps_the_reply_text_of_earlier_steps() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "q", now);
+        step_started(&mut chat, now);
+        chat.on_msg(env(&chat, text("one ")), now);
+        step_started(&mut chat, now);
+        chat.on_msg(env(&chat, text("two")), now);
+        reset(&mut chat, "again", now);
+        chat.on_msg(env(&chat, text("three")), now);
+        chat.on_msg(done(&chat), now);
+        assert_eq!(chat.history()[1].text, "one three");
+    }
+
+    #[test]
+    fn a_step_reset_with_no_step_started_only_drops_what_is_held_back() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "q", now);
+        chat.on_msg(env(&chat, text("held")), now);
+        reset(&mut chat, "r", now);
+        assert_eq!(chat.entries().len(), 2);
+        assert!(matches!(chat.entries()[1], Entry::Note(_)));
+    }
+
+    #[test]
+    fn the_step_mark_survives_trimming_from_the_front() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "q", now);
+        step_started(&mut chat, now);
+        // Fill the cap with notes after the mark, so the front is trimmed past it.
+        let line = "n".repeat(100 * 1024);
+        for _ in 0..12 {
+            chat.on_msg(env(&chat, ChatMsg::Note(SafeText::multiline(&line))), now);
+        }
+        assert!(chat.trimmed());
+        reset(&mut chat, "r", now);
+        // Everything from the mark on is gone, and only the reset note is left.
+        assert_eq!(notes(&chat), ["r"]);
+        let sum: usize = chat.entries().iter().map(Entry::len).sum();
+        assert_eq!(sum, chat.transcript_bytes());
+    }
+
+    #[test]
+    fn only_text_and_reasoning_end_the_loading_wait() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "x", now);
+        let later = now + LOADING_AFTER;
+        step_started(&mut chat, later);
+        chat.on_msg(env(&chat, ChatMsg::Note(SafeText::line("retrying"))), later);
+        assert_eq!(chat.status(later), Status::Loading);
+        chat.on_msg(env(&chat, ChatMsg::Reasoning(SafeText::line("t"))), later);
+        assert_eq!(chat.status(later), Status::Generating);
+    }
+
+    #[test]
+    fn a_stopped_done_says_stopped_and_a_failed_done_is_an_error() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "x", now);
+        chat.on_msg(env(&chat, text("part")), now);
+        chat.on_msg(
+            env(
+                &chat,
+                ChatMsg::Done {
+                    stop: Stop::Failure(SafeText::line("boom")),
+                    usage: None,
+                },
+            ),
+            now,
+        );
+        assert!(!chat.streaming());
+        assert!(
+            matches!(chat.entries().last(), Some(Entry::Error(e)) if e.as_str() == "error: boom")
+        );
+        assert_eq!(chat.history(), [ChatTurn::user("x")]);
     }
 
     #[test]
