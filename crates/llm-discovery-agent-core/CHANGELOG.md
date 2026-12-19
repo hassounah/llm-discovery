@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-core-v0.1.0...llm-discovery-agent-core-v0.1.1) - 2026-12-19
+
+### Added
+
+- *(tui)* Chat runs on llm-discovery-agent, with no tools ([#34](https://github.com/hassounah/llm-discovery/pull/34))
+
 ## [0.1.0](https://github.com/hassounah/llm-discovery/releases/tag/llm-discovery-agent-core-v0.1.0) - 2026-12-18
 
 ### Added
