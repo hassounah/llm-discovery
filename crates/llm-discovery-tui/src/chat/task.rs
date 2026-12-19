@@ -105,15 +105,6 @@ pub enum RawEvent {
     Text(String),
     /// A piece of the model's reasoning.
     Reasoning(String),
-    /// A tool the model asked for. The pane does not run tools.
-    ///
-    /// Temporary: only the client backend sends it, and it goes with that backend (step 8).
-    ToolCall {
-        /// The tool name.
-        name: String,
-        /// The arguments, as JSON text.
-        arguments: String,
-    },
     /// A model step begins: the pane marks where its output starts.
     StepStarted,
     /// The step's output is dropped and the step starts over.
@@ -163,13 +154,6 @@ pub enum ChatMsg {
     Text(SafeText),
     /// A piece of the model's reasoning.
     Reasoning(SafeText),
-    /// A tool the model asked for. Temporary, like [`RawEvent::ToolCall`].
-    ToolCall {
-        /// The tool name.
-        name: SafeText,
-        /// The arguments.
-        arguments: SafeText,
-    },
     /// A model step begins.
     StepStarted,
     /// The step's output is dropped and the step starts over, with this note.
@@ -207,10 +191,6 @@ impl RawEvent {
         match self {
             Self::Text(s) => ChatMsg::Text(SafeText::multiline(&s)),
             Self::Reasoning(s) => ChatMsg::Reasoning(SafeText::multiline(&s)),
-            Self::ToolCall { name, arguments } => ChatMsg::ToolCall {
-                name: SafeText::line(&name),
-                arguments: SafeText::multiline(&arguments),
-            },
             Self::StepStarted => ChatMsg::StepStarted,
             Self::StepReset { note } => ChatMsg::StepReset {
                 note: SafeText::line(&note),
@@ -315,17 +295,6 @@ mod tests {
         assert_eq!(
             RawEvent::Reasoning(hostile.clone()).sanitize(),
             ChatMsg::Reasoning(SafeText::multiline("x·[2Jy"))
-        );
-        assert_eq!(
-            RawEvent::ToolCall {
-                name: format!("a\n{ESC}b"),
-                arguments: format!("{{\"k\":\n\"{ESC}v\"}}"),
-            }
-            .sanitize(),
-            ChatMsg::ToolCall {
-                name: SafeText::line("a··b"),
-                arguments: SafeText::multiline("{\"k\":\n\"·v\"}"),
-            }
         );
         assert_eq!(
             RawEvent::Error(hostile.clone()).sanitize(),

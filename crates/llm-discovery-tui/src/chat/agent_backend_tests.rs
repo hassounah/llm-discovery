@@ -200,14 +200,6 @@ fn a_bad_key_is_refused_and_never_echoed() {
     }
 }
 
-#[test]
-fn the_old_start_path_points_at_open() {
-    let error = AgentBackend::default()
-        .start(&record(), None, &[ChatTurn::user("hi")])
-        .expect_err("refused");
-    assert!(error.contains("conversations"), "{error}");
-}
-
 #[tokio::test]
 async fn an_unreachable_port_ends_the_turn_with_exactly_one_error() {
     let mut model = DiscoveredModel::at("http://127.0.0.1:1", "tiny").expect("record");

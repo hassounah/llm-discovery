@@ -143,6 +143,21 @@ certificate was not verified (the pane says so; pass `--ca-file PATH` to trust t
 the chat). `--insecure` accepts an unverified certificate only for servers the scan could not verify, and
 never lets a key go with it.
 
+The chat runs on [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent) with no tools: the
+model cannot run anything on your machine. Nothing is written to disk, and closing the program ends the
+conversation. Closing a chat with Ctrl-D keeps its conversation, so reopening it carries on.
+
+- **Context window.** Older messages are left out of a request when the conversation outgrows the model's
+  window, and the pane says so in a note. A server that does not report its window is assumed to have
+  4096 tokens, so a long chat with such a model starts leaving things out early. Pass
+  `--context-length TOKENS` to tell the TUI the real size (it must be at least 1).
+- **Reasoning.** Text a model writes between `<think>` and `</think>` is shown as reasoning, which is hidden
+  until you press Alt-S. It used to be drawn as part of the answer.
+- **Retries.** A failed request is tried again up to three times, with a note each time ("no reply yet; trying
+  again in 2s"). A model that is still loading can take up to ten minutes to answer its first request, and
+  Esc stops it at any time. Alt-A asks the same question again, and the model sees it once, without the
+  replies it replaces.
+
 Plain keys are typed text; commands are Ctrl-D, Esc and exactly-Alt chords. Alt chords need the terminal to
 send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwise type `/help`.
 

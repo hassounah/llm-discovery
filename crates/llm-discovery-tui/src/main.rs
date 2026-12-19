@@ -5,9 +5,8 @@
 mod advice;
 mod app;
 mod cache;
-// The client backend and the temporary compatibility seams (`ChatBackend::start`, `ChatTurn`) are
-// unused until step 8 deletes them.
-#[allow(dead_code)]
+// Without the `chat` feature only `DisabledBackend` is used, and the rest of the pane's model is idle.
+#[cfg_attr(not(feature = "chat"), allow(dead_code))]
 mod chat;
 mod cli;
 mod clipboard;

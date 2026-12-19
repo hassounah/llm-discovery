@@ -116,7 +116,9 @@ pub fn choose(model: &DiscoveredModel, env: impl Fn(&str) -> Option<String>) -> 
     }
 }
 
-/// [`choose`] against the process environment.
+/// [`choose`] against the process environment. The loop reads the environment through its hooks
+/// instead, so only a test asks for this.
+#[cfg(test)]
 #[must_use]
 pub fn choose_from_env(model: &DiscoveredModel) -> KeyChoice {
     choose(model, |name| std::env::var(name).ok())

@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use super::agent_events::{self, Ctx};
 use super::task::RawEvent;
-use super::{ChatBackend, ChatHandle, ChatTurn, Conversation, TurnRequest};
+use super::{ChatBackend, ChatHandle, Conversation, TurnRequest};
 
 /// The cap on one streamed reply, smaller than the library's default: a pane has no use for 32 MiB.
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
@@ -159,17 +159,6 @@ fn tool_set(_card: &ModelCard) -> Option<ToolSet<()>> {
 }
 
 impl ChatBackend for AgentBackend {
-    /// Temporary: the event loop moves to [`ChatBackend::open`] in step 7, and this goes with the
-    /// client backend in step 8.
-    fn start(
-        &self,
-        _model: &DiscoveredModel,
-        _key: Option<String>,
-        _history: &[ChatTurn],
-    ) -> Result<ChatHandle, String> {
-        Err("this backend opens conversations instead".to_owned())
-    }
-
     fn open(&self, model: &DiscoveredModel, key: Option<String>) -> Box<dyn Conversation> {
         Box::new(AgentConversation::new(self.clone(), model.clone(), key))
     }

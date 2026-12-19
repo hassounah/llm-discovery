@@ -26,12 +26,10 @@ path = "src/main.rs"
 [features]
 # The chat pane over `llm-discovery-agent` (K10: it adds TLS, HTTP and the rig stack to the binary).
 default = ["chat"]
-# `llm-discovery-client` stays until step 8 deletes the client backend (client_backend.rs still uses it).
-chat = ["dep:llm-discovery-client", "dep:llm-discovery-agent"]
+chat = ["dep:llm-discovery-agent"]
 
 [dependencies]
 llm-discovery = { path = "../llm-discovery", version = "0.1.3" }
-llm-discovery-client = { path = "../llm-discovery-client", version = "0.1", optional = true }
 llm-discovery-agent = { path = "../llm-discovery-agent", version = "0.1.0", default-features = false, features = ["context"], optional = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -54,6 +52,9 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 
 [dev-dependencies]
 insta = "1"
+# The agent's tests build real `ClientError`s from small raw servers. A path-only dev dependency is
+# dropped from the published manifest, so the release order does not depend on it.
+llm-discovery-client = { path = "../llm-discovery-client" }
 # The pty smoke test (plan 4.6). expectrl was not tried: portable-pty gives the raw bytes, which the
 # escape-sequence assertions need, and it supports resizing the pty.
 portable-pty = "0.9"

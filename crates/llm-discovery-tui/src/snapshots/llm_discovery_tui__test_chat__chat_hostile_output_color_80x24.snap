@@ -8,8 +8,8 @@ expression: "render_with_styles(app, &colour(), w, h)"
 │                                                                              │
 │{Cyan+bold|AI:} ·[2Jclearrtl·bellzero                                                     │
 │                                                                              │
-│{Cyan+bold|Tool:} model requested `get·[31m_weather({"city":"·]0;title·Oslo"})` · tools   │
-│are not run in this pane                                                      │
+│{DarkGray|get·[31m_weather·]0;title·Oslo}                                                │
+│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │

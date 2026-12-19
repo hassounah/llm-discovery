@@ -88,11 +88,9 @@ fn enter_on_a_group_header_opens_no_chat() {
 }
 
 #[test]
-fn sending_keeps_the_question_in_the_history() {
+fn sending_keeps_the_question_to_retry() {
     let app = asked(100, 30, "hello there");
-    let turns = app.chat_history();
-    assert_eq!(turns.len(), 1);
-    assert!(format!("{turns:?}").contains("hello there"));
+    assert_eq!(app.chat_last_user(), Some("hello there"));
 }
 
 #[test]
@@ -148,7 +146,7 @@ fn a_started_chat_survives_closing_and_reopening() {
     app.on_key(&ctrl('d'));
     assert!(matches!(app.mode, InputMode::Normal));
     assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::OpenChat);
-    assert!(format!("{:?}", app.chat_history()).contains("remember me"));
+    assert_eq!(app.chat_last_user(), Some("remember me"));
 }
 
 #[test]
@@ -211,14 +209,13 @@ fn hostile_server_text_is_drawn_as_inert_characters() {
     let mut app = asked(100, 30, "hi");
     let t = msg(&app, text("\u{1b}[2Jclear\u{202e}rtl\u{7}bell\u{200b}zero"));
     app.on_chat_msg(t);
-    let tool = msg(
+    let note = msg(
         &app,
-        ChatMsg::ToolCall {
-            name: SafeText::line("get\u{1b}[31m_weather"),
-            arguments: SafeText::multiline("{\"city\":\"\u{1b}]0;title\u{7}Oslo\"}"),
-        },
+        ChatMsg::Note(SafeText::line(
+            "get\u{1b}[31m_weather\u{1b}]0;title\u{7}Oslo",
+        )),
     );
-    app.on_chat_msg(tool);
+    app.on_chat_msg(note);
     app.chat_tick(std::time::Instant::now() + std::time::Duration::from_secs(1));
     let screen = render(&app, &plain(), 100, 30);
     for bad in ['\u{1b}', '\u{202e}', '\u{7}', '\u{200b}'] {
@@ -270,7 +267,7 @@ fn a_scan_restart_keeps_the_open_chat() {
     app.scan_started(2);
     assert!(matches!(app.mode, InputMode::Chat));
     assert!(app.chat_visible());
-    assert!(format!("{:?}", app.chat_history()).contains("stay"));
+    assert_eq!(app.chat_last_user(), Some("stay"));
 }
 
 // ---- The rest of the T17 screens, the colour variants, and the modal and NO_COLOR behaviour ----
@@ -304,14 +301,13 @@ fn hostile(w: u16, h: u16) -> App {
     let mut app = asked(w, h, "hi");
     let t = msg(&app, text("\u{1b}[2Jclear\u{202e}rtl\u{7}bell\u{200b}zero"));
     app.on_chat_msg(t);
-    let tool = msg(
+    let note = msg(
         &app,
-        ChatMsg::ToolCall {
-            name: SafeText::line("get\u{1b}[31m_weather"),
-            arguments: SafeText::multiline("{\"city\":\"\u{1b}]0;title\u{7}Oslo\"}"),
-        },
+        ChatMsg::Note(SafeText::line(
+            "get\u{1b}[31m_weather\u{1b}]0;title\u{7}Oslo",
+        )),
     );
-    app.on_chat_msg(tool);
+    app.on_chat_msg(note);
     later(&mut app, 1);
     app
 }
@@ -346,19 +342,6 @@ fn the_remaining_chat_screens_at_every_size() {
             w,
             h,
         );
-
-        let mut tool = asked(w, h, "weather in Oslo?");
-        let call = msg(
-            &tool,
-            ChatMsg::ToolCall {
-                name: SafeText::line("get_weather"),
-                arguments: SafeText::multiline("{\"city\": \"Oslo\"}"),
-            },
-        );
-        tool.on_chat_msg(call);
-        finished(&mut tool, Stop::Completed);
-        assert!(render(&tool, &plain(), w, h).contains("get_weather"));
-        snap(&format!("chat_tool_requested_{w}x{h}"), &tool, w, h);
 
         let mut cut = asked(w, h, "tell me everything");
         let t = msg(&cut, text("It begins with"));

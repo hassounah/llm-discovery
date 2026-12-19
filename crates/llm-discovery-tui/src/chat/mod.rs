@@ -1,16 +1,13 @@
 //! The chat pane's model: what a backend is, the messages it sends, and the one place server text is
 //! made safe to draw (D33, D35, D59).
 //!
-//! Nothing here depends on the client crate. The adapter over `llm-discovery-client` lives behind the
-//! `chat` feature (step 3.2c) and implements [`ChatBackend`]; without it the TUI passes
-//! [`DisabledBackend`].
+//! Nothing here depends on the agent crate. The backend over `llm-discovery-agent` lives behind the
+//! `chat` feature and implements [`ChatBackend`]; without it the TUI passes [`DisabledBackend`].
 
 #[cfg(feature = "chat")]
 pub mod agent_backend;
 #[cfg(feature = "chat")]
 pub mod agent_events;
-#[cfg(feature = "chat")]
-pub mod client_backend;
 pub mod key_choice;
 pub mod keys;
 pub mod state;
@@ -22,44 +19,6 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use task::RawEvent;
-
-/// Who said a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// The person at the keyboard.
-    User,
-    /// The model.
-    Assistant,
-}
-
-/// One turn of the request history. The history is kept in full, even when the transcript is capped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatTurn {
-    /// Who said it.
-    pub role: Role,
-    /// What was said. Reasoning and tool requests are not part of the history.
-    pub text: String,
-}
-
-impl ChatTurn {
-    /// A user turn.
-    #[must_use]
-    pub fn user(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::User,
-            text: text.into(),
-        }
-    }
-
-    /// A model turn.
-    #[must_use]
-    pub fn assistant(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::Assistant,
-            text: text.into(),
-        }
-    }
-}
 
 /// What to start a turn with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +55,8 @@ impl std::fmt::Debug for ChatHandle {
 
 impl ChatHandle {
     /// A handle over `events` with no cooperative stop: [`ChatHandle::stop`] aborts `abort`'s task
-    /// instead.
+    /// instead. Only tests make one: a real backend always has a cooperative stop.
+    #[cfg(test)]
     #[must_use]
     pub fn new(events: mpsc::Receiver<RawEvent>, abort: Option<AbortHandle>) -> Self {
         Self {
@@ -149,12 +109,6 @@ impl ChatHandle {
             abort.abort();
         }
         self.events.close();
-    }
-
-    /// Temporary name for [`ChatHandle::abort`], for the event loop until step 7 moves it to
-    /// [`ChatHandle::stop`] and [`ChatHandle::abort`].
-    pub fn cancel(&mut self) {
-        self.abort();
     }
 }
 
@@ -215,27 +169,9 @@ impl Conversation for FailedConversation {
 
 /// Starts chats against models.
 pub trait ChatBackend: Send + Sync {
-    /// Starts a reply to the last user turn in `history`. `key` is exactly what
-    /// [`key_choice::choose`] allowed, and the backend never reads the environment itself.
-    ///
-    /// Temporary: the event loop uses [`ChatBackend::open`] now, and this goes with the client backend
-    /// in step 8. The default refuses.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the turn could not start. The caller sanitizes it before it is shown.
-    fn start(
-        &self,
-        _model: &DiscoveredModel,
-        _key: Option<String>,
-        _history: &[ChatTurn],
-    ) -> Result<ChatHandle, String> {
-        Err("this backend opens conversations instead".to_owned())
-    }
-
-    /// A conversation with `model`. `key` is exactly what [`key_choice::choose`] allowed. Infallible:
-    /// a backend that builds its agent on the first turn reports a build error as that turn's start
-    /// error.
+    /// A conversation with `model`. `key` is exactly what [`key_choice::choose`] allowed, and the
+    /// backend never reads the environment itself. Infallible: a backend that builds its agent on the
+    /// first turn reports a build error as that turn's start error.
     ///
     /// The default is a conversation that fails every turn.
     fn open(&self, _model: &DiscoveredModel, _key: Option<String>) -> Box<dyn Conversation> {
@@ -264,15 +200,6 @@ impl ChatBackend for DisabledBackend {
         false
     }
 
-    fn start(
-        &self,
-        _model: &DiscoveredModel,
-        _key: Option<String>,
-        _history: &[ChatTurn],
-    ) -> Result<ChatHandle, String> {
-        Err(DISABLED_MESSAGE.to_owned())
-    }
-
     fn open(&self, _model: &DiscoveredModel, _key: Option<String>) -> Box<dyn Conversation> {
         Box::new(FailedConversation::new(DISABLED_MESSAGE))
     }
@@ -290,11 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn the_disabled_backend_says_why() {
-        let err = DisabledBackend
-            .start(&model(), None, &[ChatTurn::user("hi")])
-            .unwrap_err();
-        assert_eq!(err, DISABLED_MESSAGE);
+    fn the_disabled_backend_is_not_available() {
         assert!(!DisabledBackend.available());
     }
 
@@ -314,16 +237,7 @@ mod tests {
     #[test]
     fn the_default_open_is_a_conversation_that_cannot_start() {
         struct Plain;
-        impl ChatBackend for Plain {
-            fn start(
-                &self,
-                _: &DiscoveredModel,
-                _: Option<String>,
-                _: &[ChatTurn],
-            ) -> Result<ChatHandle, String> {
-                Err("x".into())
-            }
-        }
+        impl ChatBackend for Plain {}
         let mut conversation = Plain.open(&model(), None);
         assert!(conversation.start(TurnRequest::Send("a".into())).is_err());
         assert!(Plain.available());
@@ -409,13 +323,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn turns_carry_their_role() {
-        assert_eq!(ChatTurn::user("a").role, Role::User);
-        assert_eq!(ChatTurn::assistant("b").role, Role::Assistant);
-        assert_eq!(ChatTurn::assistant("b").text, "b");
-    }
-
     #[tokio::test]
     async fn cancelling_a_handle_stops_its_task_and_closes_the_channel() {
         let (tx, rx) = mpsc::channel(4);
@@ -425,7 +332,7 @@ mod tests {
             let _ = tx.send(RawEvent::Text("never".into())).await;
         });
         let mut handle = ChatHandle::new(rx, Some(task.abort_handle()));
-        handle.cancel();
+        handle.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(handle.events.recv().await.is_none());
     }

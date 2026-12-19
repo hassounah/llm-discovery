@@ -14,8 +14,6 @@ use llm_discovery::{
 
 use crate::advice;
 use crate::cache::{Cache, CacheEntry};
-#[cfg(test)]
-use crate::chat::ChatTurn;
 use crate::chat::state::{ChatState, Outcome};
 use crate::chat::task::ChatEnvelope;
 use crate::clipboard::Toast;
@@ -736,13 +734,6 @@ impl App {
     #[must_use]
     pub fn chat_last_user(&self) -> Option<&str> {
         self.chat.as_ref().and_then(ChatState::last_user)
-    }
-
-    /// The turns of the open chat, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn chat_history(&self) -> &[ChatTurn] {
-        self.chat.as_ref().map_or(&[], ChatState::history)
     }
 
     /// Applies a message from the chat turn. A message from another generation, or for a chat that is

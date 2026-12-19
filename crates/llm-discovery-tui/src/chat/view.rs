@@ -19,8 +19,6 @@ use crate::ui::modals::wrap_rows;
 pub const LABEL_USER: &str = "You: ";
 /// The role label of what the model said.
 pub const LABEL_AI: &str = "AI: ";
-/// The role label of a tool request.
-pub const LABEL_TOOL: &str = "Tool: ";
 /// The role label of shown reasoning.
 pub const LABEL_THINKING: &str = "[thinking] ";
 /// Stands where hidden reasoning was (D59).
@@ -35,8 +33,6 @@ pub const PROMPT: &str = "> ";
 pub const GENERATING: &str = "generating…";
 /// The spinner label when no first byte has come for a while.
 pub const LOADING: &str = "loading model…";
-/// The line under a tool request.
-pub const TOOL_NOT_RUN: &str = "tools are not run in this pane";
 /// Shown when the oldest text was dropped to stay under the cap.
 pub const TRIMMED: &str = "(earlier text is not shown; it is still sent with each message)";
 /// The title when no model is set. Not reachable through the app; kept so the view cannot panic.
@@ -91,20 +87,6 @@ pub fn transcript_rows(chat: &ChatState, width: usize, styles: &Styles) -> Vec<L
                 styles.dim(),
             )),
             Entry::Reasoning(_) => rows.push(Line::styled(THINKING_HIDDEN, styles.dim())),
-            Entry::Tool { name, arguments } => {
-                let args = one_line(arguments);
-                let text = format!(
-                    "model requested `{}({args})` · {TOOL_NOT_RUN}",
-                    name.as_str()
-                );
-                rows.extend(labelled(
-                    LABEL_TOOL,
-                    &SafeText::line(&text),
-                    width,
-                    styles.title(true),
-                    Style::default(),
-                ));
-            }
             Entry::Note(t) => rows.extend(wrap_rows(t.as_str(), width, styles.dim())),
             Entry::Error(t) => rows.extend(wrap_rows(t.as_str(), width, styles.error())),
         }
@@ -113,17 +95,6 @@ pub fn transcript_rows(chat: &ChatState, width: usize, styles: &Styles) -> Vec<L
         rows.insert(0, Line::styled(TRIMMED, styles.dim()));
     }
     rows
-}
-
-/// Arguments on one line: the row breaks and tabs of the JSON text become spaces.
-fn one_line(arguments: &SafeText) -> String {
-    arguments
-        .as_str()
-        .split(['\n', '\t'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// `text` under `label`: each paragraph wrapped to `width`, and the label drawn in `label_style` on
@@ -426,24 +397,6 @@ mod tests {
                 "",
                 "AI: answer"
             ]
-        );
-    }
-
-    #[test]
-    fn a_tool_request_names_the_call_and_says_it_is_not_run() {
-        let chat = chat_with(&[(
-            "",
-            ChatMsg::ToolCall {
-                name: SafeText::line("get_weather"),
-                arguments: SafeText::multiline("{\n  \"city\": \"Oslo\"\n}"),
-            },
-        )]);
-        let rows = texts(&transcript_rows(&chat, 200, &plain()));
-        assert_eq!(
-            rows.last().map(String::as_str),
-            Some(
-                "Tool: model requested `get_weather({ \"city\": \"Oslo\" })` · tools are not run in this pane"
-            )
         );
     }
 
