@@ -520,7 +520,30 @@ fn the_debug_output_names_no_key() {
 
 #[test]
 fn the_last_human_is_the_last_stored_human_message() {
-    assert_eq!(last_human(&[]), None);
+    assert_eq!(last_human(&[], "q"), None);
+}
+
+#[tokio::test]
+async fn a_retry_of_a_message_that_was_never_stored_sends_it_and_not_the_earlier_one() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("answer to a"))
+            .reply(reply("answer to b")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut first = conversation
+        .start(TurnRequest::Send("a".into()))
+        .expect("starts");
+    drain(&mut first).await;
+    // The pane's last message is "b", but its turn stopped before the session stored it.
+    let mut again = conversation
+        .start(TurnRequest::Retry { text: "b".into() })
+        .expect("starts");
+    let events = drain(&mut again).await;
+    assert_eq!(text_of(&events), "answer to b");
+    let humans = human_texts(&mock, 1);
+    assert_eq!(humans.len(), 2, "[a, b], not a retry of a: {humans:?}");
+    assert!(humans[1].contains("\"b\""), "{humans:?}");
 }
 
 #[tokio::test]

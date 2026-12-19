@@ -149,8 +149,9 @@ fn kind_word(kind: ErrorKind) -> &'static str {
     }
 }
 
-/// What the window note adds so the user knows the window can be set.
-const WINDOW_HINT: &str = "--context-length sets it";
+/// What the window note adds so the user knows the window can be set. It is a command-line flag, so the
+/// hint says to restart, as the `--ca-file` hint does.
+const WINDOW_HINT: &str = "restart with --context-length TOKENS to set it";
 
 /// The note for a context fit, once per conversation.
 fn fit_note(report: &FitReport, ctx: &Ctx) -> Option<String> {
@@ -218,14 +219,17 @@ pub fn describe_stop(stop: &StopReason, ctx: &Ctx) -> RawStop {
             window_source,
             ..
         } => {
-            let mut text = format!(
-                "this conversation is too long for the model (about {tokens} of {limit} tokens); Alt-X starts a new one"
+            let start = format!(
+                "this conversation is too long for the model (about {tokens} of {limit} tokens)"
             );
-            if *window_source == Some(WindowSource::Assumed) {
-                text.push_str(&format!(
-                    ". The server did not report its window; {WINDOW_HINT}"
-                ));
-            }
+            // A real window is worth setting before the conversation is given up.
+            let text = if *window_source == Some(WindowSource::Assumed) {
+                format!(
+                    "{start}. The server did not report its window: restart with --context-length TOKENS, or Alt-X starts a new conversation"
+                )
+            } else {
+                format!("{start}; Alt-X starts a new one")
+            };
             RawStop::Failure(text)
         }
         StopReason::ModelFailed { failure, .. } => RawStop::Failure(describe_failure(failure, ctx)),

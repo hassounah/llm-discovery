@@ -194,7 +194,7 @@ fn an_assumed_window_in_a_fit_note_points_at_context_length() {
         panic!("a note");
     };
     assert!(
-        note.contains("(assumed; --context-length sets it)"),
+        note.contains("(assumed; restart with --context-length TOKENS to set it)"),
         "{note}"
     );
 }
@@ -206,7 +206,7 @@ fn the_assumed_window_warning_is_noted_once_and_points_at_context_length() {
     assert_eq!(
         raw_event(warning(), &c),
         Some(RawEvent::Note(
-            "the server did not report its window; assuming 4096 tokens (--context-length sets it)"
+            "the server did not report its window; assuming 4096 tokens (restart with --context-length TOKENS to set it)"
                 .into()
         ))
     );
@@ -361,9 +361,10 @@ fn a_context_overflow_is_an_error_that_says_how_to_start_over() {
     let RawStop::Failure(assumed) = describe_stop(&overflow(json!("assumed")), &c) else {
         panic!("a failure");
     };
-    assert!(
-        assumed.ends_with(". The server did not report its window; --context-length sets it"),
-        "{assumed}"
+    assert_eq!(
+        assumed,
+        "this conversation is too long for the model (about 5000 of 4000 tokens). The server did not \
+         report its window: restart with --context-length TOKENS, or Alt-X starts a new conversation"
     );
     let RawStop::Failure(unknown) = describe_stop(&overflow(json!(null)), &c) else {
         panic!("a failure");

@@ -298,16 +298,25 @@ struct Turn {
     stopper: Arc<Mutex<Stopper>>,
 }
 
-/// The `seq` of the last human message the session stored.
-fn last_human(records: &[Record]) -> Option<Seq> {
-    records.iter().rev().find_map(|record| match record {
-        Record::Message {
-            seq,
-            message: Message::Human(_),
-            ..
-        } => Some(*seq),
-        _ => None,
-    })
+/// The `seq` of the last human message the session stored, when that message is `text`.
+///
+/// A turn that stopped before storing its message leaves an earlier one last; retrying that would
+/// answer the wrong question, so `None` makes the retry send `text` as a new message.
+fn last_human(records: &[Record], text: &str) -> Option<Seq> {
+    let expected = Message::human(text);
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Message {
+                seq,
+                message: message @ Message::Human(_),
+                ..
+            } => Some((*seq, message)),
+            _ => None,
+        })
+        .filter(|(_, message)| **message == expected)
+        .map(|(seq, _)| seq)
 }
 
 /// Runs one turn: waits for the previous one, starts the run, and sends its events until the run ends.
@@ -334,9 +343,9 @@ async fn drive(turn: Turn) {
     }
     let input = match request {
         TurnRequest::Send(text) => TurnInput::text(text),
-        TurnRequest::Retry { text } => match last_human(&session.state().await.records) {
+        TurnRequest::Retry { text } => match last_human(&session.state().await.records, &text) {
             Some(of) => TurnInput::retry(of),
-            // The first try failed before its message was stored: send it as a new one.
+            // The failed try never stored its message: send it as a new one.
             None => TurnInput::text(text),
         },
     };
