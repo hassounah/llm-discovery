@@ -3,7 +3,9 @@
 
 use llm_discovery::{CredentialTier, ModelFeature, ProviderId, TlsStatus};
 use llm_discovery_agent::mock::{MockChatModel, MockFailure};
-use llm_discovery_agent::{AiMessage, ChatModel, ChatResponse, FinishReason, Usage as ClientUsage};
+use llm_discovery_agent::{
+    AiMessage, ChatEvent, ChatModel, ChatResponse, FinishReason, Usage as ClientUsage,
+};
 
 use super::*;
 use crate::chat::key_choice;
@@ -759,4 +761,95 @@ async fn a_server_that_reports_few_tokens_does_not_make_the_history_too_long() {
             "turn {n}: {events:?}"
         );
     }
+}
+
+/// Escapes, an OSC title, a bell, a right-to-left override, a zero-width space and a BOM.
+const HOSTILE: &str = "a\u{1b}[2Jred\u{1b}]0;pwned\u{7}\u{202e}evil\u{200b}\u{feff}z\r\u{9b}";
+
+fn assert_clean(chat: &ChatState) -> usize {
+    let mut checked = 0;
+    for entry in chat.entries() {
+        let (Entry::User(text)
+        | Entry::Assistant(text)
+        | Entry::Reasoning(text)
+        | Entry::Note(text)
+        | Entry::Error(text)) = entry;
+        for c in text.as_str().chars() {
+            assert!(
+                !c.is_control() || c == '\n' || c == '\t',
+                "{c:?} in {entry:?}"
+            );
+            assert!(
+                !matches!(c, '\u{202e}' | '\u{200b}' | '\u{feff}'),
+                "{c:?} in {entry:?}"
+            );
+        }
+        checked += 1;
+    }
+    checked
+}
+
+/// Sends `text` through `conversation` into `chat`, as the event loop does.
+async fn send_into(conversation: &mut Box<dyn Conversation>, chat: &mut ChatState, text: &str) {
+    let now = std::time::Instant::now();
+    for c in text.chars() {
+        chat.apply(Action::Insert(c), now);
+    }
+    let Outcome::Start { generation, .. } = chat.apply(Action::ChatSend, now) else {
+        panic!("sending did not start a turn");
+    };
+    let mut handle = conversation
+        .start(TurnRequest::Send(text.into()))
+        .expect("starts");
+    let (out, mut seen) = mpsc::channel(64);
+    forward(generation, handle.take_events(), out).await;
+    while let Some(envelope) = seen.recv().await {
+        chat.on_msg(envelope, now);
+    }
+}
+
+#[tokio::test]
+async fn hostile_server_text_reaches_the_pane_without_control_or_bidi_characters() {
+    // A streamed reply with hostile text and reasoning, then a failure whose body is hostile too: both go
+    // through the agent backend, `forward` and the state, and nothing but plain text lands in the entries.
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply_stream(vec![
+                ChatEvent::TextDelta(HOSTILE.into()),
+                ChatEvent::ReasoningDelta(HOSTILE.into()),
+                ChatEvent::Done(ChatResponse::new(
+                    AiMessage::new(HOSTILE),
+                    FinishReason::Other(format!("{HOSTILE}\nnext line")),
+                )),
+            ])
+            .fail(MockFailure::StatusWithBody {
+                status: 400,
+                body: HOSTILE,
+            }),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut chat = ChatState::new();
+    send_into(&mut conversation, &mut chat, "first").await;
+    let after_reply = assert_clean(&chat);
+    let has = |chat: &ChatState, want: fn(&Entry) -> bool| chat.entries().iter().any(want);
+    assert!(has(
+        &chat,
+        |e| matches!(e, Entry::Assistant(t) if t.as_str().contains("red"))
+    ));
+    assert!(has(
+        &chat,
+        |e| matches!(e, Entry::Reasoning(t) if t.as_str().contains("evil"))
+    ));
+
+    send_into(&mut conversation, &mut chat, "second").await;
+    assert!(
+        assert_clean(&chat) > after_reply,
+        "the failure added entries"
+    );
+    assert!(
+        has(&chat, |e| matches!(e, Entry::Error(_))),
+        "{:?}",
+        chat.entries()
+    );
+    assert!(!chat.streaming());
 }
