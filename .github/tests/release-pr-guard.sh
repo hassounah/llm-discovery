@@ -90,10 +90,11 @@ expect "agent-core: a build script added" differ "$core" "$core_old" \
   "$(sed 's|^edition.workspace = true|edition.workspace = true\nbuild = "evil.rs"|' <<<"$core_bumped")"
 
 # The facade: the package version, its exact pin on agent-core (the `=` is kept) and the dev `llm-discovery`.
+# The patterns match any current version: on a release branch the manifest already carries the bump.
 facade=crates/llm-discovery-agent/Cargo.toml
 facade_old=$(cat "$root/$facade")
 facade_bumped=$(sed -e '0,/^version = "[^"]*"/s//version = "0.1.1"/' \
-  -e 's|^\(llm-discovery-agent-core = {.*version = \)"=0.1.0"|\1"=0.1.1"|' \
+  -e 's|^\(llm-discovery-agent-core = {.*version = \)"=[^"]*"|\1"=0.1.1"|' \
   -e 's|^\(llm-discovery = { path = "../llm-discovery", version = \)"[^"]*"|\1"0.1.3"|' <<<"$facade_old")
 [ "$(grep -c '^llm-discovery-agent-core = .*version = "=0.1.1"' <<<"$facade_bumped")" = 1 ] \
   || { echo "fixture error: the facade pin should carry the bump"; exit 2; }
@@ -101,7 +102,7 @@ expect "facade: package version, the = pin and the dev requirement bumped" same 
 expect "facade: the = dropped from the pin" differ "$facade" "$facade_old" \
   "$(sed 's|version = "=0.1.1"|version = "0.1.1"|' <<<"$facade_bumped")"
 expect "facade: the pin is already without = and stays so" same "$facade" \
-  "$(sed 's|version = "=0.1.0"|version = "0.1.0"|' <<<"$facade_old")" \
+  "$(sed 's|version = "=\([^"]*\)"|version = "\1"|' <<<"$facade_old")" \
   "$(sed 's|version = "=0.1.1"|version = "0.1.1"|' <<<"$facade_bumped")"
 expect "facade: a feature added to the pin line" differ "$facade" "$facade_old" \
   "$(sed 's|default-features = false }|default-features = false, features = ["x"] }|' <<<"$facade_bumped")"
