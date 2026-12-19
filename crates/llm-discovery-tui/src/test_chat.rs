@@ -9,7 +9,7 @@ use crate::app::{App, CachedInfo, Effect, Focus, InputMode, SelectionKey};
 use crate::chat::DISABLED_MESSAGE;
 use crate::chat::key_choice;
 use crate::chat::state::ChatState;
-use crate::chat::task::{ChatEnvelope, ChatMsg, Finish, SafeText, Usage};
+use crate::chat::task::{ChatEnvelope, ChatMsg, SafeText, Stop, Usage};
 use crate::style::Styles;
 use crate::test_render::{render, render_with_styles};
 use crate::test_results::{code, colour, found, plain};
@@ -51,7 +51,7 @@ fn text(s: &str) -> ChatMsg {
 
 fn stop() -> ChatMsg {
     ChatMsg::Done {
-        finish: Finish::Stop,
+        stop: Stop::Completed,
         usage: Some(Usage {
             input: 12,
             output: 34,
@@ -287,14 +287,8 @@ fn snap_color(name: &str, app: &App, w: u16, h: u16) {
     insta::assert_snapshot!(name.to_owned(), render_with_styles(app, &colour(), w, h));
 }
 
-fn finished(app: &mut App, finish: Finish) {
-    let done = msg(
-        app,
-        ChatMsg::Done {
-            finish,
-            usage: None,
-        },
-    );
+fn finished(app: &mut App, stop: Stop) {
+    let done = msg(app, ChatMsg::Done { stop, usage: None });
     app.on_chat_msg(done);
     later(app, 1);
 }
@@ -345,7 +339,7 @@ fn the_remaining_chat_screens_at_every_size() {
         thought.on_chat_msg(r);
         let a = msg(&thought, text("Because."));
         thought.on_chat_msg(a);
-        finished(&mut thought, Finish::Stop);
+        finished(&mut thought, Stop::Completed);
         snap_color(
             &format!("chat_reasoning_hidden_color_{w}x{h}"),
             &thought,
@@ -362,14 +356,17 @@ fn the_remaining_chat_screens_at_every_size() {
             },
         );
         tool.on_chat_msg(call);
-        finished(&mut tool, Finish::ToolCalls);
+        finished(&mut tool, Stop::Completed);
         assert!(render(&tool, &plain(), w, h).contains("get_weather"));
         snap(&format!("chat_tool_requested_{w}x{h}"), &tool, w, h);
 
         let mut cut = asked(w, h, "tell me everything");
         let t = msg(&cut, text("It begins with"));
         cut.on_chat_msg(t);
-        finished(&mut cut, Finish::Length);
+        finished(
+            &mut cut,
+            Stop::Note(SafeText::line("truncated (max tokens)")),
+        );
         snap(&format!("chat_truncated_length_{w}x{h}"), &cut, w, h);
 
         let mut auth = opened(w, h);

@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::key_choice;
-use super::task::{RawEvent, RawFinish, Usage};
+use super::task::{RawEvent, RawStop, Usage};
 use super::{ChatBackend, ChatHandle, ChatTurn, Role};
 
 /// The cap on one streamed reply, smaller than the library's default: a pane has no use for 32 MiB.
@@ -168,13 +168,14 @@ fn raw_event(event: ChatEvent) -> Option<RawEvent> {
                 })
             });
             Some(RawEvent::Done {
-                finish: match response.finish_reason {
-                    FinishReason::Stop => RawFinish::Stop,
-                    FinishReason::Length => RawFinish::Length,
-                    FinishReason::ToolCalls => RawFinish::ToolCalls,
-                    FinishReason::ContentFilter => RawFinish::Other("content_filter".to_owned()),
-                    FinishReason::Other(other) => RawFinish::Other(other),
-                    _ => RawFinish::Other("unknown".to_owned()),
+                stop: match response.finish_reason {
+                    FinishReason::Stop | FinishReason::ToolCalls => RawStop::Completed,
+                    FinishReason::Length => RawStop::Note("truncated (max tokens)".to_owned()),
+                    FinishReason::ContentFilter => {
+                        RawStop::Note("finished: content_filter".to_owned())
+                    }
+                    FinishReason::Other(other) => RawStop::Note(format!("finished: {other}")),
+                    _ => RawStop::Note("finished: unknown".to_owned()),
                 },
                 usage,
             })

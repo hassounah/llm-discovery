@@ -6,7 +6,7 @@ use llm_discovery_client::{AiMessage, ChatResponse, ToolCall, Usage as ClientUsa
 use serde_json::json;
 
 use super::*;
-use crate::chat::task::{ChatEnvelope, ChatMsg, Finish, forward};
+use crate::chat::task::{ChatEnvelope, ChatMsg, Stop, forward};
 
 fn model_with(tls: TlsStatus) -> DiscoveredModel {
     let mut model = DiscoveredModel::at("https://127.0.0.1:9", "tiny").expect("record");
@@ -156,7 +156,7 @@ fn done_carries_the_finish_reason_and_usage_when_both_counts_exist() {
             Some(ClientUsage::new(Some(3), Some(2)))
         ),
         Some(RawEvent::Done {
-            finish: RawFinish::Length,
+            stop: RawStop::Note("truncated (max tokens)".into()),
             usage: Some(Usage {
                 input: 3,
                 output: 2
@@ -169,14 +169,14 @@ fn done_carries_the_finish_reason_and_usage_when_both_counts_exist() {
             Some(ClientUsage::new(Some(3), None))
         ),
         Some(RawEvent::Done {
-            finish: RawFinish::Other("content_filter".into()),
+            stop: RawStop::Note("finished: content_filter".into()),
             usage: None,
         })
     );
     assert_eq!(
         done(FinishReason::Other("weird".into()), None),
         Some(RawEvent::Done {
-            finish: RawFinish::Other("weird".into()),
+            stop: RawStop::Note("finished: weird".into()),
             usage: None,
         })
     );
@@ -211,7 +211,7 @@ async fn a_scripted_turn_streams_and_ends_with_done() {
     assert!(matches!(
         &all[2].msg,
         ChatMsg::Done {
-            finish: Finish::Stop,
+            stop: Stop::Completed,
             ..
         }
     ));
@@ -247,10 +247,10 @@ async fn hostile_server_text_reaches_the_pane_without_control_or_bidi_characters
                 shown.push(arguments.as_str());
             }
             ChatMsg::Done {
-                finish: Finish::Other(t),
+                stop: Stop::Note(t),
                 ..
             } => shown.push(t.as_str()),
-            ChatMsg::Done { .. } => {}
+            _ => {}
         }
     }
     assert_eq!(shown.len(), 5);

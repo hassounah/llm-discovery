@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use super::keys::{self, Line};
-use super::task::{ChatEnvelope, ChatMsg, Finish, SafeText, Usage};
+use super::task::{ChatEnvelope, ChatMsg, SafeText, Stop, Usage};
 use super::{ChatTurn, Role};
 use crate::input::TextInput;
 use crate::keymap::Action;
@@ -549,18 +549,31 @@ impl ChatState {
                 self.push_entry(Entry::Tool { name, arguments });
                 true
             }
-            ChatMsg::Done { finish, usage } => {
+            // Step 4 gives the step marks their meaning; until then a step start changes nothing and a
+            // reset only shows its note.
+            ChatMsg::StepStarted => false,
+            ChatMsg::StepReset { note } | ChatMsg::Note(note) => {
+                self.flush();
+                self.push_entry(Entry::Note(note));
+                true
+            }
+            ChatMsg::Done {
+                stop: Stop::Failure(text),
+                ..
+            } => {
+                self.flush();
+                self.discard_partial();
+                let note = format!("error: {}", text.as_str());
+                self.push_entry(Entry::Error(SafeText::line(&note)));
+                true
+            }
+            ChatMsg::Done { stop, usage } => {
                 self.flush();
                 self.finish_turn();
-                match finish {
-                    Finish::Stop | Finish::ToolCalls => {}
-                    Finish::Length => {
-                        self.push_entry(Entry::Note(SafeText::line("truncated (max tokens)")));
-                    }
-                    Finish::Other(reason) => {
-                        let note = format!("finished: {}", reason.as_str());
-                        self.push_entry(Entry::Note(SafeText::line(&note)));
-                    }
+                match stop {
+                    Stop::Completed | Stop::Failure(_) => {}
+                    Stop::Stopped => self.push_entry(Entry::Note(SafeText::line("stopped"))),
+                    Stop::Note(note) => self.push_entry(Entry::Note(note)),
                 }
                 if let Some(u) = usage {
                     self.usage = Some(u);
@@ -739,7 +752,7 @@ mod tests {
         env(
             chat,
             ChatMsg::Done {
-                finish: Finish::Stop,
+                stop: Stop::Completed,
                 usage: None,
             },
         )
@@ -899,7 +912,7 @@ mod tests {
             env(
                 &chat,
                 ChatMsg::Done {
-                    finish: Finish::ToolCalls,
+                    stop: Stop::Completed,
                     usage: None,
                 },
             ),
@@ -913,15 +926,20 @@ mod tests {
     #[test]
     fn how_a_reply_ended_is_noted() {
         let now = t0();
-        for (finish, usage, want) in [
-            (Finish::Length, None, vec!["truncated (max tokens)"]),
+        for (stop, usage, want) in [
             (
-                Finish::Other(SafeText::line("content_filter")),
+                Stop::Note(SafeText::line("truncated (max tokens)")),
+                None,
+                vec!["truncated (max tokens)"],
+            ),
+            (
+                Stop::Note(SafeText::line("finished: content_filter")),
                 None,
                 vec!["finished: content_filter"],
             ),
+            (Stop::Stopped, None, vec!["stopped"]),
             (
-                Finish::Stop,
+                Stop::Completed,
                 Some(Usage {
                     input: 1234,
                     output: 56,
@@ -932,7 +950,7 @@ mod tests {
             let mut chat = ChatState::new();
             send(&mut chat, "x", now);
             chat.on_msg(env(&chat, text("a")), now);
-            chat.on_msg(env(&chat, ChatMsg::Done { finish, usage }), now);
+            chat.on_msg(env(&chat, ChatMsg::Done { stop, usage }), now);
             assert_eq!(notes(&chat), want);
             assert_eq!(chat.usage(), usage);
         }
