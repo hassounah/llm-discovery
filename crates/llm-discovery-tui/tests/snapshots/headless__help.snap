@@ -47,6 +47,9 @@ Options:
       --ca-file <PATH>
           Trust this PEM CA file in addition to the built-in roots
 
+      --context-length <TOKENS>
+          The model's context window in tokens, for chat with a server that does not report it
+
       --allow-public
           Allow public addresses
 

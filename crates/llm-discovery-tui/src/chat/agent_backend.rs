@@ -268,6 +268,10 @@ impl Conversation for AgentConversation {
     fn matches(&self, model: &DiscoveredModel, key: Option<&str>) -> bool {
         self.model == *model && self.key.as_deref() == key
     }
+
+    fn rebind(&mut self, model: &DiscoveredModel, key: Option<String>) {
+        AgentConversation::rebind(self, model, key);
+    }
 }
 
 /// How a cooperative stop reaches a turn whose run does not exist yet: the request is remembered, and

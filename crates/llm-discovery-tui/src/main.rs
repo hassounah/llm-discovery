@@ -5,8 +5,8 @@
 mod advice;
 mod app;
 mod cache;
-// The pane is wired in; what stays unused until step 3.2c is the real backend that builds
-// `ChatHandle`s from `RawEvent`s and calls `choose_from_env`.
+// The client backend and the temporary compatibility seams (`ChatBackend::start`, `ChatTurn`) are
+// unused until step 8 deletes them.
 #[allow(dead_code)]
 mod chat;
 mod cli;
@@ -101,12 +101,14 @@ where
         .collect()
 }
 
-/// The hooks with the chat client behind them: `--insecure` and `--ca-file` reach it, nothing else does.
+/// The hooks with the chat agent behind them: `--insecure`, `--ca-file` and `--context-length` reach it,
+/// nothing else does.
 #[cfg(feature = "chat")]
 fn with_chat_backend(hooks: Session<SystemClock>, cli: &Cli) -> Session<SystemClock> {
-    hooks.with_chat(Box::new(chat::client_backend::ClientBackend::new(
+    hooks.with_chat(Box::new(chat::agent_backend::AgentBackend::new(
         cli.insecure,
         cli.ca_file.clone(),
+        cli.context_length,
     )))
 }
 

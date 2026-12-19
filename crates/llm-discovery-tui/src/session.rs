@@ -280,9 +280,9 @@ impl<C: Clock> Session<C> {
         }
     }
 
-    /// The same hooks, with `backend` answering chat turns (step 3.2c passes the client adapter).
+    /// The same hooks, with `backend` answering chat turns (`main` passes the agent backend).
     #[must_use]
-    #[allow(dead_code)] // Used by main.rs once the adapter exists.
+    #[allow(dead_code)] // Used by main.rs only with the `chat` feature.
     pub fn with_chat(mut self, backend: Box<dyn ChatBackend>) -> Self {
         self.chat = backend;
         self

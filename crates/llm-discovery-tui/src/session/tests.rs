@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::app::SelectionKey;
-use crate::chat::{ChatBackend, ChatHandle, ChatTurn};
+use crate::chat::{ChatBackend, Conversation, FailedConversation, TurnRequest};
 use crate::clock::FixedClock;
 use crate::msg::{AppMsg, Envelope};
 
@@ -542,23 +542,26 @@ fn a_session_refuses_chat_until_given_a_backend_and_then_uses_it() {
     struct Refuses;
 
     impl ChatBackend for Refuses {
-        fn start(
-            &self,
-            _: &DiscoveredModel,
-            _: Option<String>,
-            _: &[ChatTurn],
-        ) -> Result<ChatHandle, String> {
-            Err("custom backend".to_owned())
+        fn open(&self, _: &DiscoveredModel, _: Option<String>) -> Box<dyn Conversation> {
+            Box::new(FailedConversation::new("custom backend"))
         }
     }
 
     let model = DiscoveredModel::at("http://127.0.0.1:11434", "m").expect("model");
     let session = Session::new(FixedClock(NOW));
-    let err = session.chat().start(&model, None, &[]).unwrap_err();
+    let err = session
+        .chat()
+        .open(&model, None)
+        .start(TurnRequest::Send("hi".into()))
+        .unwrap_err();
     assert!(err.contains("not built in"), "{err}");
     let session = session.with_chat(Box::new(Refuses));
     assert_eq!(
-        session.chat().start(&model, None, &[]).unwrap_err(),
+        session
+            .chat()
+            .open(&model, None)
+            .start(TurnRequest::Send("hi".into()))
+            .unwrap_err(),
         "custom backend"
     );
 }

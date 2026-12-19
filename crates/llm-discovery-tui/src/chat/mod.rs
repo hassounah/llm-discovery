@@ -178,6 +178,11 @@ pub trait Conversation: Send {
 
     /// Whether this conversation was opened for `model` with `key`, so it can be reused (D115).
     fn matches(&self, model: &DiscoveredModel, key: Option<&str>) -> bool;
+
+    /// Points the conversation at a changed record or key (after a rescan, D115): what it talks to is
+    /// rebuilt on the next turn and its history is kept. The default does nothing, for a conversation
+    /// that has nothing to rebuild.
+    fn rebind(&mut self, _model: &DiscoveredModel, _key: Option<String>) {}
 }
 
 /// A conversation that cannot start anything: every turn fails with `reason`.
@@ -213,25 +218,26 @@ pub trait ChatBackend: Send + Sync {
     /// Starts a reply to the last user turn in `history`. `key` is exactly what
     /// [`key_choice::choose`] allowed, and the backend never reads the environment itself.
     ///
-    /// Temporary: the event loop moves to [`ChatBackend::open`] in step 7, and this goes with the
-    /// client backend in step 8.
+    /// Temporary: the event loop uses [`ChatBackend::open`] now, and this goes with the client backend
+    /// in step 8. The default refuses.
     ///
     /// # Errors
     ///
     /// Returns the reason the turn could not start. The caller sanitizes it before it is shown.
     fn start(
         &self,
-        model: &DiscoveredModel,
-        key: Option<String>,
-        history: &[ChatTurn],
-    ) -> Result<ChatHandle, String>;
+        _model: &DiscoveredModel,
+        _key: Option<String>,
+        _history: &[ChatTurn],
+    ) -> Result<ChatHandle, String> {
+        Err("this backend opens conversations instead".to_owned())
+    }
 
     /// A conversation with `model`. `key` is exactly what [`key_choice::choose`] allowed. Infallible:
     /// a backend that builds its agent on the first turn reports a build error as that turn's start
     /// error.
     ///
-    /// The default is a conversation that fails every turn; the temporary [`ChatBackend::start`]
-    /// path is the only one in use until step 7.
+    /// The default is a conversation that fails every turn.
     fn open(&self, _model: &DiscoveredModel, _key: Option<String>) -> Box<dyn Conversation> {
         Box::new(FailedConversation::new(
             "this backend does not open conversations",
