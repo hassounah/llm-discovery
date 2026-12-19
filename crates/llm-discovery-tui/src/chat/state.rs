@@ -704,8 +704,17 @@ impl ChatState {
         self.assistant.truncate(mark.assistant_len);
         let from = mark.index.saturating_sub(self.trimmed_entries);
         if from < self.entries.len() {
+            let mut notes = Vec::new();
             for gone in self.entries.drain(from..) {
                 self.bytes = self.bytes.saturating_sub(gone.len());
+                // A note the step itself raised ("no reply yet; trying again") says why it starts over:
+                // the user keeps it.
+                if matches!(gone, Entry::Note(_)) {
+                    notes.push(gone);
+                }
+            }
+            for note in notes {
+                self.push_entry(note);
             }
         }
     }
@@ -1551,6 +1560,35 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_note_raised_inside_the_step_survives_its_reset() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        send(&mut chat, "q", now);
+        step_started(&mut chat, now);
+        chat.on_msg(env(&chat, text("partial")), now);
+        chat.on_msg(
+            env(
+                &chat,
+                ChatMsg::Note(SafeText::line("no reply yet; trying again")),
+            ),
+            now,
+        );
+        reset(&mut chat, "the reply started over", now);
+        assert_eq!(
+            notes(&chat),
+            ["no reply yet; trying again", "the reply started over"]
+        );
+        assert!(
+            !chat
+                .entries()
+                .iter()
+                .any(|e| matches!(e, Entry::Assistant(_)))
+        );
+        let sum: usize = chat.entries().iter().map(Entry::len).sum();
+        assert_eq!(sum, chat.transcript_bytes());
+    }
+
+    #[test]
     fn a_step_reset_keeps_the_reply_text_of_earlier_steps() {
         let now = t0();
         let mut chat = ChatState::new();
@@ -1582,15 +1620,25 @@ mod tests {
         let mut chat = ChatState::new();
         send(&mut chat, "q", now);
         step_started(&mut chat, now);
-        // Fill the cap with notes after the mark, so the front is trimmed past it.
+        // Fill the cap with tool entries after the mark, so the front is trimmed past it.
         let line = "n".repeat(100 * 1024);
         for _ in 0..12 {
-            chat.on_msg(env(&chat, ChatMsg::Note(SafeText::multiline(&line))), now);
+            chat.on_msg(
+                env(
+                    &chat,
+                    ChatMsg::ToolCall {
+                        name: SafeText::line("t"),
+                        arguments: SafeText::multiline(&line),
+                    },
+                ),
+                now,
+            );
         }
         assert!(chat.trimmed());
         reset(&mut chat, "r", now);
         // Everything from the mark on is gone, and only the reset note is left.
         assert_eq!(notes(&chat), ["r"]);
+        assert_eq!(chat.entries().len(), 1);
         let sum: usize = chat.entries().iter().map(Entry::len).sum();
         assert_eq!(sum, chat.transcript_bytes());
     }
