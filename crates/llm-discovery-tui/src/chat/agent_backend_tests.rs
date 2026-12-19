@@ -415,6 +415,51 @@ async fn a_rebind_rebuilds_the_agent_and_keeps_the_session() {
 }
 
 #[tokio::test]
+async fn a_rebind_to_a_server_whose_certificate_is_no_longer_verified_starts_over() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("a"))
+            .reply(reply("b")),
+    );
+    let mut conversation = AgentConversation::new(over(&mock), record(), None);
+    let mut first = conversation
+        .start(TurnRequest::Send("one".into()))
+        .expect("starts");
+    drain(&mut first).await;
+    assert_eq!(
+        conversation.rebind(&model_with(TlsStatus::Unverified), None),
+        Rebound::Restarted
+    );
+    let mut second = conversation
+        .start(TurnRequest::Send("two".into()))
+        .expect("starts");
+    drain(&mut second).await;
+    assert_eq!(
+        mock.requests()[1].messages.len(),
+        1,
+        "the earlier conversation is not sent to the weaker server"
+    );
+}
+
+#[test]
+fn only_a_change_of_trust_restarts_a_rebind() {
+    let verified = record();
+    let mut other_provider = record();
+    other_provider.endpoint = other_provider.endpoint.with_provider(ProviderId::VLLM);
+    let mut new_version = record();
+    new_version.endpoint.version = Some("9.9".into());
+    assert!(trust_changed(&verified, &model_with(TlsStatus::Unverified)));
+    assert!(trust_changed(&verified, &model_with(TlsStatus::None)));
+    assert!(trust_changed(&verified, &other_provider));
+    assert!(!trust_changed(&verified, &new_version), "same server");
+    assert!(!trust_changed(&verified, &verified));
+    assert!(
+        !trust_changed(&model_with(TlsStatus::Unverified), &verified),
+        "a certificate that became verified is stronger, not weaker"
+    );
+}
+
+#[tokio::test]
 async fn an_overflow_that_cannot_be_refit_says_the_conversation_is_too_long() {
     let mock = Arc::new(
         MockChatModel::new("tiny").fail(MockFailure::ContextOverflow {
@@ -487,7 +532,7 @@ async fn the_window_note_appears_once_per_conversation() {
 }
 
 #[tokio::test]
-async fn the_task_keeps_polling_after_the_receiver_is_gone() {
+async fn dropping_the_handle_stops_the_turn_and_frees_the_session() {
     let mock = Arc::new(
         MockChatModel::new("tiny")
             .reply(reply("a"))
@@ -509,6 +554,70 @@ async fn the_task_keeps_polling_after_the_receiver_is_gone() {
             .all(|event| !matches!(event, RawEvent::Error(_))),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn the_task_runs_its_turn_to_the_end_after_the_receiver_is_gone() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("a"))
+            .reply(reply("b")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut first = conversation
+        .start(TurnRequest::Send("one".into()))
+        .expect("starts");
+    // Only the receiver goes; the handle stays, so nothing asks the turn to stop.
+    drop(first.take_events());
+    let mut second = conversation
+        .start(TurnRequest::Send("two".into()))
+        .expect("starts");
+    let events = drain(&mut second).await;
+    assert_eq!(text_of(&events), "b");
+    assert_eq!(
+        mock.requests()[1].messages.len(),
+        3,
+        "the first turn stored its reply with no one listening: {:?}",
+        mock.requests()[1].messages
+    );
+    drop(first);
+}
+
+// Real time: the grace is 3 s.
+#[tokio::test]
+async fn a_turn_that_ignores_the_stop_is_aborted_after_the_grace_and_the_next_one_runs() {
+    let mock = Arc::new(MockChatModel::new("tiny").hang().reply(reply("fresh")));
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut first = conversation
+        .start(TurnRequest::Send("one".into()))
+        .expect("starts");
+    await_step(&mut first).await;
+    // The first turn is never stopped and its model never answers: the next turn waits STOP_GRACE,
+    // then aborts it.
+    let started = tokio::time::Instant::now();
+    let mut second = conversation
+        .start(TurnRequest::Send("two".into()))
+        .expect("starts");
+    let events = drain(&mut second).await;
+    assert!(started.elapsed() >= STOP_GRACE, "it waited the grace first");
+    assert_eq!(text_of(&events), "fresh");
+    assert_eq!(last_stop(&events), &RawStop::Completed, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, RawEvent::Error(_))),
+        "no SessionBusy: {events:?}"
+    );
+    let humans = human_texts(&mock, 1);
+    assert_eq!(
+        humans
+            .iter()
+            .filter(|text| text.contains("\"two\""))
+            .count(),
+        1,
+        "{humans:?}"
+    );
+    drop(first);
 }
 
 #[test]
@@ -613,7 +722,7 @@ async fn the_retry_note_is_still_on_screen_after_the_step_starts_over() {
         .position(|text| text.starts_with("no reply yet: server error; trying again in "));
     let over_at = shown
         .iter()
-        .position(|text| *text == "the reply started over after an error (attempt 2)");
+        .position(|text| *text == "the reply started over after an error (attempt 2 of 3)");
     assert!(retry_at.is_some(), "{shown:?}");
     assert!(retry_at < over_at, "{shown:?}");
     assert!(shown.contains(&"pong"), "{shown:?}");

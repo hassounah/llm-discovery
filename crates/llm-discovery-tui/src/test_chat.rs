@@ -380,7 +380,7 @@ fn the_remaining_chat_screens_at_every_size() {
         let e = msg(
             &stalled,
             ChatMsg::Error(SafeText::line(
-                "no reply after 600 s; the model may still be loading. Alt-A retries",
+                "no reply after 600 s; the model may still be loading. Alt-A or /retry retries",
             )),
         );
         stalled.on_chat_msg(e);

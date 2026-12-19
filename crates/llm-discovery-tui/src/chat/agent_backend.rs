@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use super::agent_events::{self, Ctx};
 use super::task::RawEvent;
-use super::{ChatBackend, ChatHandle, Conversation, TurnRequest};
+use super::{ChatBackend, ChatHandle, Conversation, Rebound, TurnRequest};
 
 /// The cap on one streamed reply, smaller than the library's default: a pane has no use for 32 MiB.
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
@@ -170,6 +170,9 @@ pub struct AgentConversation {
     model: DiscoveredModel,
     key: Option<String>,
     agent: Option<ChatAgent>,
+    /// Every record of the conversation, in memory until Alt-X or quit. It is not capped: the agent
+    /// trims each request to the window, so only memory grows, by the text of the chat itself, and
+    /// the session API has no way to drop old records (a retry reads them all to find one message).
     session: AgentSession,
     ctx: Arc<Ctx>,
     /// The latest turn's task. A new turn waits for it, because a session runs one turn at a time.
@@ -191,12 +194,20 @@ impl AgentConversation {
     }
 
     /// Points the conversation at a changed record or key (after a rescan, D115): the agent is rebuilt
-    /// on the next turn and the session, with its history, is kept.
-    pub fn rebind(&mut self, model: &DiscoveredModel, key: Option<String>) {
+    /// on the next turn. The session, with its history, is kept unless the server's trust facts
+    /// changed: then the history is not sent to it, and a fresh session starts.
+    pub fn rebind(&mut self, model: &DiscoveredModel, key: Option<String>) -> Rebound {
+        let restart = trust_changed(&self.model, model);
         self.model = model.clone();
         self.key = key;
         self.ctx = Arc::new(ctx_for(model, self.key.is_some()));
         self.agent = None;
+        if restart {
+            self.clear();
+            Rebound::Restarted
+        } else {
+            Rebound::Kept
+        }
     }
 
     /// The agent, built on first use. A build error is the turn's start error, worded for the pane.
@@ -211,6 +222,16 @@ impl AgentConversation {
         self.agent = Some(agent.clone());
         Ok(agent)
     }
+}
+
+/// Whether the record changed in a way the earlier conversation should not follow: the certificate
+/// was verified and is not now (a MITM signal), or another provider or identification answers at the
+/// origin (a different host on a reused address). A new key, card or version is the same server.
+fn trust_changed(before: &DiscoveredModel, after: &DiscoveredModel) -> bool {
+    let (before, after) = (&before.endpoint, &after.endpoint);
+    (before.tls == TlsStatus::Verified && after.tls != TlsStatus::Verified)
+        || before.provider != after.provider
+        || before.identification != after.identification
 }
 
 /// The wording context of a conversation with `model`.
@@ -258,8 +279,8 @@ impl Conversation for AgentConversation {
         self.model == *model && self.key.as_deref() == key
     }
 
-    fn rebind(&mut self, model: &DiscoveredModel, key: Option<String>) {
-        AgentConversation::rebind(self, model, key);
+    fn rebind(&mut self, model: &DiscoveredModel, key: Option<String>) -> Rebound {
+        AgentConversation::rebind(self, model, key)
     }
 }
 

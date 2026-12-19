@@ -754,6 +754,14 @@ impl App {
         }
     }
 
+    /// Adds a note to the open chat's transcript.
+    pub fn push_chat_note(&mut self, note: &str) {
+        if let Some(chat) = &mut self.chat {
+            chat.push_note(note);
+            self.dirty = true;
+        }
+    }
+
     /// The backend cannot chat at all: drops the pane just opened, without keeping it, and says why in
     /// the footer.
     pub fn chat_unavailable(&mut self, reason: &str) {

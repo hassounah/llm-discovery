@@ -134,9 +134,22 @@ pub trait Conversation: Send {
     fn matches(&self, model: &DiscoveredModel, key: Option<&str>) -> bool;
 
     /// Points the conversation at a changed record or key (after a rescan, D115): what it talks to is
-    /// rebuilt on the next turn and its history is kept. The default does nothing, for a conversation
-    /// that has nothing to rebuild.
-    fn rebind(&mut self, _model: &DiscoveredModel, _key: Option<String>) {}
+    /// rebuilt on the next turn. The history is kept unless the server's trust facts changed, and the
+    /// answer says which, so the pane can tell the user. The default does nothing and keeps the
+    /// history, for a conversation that has nothing to rebuild.
+    fn rebind(&mut self, _model: &DiscoveredModel, _key: Option<String>) -> Rebound {
+        Rebound::Kept
+    }
+}
+
+/// What a [`Conversation::rebind`] did with the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rebound {
+    /// The history was kept: the same server, with a new key, card or other detail.
+    Kept,
+    /// The history was dropped and a new conversation started, because the server is no longer
+    /// trusted as it was (its certificate is no longer verified, or another provider answers).
+    Restarted,
 }
 
 /// A conversation that cannot start anything: every turn fails with `reason`.

@@ -248,6 +248,11 @@ impl ChatState {
         self.notice = notice.map(SafeText::line);
     }
 
+    /// Adds a note to the transcript, such as why the conversation restarted.
+    pub fn push_note(&mut self, note: &str) {
+        self.push_entry(Entry::Note(SafeText::line(note)));
+    }
+
     /// A counter that advances about every 100 ms while a reply runs, for the spinner frame.
     #[must_use]
     pub fn spinner_phase(&self, now: Instant) -> usize {

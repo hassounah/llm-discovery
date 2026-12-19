@@ -148,11 +148,12 @@ model cannot run anything on your machine. Nothing is written to disk, and closi
 conversation. Closing a chat with Ctrl-D keeps its conversation, so reopening it carries on.
 
 - **Context window.** Older messages are left out of a request when the conversation outgrows the model's
-  window, and the pane says so in a note. A server that does not report its window is assumed to have
-  4096 tokens, so a long chat with such a model starts leaving things out early. Pass
-  `--context-length TOKENS` to tell the TUI the real size (it must be at least 1).
+  window, and the pane says so in a note the first time. A server that does not report its window is
+  assumed to have 4096 tokens, so a long chat with such a model starts leaving things out early. Start the
+  TUI with `--context-length TOKENS` to set the size (at least 1); it replaces the size the server
+  reports, so set it no larger than the server really serves.
 - **Reasoning.** Text a model writes between `<think>` and `</think>` is shown as reasoning, which is hidden
-  until you press Alt-S. It used to be drawn as part of the answer.
+  until you press Alt-S.
 - **Retries.** A failed request is tried up to three times in all, with a note before each new try ("trying
   again in 2s (attempt 2 of 3)"). A model that is still loading gets up to ten minutes per try to start its
   reply, so a model that never answers holds the pane for up to about half an hour; Esc stops it at any time. Alt-A asks the same question again, and the model sees it once, without the

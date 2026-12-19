@@ -105,15 +105,15 @@ fn events_the_pane_does_not_draw_in_phase_a_map_to_nothing() {
 #[test]
 fn a_step_reset_names_its_cause() {
     assert_eq!(
-        reset_note(ResetReason::Refit, 2),
+        reset_note(ResetReason::Refit, 2, 3),
         "the reply started over to fit the model's window"
     );
     assert_eq!(
-        reset_note(ResetReason::Retry, 2),
-        "the reply started over after an error (attempt 2)"
+        reset_note(ResetReason::Retry, 2, 3),
+        "the reply started over after an error (attempt 2 of 3)"
     );
     assert_eq!(
-        reset_note(ResetReason::Fallback, 2),
+        reset_note(ResetReason::Fallback, 2, 3),
         "the reply started over on another model"
     );
 }
@@ -381,7 +381,9 @@ fn a_model_failure_ends_the_turn_with_its_wording() {
     }));
     assert_eq!(
         describe_stop(&model_failed, &c),
-        RawStop::Failure("no reply in time; the model may still be loading. Alt-A retries".into())
+        RawStop::Failure(
+            "no reply in time; the model may still be loading. Alt-A or /retry retries".into()
+        )
     );
 }
 
@@ -422,7 +424,9 @@ fn an_oversized_reply_and_limits_are_notes() {
         ),
         RawStop::Note("the reply was cut at 8 bytes".into())
     );
-    let limit = RawStop::Note("a limit was reached".into());
+    let limit = RawStop::Note(
+        "stopped: the turn used up its steps or its budget; send a message to go on".into(),
+    );
     assert_eq!(
         describe_stop(&stop(json!({"type": "step_limit", "steps": 20})), &c),
         limit
@@ -456,11 +460,11 @@ fn a_hook_stop_names_its_code_and_a_panicked_seam_is_an_internal_error() {
 }
 
 #[test]
-fn an_unknown_stop_falls_back_to_the_library_text_as_a_note() {
+fn an_unknown_stop_is_a_plain_note_without_the_library_advice() {
     let unknown = stop(json!({"type": "from_the_future"}));
     assert_eq!(
         describe_stop(&unknown, &ctx(false)),
-        RawStop::Note(unknown.to_string())
+        RawStop::Note("the turn ended early".into())
     );
 }
 
@@ -499,7 +503,7 @@ fn a_timeout_says_the_model_may_be_loading() {
     let text = describe_failure(&failure(ErrorKind::Timeout, "x"), &ctx(false));
     assert_eq!(
         text,
-        "no reply in time; the model may still be loading. Alt-A retries"
+        "no reply in time; the model may still be loading. Alt-A or /retry retries"
     );
 }
 
@@ -658,7 +662,7 @@ async fn a_stall_before_the_first_byte_says_the_model_may_be_loading() {
     let text = wording(error, &record, false);
     assert!(text.starts_with("no reply after "), "{text}");
     assert!(
-        text.ends_with("the model may still be loading. Alt-A retries"),
+        text.ends_with("the model may still be loading. Alt-A or /retry retries"),
         "{text}"
     );
     for library_advice in ["first_byte_timeout", "stream()", "raise"] {

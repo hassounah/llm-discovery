@@ -16,7 +16,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::app::{App, CopyPayload, Effect};
 use crate::chat::task::{ChatEnvelope, forward as forward_chat};
 use crate::chat::{
-    ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DisabledBackend, TurnRequest,
+    ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DisabledBackend, Rebound, TurnRequest,
     key_choice,
 };
 use crate::clipboard::Toast;
@@ -96,9 +96,13 @@ fn abort_chat(run: &mut Option<ChatRun>) {
 /// which is plain data: a conversation holds a key and async handles.
 type Conversations = HashMap<(String, String), Box<dyn Conversation>>;
 
+/// What the transcript says when a rebind started a new conversation.
+const RESTARTED_NOTE: &str =
+    "this server changed since the last message; the conversation was restarted";
+
 /// The chat was opened: works out the key once (D34, D128), then opens the conversation for the model
-/// or reuses the one it has. A record or key that changed since (after a rescan) is rebound, and the
-/// session is kept.
+/// or reuses the one it has. A record or key that changed since (after a rescan) is rebound; the
+/// session is kept unless the server's trust facts changed.
 fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations) {
     let (Some(model), Some(id)) = (app.chat_model.clone(), app.chat_key().cloned()) else {
         return;
@@ -108,7 +112,12 @@ fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations
     let key = choice.key.map(key_choice::ChatKey::into_string);
     match conversations.get_mut(&id) {
         Some(conversation) if conversation.matches(&model, key.as_deref()) => {}
-        Some(conversation) => conversation.rebind(&model, key),
+        Some(conversation) => {
+            if conversation.rebind(&model, key) == Rebound::Restarted {
+                // The old transcript stays on screen, so say that the model no longer has it.
+                app.push_chat_note(RESTARTED_NOTE);
+            }
+        }
         None => {
             conversations.insert(id, hooks.chat().open(&model, key));
         }
@@ -756,6 +765,8 @@ mod chat_tests {
         requests: std::sync::Mutex<Vec<TurnRequest>>,
         /// What `matches` answers.
         matching: std::sync::atomic::AtomicBool,
+        /// Whether `rebind` restarts the conversation.
+        restarting: std::sync::atomic::AtomicBool,
     }
 
     /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
@@ -813,8 +824,13 @@ mod chat_tests {
             self.0.matching.load(Ordering::SeqCst)
         }
 
-        fn rebind(&mut self, _: &DiscoveredModel, _: Option<String>) {
+        fn rebind(&mut self, _: &DiscoveredModel, _: Option<String>) -> Rebound {
             self.0.rebinds.fetch_add(1, Ordering::SeqCst);
+            if self.0.restarting.load(Ordering::SeqCst) {
+                Rebound::Restarted
+            } else {
+                Rebound::Kept
+            }
         }
     }
 
@@ -992,10 +1008,34 @@ mod chat_tests {
         keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
         keys.push(plain(KeyCode::Enter));
         keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        play_with(&mut hooks, keys).await;
+        let app = play_with(&mut hooks, keys).await;
         let counts = &hooks.0.0;
         assert_eq!(counts.opens.load(Ordering::SeqCst), 1, "the session stays");
         assert_eq!(counts.rebinds.load(Ordering::SeqCst), 1);
+        let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
+        assert!(
+            !shown.contains("restarted"),
+            "a kept history needs no note: {shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebind_that_restarts_the_conversation_says_so_in_the_transcript() {
+        let mut hooks = ChatHooks(Scripted::new());
+        hooks.0.0.matching.store(false, Ordering::SeqCst);
+        hooks.0.0.restarting.store(true, Ordering::SeqCst);
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Esc));
+        keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        keys.push(plain(KeyCode::Enter));
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let app = play_with(&mut hooks, keys).await;
+        let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
+        assert!(
+            shown.contains("hi"),
+            "the old transcript stays on screen: {shown}"
+        );
+        assert!(shown.contains(RESTARTED_NOTE), "{shown}");
     }
 
     #[tokio::test]

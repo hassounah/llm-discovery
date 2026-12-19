@@ -71,7 +71,7 @@ pub fn raw_event(event: AgentEvent, ctx: &Ctx) -> Option<RawEvent> {
         AgentEvent::StepReset {
             attempt, reason, ..
         } => Some(RawEvent::StepReset {
-            note: reset_note(reason, attempt),
+            note: reset_note(reason, attempt, ctx.max_attempts),
         }),
         AgentEvent::Retrying {
             attempt,
@@ -109,11 +109,13 @@ fn finish_note(reason: &FinishReason) -> Option<String> {
     }
 }
 
-/// Why a step started over.
-fn reset_note(reason: ResetReason, attempt: u32) -> String {
+/// Why a step started over. A retry counts its attempt as the retry note does.
+fn reset_note(reason: ResetReason, attempt: u32, max_attempts: u32) -> String {
     match reason {
         ResetReason::Refit => "the reply started over to fit the model's window".to_owned(),
-        ResetReason::Retry => format!("the reply started over after an error (attempt {attempt})"),
+        ResetReason::Retry => {
+            format!("the reply started over after an error (attempt {attempt} of {max_attempts})")
+        }
         ResetReason::Fallback => "the reply started over on another model".to_owned(),
         _ => "the reply started over".to_owned(),
     }
@@ -211,6 +213,7 @@ pub fn describe_stop(stop: &StopReason, ctx: &Ctx) -> RawStop {
             CancelReason::ConsumerStalled => {
                 RawStop::Note("stopped: the display fell behind".to_owned())
             }
+            // The library's cancel texts are plain and name no option ("the turn timed out").
             other => RawStop::Note(format!("stopped: {other}")),
         },
         StopReason::ContextOverflow {
@@ -240,14 +243,15 @@ pub fn describe_stop(stop: &StopReason, ctx: &Ctx) -> RawStop {
         StopReason::ReplyTooLarge { limit, .. } => {
             RawStop::Note(format!("the reply was cut at {limit} bytes"))
         }
-        StopReason::StepLimit { .. } | StopReason::Budget { .. } => {
-            RawStop::Note("a limit was reached".to_owned())
-        }
+        StopReason::StepLimit { .. } | StopReason::Budget { .. } => RawStop::Note(
+            "stopped: the turn used up its steps or its budget; send a message to go on".to_owned(),
+        ),
         StopReason::Hook { code, .. } => RawStop::Note(format!("stopped by a hook ({code})")),
         StopReason::SeamPanicked { seam, .. } => {
             RawStop::Failure(format!("internal error in {seam}; please report it"))
         }
-        other => RawStop::Note(other.to_string()),
+        // A stop added later: its library text may name an option the TUI user cannot set (§3.8).
+        _ => RawStop::Note("the turn ended early".to_owned()),
     }
 }
 
@@ -272,7 +276,7 @@ pub fn describe_failure(failure: &ModelFailure, ctx: &Ctx) -> String {
         },
         ErrorKind::Auth => key_choice::required_notice(ctx.provider.as_ref()),
         ErrorKind::Timeout => {
-            "no reply in time; the model may still be loading. Alt-A retries".to_owned()
+            "no reply in time; the model may still be loading. Alt-A or /retry retries".to_owned()
         }
         ErrorKind::Tls => format!(
             "TLS failed: {}; start the TUI with --ca-file <file> to trust this server",
@@ -305,7 +309,7 @@ pub fn describe_error(error: &AgentError, ctx: &Ctx) -> String {
 fn describe_client(error: &ClientError, ctx: &Ctx) -> String {
     match error {
         ClientError::Stalled { after, .. } => format!(
-            "no reply after {} s; the model may still be loading. Alt-A retries",
+            "no reply after {} s; the model may still be loading. Alt-A or /retry retries",
             after.as_secs()
         ),
         ClientError::Unauthorized {

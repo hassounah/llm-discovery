@@ -48,7 +48,7 @@ Options:
           Trust this PEM CA file in addition to the built-in roots
 
       --context-length <TOKENS>
-          The model's context window in tokens, for chat with a server that does not report it
+          The model's context window in tokens for chat; it replaces the size the server reports
 
       --allow-public
           Allow public addresses
