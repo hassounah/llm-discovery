@@ -1750,10 +1750,14 @@ mod tests {
 
     #[test]
     fn the_real_agent_manifests_pass_the_marker_check() {
+        // The tree's own versions, as `check-deps` reads them: fixed ones go stale at the next
+        // release PR, which raises the requirements past them.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let locals = marker_locals(&check_floors::workspace_metadata(&root).expect("metadata"));
         for manifest in AGENT_MANIFESTS {
             let text = fs::read_to_string(root.join(manifest)).expect("a manifest");
-            assert!(markers(&text, "0.1.2", "0.1.0").is_empty(), "{manifest}");
+            let problems = check_floor_markers(manifest, &text, &locals).expect("rules");
+            assert!(problems.is_empty(), "{manifest}: {problems:?}");
         }
     }
 
