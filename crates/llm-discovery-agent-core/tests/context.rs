@@ -491,3 +491,54 @@ async fn an_exact_counter_gives_the_report_the_servers_count() {
     assert!(report.after.tokens > 1000);
     assert!(model.requests().len() == 1, "a count is not a chat request");
 }
+
+// D130 ----------------------------------------------------------------------------------------------------
+
+/// A reply that reports far fewer input tokens than the agent estimates, so the fit calibrates low.
+fn said_with_few_tokens(text: &str) -> ChatResponse {
+    said(text).with_usage(Usage::new(Some(20), Some(2)))
+}
+
+#[tokio::test]
+async fn d130_a_history_that_fits_the_calibrated_count_is_not_refused_by_the_recount() {
+    const WARMUPS: usize = 12;
+    let mut script = MockChatModel::new("m");
+    for _ in 0..=WARMUPS {
+        script = script.reply(said_with_few_tokens("ok"));
+    }
+    let (model, b) = builder(script);
+    let config = ContextConfig::default().with_window_override(1536);
+    let agent = b.context(StagedContext::new(config)).build().unwrap();
+    // each warm-up turn teaches the manager that the estimate runs high
+    for _ in 0..WARMUPS {
+        let events = run_with(&agent, history(2), "warm up").await;
+        assert!(outcome(&events).stop.is_completed());
+    }
+    // about 1.2 times the hard limit at the plain estimate, under it at the calibrated one
+    let events = run_with(&agent, history(7), "and now?").await;
+    assert!(
+        outcome(&events).stop.is_completed(),
+        "the re-count must count as the fit did: {:?}",
+        outcome(&events).stop
+    );
+    assert_eq!(model.requests().len(), WARMUPS + 1, "the request was sent");
+}
+
+#[tokio::test]
+async fn d130_a_history_over_the_limit_is_still_fitted_or_refused_after_calibrating() {
+    let (_model, b) = builder(MockChatModel::new("m").reply(said("ok")));
+    let config = ContextConfig::default().with_window_override(1536);
+    let agent = b.context(StagedContext::new(config)).build().unwrap();
+    // a new message that alone is far over the window, with no older turn to drop and truncation off
+    let events = drain(agent.run(
+        Vec::new(),
+        TurnInput::text("word ".repeat(20_000)),
+        RunContext::default(),
+    ))
+    .await;
+    let stop = &outcome(&events).stop;
+    assert!(
+        !stop.is_completed() || fitted(&events).iter().any(|r| r.input_truncated),
+        "{stop:?}"
+    );
+}
