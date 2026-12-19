@@ -1,11 +1,12 @@
 //! One test per row of the mapping table (§3.7) and per wording (§3.8).
 
+use std::io::{Read, Write};
 use std::time::Duration;
 
 use llm_discovery::{CredentialTier, ProviderId};
 use llm_discovery_agent::{
     AiMessage, ApiKey, ChatRequest, ChatResponse, ClientOptions, ContextBudgetSummary, FitReport,
-    Phase, Seam, TokenEstimate, ToolCall, TurnId,
+    Phase, Seam, SkillError, SkillName, StoreError, TokenEstimate, ToolCall, TurnId,
 };
 use serde_json::json;
 
@@ -542,6 +543,35 @@ fn other_admission_errors_are_internal() {
 }
 
 #[test]
+fn a_store_error_never_shows_its_path() {
+    let secret_path = "/home/someone/.private/sessions/chat.jsonl";
+    let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+    let error = AgentError::from(StoreError::io("open", secret_path, io));
+    assert!(
+        error.to_string().contains(secret_path),
+        "the library text holds the path, which is why the pane must not use it"
+    );
+    let text = describe_error(&error, &ctx(false));
+    assert_eq!(text, "internal error; please report it");
+    assert!(
+        !text.contains("someone") && !text.contains(".jsonl"),
+        "{text}"
+    );
+}
+
+#[test]
+fn name_and_skill_errors_are_internal() {
+    let name = SkillName::new("Not A Valid Name!").expect_err("a bad name");
+    let skill = SkillError::from(name.clone());
+    for error in [AgentError::from(name), AgentError::from(skill)] {
+        assert_eq!(
+            describe_error(&error, &ctx(false)),
+            "internal error; please report it"
+        );
+    }
+}
+
+#[test]
 fn a_refused_record_cannot_be_used_for_chat() {
     let record_error = DiscoveredModel::at("not a url", "m").expect_err("a bad url");
     let text = describe_error(&AgentError::from(record_error.clone()), &ctx(false));
@@ -556,7 +586,6 @@ fn a_refused_record_cannot_be_used_for_chat() {
 /// A server that answers its first request with `reply` (when given) and then, if `hold`, keeps the
 /// connection open and silent for a few seconds. Returns `host:port`.
 fn raw_server(reply: Option<&'static str>, hold: bool) -> String {
-    use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
