@@ -594,3 +594,73 @@ async fn the_retry_note_is_still_on_screen_after_the_step_starts_over() {
     assert!(shown.contains(&"pong"), "{shown:?}");
     assert!(!chat.streaming());
 }
+
+#[tokio::test]
+async fn an_overflow_the_server_reports_makes_the_agent_refit_and_the_reply_start_over() {
+    // The assumed window is 4096 (`--context-length`), so the agent's own estimate lets a short history
+    // through. The server then refuses the request with a smaller window (2048). The agent learns that,
+    // refits the view and runs the step again: the user sees the reset note, then the reply.
+    //
+    // Whether the refit also leaves older turns out is not asserted here. That is the library's stage 3
+    // (its own tests cover it), and a history that fits the learned window needs no trimming, so this
+    // test pins the part the TUI owns: the reset note, the second step and the reply, in that order.
+    const TURNS: usize = 4;
+    let filler = "word ".repeat(50);
+    let big = "word ".repeat(200);
+    let mut script = MockChatModel::new("tiny");
+    for _ in 0..TURNS {
+        script = script.reply(reply(&filler));
+    }
+    let mock = Arc::new(
+        script
+            .fail(MockFailure::ContextOverflow {
+                limit: Some(2048),
+                requested: Some(2600),
+            })
+            .reply(reply("final answer")),
+    );
+    let backend = AgentBackend {
+        context_length: Some(4096),
+        ..over(&mock)
+    };
+    let mut conversation = backend.open(&record(), None);
+    for n in 0..TURNS {
+        let mut handle = conversation
+            .start(TurnRequest::Send(format!("q{n} {filler}")))
+            .expect("starts");
+        let events = drain(&mut handle).await;
+        assert_eq!(last_stop(&events), &RawStop::Completed, "turn {n}");
+    }
+    let before = mock.requests().len();
+    let mut handle = conversation
+        .start(TurnRequest::Send(format!("and now? {big}")))
+        .expect("starts");
+    let events = drain(&mut handle).await;
+
+    assert_eq!(last_stop(&events), &RawStop::Completed, "{events:?}");
+    assert_eq!(text_of(&events), "final answer");
+    let reset = RawEvent::StepReset {
+        note: "the reply started over to fit the model's window".into(),
+    };
+    let started: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| **event == RawEvent::StepStarted)
+        .map(|(at, _)| at)
+        .collect();
+    let reset_at = events.iter().position(|event| *event == reset);
+    assert_eq!(started.len(), 2, "one step, started twice: {events:?}");
+    assert!(
+        reset_at.is_some_and(|at| started[0] < at && at < started[1]),
+        "the reset note sits between the two starts: {events:?}"
+    );
+    // The refused request and the one after the refit both carry the new message.
+    assert_eq!(mock.requests().len(), before + 2);
+    for request in [before, before + 1] {
+        let humans = human_texts(&mock, request);
+        assert!(
+            humans.last().is_some_and(|last| last.contains("and now?")),
+            "request {request} keeps the new message: {humans:?}"
+        );
+    }
+}
