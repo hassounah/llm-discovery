@@ -1527,7 +1527,6 @@ dependencies = [
  "insta",
  "llm-discovery",
  "llm-discovery-agent",
- "llm-discovery-client",
  "portable-pty",
  "ratatui",
  "rustix",

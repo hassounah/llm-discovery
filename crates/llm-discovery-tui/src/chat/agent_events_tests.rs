@@ -6,7 +6,7 @@ use std::time::Duration;
 use llm_discovery::{CredentialTier, ProviderId};
 use llm_discovery_agent::{
     AiMessage, ApiKey, ChatRequest, ChatResponse, ClientOptions, ContextBudgetSummary, FitReport,
-    Phase, Seam, SkillError, SkillName, StoreError, TokenEstimate, ToolCall, TurnId,
+    ModelPool, Phase, Seam, SkillError, SkillName, StoreError, TokenEstimate, ToolCall, TurnId,
 };
 use serde_json::json;
 
@@ -623,8 +623,16 @@ async fn error_of(
     options: &ClientOptions,
 ) -> ClientError {
     let key = key.map(|k| ApiKey::new(k).expect("a key"));
-    let client = llm_discovery_client::chat_model_with(record, key, options).expect("a client");
-    client
+    // The agent builds the real client from the record, as the chat does.
+    let pool = ModelPool::builder()
+        .client_options(options.clone())
+        .record(record, key)
+        .expect("a client")
+        .build()
+        .expect("a pool");
+    let slots = pool.slots();
+    slots[0]
+        .model
         .chat(ChatRequest::from("hi"))
         .await
         .expect_err("the call fails")

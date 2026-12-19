@@ -52,9 +52,6 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 
 [dev-dependencies]
 insta = "1"
-# The agent's tests build real `ClientError`s from small raw servers. A path-only dev dependency is
-# dropped from the published manifest, so the release order does not depend on it.
-llm-discovery-client = { path = "../llm-discovery-client" }
 # The pty smoke test (plan 4.6). expectrl was not tried: portable-pty gives the raw bytes, which the
 # escape-sequence assertions need, and it supports resizing the pty.
 portable-pty = "0.9"
