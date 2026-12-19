@@ -105,6 +105,10 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub ca_file: Option<PathBuf>,
 
+    /// The model's context window in tokens, for chat with a server that does not report it.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub context_length: Option<u64>,
+
     /// Allow public addresses.
     #[arg(long)]
     pub allow_public: bool,
@@ -226,6 +230,23 @@ mod tests {
         );
         assert!(cli.scan && cli.insecure && cli.allow_public && cli.no_cache);
         assert!(cli.no_color && cli.yes && cli.progress);
+    }
+
+    #[test]
+    fn the_context_length_is_a_positive_token_count() {
+        assert_eq!(parse(&[]).expect("parse").context_length, None);
+        let cli = parse(&["--context-length", "8192"]).expect("parse");
+        assert_eq!(cli.context_length, Some(8192));
+        for bad in ["0", "-1", "lots", ""] {
+            let err = parse(&["--context-length", bad]).expect_err("must fail");
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+        assert_eq!(
+            parse(&["--context-length"])
+                .expect_err("needs a value")
+                .exit_code(),
+            2
+        );
     }
 
     #[test]

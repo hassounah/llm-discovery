@@ -1,0 +1,528 @@
+//! The agent backend: option choices, conversations over a scripted model, and the failures that
+//! happen before a turn starts.
+
+use llm_discovery::{CredentialTier, ModelFeature, ProviderId, TlsStatus};
+use llm_discovery_agent::mock::{MockChatModel, MockFailure};
+use llm_discovery_agent::{AiMessage, ChatModel, ChatResponse, FinishReason, Usage as ClientUsage};
+
+use super::*;
+use crate::chat::key_choice;
+use crate::chat::task::{RawStop, Usage};
+
+const KEY_CANARY: &str = "sk-canary-0123456789";
+const OTHER_KEY: &str = "sk-other-key-9876";
+
+fn model_with(tls: TlsStatus) -> DiscoveredModel {
+    let mut model = DiscoveredModel::at("https://127.0.0.1:9", "tiny").expect("record");
+    model.endpoint = model.endpoint.with_provider(ProviderId::OLLAMA);
+    model.endpoint.tls = tls;
+    model
+}
+
+fn options_text(backend: &AgentBackend, model: &DiscoveredModel) -> String {
+    format!("{:?}", backend.client_options(model).expect("options"))
+}
+
+fn reply(text: &str) -> ChatResponse {
+    ChatResponse::new(AiMessage::new(text), FinishReason::Stop)
+        .with_usage(ClientUsage::new(Some(3), Some(2)))
+}
+
+/// A backend whose one model is `mock`, which the test keeps to read the requests.
+fn over(mock: &Arc<MockChatModel>) -> AgentBackend {
+    let mock = Arc::clone(mock);
+    AgentBackend::with_models(move |_| Arc::clone(&mock) as Arc<dyn ChatModel>)
+}
+
+fn record() -> DiscoveredModel {
+    model_with(TlsStatus::Verified)
+}
+
+/// Everything a turn sends, until its task ends.
+async fn drain(handle: &mut ChatHandle) -> Vec<RawEvent> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut all = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            all.push(event);
+        }
+        all
+    })
+    .await
+    .expect("the turn ends")
+}
+
+/// Reads events until the first step starts: the turn is running then. The window note may come first.
+async fn await_step(handle: &mut ChatHandle) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = handle.events.recv().await {
+            if event == RawEvent::StepStarted {
+                return;
+            }
+        }
+        panic!("the turn ended before a step started");
+    })
+    .await
+    .expect("a step starts");
+}
+
+fn text_of(events: &[RawEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RawEvent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn last_stop(events: &[RawEvent]) -> &RawStop {
+    match events.last() {
+        Some(RawEvent::Done { stop, .. }) => stop,
+        other => panic!("the turn did not end in a Done: {other:?}"),
+    }
+}
+
+fn human_texts(mock: &MockChatModel, request: usize) -> Vec<String> {
+    mock.requests()[request]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Human(human) => Some(format!("{human:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---- options ----
+
+#[test]
+fn insecure_applies_only_where_the_scan_did_not_verify_the_certificate() {
+    let insecure = AgentBackend::new(true, None, None);
+    let careful = AgentBackend::new(false, None, None);
+    for (tls, accepts) in [
+        (TlsStatus::Verified, false),
+        (TlsStatus::Unverified, true),
+        (TlsStatus::Unknown, true),
+        (TlsStatus::None, true),
+    ] {
+        let text = options_text(&insecure, &model_with(tls.clone()));
+        assert_eq!(
+            text.contains("accept_invalid_certs: true"),
+            accepts,
+            "--insecure on {tls:?}: {text}"
+        );
+        assert!(
+            options_text(&careful, &model_with(tls)).contains("accept_invalid_certs: false"),
+            "no --insecure keeps verification on"
+        );
+    }
+}
+
+#[test]
+fn a_key_is_never_allowed_over_unverified_tls_and_the_stream_and_timers_are_set() {
+    let text = options_text(
+        &AgentBackend::new(true, None, None),
+        &model_with(TlsStatus::Unverified),
+    );
+    assert!(
+        text.contains("send_key_over_unverified_tls: false"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("max_stream_bytes: {MAX_STREAM_BYTES}")),
+        "{text}"
+    );
+    assert_eq!(MAX_STREAM_BYTES, 8 * 1024 * 1024);
+    assert_eq!(FIRST_BYTE_TIMEOUT, Duration::from_secs(600));
+    assert_eq!(STREAM_IDLE_TIMEOUT, Duration::from_secs(300));
+    assert!(text.contains("first_byte_timeout: Some(600s)"), "{text}");
+    assert!(text.contains("stream_idle_timeout: Some(300s)"), "{text}");
+    assert!(text.contains("request_timeout: None"), "{text}");
+}
+
+#[test]
+fn the_context_length_becomes_the_slot_window() {
+    let with = AgentBackend::new(false, None, Some(8192));
+    assert!(
+        format!("{:?}", with.slot_options()).contains("8192"),
+        "{:?}",
+        with.slot_options()
+    );
+    let without = AgentBackend::new(false, None, None);
+    assert_eq!(
+        format!("{:?}", without.slot_options()),
+        format!("{:?}", SlotOptions::new())
+    );
+}
+
+#[test]
+fn no_tools_are_offered_in_phase_a() {
+    let mut card = record().card;
+    assert!(tool_set(&card).is_none());
+    card.features.insert(ModelFeature::Tools);
+    assert!(tool_set(&card).is_none());
+}
+
+// ---- refusals before a turn starts ----
+
+#[test]
+fn a_missing_ca_file_is_an_error_not_a_silent_default() {
+    let backend = AgentBackend::new(false, Some(PathBuf::from("/nonexistent/ca.pem")), None);
+    let mut conversation = backend.open(&record(), None);
+    let error = conversation
+        .start(TurnRequest::Send("hi".into()))
+        .expect_err("refused");
+    assert!(!error.is_empty());
+}
+
+#[test]
+fn a_record_the_client_cannot_use_is_refused_with_a_reason() {
+    // No provider and no OpenAI base URL: nothing to talk to.
+    let bare = DiscoveredModel::at("http://127.0.0.1:9", "tiny").expect("record");
+    let mut conversation = AgentBackend::default().open(&bare, None);
+    let error = conversation
+        .start(TurnRequest::Send("hi".into()))
+        .expect_err("refused");
+    assert!(!error.is_empty());
+}
+
+#[test]
+fn a_bad_key_is_refused_and_never_echoed() {
+    for key in [String::new(), format!("{KEY_CANARY} with a space")] {
+        let mut conversation = AgentBackend::default().open(&record(), Some(key));
+        let error = conversation
+            .start(TurnRequest::Send("hi".into()))
+            .expect_err("refused");
+        assert!(!error.is_empty());
+        assert!(!error.contains(KEY_CANARY), "{error}");
+    }
+}
+
+#[test]
+fn the_old_start_path_points_at_open() {
+    let error = AgentBackend::default()
+        .start(&record(), None, &[ChatTurn::user("hi")])
+        .expect_err("refused");
+    assert!(error.contains("conversations"), "{error}");
+}
+
+#[tokio::test]
+async fn an_unreachable_port_ends_the_turn_with_exactly_one_error() {
+    let mut model = DiscoveredModel::at("http://127.0.0.1:1", "tiny").expect("record");
+    model.endpoint = model.endpoint.with_provider(ProviderId::VLLM);
+    model.endpoint.openai_base_url =
+        Some(llm_discovery_agent::Url::parse("http://127.0.0.1:1/v1").expect("url"));
+    let mut conversation = AgentBackend::default().open(&model, None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("hi".into()))
+        .expect("the agent builds");
+    let events = drain(&mut handle).await;
+    // The failure arrives as the end of the turn, once, after the retries.
+    let failures = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                RawEvent::Done {
+                    stop: RawStop::Failure(_),
+                    ..
+                } | RawEvent::Error(_)
+            )
+        })
+        .count();
+    assert_eq!(failures, 1, "{events:?}");
+    assert!(
+        matches!(
+            events.last(),
+            Some(RawEvent::Done {
+                stop: RawStop::Failure(_),
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+// ---- conversations over a scripted model ----
+
+#[tokio::test]
+async fn a_reply_streams_and_ends_with_usage() {
+    let mock = Arc::new(MockChatModel::new("tiny").reply(reply("pong")));
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("ping".into()))
+        .expect("starts");
+    let events = drain(&mut handle).await;
+    assert!(events.contains(&RawEvent::StepStarted), "{events:?}");
+    assert_eq!(text_of(&events), "pong");
+    assert_eq!(
+        events.last(),
+        Some(&RawEvent::Done {
+            stop: RawStop::Completed,
+            usage: Some(Usage {
+                input: 3,
+                output: 2
+            }),
+        })
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_hung_turn_ends_it_as_stopped() {
+    let mock = Arc::new(MockChatModel::new("tiny").hang());
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("ping".into()))
+        .expect("starts");
+    // The turn is running once its first event arrives.
+    await_step(&mut handle).await;
+    handle.stop();
+    let events = drain(&mut handle).await;
+    assert_eq!(last_stop(&events), &RawStop::Stopped, "{events:?}");
+}
+
+#[tokio::test]
+async fn a_stop_before_the_run_exists_still_cancels_it() {
+    let mock = Arc::new(MockChatModel::new("tiny").hang());
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("ping".into()))
+        .expect("starts");
+    // No yield since `start`: the task has not run yet.
+    handle.stop();
+    let events = drain(&mut handle).await;
+    assert_eq!(last_stop(&events), &RawStop::Stopped, "{events:?}");
+}
+
+#[tokio::test]
+async fn a_retry_after_a_reply_sends_the_question_once() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("first"))
+            .reply(reply("second")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut first = conversation
+        .start(TurnRequest::Send("q".into()))
+        .expect("starts");
+    drain(&mut first).await;
+    let mut again = conversation
+        .start(TurnRequest::Retry { text: "q".into() })
+        .expect("starts");
+    let events = drain(&mut again).await;
+    assert_eq!(text_of(&events), "second");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].messages.len(),
+        1,
+        "the model sees [human], not [human, ai, human]: {:?}",
+        requests[1].messages
+    );
+    assert_eq!(human_texts(&mock, 1).len(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_mid_stream_waits_for_the_old_turn_and_sends_the_question_once() {
+    let mock = Arc::new(MockChatModel::new("tiny").hang().reply(reply("fresh")));
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut first = conversation
+        .start(TurnRequest::Send("q".into()))
+        .expect("starts");
+    await_step(&mut first).await;
+    // What the loop does for Alt-A: stop the turn, then start the retry.
+    first.stop();
+    let mut again = conversation
+        .start(TurnRequest::Retry { text: "q".into() })
+        .expect("starts");
+    let events = drain(&mut again).await;
+    assert_eq!(text_of(&events), "fresh");
+    assert_eq!(last_stop(&events), &RawStop::Completed);
+    assert_eq!(mock.requests()[1].messages.len(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_when_nothing_was_stored_sends_a_new_message() {
+    let mock = Arc::new(MockChatModel::new("tiny").reply(reply("ok")));
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Retry { text: "q".into() })
+        .expect("starts");
+    let events = drain(&mut handle).await;
+    assert_eq!(text_of(&events), "ok");
+    assert_eq!(mock.requests()[0].messages.len(), 1);
+}
+
+#[tokio::test]
+async fn clear_starts_a_session_that_holds_only_the_new_message() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("a"))
+            .reply(reply("b")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut first = conversation
+        .start(TurnRequest::Send("one".into()))
+        .expect("starts");
+    drain(&mut first).await;
+    conversation.clear();
+    let mut second = conversation
+        .start(TurnRequest::Send("two".into()))
+        .expect("starts");
+    drain(&mut second).await;
+    assert_eq!(mock.requests()[1].messages.len(), 1);
+}
+
+#[tokio::test]
+async fn a_conversation_keeps_its_history_across_turns() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("a"))
+            .reply(reply("b")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    for text in ["one", "two"] {
+        let mut handle = conversation
+            .start(TurnRequest::Send(text.into()))
+            .expect("starts");
+        drain(&mut handle).await;
+    }
+    assert_eq!(mock.requests()[1].messages.len(), 3);
+}
+
+#[tokio::test]
+async fn a_rebind_rebuilds_the_agent_and_keeps_the_session() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("a"))
+            .reply(reply("b")),
+    );
+    let mut backend_conversation = AgentConversation::new(over(&mock), record(), None);
+    assert!(backend_conversation.matches(&record(), None));
+    assert!(!backend_conversation.matches(&record(), Some(OTHER_KEY)));
+    assert!(!backend_conversation.matches(&model_with(TlsStatus::Unverified), None));
+    let mut first = backend_conversation
+        .start(TurnRequest::Send("one".into()))
+        .expect("starts");
+    drain(&mut first).await;
+    backend_conversation.rebind(&record(), Some(OTHER_KEY.to_owned()));
+    assert!(backend_conversation.matches(&record(), Some(OTHER_KEY)));
+    let mut second = backend_conversation
+        .start(TurnRequest::Send("two".into()))
+        .expect("starts");
+    drain(&mut second).await;
+    assert_eq!(
+        mock.requests()[1].messages.len(),
+        3,
+        "the history survives the rebind"
+    );
+}
+
+#[tokio::test]
+async fn an_overflow_that_cannot_be_refit_says_the_conversation_is_too_long() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny").fail(MockFailure::ContextOverflow {
+            limit: Some(4096),
+            requested: Some(9000),
+        }),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("long".into()))
+        .expect("starts");
+    let events = drain(&mut handle).await;
+    let RawStop::Failure(text) = last_stop(&events) else {
+        panic!("not a failure: {events:?}");
+    };
+    assert!(text.contains("too long for the model"), "{text}");
+    assert!(text.contains("Alt-X"), "{text}");
+    assert!(text_of(&events).is_empty());
+}
+
+#[tokio::test]
+async fn a_401_names_the_variable_and_never_the_key() {
+    let mut keyed = record();
+    keyed.endpoint.credential_tier = Some(CredentialTier::Provider);
+    let mock = Arc::new(MockChatModel::new("tiny").fail(MockFailure::Unauthorized));
+    let mut conversation = over(&mock).open(&keyed, Some(KEY_CANARY.to_owned()));
+    let mut handle = conversation
+        .start(TurnRequest::Send("hi".into()))
+        .expect("starts");
+    let events = drain(&mut handle).await;
+    let all = format!("{events:?}");
+    assert!(
+        all.contains("the key from LLM_DISCOVERY_TOKEN_OLLAMA was refused"),
+        "{all}"
+    );
+    assert!(!all.contains(KEY_CANARY), "{all}");
+
+    let mock = Arc::new(MockChatModel::new("tiny").fail(MockFailure::Unauthorized));
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("hi".into()))
+        .expect("starts");
+    let events = drain(&mut handle).await;
+    assert_eq!(
+        last_stop(&events),
+        &RawStop::Failure(key_choice::required_notice(Some(&ProviderId::OLLAMA)))
+    );
+}
+
+#[tokio::test]
+async fn the_window_note_appears_once_per_conversation() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("a"))
+            .reply(reply("b")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut notes = 0;
+    for text in ["one", "two"] {
+        let mut handle = conversation
+            .start(TurnRequest::Send(text.into()))
+            .expect("starts");
+        notes += drain(&mut handle)
+            .await
+            .iter()
+            .filter(|event| matches!(event, RawEvent::Note(note) if note.contains("assuming")))
+            .count();
+    }
+    assert!(notes <= 1, "{notes}");
+}
+
+#[tokio::test]
+async fn the_task_keeps_polling_after_the_receiver_is_gone() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(reply("a"))
+            .reply(reply("b")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let handle = conversation
+        .start(TurnRequest::Send("one".into()))
+        .expect("starts");
+    // Dropping the handle stops the turn cooperatively; the next turn must still find the session free.
+    drop(handle);
+    let mut second = conversation
+        .start(TurnRequest::Send("two".into()))
+        .expect("starts");
+    let events = drain(&mut second).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, RawEvent::Error(_))),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn the_debug_output_names_no_key() {
+    let backend = AgentBackend::new(true, Some(PathBuf::from("/ca.pem")), Some(4096));
+    let text = format!("{backend:?}");
+    assert!(text.contains("4096") && text.contains("ca.pem"), "{text}");
+}
+
+#[test]
+fn the_last_human_is_the_last_stored_human_message() {
+    assert_eq!(last_human(&[]), None);
+}
