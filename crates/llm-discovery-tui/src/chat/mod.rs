@@ -6,6 +6,10 @@
 //! [`DisabledBackend`].
 
 #[cfg(feature = "chat")]
+pub mod agent_backend;
+#[cfg(feature = "chat")]
+pub mod agent_events;
+#[cfg(feature = "chat")]
 pub mod client_backend;
 pub mod key_choice;
 pub mod keys;

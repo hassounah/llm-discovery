@@ -24,7 +24,7 @@ when nothing shows up.
 
 | Feature | Default | What it does |
 |---|---|---|
-| `chat` | yes | Press Enter on a model to chat with it, through [`llm-discovery-client`](https://crates.io/crates/llm-discovery-client). It adds an HTTP, TLS and JSON client stack to the binary, so the binary is noticeably larger. |
+| `chat` | yes | Press Enter on a model to chat with it, through [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent) (no tools). It adds an HTTP, TLS and JSON client stack to the binary, so the binary is noticeably larger. |
 
 Install without it for a scan-and-browse binary: `cargo install --locked llm-discovery-tui --no-default-features`.
 With the feature off, Enter on a model opens no pane and shows "chat is not built in; reinstall with `cargo install llm-discovery-tui`".
