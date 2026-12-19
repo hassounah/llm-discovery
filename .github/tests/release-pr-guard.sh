@@ -62,6 +62,11 @@ llm-discovery-agent = { path = "../llm-discovery-agent", version = "0.1", option
 expect "tui: both requirements bumped" same "$tui" "$tui_old" \
   "$(sed -e 's|"0.1.1"|"0.1.2"|' -e 's|version = "0.1"|version = "0.2"|' <<<"$tui_old")"
 expect "tui: the agent line loses optional" differ "$tui" "$tui_old" "${tui_old/optional = true/optional = false}"
+# The agent line carries a `# floor:` marker (D130); a bump keeps it, a changed marker is a difference.
+tui_floor="${tui_old/optional = true \}/optional = true \} # floor: 0.1.0 (D130)}"
+expect "tui: a bump keeps the floor marker" same "$tui" "$tui_floor" \
+  "$(sed -e 's|version = "0.1"|version = "0.2"|' <<<"$tui_floor")"
+expect "tui: a changed floor marker" differ "$tui" "$tui_floor" "${tui_floor/floor: 0.1.0/floor: 0.1.1}"
 
 # The operator is part of the normalized text (SM1): an `=` added to the client's own core requirement is a
 # difference, in the existing client case too.

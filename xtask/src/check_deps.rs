@@ -9,7 +9,7 @@
 //! - The agent crate's direct normal dependencies are free of rig, `rmcp`, `jsonschema`, a YAML crate and
 //!   a regex crate; the facade pins agent-core exactly; `rustix` and `crc32fast` are optional and enabled
 //!   only by `file-store`.
-//! - Every `# floor:` marker in the two agent manifests follows D77 (numbers only).
+//! - Every `# floor:` marker in the two agent manifests and the TUI's follows D77 (numbers only).
 //! - Logging stays in one file (D105): nothing under `crates/llm-discovery-agent-core/src` except
 //!   `obs.rs` may use `tracing`, a log macro, `println!` and its kin, `dbg!`, or a direct `stderr()` or
 //!   `stdout()` handle.
@@ -28,10 +28,12 @@ use crate::check_floors::{self, Version};
 const AGENT_CORE: &str = "llm-discovery-agent-core";
 /// The facade crate users depend on.
 const FACADE: &str = "llm-discovery-agent";
-/// The agent manifests whose floor markers are checked, relative to the workspace root.
+/// The manifests whose floor markers are checked, relative to the workspace root: the two agent crates and
+/// the TUI, which depends on the agent (D130).
 const AGENT_MANIFESTS: &[&str] = &[
     "crates/llm-discovery-agent-core/Cargo.toml",
     "crates/llm-discovery-agent/Cargo.toml",
+    "crates/llm-discovery-tui/Cargo.toml",
 ];
 /// Where the logging guard looks, relative to the workspace root.
 const LOGGING_SCOPE: &str = "crates/llm-discovery-agent-core/src";
@@ -390,7 +392,7 @@ pub fn check_floor_markers(
     locals: &BTreeMap<String, Version>,
 ) -> Result<Vec<String>, String> {
     let line = Regex::new(
-        r"^\s*(llm-discovery|llm-discovery-client)\s*=\s*\{([^}]*)\}\s*#\s*floor:\s*(\S+)",
+        r"^\s*(llm-discovery|llm-discovery-client|llm-discovery-agent)\s*=\s*\{([^}]*)\}\s*#\s*floor:\s*(\S+)",
     )
     .map_err(|e| e.to_string())?;
     let version = Regex::new(r#"version\s*=\s*"([^"]*)""#).map_err(|e| e.to_string())?;
@@ -406,6 +408,7 @@ pub fn check_floor_markers(
                     &c[1],
                     "llm-discovery"
                             | "llm-discovery-client"
+                            | "llm-discovery-agent"
                             // Keys of a dependency table: `[dependencies.llm-discovery]` and friends.
                             | "version"
                             | "path"
@@ -428,7 +431,7 @@ pub fn check_floor_markers(
             if text.to_ascii_lowercase().contains("floor:") && !others && !prose {
                 problems.push(format!(
                     "{file}:{}: a `floor:` marker that is not in the form \
-                     `llm-discovery[-client] = {{ ... version = \"X\" ... }} # floor: X (...)`: {}",
+                     `llm-discovery[-client|-agent] = {{ ... version = \"X\" ... }} # floor: X (...)`: {}",
                     number + 1,
                     text.trim()
                 ));
@@ -493,7 +496,7 @@ pub fn check_floor_markers(
 
 /// The local versions of the two libraries the markers refer to, from `cargo metadata`.
 fn marker_locals(metadata: &Value) -> BTreeMap<String, Version> {
-    ["llm-discovery", "llm-discovery-client"]
+    ["llm-discovery", "llm-discovery-client", FACADE]
         .into_iter()
         .filter_map(|name| {
             let version = package(metadata, name)?.get("version")?.as_str()?;
@@ -1499,6 +1502,7 @@ mod tests {
                 "llm-discovery-client".to_owned(),
                 Version::parse(client).expect("version"),
             ),
+            (FACADE.to_owned(), Version::parse("0.1.0").expect("version")),
         ])
     }
 
@@ -1510,6 +1514,50 @@ mod tests {
 
     fn markers(manifest: &str, core: &str, client: &str) -> Vec<String> {
         check_floor_markers("Cargo.toml", manifest, &locals(core, client)).expect("rules")
+    }
+
+    fn tui_line(version: &str, marker: &str) -> String {
+        format!(
+            "llm-discovery-agent = {{ path = \"../llm-discovery-agent\", version = \"{version}\", default-features = false, features = [\"context\"], optional = true }}{marker}\n"
+        )
+    }
+
+    fn agent_locals(agent: &str) -> BTreeMap<String, Version> {
+        BTreeMap::from([(FACADE.to_owned(), Version::parse(agent).expect("version"))])
+    }
+
+    #[test]
+    fn the_tui_marker_on_the_agent_dependency_is_checked() {
+        let ok = tui_line("0.1.0", " # floor: 0.1.0 (D130)");
+        let problems =
+            check_floor_markers("tui/Cargo.toml", &ok, &agent_locals("0.1.0")).expect("rules");
+        assert!(problems.is_empty(), "{problems:?}");
+        // a marker below the requirement, before the agent reaches the marker
+        let too_high = tui_line("0.1.2", " # floor: 0.1.1 (D130)");
+        let problems = check_floor_markers("tui/Cargo.toml", &too_high, &agent_locals("0.1.0"))
+            .expect("rules");
+        assert!(
+            problems.iter().any(|p| p.contains("below the requirement")),
+            "{problems:?}"
+        );
+        // the agent reached the marker but the requirement was not raised to it
+        let stale = tui_line("0.1.0", " # floor: 0.1.1 (D130)");
+        let problems =
+            check_floor_markers("tui/Cargo.toml", &stale, &agent_locals("0.1.1")).expect("rules");
+        assert!(
+            problems.iter().any(|p| p.contains("was not raised")),
+            "{problems:?}"
+        );
+        // a misspelt marker on the agent line is an error, not silently skipped
+        let typo = tui_line("0.1.0", " # Floor: 0.1.0 (D130)");
+        let problems =
+            check_floor_markers("tui/Cargo.toml", &typo, &agent_locals("0.1.0")).expect("rules");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn the_tui_manifest_is_among_the_checked_manifests() {
+        assert!(AGENT_MANIFESTS.contains(&"crates/llm-discovery-tui/Cargo.toml"));
     }
 
     #[test]
