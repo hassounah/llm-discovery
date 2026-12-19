@@ -7,7 +7,9 @@ use llm_discovery_agent::{AiMessage, ChatModel, ChatResponse, FinishReason, Usag
 
 use super::*;
 use crate::chat::key_choice;
-use crate::chat::task::{RawStop, Usage};
+use crate::chat::state::{ChatState, Entry, Outcome};
+use crate::chat::task::{RawStop, Usage, forward};
+use crate::keymap::Action;
 
 const KEY_CANARY: &str = "sk-canary-0123456789";
 const OTHER_KEY: &str = "sk-other-key-9876";
@@ -525,4 +527,78 @@ fn the_debug_output_names_no_key() {
 #[test]
 fn the_last_human_is_the_last_stored_human_message() {
     assert_eq!(last_human(&[]), None);
+}
+
+#[tokio::test]
+async fn a_transient_failure_shows_the_retry_note_and_the_step_starting_over() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .fail(MockFailure::Status(503))
+            .reply(reply("pong")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("ping".into()))
+        .expect("starts");
+    let events = drain(&mut handle).await;
+    // The delay is jittered, so only its start and its end are fixed.
+    assert!(
+        events.iter().any(|event| matches!(event,
+            RawEvent::Note(note) if note.starts_with("no reply yet: server error; trying again in ")
+                && note.ends_with("(attempt 2 of 3)"))),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, RawEvent::StepReset { .. })),
+        "{events:?}"
+    );
+    assert_eq!(text_of(&events), "pong");
+    assert_eq!(last_stop(&events), &RawStop::Completed);
+}
+
+/// What the user sees: the turn's events through `forward` into a `ChatState`.
+#[tokio::test]
+async fn the_retry_note_is_still_on_screen_after_the_step_starts_over() {
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .fail(MockFailure::Status(503))
+            .reply(reply("pong")),
+    );
+    let mut conversation = over(&mock).open(&record(), None);
+    let now = std::time::Instant::now();
+    let mut chat = ChatState::new();
+    for c in "ping".chars() {
+        chat.apply(Action::Insert(c), now);
+    }
+    let Outcome::Start { generation, .. } = chat.apply(Action::ChatSend, now) else {
+        panic!("sending did not start a turn");
+    };
+    let mut handle = conversation
+        .start(TurnRequest::Send("ping".into()))
+        .expect("starts");
+    let (out, mut seen) = mpsc::channel(64);
+    forward(generation, handle.take_events(), out).await;
+    while let Some(envelope) = seen.recv().await {
+        chat.on_msg(envelope, now);
+    }
+    let shown: Vec<&str> = chat
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Note(text) | Entry::Assistant(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let retry_at = shown
+        .iter()
+        .position(|text| text.starts_with("no reply yet: server error; trying again in "));
+    let over_at = shown
+        .iter()
+        .position(|text| *text == "the reply started over after an error (attempt 2)");
+    assert!(retry_at.is_some(), "{shown:?}");
+    assert!(retry_at < over_at, "{shown:?}");
+    assert!(shown.contains(&"pong"), "{shown:?}");
+    assert!(!chat.streaming());
 }
