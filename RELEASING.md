@@ -76,9 +76,10 @@ the client and the two agent crates) change only in the release PR (or in a pull
 ### What release.yml does
 
 A release run publishes the crates of the tagged commit that are not on crates.io yet, and verifies
-the digest and owners of any that are. The order is the library, the client, the demo binary, then
-`llm-discovery-agent-core`, then `llm-discovery-agent`. A crate is always published after the crates
-it depends on, so `llm-discovery-agent-core` is on crates.io before the facade that pins it.
+the digest and owners of any that are. The order is the library, the client,
+`llm-discovery-agent-core`, `llm-discovery-agent`, then the demo binary. A crate is always published
+after the crates it depends on, so `llm-discovery-agent-core` is on crates.io before the facade that
+pins it, and the facade before the demo binary that uses it.
 
 `digest` works out that release set, packages its crates (no compilation) and prints a content
 digest of each in the job summary. `verify` checks that the tag is on `main`, that the release set
@@ -107,8 +108,9 @@ matches, so change these together:
 1. The version: `[workspace.package] version` in the root `Cargo.toml` for the library (and the demo
    binary), the `version` in `crates/llm-discovery-client/Cargo.toml` for the client.
 2. Every `version = "..."` requirement on the bumped crate: in `crates/llm-discovery-tui/Cargo.toml`
-   and `xtask/Cargo.toml` for `llm-discovery`, and in `crates/llm-discovery-client/Cargo.toml` and
-   `crates/llm-discovery-tui/Cargo.toml` for the client.
+   and `xtask/Cargo.toml` for `llm-discovery`, in `crates/llm-discovery-client/Cargo.toml` and
+   `crates/llm-discovery-agent-core/Cargo.toml` for the client, and in
+   `crates/llm-discovery-tui/Cargo.toml` for `llm-discovery-agent`.
 3. `Cargo.lock`, with `cargo update --workspace`.
 4. For the agent group only, the facade's exact `=` pin on `llm-discovery-agent-core`, which moves with the
    group.
