@@ -664,3 +664,99 @@ async fn an_overflow_the_server_reports_makes_the_agent_refit_and_the_reply_star
         );
     }
 }
+
+/// Runs `turns` turns of `words` words each in a 1536-token window and returns each turn's events.
+async fn long_chat(mock: &Arc<MockChatModel>, turns: usize, words: usize) -> Vec<Vec<RawEvent>> {
+    let filler = "word ".repeat(words);
+    let backend = AgentBackend {
+        context_length: Some(1536),
+        ..over(mock)
+    };
+    let mut conversation = backend.open(&record(), None);
+    let mut all = Vec::new();
+    for n in 0..turns {
+        let mut handle = conversation
+            .start(TurnRequest::Send(format!("q{n} {filler}")))
+            .expect("starts");
+        all.push(drain(&mut handle).await);
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_long_history_in_a_small_window_leaves_the_older_turns_out() {
+    // `--context-length 1536`: the history outgrows the window by the fourth turn. The agent must leave the
+    // oldest turns out and say so once, not stop the turn.
+    const TURNS: usize = 6;
+    let mut script = MockChatModel::new("tiny");
+    for _ in 0..TURNS {
+        // no usage, so the agent's estimate is not recalibrated (see the ignored test below)
+        script = script.reply(ChatResponse::new(
+            AiMessage::new("word ".repeat(120)),
+            FinishReason::Stop,
+        ));
+    }
+    let mock = Arc::new(script);
+    let turns = long_chat(&mock, TURNS, 120).await;
+
+    for (n, events) in turns.iter().enumerate() {
+        assert_eq!(
+            last_stop(events),
+            &RawStop::Completed,
+            "turn {n}: {events:?}"
+        );
+    }
+    let trimmed = |events: &[RawEvent]| {
+        events.iter().any(|event| {
+            matches!(event, RawEvent::Note(note) if note.contains("older messages were left out"))
+        })
+    };
+    assert!(
+        !trimmed(&turns[0]),
+        "nothing to leave out on the first turn"
+    );
+    assert!(
+        turns.iter().any(|events| trimmed(events)),
+        "a trim note is shown: {turns:?}"
+    );
+    assert_eq!(
+        turns.iter().filter(|events| trimmed(events)).count(),
+        1,
+        "the note is said once per conversation"
+    );
+    // The last request carries the newest message and fewer than all six questions.
+    let last = human_texts(&mock, TURNS - 1);
+    assert!(
+        last.last().is_some_and(|text| text.contains("q5")),
+        "{last:?}"
+    );
+    assert!(
+        last.len() < TURNS,
+        "older turns were left out: {} humans",
+        last.len()
+    );
+    assert!(!last.iter().any(|text| text.contains("q0 ")), "{last:?}");
+}
+
+#[tokio::test]
+#[ignore = "library defect: the re-count ignores the learned calibration the fit used (investigate-trimming.md)"]
+async fn a_server_that_reports_few_tokens_does_not_make_the_history_too_long() {
+    // The scripted replies report 3 input tokens, far below the agent's estimate. The fit learns that and
+    // counts the history low, so it leaves nothing out; the re-count after it counts with the plain estimate
+    // and stops the turn: "too long (about 1244 of 1024 tokens)". Remove the ignore when the library's
+    // re-count uses the same counter as the fit.
+    const TURNS: usize = 6;
+    let mut script = MockChatModel::new("tiny");
+    for _ in 0..TURNS {
+        script = script.reply(reply(&"word ".repeat(120)));
+    }
+    let mock = Arc::new(script);
+    let turns = long_chat(&mock, TURNS, 120).await;
+    for (n, events) in turns.iter().enumerate() {
+        assert_eq!(
+            last_stop(events),
+            &RawStop::Completed,
+            "turn {n}: {events:?}"
+        );
+    }
+}
