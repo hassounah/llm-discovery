@@ -34,7 +34,8 @@ pub const GENERATING: &str = "generating…";
 /// The spinner label when no first byte has come for a while.
 pub const LOADING: &str = "loading model…";
 /// Shown when the oldest text was dropped to stay under the cap.
-pub const TRIMMED: &str = "(earlier text is not shown; it is still sent with each message)";
+pub const TRIMMED: &str =
+    "(earlier text is not shown; on a small context window the model may not see it either)";
 /// The title when no model is set. Not reachable through the app; kept so the view cannot panic.
 pub const NO_MODEL: &str = "chat";
 /// The empty-transcript hint.
