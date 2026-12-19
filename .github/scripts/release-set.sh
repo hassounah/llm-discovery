@@ -3,7 +3,7 @@
 # Design: D38 (candidate list), D61 (published crates are verified, never trusted), TRD section 9.3.
 #
 #   release-set.sh candidates
-#       Prints "<name> <version> <tag>" per candidate, in the order core, client, TUI, agent-core, agent. A
+#       Prints "<name> <version> <tag>" per candidate, in the order core, client, agent-core, agent, TUI. A
 #       candidate is a package whose version is not on crates.io, or whose own tag points at $GITHUB_SHA.
 #       Each candidate's tag must be at $GITHUB_SHA (a bounded wait covers tags that are not visible yet),
 #       core and TUI must have the same version, the two agent crates must have the same version (they
@@ -227,8 +227,8 @@ dependency_req() {
     '[.packages[] | select(.name == $p) | .dependencies[]? | select(.name == $d and (.kind == null)) | .req] | if length == 1 then .[0] else empty end' <<<"$1" || exit 1
 }
 
-# The five packages as "<name> <version> <tag>", in release order (D58). The two agent crates share one
-# tag, as core and the TUI do.
+# The five packages as "<name> <version> <tag>", in release order (D126): the TUI is last because it
+# depends on the agent facade. The two agent crates share one tag, as core and the TUI do.
 packages() {
   local meta core client tui agent_core agent req
   meta=$(metadata) || exit 1
@@ -244,9 +244,9 @@ packages() {
   [ "$req" = "=$agent_core" ] || die "$AGENT requires $AGENT_CORE ${req:-nothing}, not exactly =$agent_core"
   echo "$CORE $core v$core"
   echo "$CLIENT $client $CLIENT-v$client"
-  echo "$TUI $tui v$tui"
   echo "$AGENT_CORE $agent_core $AGENT-v$agent_core"
   echo "$AGENT $agent $AGENT-v$agent"
+  echo "$TUI $tui v$tui"
 }
 
 # The commit a tag points at, or nothing when there is no such tag. `rev-parse --verify --quiet` exits 1
@@ -595,7 +595,8 @@ expect_server_saw() {
 ALL_THREE=$'llm-discovery 0.1.2 v0.1.2\nllm-discovery-client 0.1.0 llm-discovery-client-v0.1.0\nllm-discovery-tui 0.1.2 v0.1.2'
 AGENT_TAG=llm-discovery-agent-v0.1.0
 AGENT_PAIR=$'llm-discovery-agent-core 0.1.0 llm-discovery-agent-v0.1.0\nllm-discovery-agent 0.1.0 llm-discovery-agent-v0.1.0'
-ALL_FIVE="$ALL_THREE"$'\n'"$AGENT_PAIR"
+# The release order (D126): core, client, the agent pair, then the TUI.
+ALL_FIVE=$'llm-discovery 0.1.2 v0.1.2\nllm-discovery-client 0.1.0 llm-discovery-client-v0.1.0\n'"$AGENT_PAIR"$'\nllm-discovery-tui 0.1.2 v0.1.2'
 CASE=
 
 # world_unpublish <name> <version>: the crate is not on crates.io.

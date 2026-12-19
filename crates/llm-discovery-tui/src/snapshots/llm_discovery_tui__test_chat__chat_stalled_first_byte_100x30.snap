@@ -7,7 +7,7 @@ llm-discovery  done
 │  [x] TabbyAPI              ││You: hi                                                             │
 │  [x] KoboldCpp             ││                                                                    │
 │  [x] LocalAI               ││error: no reply after 600 s; the model may still be loading. Alt-A  │
-│  [x] LiteLLM               ││retries                                                             │
+│  [x] LiteLLM               ││or /retry retries                                                   │
 │  [x] Xinference            ││                                                                    │
 │  [x] SGLang                ││                                                                    │
 │  [x] Text Generation Infere││                                                                    │

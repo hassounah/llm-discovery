@@ -310,3 +310,134 @@ fn a_scan_runs_to_completion_and_quits_cleanly() {
     assert_eq!(s.wait_exit(), 0);
     assert_terminal_restored(&s.raw());
 }
+
+/// What the chat stub answers a chat request with: the first request streams "pong" and ends; every
+/// later one streams a first word and then holds the connection open, so Esc has something to stop.
+#[cfg(feature = "chat")]
+fn chat_stub() -> u16 {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let chats = Arc::new(AtomicUsize::new(0));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let chats = Arc::clone(&chats);
+            thread::spawn(move || {
+                let mut stream = stream;
+                let Some((path, body_len)) = read_head(&mut stream) else {
+                    return;
+                };
+                let mut body = vec![0u8; body_len];
+                let _ = stream.read_exact(&mut body);
+                let json = |text: &str| {
+                    format!(
+                        "{OK}content-type: application/json\r\ncontent-length: {}\r\n\r\n{text}",
+                        text.len()
+                    )
+                };
+                if path == "/v1/models" {
+                    let models = r#"{"object":"list","data":[{"id":"stub-model","object":"model","owned_by":"vllm","max_model_len":4096}]}"#;
+                    let _ = stream.write_all(json(models).as_bytes());
+                } else if path == "/v1/chat/completions" {
+                    let sse = format!("{OK}content-type: text/event-stream\r\n\r\n");
+                    let delta = |text: &str, finish: &str| {
+                        format!(
+                            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":{finish}}}]}}\n\n"
+                        )
+                    };
+                    let _ = stream.write_all(sse.as_bytes());
+                    if chats.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = stream.write_all(delta("pong", "null").as_bytes());
+                        let _ = stream.write_all(delta("", "\"stop\"").as_bytes());
+                        let _ = stream.write_all(b"data: [DONE]\n\n");
+                    } else {
+                        let _ = stream.write_all(delta("held", "null").as_bytes());
+                        let _ = stream.flush();
+                        // Bounded: the test never waits on this, and the thread ends on its own.
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Reads a request head: the path, and how many body bytes follow.
+#[cfg(feature = "chat")]
+fn read_head(stream: &mut std::net::TcpStream) -> Option<(String, usize)> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+        stream.read_exact(&mut byte).ok()?;
+        head.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let path = text.lines().next()?.split_whitespace().nth(1)?.to_owned();
+    let body_len = text
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    Some((path, body_len))
+}
+
+#[cfg(feature = "chat")]
+#[test]
+fn a_chat_streams_a_reply_and_esc_stops_a_held_one() {
+    let port = chat_stub();
+    let spec = format!("vllm={port}");
+    let mut s = Session::spawn_with_args(
+        &[
+            "127.0.0.1",
+            "--provider",
+            "vllm",
+            "--add-port",
+            &spec,
+            "--no-cache",
+        ],
+        &[],
+    );
+    s.expect("done: 1 endpoint, 1 model");
+    // The model is the second row of the results (the endpoint is the first).
+    s.send(b"\x1b[B");
+    s.send(b"\x1b[B");
+    thread::sleep(Duration::from_millis(100));
+    s.send(b"\r");
+    s.expect("Type a message and press Enter");
+    // The first turn streams "pong" and ends.
+    s.send(b"hi\r");
+    s.expect("AI: pong");
+    s.expect_gone("generating");
+    // The second turn is held open after its first word: Esc stops it.
+    s.send(b"again\r");
+    s.expect("AI: held");
+    s.expect("generating");
+    thread::sleep(ESC_GAP);
+    s.send(b"\x1b");
+    s.expect("stopped");
+    s.expect_gone("generating");
+    assert!(s.is_running(), "Esc quit the program");
+    // Alt-A runs the last message again (held again), and Esc stops that one too.
+    s.send(b"\x1ba");
+    s.expect("generating");
+    thread::sleep(ESC_GAP);
+    s.send(b"\x1b");
+    s.expect_gone("generating");
+    assert!(s.is_running(), "Esc quit the program");
+    s.send(b"\x03");
+    assert_eq!(s.wait_exit(), 0);
+    assert_terminal_restored(&s.raw());
+}

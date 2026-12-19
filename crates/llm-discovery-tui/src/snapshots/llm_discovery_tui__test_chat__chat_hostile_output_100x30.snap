@@ -8,8 +8,8 @@ llm-discovery  done
 │  [x] KoboldCpp             ││                                                                    │
 │  [x] LocalAI               ││AI: ·[2Jclearrtl·bellzero                                           │
 │  [x] LiteLLM               ││                                                                    │
-│  [x] Xinference            ││Tool: model requested `get·[31m_weather({"city":"·]0;title·Oslo"})` │
-│  [x] SGLang                ││· tools are not run in this pane                                    │
+│  [x] Xinference            ││get·[31m_weather·]0;title·Oslo                                      │
+│  [x] SGLang                ││                                                                    │
 │  [x] Text Generation Infere││                                                                    │
 │  [x] llama.cpp             ││                                                                    │
 │  [x] vLLM                  ││                                                                    │

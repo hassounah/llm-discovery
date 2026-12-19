@@ -84,17 +84,18 @@ impl SafeText {
     }
 }
 
-/// Why a reply ended, as a backend reports it.
+/// How a turn ended, as a backend words it (§3.8). The strings are already the TUI's own wording, but
+/// they can still hold server text, so [`forward`] sanitizes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RawFinish {
-    /// The model finished.
-    Stop,
-    /// The reply hit the token limit.
-    Length,
-    /// The model asked for tool calls.
-    ToolCalls,
-    /// Anything else, as the server worded it.
-    Other(String),
+pub enum RawStop {
+    /// The reply finished. Nothing to say beyond the usage.
+    Completed,
+    /// The turn was stopped on purpose.
+    Stopped,
+    /// The turn ended with something worth a line, but it is not an error.
+    Note(String),
+    /// The turn ended in a failure, drawn as an error.
+    Failure(String),
 }
 
 /// What a backend sends, unsanitized.
@@ -104,17 +105,19 @@ pub enum RawEvent {
     Text(String),
     /// A piece of the model's reasoning.
     Reasoning(String),
-    /// A tool the model asked for. The pane does not run tools.
-    ToolCall {
-        /// The tool name.
-        name: String,
-        /// The arguments, as JSON text.
-        arguments: String,
+    /// A model step begins: the pane marks where its output starts.
+    StepStarted,
+    /// The step's output is dropped and the step starts over.
+    StepReset {
+        /// Why, as a line for the transcript.
+        note: String,
     },
-    /// The reply ended.
+    /// A line from the turn (a retry, a window fit, a warning).
+    Note(String),
+    /// The turn ended.
     Done {
-        /// Why.
-        finish: RawFinish,
+        /// How.
+        stop: RawStop,
         /// Token counts, when the server gave them.
         usage: Option<Usage>,
     },
@@ -131,17 +134,17 @@ pub struct Usage {
     pub output: u64,
 }
 
-/// Why a reply ended, safe to draw.
+/// How a turn ended, safe to draw.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Finish {
-    /// The model finished.
-    Stop,
-    /// The reply hit the token limit.
-    Length,
-    /// The model asked for tool calls.
-    ToolCalls,
-    /// Anything else.
-    Other(SafeText),
+pub enum Stop {
+    /// The reply finished.
+    Completed,
+    /// The turn was stopped on purpose.
+    Stopped,
+    /// A line about how the turn ended.
+    Note(SafeText),
+    /// The turn failed.
+    Failure(SafeText),
 }
 
 /// A message from a turn, safe to draw.
@@ -151,17 +154,19 @@ pub enum ChatMsg {
     Text(SafeText),
     /// A piece of the model's reasoning.
     Reasoning(SafeText),
-    /// A tool the model asked for.
-    ToolCall {
-        /// The tool name.
-        name: SafeText,
-        /// The arguments.
-        arguments: SafeText,
-    },
-    /// The reply ended.
-    Done {
+    /// A model step begins.
+    StepStarted,
+    /// The step's output is dropped and the step starts over, with this note.
+    StepReset {
         /// Why.
-        finish: Finish,
+        note: SafeText,
+    },
+    /// A line from the turn.
+    Note(SafeText),
+    /// The turn ended.
+    Done {
+        /// How.
+        stop: Stop,
         /// Token counts, when the server gave them.
         usage: Option<Usage>,
     },
@@ -186,16 +191,17 @@ impl RawEvent {
         match self {
             Self::Text(s) => ChatMsg::Text(SafeText::multiline(&s)),
             Self::Reasoning(s) => ChatMsg::Reasoning(SafeText::multiline(&s)),
-            Self::ToolCall { name, arguments } => ChatMsg::ToolCall {
-                name: SafeText::line(&name),
-                arguments: SafeText::multiline(&arguments),
+            Self::StepStarted => ChatMsg::StepStarted,
+            Self::StepReset { note } => ChatMsg::StepReset {
+                note: SafeText::line(&note),
             },
-            Self::Done { finish, usage } => ChatMsg::Done {
-                finish: match finish {
-                    RawFinish::Stop => Finish::Stop,
-                    RawFinish::Length => Finish::Length,
-                    RawFinish::ToolCalls => Finish::ToolCalls,
-                    RawFinish::Other(s) => Finish::Other(SafeText::line(&s)),
+            Self::Note(s) => ChatMsg::Note(SafeText::line(&s)),
+            Self::Done { stop, usage } => ChatMsg::Done {
+                stop: match stop {
+                    RawStop::Completed => Stop::Completed,
+                    RawStop::Stopped => Stop::Stopped,
+                    RawStop::Note(s) => Stop::Note(SafeText::line(&s)),
+                    RawStop::Failure(s) => Stop::Failure(SafeText::line(&s)),
                 },
                 usage,
             },
@@ -291,60 +297,105 @@ mod tests {
             ChatMsg::Reasoning(SafeText::multiline("x·[2Jy"))
         );
         assert_eq!(
-            RawEvent::ToolCall {
-                name: format!("a\n{ESC}b"),
-                arguments: format!("{{\"k\":\n\"{ESC}v\"}}"),
-            }
-            .sanitize(),
-            ChatMsg::ToolCall {
-                name: SafeText::line("a··b"),
-                arguments: SafeText::multiline("{\"k\":\n\"·v\"}"),
-            }
-        );
-        assert_eq!(
             RawEvent::Error(hostile.clone()).sanitize(),
             ChatMsg::Error(SafeText::line("x·[2Jy"))
         );
-        let ChatMsg::Done { finish, usage } = (RawEvent::Done {
-            finish: RawFinish::Other(hostile),
-            usage: Some(Usage {
-                input: 3,
-                output: 4,
-            }),
-        })
-        .sanitize() else {
-            panic!("not a Done");
-        };
-        assert_eq!(finish, Finish::Other(SafeText::line("x·[2Jy")));
         assert_eq!(
-            usage,
-            Some(Usage {
-                input: 3,
-                output: 4
-            })
+            RawEvent::Note(hostile.clone()).sanitize(),
+            ChatMsg::Note(SafeText::line("x·[2Jy"))
         );
+        assert_eq!(
+            RawEvent::StepReset {
+                note: hostile.clone()
+            }
+            .sanitize(),
+            ChatMsg::StepReset {
+                note: SafeText::line("x·[2Jy")
+            }
+        );
+        assert_eq!(RawEvent::StepStarted.sanitize(), ChatMsg::StepStarted);
+        let usage = Some(Usage {
+            input: 3,
+            output: 4,
+        });
+        for (raw, safe) in [
+            (
+                RawStop::Note(hostile.clone()),
+                Stop::Note(SafeText::line("x·[2Jy")),
+            ),
+            (
+                RawStop::Failure(hostile.clone()),
+                Stop::Failure(SafeText::line("x·[2Jy")),
+            ),
+        ] {
+            assert_eq!(
+                RawEvent::Done { stop: raw, usage }.sanitize(),
+                ChatMsg::Done { stop: safe, usage }
+            );
+        }
     }
 
     #[test]
-    fn finish_reasons_map_one_to_one() {
+    fn stops_map_one_to_one() {
         for (raw, safe) in [
-            (RawFinish::Stop, Finish::Stop),
-            (RawFinish::Length, Finish::Length),
-            (RawFinish::ToolCalls, Finish::ToolCalls),
+            (RawStop::Completed, Stop::Completed),
+            (RawStop::Stopped, Stop::Stopped),
+            (RawStop::Note("n".into()), Stop::Note(SafeText::line("n"))),
+            (
+                RawStop::Failure("f".into()),
+                Stop::Failure(SafeText::line("f")),
+            ),
         ] {
             let msg = RawEvent::Done {
-                finish: raw,
+                stop: raw,
                 usage: None,
             }
             .sanitize();
             assert_eq!(
                 msg,
                 ChatMsg::Done {
-                    finish: safe,
+                    stop: safe,
                     usage: None
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn forward_passes_notes_and_steps_and_stops_after_a_done_failure() {
+        let (raw_tx, raw_rx) = mpsc::channel(8);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        for event in [
+            RawEvent::StepStarted,
+            RawEvent::Note("n".into()),
+            RawEvent::StepReset { note: "r".into() },
+            RawEvent::Done {
+                stop: RawStop::Failure("f".into()),
+                usage: None,
+            },
+            RawEvent::Text("late".into()),
+        ] {
+            raw_tx.send(event).await.unwrap();
+        }
+        forward(3, raw_rx, out_tx).await;
+        let mut got = Vec::new();
+        while let Some(envelope) = out_rx.recv().await {
+            got.push(envelope.msg);
+        }
+        assert_eq!(
+            got,
+            [
+                ChatMsg::StepStarted,
+                ChatMsg::Note(SafeText::line("n")),
+                ChatMsg::StepReset {
+                    note: SafeText::line("r")
+                },
+                ChatMsg::Done {
+                    stop: Stop::Failure(SafeText::line("f")),
+                    usage: None
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -357,7 +408,7 @@ mod tests {
             .unwrap();
         raw_tx
             .send(RawEvent::Done {
-                finish: RawFinish::Stop,
+                stop: RawStop::Completed,
                 usage: None,
             })
             .await

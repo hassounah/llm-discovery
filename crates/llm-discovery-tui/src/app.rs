@@ -14,7 +14,6 @@ use llm_discovery::{
 
 use crate::advice;
 use crate::cache::{Cache, CacheEntry};
-use crate::chat::ChatTurn;
 use crate::chat::state::{ChatState, Outcome};
 use crate::chat::task::ChatEnvelope;
 use crate::clipboard::Toast;
@@ -168,18 +167,18 @@ pub enum Effect {
     CancelScan,
     /// Copy the selection: the loop asks [`App::copy_payload`] what to copy.
     Copy,
-    /// The chat was opened: the loop works out the key notice (D34).
+    /// The chat was opened: the loop works out the key (D34, D128) and opens or reuses its conversation.
     OpenChat,
-    /// Start a turn for the last user message: the loop stops any running one first, then starts a
-    /// turn from [`App::chat_history`] with [`App::chat_generation`].
+    /// Start a turn for the last user message ([`App::chat_last_user`]): the loop stops any running one
+    /// first, then starts a turn with [`App::chat_generation`].
     SendChat,
-    /// Same as `SendChat`, from the retry key.
+    /// Same as `SendChat`, from the retry key: the turn runs the last message again.
     RetryChat,
     /// Stop the running turn.
     CancelChat,
-    /// The chat was closed: stop any running turn.
+    /// The chat was closed: stop any running turn. The conversation is kept.
     CloseChat,
-    /// The conversation was cleared: stop any running turn.
+    /// The conversation was cleared: drop the running turn and start a fresh session.
     ClearChat,
     /// Reasoning was shown or hidden. Nothing to do but redraw.
     ToggleReasoning,
@@ -725,10 +724,16 @@ impl App {
         self.chat.as_ref().map_or(0, ChatState::generation)
     }
 
-    /// The turns to send for the open chat.
+    /// The (origin, model id) of the open chat: what the loop keys its conversations by.
     #[must_use]
-    pub fn chat_history(&self) -> &[ChatTurn] {
-        self.chat.as_ref().map_or(&[], ChatState::history)
+    pub fn chat_key(&self) -> Option<&(String, String)> {
+        self.chat_key.as_ref()
+    }
+
+    /// The last message sent in the open chat: what a turn starts from.
+    #[must_use]
+    pub fn chat_last_user(&self) -> Option<&str> {
+        self.chat.as_ref().and_then(ChatState::last_user)
     }
 
     /// Applies a message from the chat turn. A message from another generation, or for a chat that is
@@ -745,6 +750,14 @@ impl App {
     pub fn set_chat_notice(&mut self, notice: Option<&str>) {
         if let Some(chat) = &mut self.chat {
             chat.set_notice(notice);
+            self.dirty = true;
+        }
+    }
+
+    /// Adds a note to the open chat's transcript.
+    pub fn push_chat_note(&mut self, note: &str) {
+        if let Some(chat) = &mut self.chat {
+            chat.push_note(note);
             self.dirty = true;
         }
     }

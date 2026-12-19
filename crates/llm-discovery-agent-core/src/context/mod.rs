@@ -722,6 +722,14 @@ pub trait ContextManager: Send + Sync {
         None
     }
 
+    /// The counter the manager fits `slot` with, calibrated by what servers reported (D37). The re-count of
+    /// D89 counts with it when no custom counter is installed, so a request the fit let through at the
+    /// calibrated count is not refused at the plain estimate (D130). `None` means the plain heuristic.
+    #[cfg(feature = "context")]
+    fn calibrated_counter(&self, _slot: &ModelSlot) -> Option<HeuristicCounter> {
+        None
+    }
+
     /// Forgets the window learned for `slot`, so the next fit starts from what the slot reports again. A learned
     /// window only ever shrinks (D40), so call this when the server behind the slot changed (a new model loaded
     /// at the same address, a refreshed record). The default forgets nothing.
@@ -753,6 +761,11 @@ impl<T: ContextManager + ?Sized> ContextManager for Arc<T> {
     #[cfg(feature = "context")]
     fn learned_window(&self, slot: &ModelSlot) -> Option<u64> {
         (**self).learned_window(slot)
+    }
+
+    #[cfg(feature = "context")]
+    fn calibrated_counter(&self, slot: &ModelSlot) -> Option<HeuristicCounter> {
+        (**self).calibrated_counter(slot)
     }
 
     #[cfg(feature = "context")]

@@ -24,7 +24,7 @@ when nothing shows up.
 
 | Feature | Default | What it does |
 |---|---|---|
-| `chat` | yes | Press Enter on a model to chat with it, through [`llm-discovery-client`](https://crates.io/crates/llm-discovery-client). It adds an HTTP, TLS and JSON client stack to the binary, so the binary is noticeably larger. |
+| `chat` | yes | Press Enter on a model to chat with it, through [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent) (no tools). It adds an HTTP, TLS and JSON client stack to the binary, so the binary is noticeably larger. |
 
 Install without it for a scan-and-browse binary: `cargo install --locked llm-discovery-tui --no-default-features`.
 With the feature off, Enter on a model opens no pane and shows "chat is not built in; reinstall with `cargo install llm-discovery-tui`".
@@ -142,6 +142,22 @@ no key prompt. A key is sent only to the server the scan sent it to, and never o
 certificate was not verified (the pane says so; pass `--ca-file PATH` to trust that server, then reopen
 the chat). `--insecure` accepts an unverified certificate only for servers the scan could not verify, and
 never lets a key go with it.
+
+The chat runs on [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent) with no tools: the
+model cannot run anything on your machine. Nothing is written to disk, and closing the program ends the
+conversation. Closing a chat with Ctrl-D keeps its conversation, so reopening it carries on.
+
+- **Context window.** Older messages are left out of a request when the conversation outgrows the model's
+  window, and the pane says so in a note the first time. A server that does not report its window is
+  assumed to have 4096 tokens, so a long chat with such a model starts leaving things out early. Start the
+  TUI with `--context-length TOKENS` to set the size (at least 1); it replaces the size the server
+  reports, so set it no larger than the server really serves.
+- **Reasoning.** Text a model writes between `<think>` and `</think>` is shown as reasoning, which is hidden
+  until you press Alt-S.
+- **Retries.** A failed request is tried up to three times in all, with a note before each new try ("trying
+  again in 2s (attempt 2 of 3)"). A model that is still loading gets up to ten minutes per try to start its
+  reply, so a model that never answers holds the pane for up to about half an hour; Esc stops it at any time. Alt-A asks the same question again, and the model sees it once, without the
+  replies it replaces.
 
 Plain keys are typed text; commands are Ctrl-D, Esc and exactly-Alt chords. Alt chords need the terminal to
 send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwise type `/help`.

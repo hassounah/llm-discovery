@@ -617,6 +617,15 @@ impl ContextManager for StagedContext {
         self.state().slots.get(&slot_key(slot))?.learned
     }
 
+    fn calibrated_counter(&self, slot: &ModelSlot) -> Option<HeuristicCounter> {
+        let known = self.state().slots.get(&slot_key(slot)).copied()?;
+        Some(
+            known
+                .calibration
+                .counter(self.config.media_tokens, self.config.heuristic_padding),
+        )
+    }
+
     fn forget_learned(&self, slot: &ModelSlot) {
         if let Some(entry) = self.state().slots.get_mut(&slot_key(slot)) {
             entry.learned = None;

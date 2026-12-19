@@ -1247,7 +1247,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
         // the re-count after the hooks uses the window the fit used, a learned one included (D40, D89)
         #[cfg(feature = "context")]
         if let (Some(manager), Some(limit)) = (&self.agent.context, self.limit.take()) {
-            self.limit = Some(limit.with_learned(manager.learned_window(&self.slot)));
+            self.limit = Some(
+                limit
+                    .with_learned(manager.learned_window(&self.slot))
+                    .with_calibrated(manager.calibrated_counter(&self.slot)),
+            );
         }
         if self.stop.is_cancelled() {
             return Some(Ending::Stop(StopReason::Cancelled {

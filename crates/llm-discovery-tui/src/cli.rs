@@ -105,6 +105,10 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub ca_file: Option<PathBuf>,
 
+    /// The model's context window in tokens for chat; it replaces the size the server reports.
+    #[arg(long, value_name = "TOKENS", value_parser = parse_context_length)]
+    pub context_length: Option<u64>,
+
     /// Allow public addresses.
     #[arg(long)]
     pub allow_public: bool,
@@ -140,6 +144,15 @@ impl Cli {
     pub fn targets_text(&self) -> Option<String> {
         let joined = self.targets.join(" ");
         (!joined.trim().is_empty()).then_some(joined)
+    }
+}
+
+/// `--context-length`: a whole number of tokens, at least 1, with an error the user can act on.
+fn parse_context_length(text: &str) -> Result<u64, String> {
+    match text.parse::<u64>() {
+        Ok(0) => Err("must be at least 1".to_owned()),
+        Ok(tokens) => Ok(tokens),
+        Err(_) => Err("must be a whole number of tokens, such as 8192".to_owned()),
     }
 }
 
@@ -226,6 +239,30 @@ mod tests {
         );
         assert!(cli.scan && cli.insecure && cli.allow_public && cli.no_cache);
         assert!(cli.no_color && cli.yes && cli.progress);
+    }
+
+    #[test]
+    fn the_context_length_is_a_positive_token_count() {
+        assert_eq!(parse(&[]).expect("parse").context_length, None);
+        let cli = parse(&["--context-length", "8192"]).expect("parse");
+        assert_eq!(cli.context_length, Some(8192));
+        for bad in ["0", "-1", "lots", ""] {
+            let err = parse(&["--context-length", bad]).expect_err("must fail");
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+        let zero = parse(&["--context-length", "0"]).expect_err("must fail");
+        assert!(zero.to_string().contains("must be at least 1"), "{zero}");
+        let text = parse(&["--context-length", "lots"]).expect_err("must fail");
+        assert!(
+            text.to_string().contains("whole number of tokens"),
+            "{text}"
+        );
+        assert_eq!(
+            parse(&["--context-length"])
+                .expect_err("needs a value")
+                .exit_code(),
+            2
+        );
     }
 
     #[test]

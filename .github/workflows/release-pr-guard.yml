@@ -113,7 +113,7 @@ jobs:
       # A manifest can run code (`build = "..."`, `[patch]`, features, profiles), so a changed
       # manifest may differ from main only in a version string: the root `[workspace.package]`
       # version; the version requirement on the `llm-discovery` dependency line in the TUI and
-      # xtask manifests, and on the TUI's `llm-discovery-client` line; in the client manifest the
+      # xtask manifests, and on the TUI's `llm-discovery-agent` line; in the client manifest the
       # `[package]` version and the version requirement on its `llm-discovery` lines (in
       # `[dependencies]` and `[dev-dependencies]` only, the client's dev-dependency carries one too);
       # in the agent-core manifest the `[package]` version and the requirement on its `llm-discovery`
@@ -136,7 +136,7 @@ jobs:
                      section == "[workspace.package]" && /^version = "[0-9A-Za-z.+-]+"$/ { print "version = \"X\""; next }
                      { print }' ;;
               crates/llm-discovery-tui/Cargo.toml)
-                awk '/^llm-discovery = [{]/ || /^llm-discovery-client = [{]/ {
+                awk '/^llm-discovery = [{]/ || /^llm-discovery-agent = [{]/ {
                        sub(/version = "=[0-9A-Za-z.+-]+"/, "version = \"=X\"")
                        sub(/version = "[0-9A-Za-z.+-]+"/, "version = \"X\"")
                      }

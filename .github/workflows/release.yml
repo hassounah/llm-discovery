@@ -1,7 +1,7 @@
 name: Release
 
 # Publishes the crates of the tagged commit that are not on crates.io yet, in the order `llm-discovery`,
-# `llm-discovery-client`, `llm-discovery-tui`, `llm-discovery-agent-core`, `llm-discovery-agent`, and
+# `llm-discovery-client`, `llm-discovery-agent-core`, `llm-discovery-agent`, `llm-discovery-tui`, and
 # verifies the digest and owners of any that already are. See RELEASING.md.
 #
 # Started by a `vX.Y.Z` tag (core and TUI), an `llm-discovery-client-vX.Y.Z` tag (client) or an
@@ -307,7 +307,7 @@ jobs:
             echo "::error::the digest list is empty"
             exit 1
           fi
-          for name in llm-discovery llm-discovery-client llm-discovery-tui llm-discovery-agent-core llm-discovery-agent; do
+          for name in llm-discovery llm-discovery-client llm-discovery-agent-core llm-discovery-agent llm-discovery-tui; do
             if grep -Eq "^$name-[0-9]" <<<"$EXPECTED"; then
               args+=(-p "$name")
             fi
@@ -326,7 +326,7 @@ jobs:
         env:
           EXPECTED: ${{ needs.digest.outputs.sums }}
         run: |
-          for name in llm-discovery llm-discovery-client llm-discovery-tui llm-discovery-agent-core llm-discovery-agent; do
+          for name in llm-discovery llm-discovery-client llm-discovery-agent-core llm-discovery-agent llm-discovery-tui; do
             line=$(grep -E "^$name-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$" <<<"$EXPECTED" || true)
             [ -n "$line" ] || continue
             if [ "$(wc -l <<<"$line")" -ne 1 ]; then
@@ -401,7 +401,7 @@ jobs:
             exit 1
           fi
           handled=0
-          for name in llm-discovery llm-discovery-client llm-discovery-tui llm-discovery-agent-core llm-discovery-agent; do
+          for name in llm-discovery llm-discovery-client llm-discovery-agent-core llm-discovery-agent llm-discovery-tui; do
             line=$(grep -E "^$name-[0-9]+\.[0-9]+\.[0-9]+[^ ]* [0-9a-f]{64}$" <<<"$EXPECTED" || true)
             [ -n "$line" ] || continue
             read -r key digest <<<"$line"

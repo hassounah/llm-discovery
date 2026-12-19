@@ -1,6 +1,7 @@
 //! The one `select!` loop (TRD 3.7.5): terminal events, the bounded `AppMsg` channel and a 33 ms
 //! tick. The screen is redrawn on a tick, and only when the state is dirty.
 
+use std::collections::HashMap;
 use std::io;
 use std::time::Instant;
 
@@ -14,7 +15,10 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{App, CopyPayload, Effect};
 use crate::chat::task::{ChatEnvelope, forward as forward_chat};
-use crate::chat::{ChatBackend, ChatHandle, DISABLED_MESSAGE, DisabledBackend, key_choice};
+use crate::chat::{
+    ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DisabledBackend, Rebound, TurnRequest,
+    key_choice,
+};
 use crate::clipboard::Toast;
 use crate::forwarder::TICK;
 use crate::msg::{CHANNEL_CAPACITY, Envelope};
@@ -60,8 +64,17 @@ struct ChatRun {
 }
 
 impl ChatRun {
+    /// Esc, retry and close: the turn is asked to end and records how (D118), and its events are
+    /// dropped from here on.
     fn stop(mut self) {
-        self.handle.cancel();
+        self.handle.stop();
+        self.forwarder.abort();
+    }
+
+    /// Quit and clear: the turn is asked to stop and then killed. Nothing it would record is kept.
+    fn abort(mut self) {
+        self.handle.stop();
+        self.handle.abort();
         self.forwarder.abort();
     }
 }
@@ -72,21 +85,74 @@ fn stop_chat(run: &mut Option<ChatRun>) {
     }
 }
 
-/// Starts the turn the chat state has asked for. The old turn, if any, stops first.
-fn start_turn(
-    app: &mut App,
-    hooks: &dyn Hooks,
-    tx: &mpsc::Sender<ChatEnvelope>,
-    run: &mut Option<ChatRun>,
-) {
-    stop_chat(run);
-    let Some(model) = app.chat_model.clone() else {
+fn abort_chat(run: &mut Option<ChatRun>) {
+    if let Some(run) = run.take() {
+        run.abort();
+    }
+}
+
+/// The conversations of this run, by (origin, model id). A closed chat keeps its conversation, so
+/// reopening it restores the session along with the transcript (D115). They live here and not in `App`,
+/// which is plain data: a conversation holds a key and async handles.
+type Conversations = HashMap<(String, String), Box<dyn Conversation>>;
+
+/// What the transcript says when a rebind started a new conversation.
+const RESTARTED_NOTE: &str =
+    "this server changed since the last message; the conversation was restarted";
+
+/// The chat was opened: works out the key once (D34, D128), then opens the conversation for the model
+/// or reuses the one it has. A record or key that changed since (after a rescan) is rebound; the
+/// session is kept unless the server's trust facts changed.
+fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations) {
+    let (Some(model), Some(id)) = (app.chat_model.clone(), app.chat_key().cloned()) else {
         return;
     };
     let choice = key_choice::choose(&model, |name| hooks.env(name));
     app.set_chat_notice(choice.notice.as_deref());
     let key = choice.key.map(key_choice::ChatKey::into_string);
-    match hooks.chat().start(&model, key, app.chat_history()) {
+    match conversations.get_mut(&id) {
+        Some(conversation) if conversation.matches(&model, key.as_deref()) => {}
+        Some(conversation) => {
+            if conversation.rebind(&model, key) == Rebound::Restarted {
+                // The old transcript stays on screen, so say that the model no longer has it.
+                app.push_chat_note(RESTARTED_NOTE);
+            }
+        }
+        None => {
+            conversations.insert(id, hooks.chat().open(&model, key));
+        }
+    }
+}
+
+/// Starts the turn the chat state has asked for: the last message, sent again when `retry`. The old
+/// turn, if any, stops first.
+fn start_turn(
+    app: &mut App,
+    hooks: &dyn Hooks,
+    tx: &mpsc::Sender<ChatEnvelope>,
+    run: &mut Option<ChatRun>,
+    conversations: &mut Conversations,
+    retry: bool,
+) {
+    stop_chat(run);
+    let (Some(id), Some(text)) = (
+        app.chat_key().cloned(),
+        app.chat_last_user().map(str::to_owned),
+    ) else {
+        return;
+    };
+    if !conversations.contains_key(&id) {
+        open_chat(app, hooks, conversations);
+    }
+    let Some(conversation) = conversations.get_mut(&id) else {
+        return;
+    };
+    let turn = if retry {
+        TurnRequest::Retry { text }
+    } else {
+        TurnRequest::Send(text)
+    };
+    match conversation.start(turn) {
         Ok(mut handle) => {
             let events = handle.take_events();
             let forwarder = tokio::spawn(forward_chat(app.chat_generation(), events, tx.clone()));
@@ -175,6 +241,7 @@ where
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (chat_tx, mut chat_rx) = mpsc::channel(CHAT_CHANNEL_CAPACITY);
     let mut chat_run: Option<ChatRun> = None;
+    let mut conversations = Conversations::new();
     let mut handle: Option<ScanHandle> = None;
     let mut stats = Stats { draws: 0 };
     if auto_start && app.request_start() == Effect::StartScan {
@@ -190,17 +257,26 @@ where
                     Effect::OpenChat if !hooks.chat().available() => {
                         app.chat_unavailable(DISABLED_MESSAGE);
                     }
-                    Effect::OpenChat => {
-                        if let Some(model) = &app.chat_model {
-                            let notice = key_choice::choose(model, |name| hooks.env(name)).notice;
-                            app.set_chat_notice(notice.as_deref());
+                    Effect::OpenChat => open_chat(app, &*hooks, &mut conversations),
+                    effect @ (Effect::SendChat | Effect::RetryChat) => {
+                        start_turn(
+                            app,
+                            &*hooks,
+                            &chat_tx,
+                            &mut chat_run,
+                            &mut conversations,
+                            effect == Effect::RetryChat,
+                        );
+                    }
+                    Effect::CancelChat | Effect::CloseChat => stop_chat(&mut chat_run),
+                    Effect::ClearChat => {
+                        abort_chat(&mut chat_run);
+                        if let Some(conversation) = app
+                            .chat_key()
+                            .and_then(|id| conversations.get_mut(id))
+                        {
+                            conversation.clear();
                         }
-                    }
-                    Effect::SendChat | Effect::RetryChat => {
-                        start_turn(app, &*hooks, &chat_tx, &mut chat_run);
-                    }
-                    Effect::CancelChat | Effect::CloseChat | Effect::ClearChat => {
-                        stop_chat(&mut chat_run);
                     }
                     Effect::ToggleReasoning => {}
                     Effect::StartScan => begin(app, start, &tx, &mut handle),
@@ -277,7 +353,7 @@ fn finish(
     if let Some(h) = handle {
         (h.cancel)();
     }
-    stop_chat(&mut chat_run);
+    abort_chat(&mut chat_run);
     result
 }
 
@@ -664,45 +740,97 @@ mod chat_tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::chat::ChatTurn;
     use crate::chat::task::RawEvent;
     use crate::style::ColorMode;
     use crate::test_results::found;
 
     /// Counts a turn's task going away, however it ends.
-    struct Guard(Arc<AtomicUsize>);
+    struct Guard(Arc<Counts>);
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.0.ended.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    /// A backend that starts a task which says "partial" and then never finishes.
+    /// What the scripted backend saw.
     #[derive(Default)]
-    struct Scripted {
-        starts: Arc<AtomicUsize>,
-        ended: Arc<AtomicUsize>,
-        history_lens: Arc<std::sync::Mutex<Vec<usize>>>,
+    struct Counts {
+        opens: AtomicUsize,
+        starts: AtomicUsize,
+        ended: AtomicUsize,
+        stops: AtomicUsize,
+        clears: AtomicUsize,
+        rebinds: AtomicUsize,
+        requests: std::sync::Mutex<Vec<TurnRequest>>,
+        /// What `matches` answers.
+        matching: std::sync::atomic::AtomicBool,
+        /// Whether `rebind` restarts the conversation.
+        restarting: std::sync::atomic::AtomicBool,
+    }
+
+    /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
+    struct Scripted(Arc<Counts>);
+
+    impl Scripted {
+        fn new() -> Self {
+            let counts = Counts::default();
+            counts.matching.store(true, Ordering::SeqCst);
+            Self(Arc::new(counts))
+        }
     }
 
     impl ChatBackend for Scripted {
-        fn start(
-            &self,
-            _: &DiscoveredModel,
-            _: Option<String>,
-            history: &[ChatTurn],
-        ) -> Result<ChatHandle, String> {
-            self.starts.fetch_add(1, Ordering::SeqCst);
-            self.history_lens.lock().expect("lock").push(history.len());
+        fn open(&self, _: &DiscoveredModel, _: Option<String>) -> Box<dyn Conversation> {
+            self.0.opens.fetch_add(1, Ordering::SeqCst);
+            Box::new(ScriptedChat(Arc::clone(&self.0)))
+        }
+    }
+
+    struct ScriptedChat(Arc<Counts>);
+
+    impl Conversation for ScriptedChat {
+        fn start(&mut self, turn: TurnRequest) -> Result<ChatHandle, String> {
+            self.0.starts.fetch_add(1, Ordering::SeqCst);
+            self.0.requests.lock().expect("lock").push(turn);
             let (tx, rx) = mpsc::channel(8);
-            let guard = Guard(Arc::clone(&self.ended));
+            let guard = Guard(Arc::clone(&self.0));
+            let stopped = Arc::new(tokio::sync::Notify::new());
+            let wait = Arc::clone(&stopped);
             let task = tokio::spawn(async move {
                 let _guard = guard;
                 let _ = tx.send(RawEvent::Text("partial".into())).await;
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                    () = wait.notified() => {}
+                }
             });
-            Ok(ChatHandle::new(rx, Some(task.abort_handle())))
+            let counts = Arc::clone(&self.0);
+            Ok(ChatHandle::with_stop(
+                rx,
+                Box::new(move || {
+                    counts.stops.fetch_add(1, Ordering::SeqCst);
+                    stopped.notify_one();
+                }),
+                Some(task.abort_handle()),
+            ))
+        }
+
+        fn clear(&mut self) {
+            self.0.clears.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn matches(&self, _: &DiscoveredModel, _: Option<&str>) -> bool {
+            self.0.matching.load(Ordering::SeqCst)
+        }
+
+        fn rebind(&mut self, _: &DiscoveredModel, _: Option<String>) -> Rebound {
+            self.0.rebinds.fetch_add(1, Ordering::SeqCst);
+            if self.0.restarting.load(Ordering::SeqCst) {
+                Rebound::Restarted
+            } else {
+                Rebound::Kept
+            }
         }
     }
 
@@ -737,6 +865,13 @@ mod chat_tests {
 
     /// Plays `keys` (a pause after each) into a loop over the found app, then returns the hooks.
     async fn play(keys: Vec<Event>) -> ChatHooks {
+        let mut hooks = ChatHooks(Scripted::new());
+        play_with(&mut hooks, keys).await;
+        hooks
+    }
+
+    /// Plays `keys` into a loop over the found app with `hooks`, and returns the app as it ended.
+    async fn play_with(hooks: &mut dyn Hooks, keys: Vec<Event>) -> App {
         let (tx, rx) = mpsc::unbounded_channel();
         let driver = tokio::spawn(async move {
             for k in keys {
@@ -746,7 +881,6 @@ mod chat_tests {
         });
         let mut app = found(100, 30);
         app.focus = crate::app::Focus::Results;
-        let mut hooks = ChatHooks(Scripted::default());
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
         let mut starter = |_: &App, _: mpsc::Sender<Envelope>, _: u64| {
             Err(StartError {
@@ -762,14 +896,14 @@ mod chat_tests {
                 rx.recv().await.map(|e| (Ok(e), rx))
             })),
             &mut starter,
-            &mut hooks,
+            hooks,
             false,
         )
         .await
         .expect("run");
         driver.abort();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        hooks
+        app
     }
 
     /// Down, Down, Enter opens the first model's chat; then "hi" and Enter send it.
@@ -789,28 +923,210 @@ mod chat_tests {
         let mut keys = open_and_send();
         keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
         let hooks = play(keys).await;
-        assert_eq!(hooks.0.starts.load(Ordering::SeqCst), 1);
-        assert_eq!(hooks.0.ended.load(Ordering::SeqCst), 1, "the task is gone");
+        assert_eq!(hooks.0.0.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hooks.0.0.ended.load(Ordering::SeqCst),
+            1,
+            "the task is gone"
+        );
     }
 
     #[tokio::test]
-    async fn alt_a_during_a_stream_cancels_the_turn_and_resends() {
+    async fn alt_a_during_a_stream_stops_the_turn_and_retries_the_same_message() {
         let mut keys = open_and_send();
         keys.push(press(KeyCode::Char('a'), KeyModifiers::ALT));
         keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
         let hooks = play(keys).await;
+        let counts = &hooks.0.0;
         assert_eq!(
-            hooks.0.starts.load(Ordering::SeqCst),
+            counts.starts.load(Ordering::SeqCst),
             2,
-            "sent, then resent"
+            "sent, then retried"
         );
         assert_eq!(
-            hooks.0.ended.load(Ordering::SeqCst),
+            counts.ended.load(Ordering::SeqCst),
             2,
-            "the first turn was cancelled, the second ended with the quit"
+            "the first turn was stopped, the second ended with the quit"
         );
-        let lens = hooks.0.history_lens.lock().expect("lock").clone();
-        assert_eq!(lens[0], lens[1], "the retry sends the same question again");
+        assert_eq!(
+            *counts.requests.lock().expect("lock"),
+            [
+                TurnRequest::Send("hi".into()),
+                TurnRequest::Retry { text: "hi".into() }
+            ],
+            "the retry runs the same message again"
+        );
+        assert!(
+            counts.stops.load(Ordering::SeqCst) >= 1,
+            "the first turn was asked to stop, not killed"
+        );
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 1, "one conversation");
+    }
+
+    #[tokio::test]
+    async fn esc_stops_the_turn_cooperatively_and_keeps_the_conversation() {
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Esc));
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let hooks = play(keys).await;
+        let counts = &hooks.0.0;
+        assert!(counts.stops.load(Ordering::SeqCst) >= 1);
+        assert_eq!(counts.ended.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.clears.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn reopening_a_closed_chat_reuses_its_conversation() {
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Esc));
+        keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        // Back on the model list: Enter opens the same chat again, and "yo" is a second message.
+        keys.push(plain(KeyCode::Enter));
+        keys.push(plain(KeyCode::Char('y')));
+        keys.push(plain(KeyCode::Char('o')));
+        keys.push(plain(KeyCode::Enter));
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let hooks = play(keys).await;
+        let counts = &hooks.0.0;
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 1, "opened once");
+        assert_eq!(counts.rebinds.load(Ordering::SeqCst), 0, "nothing changed");
+        assert_eq!(
+            *counts.requests.lock().expect("lock"),
+            [
+                TurnRequest::Send("hi".into()),
+                TurnRequest::Send("yo".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversation_for_a_changed_record_or_key_is_rebound_not_replaced() {
+        let mut hooks = ChatHooks(Scripted::new());
+        hooks.0.0.matching.store(false, Ordering::SeqCst);
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Esc));
+        keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        keys.push(plain(KeyCode::Enter));
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let app = play_with(&mut hooks, keys).await;
+        let counts = &hooks.0.0;
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 1, "the session stays");
+        assert_eq!(counts.rebinds.load(Ordering::SeqCst), 1);
+        let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
+        assert!(
+            !shown.contains("restarted"),
+            "a kept history needs no note: {shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebind_that_restarts_the_conversation_says_so_in_the_transcript() {
+        let mut hooks = ChatHooks(Scripted::new());
+        hooks.0.0.matching.store(false, Ordering::SeqCst);
+        hooks.0.0.restarting.store(true, Ordering::SeqCst);
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Esc));
+        keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        keys.push(plain(KeyCode::Enter));
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let app = play_with(&mut hooks, keys).await;
+        let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
+        assert!(
+            shown.contains("hi"),
+            "the old transcript stays on screen: {shown}"
+        );
+        assert!(shown.contains(RESTARTED_NOTE), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn clearing_the_chat_drops_the_turn_and_starts_a_fresh_session() {
+        let mut keys = open_and_send();
+        keys.push(press(KeyCode::Char('x'), KeyModifiers::ALT));
+        keys.push(plain(KeyCode::Char('y')));
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let hooks = play(keys).await;
+        let counts = &hooks.0.0;
+        assert_eq!(counts.clears.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.ended.load(Ordering::SeqCst), 1, "the turn is gone");
+    }
+
+    #[tokio::test]
+    async fn a_start_error_is_shown_and_the_loop_keeps_running() {
+        struct Refuses;
+        impl ChatBackend for Refuses {
+            fn open(&self, _: &DiscoveredModel, _: Option<String>) -> Box<dyn Conversation> {
+                Box::new(crate::chat::FailedConversation::new("no way"))
+            }
+        }
+        struct RefusingHooks(Refuses);
+        impl Hooks for RefusingHooks {
+            fn copy(&mut self, _: &App, _: &CopyPayload) -> Toast {
+                Toast {
+                    text: String::new(),
+                    sticky: false,
+                }
+            }
+            fn scan_ended(&mut self, _: &mut App) {}
+            fn chat(&self) -> &dyn ChatBackend {
+                &self.0
+            }
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Char('z')));
+        let app = play_with(&mut RefusingHooks(Refuses), keys).await;
+        let chat = app.chat.as_ref().expect("the chat is still open");
+        assert!(!chat.streaming(), "the failed start ended the turn");
+        assert_eq!(
+            chat.input().text(),
+            "hiz",
+            "the message came back to the input"
+        );
+    }
+
+    /// The real agent backend over a scripted model, through the loop: the reply reaches the transcript.
+    #[cfg(feature = "chat")]
+    #[tokio::test]
+    async fn an_agent_backed_chat_streams_a_reply_into_the_transcript() {
+        use llm_discovery_agent::mock::MockChatModel;
+        use llm_discovery_agent::{AiMessage, ChatModel, ChatResponse, FinishReason};
+
+        use crate::chat::agent_backend::AgentBackend;
+
+        struct AgentHooks(AgentBackend);
+        impl Hooks for AgentHooks {
+            fn copy(&mut self, _: &App, _: &CopyPayload) -> Toast {
+                Toast {
+                    text: String::new(),
+                    sticky: false,
+                }
+            }
+            fn scan_ended(&mut self, _: &mut App) {}
+            fn chat(&self) -> &dyn ChatBackend {
+                &self.0
+            }
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let mock = Arc::new(MockChatModel::new("tiny").reply(ChatResponse::new(
+            AiMessage::new("pong"),
+            FinishReason::Stop,
+        )));
+        let backend = {
+            let mock = Arc::clone(&mock);
+            AgentBackend::with_models(move |_| Arc::clone(&mock) as Arc<dyn ChatModel>)
+        };
+        let mut keys = open_and_send();
+        // Time for the reply to stream in and be drawn.
+        keys.extend((0..5).map(|_| Event::Resize(100, 30)));
+        let app = play_with(&mut AgentHooks(backend), keys).await;
+        let chat = app.chat.as_ref().expect("the chat is open");
+        assert!(!chat.streaming(), "the turn ended");
+        let shown = format!("{:?}", chat.entries());
+        assert!(shown.contains("pong"), "{shown}");
     }
 
     /// Hooks whose backend is the real `DisabledBackend`, as in a build without the `chat` feature.
@@ -873,6 +1189,6 @@ mod chat_tests {
         keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
         keys.push(plain(KeyCode::Char('q')));
         let hooks = play(keys).await;
-        assert_eq!(hooks.0.ended.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks.0.0.ended.load(Ordering::SeqCst), 1);
     }
 }
