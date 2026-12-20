@@ -43,5 +43,8 @@ implementation can serve `Agent<()>` and `Agent<YourApp>`.
 - `troubleshooting`: what each error and stop reason means, and what to do.
 - `session_format`: the on-disk format of a session (format v1) that the file store reads and writes, for tools
   that read or migrate session files.
+- `fs_sandbox` (feature `fs-sandbox`): turns an untrusted path from a model into a policy-side check, an
+  fd-held file or directory, or an atomic write. Links are refused, a fixed deny set is enforced, and no
+  syscall runs before the deny check.
 
 See the facade crate's README for the quick start, the configuration table and the security notes.

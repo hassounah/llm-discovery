@@ -7,8 +7,10 @@
 //!   `rig-derive`; the client's requirement on the core is in the same `0.x` series (D37).
 //! - The same series rule holds on the agent edges (agent-core to the core and to the client).
 //! - The agent crate's direct normal dependencies are free of rig, `rmcp`, `jsonschema`, a YAML crate and
-//!   a regex crate; the facade pins agent-core exactly; `rustix` and `crc32fast` are optional and enabled
-//!   only by `file-store`.
+//!   a regex crate; the facade pins agent-core exactly; `rustix`, `crc32fast` and `unicode-normalization`
+//!   are optional and enabled only by `file-store` (`rustix`, `crc32fast`) and `fs-sandbox` (`rustix`,
+//!   `unicode-normalization`).
+//! - The policy-side files of `fs_sandbox` do no file-system I/O, and only `lexical.rs` mints a `Rest`.
 //! - Every `# floor:` marker in the two agent manifests and the TUI's follows D77 (numbers only).
 //! - Logging stays in one file (D105): nothing under `crates/llm-discovery-agent-core/src` except
 //!   `obs.rs` may use `tracing`, a log macro, `println!` and its kin, `dbg!`, or a direct `stderr()` or
@@ -313,15 +315,21 @@ fn check_facade_features(facade: &Value, core: &Value) -> Vec<String> {
     problems
 }
 
-/// Checks that `rustix` and `crc32fast` are optional dependencies of agent-core and that only the
-/// `file-store` feature enables them.
+/// Checks that `rustix`, `crc32fast` and `unicode-normalization` are optional dependencies of agent-core,
+/// and that only the features listed for each enable it: `rustix` by `file-store` and `fs-sandbox`,
+/// `crc32fast` by `file-store`, `unicode-normalization` by `fs-sandbox`. Each listed feature must exist
+/// and must enable the dependency with `dep:`.
 pub fn check_optional(metadata: &Value) -> Vec<String> {
-    const GATED: &[&str] = &["rustix", "crc32fast"];
+    const GATED: &[(&str, &[&str])] = &[
+        ("rustix", &["file-store", "fs-sandbox"]),
+        ("crc32fast", &["file-store"]),
+        ("unicode-normalization", &["fs-sandbox"]),
+    ];
     let Some(core) = package(metadata, AGENT_CORE) else {
         return vec![format!("cargo metadata has no `{AGENT_CORE}`")];
     };
     let mut problems = Vec::new();
-    for name in GATED {
+    for (name, _) in GATED {
         let entries: Vec<&Value> = dependencies(core)
             .filter(|d| is_normal(d) && d.get("name").and_then(Value::as_str) == Some(name))
             .collect();
@@ -348,17 +356,31 @@ pub fn check_optional(metadata: &Value) -> Vec<String> {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        for name in GATED {
+        for (name, allowed) in GATED {
             let mentioned = feature == name || enables.iter().any(|e| enables_dependency(e, name));
-            if feature == "file-store" {
+            if allowed.contains(&feature.as_str()) {
                 if !enables.iter().any(|e| *e == format!("dep:{name}")) {
-                    problems.push(format!("the `file-store` feature must enable `dep:{name}`"));
+                    problems.push(format!("the `{feature}` feature must enable `dep:{name}`"));
                 }
             } else if mentioned {
                 problems.push(format!(
-                    "the `{feature}` feature enables `{name}`; only `file-store` may"
+                    "the `{feature}` feature enables `{name}`; only {} may",
+                    allowed
+                        .iter()
+                        .map(|f| format!("`{f}`"))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
                 ));
             }
+        }
+    }
+    let required: BTreeSet<&str> = GATED
+        .iter()
+        .flat_map(|(_, allowed)| allowed.iter().copied())
+        .collect();
+    for feature in required {
+        if !features.contains_key(feature) {
+            problems.push(format!("{AGENT_CORE} has no `{feature}` feature"));
         }
     }
     problems
@@ -953,6 +975,143 @@ pub fn check_logging_guard(root: &Path) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
+/// Where the `fs_sandbox` module lives, relative to the workspace root.
+const FS_SANDBOX_DIR: &str = "crates/llm-discovery-agent-core/src/fs_sandbox";
+/// The policy-side files of `fs_sandbox` (PS-H2): pure rules that must never touch the file system, so that
+/// no syscall can come before the deny check.
+const POLICY_FILES: &[&str] = &[
+    "shape.rs",
+    "syntax.rs",
+    "fold.rs",
+    "deny.rs",
+    "lexical.rs",
+    "grant.rs",
+    "message.rs",
+    "permit.rs",
+    "display.rs",
+];
+/// The files that may call `mint(`: `permit.rs` defines `Rest::mint`, and `lexical.rs` is the one caller.
+const MINT_FILES: &[&str] = &["lexical.rs", "permit.rs"];
+
+/// Checks one `fs_sandbox` source file. `policy` selects the no-I/O rules for the policy-side files;
+/// `may_mint` lets the file call `Rest::mint(`. Comments and string literals are ignored, so rustdoc prose
+/// is not flagged. Returns one problem per offending line and rule.
+///
+/// # Errors
+///
+/// Returns a message when the checker's own patterns cannot be built.
+pub fn check_policy_io_source(
+    label: &str,
+    source: &str,
+    policy: bool,
+    may_mint: bool,
+) -> Result<Vec<String>, String> {
+    let build = |pattern: &str, what: &'static str| -> Result<Rule, String> {
+        Ok(Rule {
+            pattern: Regex::new(pattern).map_err(|e| e.to_string())?,
+            what,
+        })
+    };
+    let mut rules = Vec::new();
+    if policy {
+        rules.push(build(r"\bstd\s*::\s*fs\b", "`std::fs`")?);
+        rules.push(build(r"\bstd\s*::\s*\{[^}]*\bfs\b", "`std::{fs}`")?);
+        rules.push(build(r"\bfs\s*::", "`fs::`")?);
+        rules.push(build(r"\brustix\b", "`rustix`")?);
+        rules.push(build(
+            r"\.\s*symlink_metadata\s*\(",
+            "`.symlink_metadata(`",
+        )?);
+        rules.push(build(r"\bcanonicalize\s*\(", "`canonicalize(`")?);
+        // `Path` and `PathBuf` methods that read the file system (N3).
+        for (pattern, what) in [
+            (r"\.\s*exists\s*\(", "`.exists(`"),
+            (r"\.\s*try_exists\s*\(", "`.try_exists(`"),
+            (r"\.\s*is_dir\s*\(", "`.is_dir(`"),
+            (r"\.\s*is_file\s*\(", "`.is_file(`"),
+            (r"\.\s*is_symlink\s*\(", "`.is_symlink(`"),
+            (r"\.\s*metadata\s*\(", "`.metadata(`"),
+            (r"\.\s*read_dir\s*\(", "`.read_dir(`"),
+            (r"\.\s*read_link\s*\(", "`.read_link(`"),
+            (r"\blibc\s*::", "`libc::`"),
+        ] {
+            rules.push(build(pattern, what)?);
+        }
+    }
+    if !may_mint {
+        // Any call named `mint`, so the wrapper in `lexical.rs`, a fn pointer or an alias cannot slip past (N2).
+        rules.push(build(r"\bmint\s*\(", "`mint(`")?);
+        rules.push(build(
+            r"\bRest\s+as\b",
+            "`Rest as` (an alias of the permit)",
+        )?);
+        // The function used as a value (`let m = Rest::mint;`), which has no `(`.
+        rules.push(build(
+            r"\bRest\s*::\s*mint\s*[;,)\]}]",
+            "`Rest::mint` as a value",
+        )?);
+    }
+    let code = strip_non_code(source);
+    let lines: Vec<&str> = code.lines().collect();
+    let mut found_at: Vec<(usize, usize, String)> = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let mut reported = BTreeSet::new();
+        for found in rule.pattern.find_iter(&code) {
+            let number = code[..found.start()].matches('\n').count();
+            if reported.insert(number) {
+                let text = lines.get(number).map_or("", |l| l.trim());
+                found_at.push((
+                    number,
+                    index,
+                    format!(
+                        "{label}:{}: {} is not allowed in this fs_sandbox file (PS-H2): {text}",
+                        number + 1,
+                        rule.what,
+                    ),
+                ));
+            }
+        }
+    }
+    found_at.sort();
+    Ok(found_at.into_iter().map(|(_, _, p)| p).collect())
+}
+
+/// The `fs_sandbox` I/O scan (PS-H2): the policy-side files do no file-system I/O, and `Rest::mint(`
+/// appears only in `lexical.rs`. The `tests` directory is not scanned.
+///
+/// # Errors
+///
+/// Returns a message when a policy file cannot be read (a scan that sees nothing must not report success).
+pub fn check_policy_io(root: &Path) -> Result<Vec<String>, String> {
+    let dir = root.join(FS_SANDBOX_DIR);
+    let mut files = Vec::new();
+    rust_files(&dir, &mut files)?;
+    let mut problems = Vec::new();
+    for name in POLICY_FILES {
+        if !files.contains(&dir.join(name)) {
+            problems.push(format!("{FS_SANDBOX_DIR}/{name} is missing"));
+        }
+    }
+    for path in files {
+        if path.starts_with(dir.join("tests")) {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let at_top = path.parent() == Some(dir.as_path());
+        let label = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let policy = at_top && POLICY_FILES.contains(&name);
+        let may_mint = at_top && MINT_FILES.contains(&name);
+        problems.extend(check_policy_io_source(&label, &source, policy, may_mint)?);
+    }
+    Ok(problems)
+}
+
 /// Runs `cargo tree` with `extra` arguments and parses its output.
 fn cargo_tree(root: &Path, extra: &[&str]) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -1031,6 +1190,7 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
         problems.extend(check_floor_markers(manifest, &text, &locals)?);
     }
     problems.extend(check_logging_guard(root)?);
+    problems.extend(check_policy_io(root)?);
     Ok(problems)
 }
 
@@ -1161,6 +1321,7 @@ mod tests {
                     dep("llm-discovery-client", "^0.1.0", Value::Null, false),
                     dep("tokio", "^1.54", Value::Null, false),
                     dep("crc32fast", "^1.5", Value::Null, true),
+                    dep("unicode-normalization", "^0.1.24", Value::Null, true),
                     dep("rustix", "^1", Value::Null, true),
                     dep("insta", "^1", json!("dev"), false)
                  ],
@@ -1168,6 +1329,7 @@ mod tests {
                     "default": ["context", "file-store"],
                     "context": [],
                     "file-store": ["dep:crc32fast", "dep:rustix"],
+                    "fs-sandbox": ["dep:rustix", "dep:unicode-normalization"],
                     "blocking": ["tokio/rt-multi-thread"]
                  }},
                 {"id": "facade", "name": "llm-discovery-agent", "version": "0.1.0", "publish": null,
@@ -1179,6 +1341,7 @@ mod tests {
                     "default": ["context", "file-store"],
                     "context": ["llm-discovery-agent-core/context"],
                     "file-store": ["llm-discovery-agent-core/file-store"],
+                    "fs-sandbox": ["llm-discovery-agent-core/fs-sandbox"],
                     "blocking": ["llm-discovery-agent-core/blocking"]
                  }}
             ]
@@ -1213,6 +1376,7 @@ mod tests {
                 "llm-discovery-client",
                 "tokio",
                 "crc32fast",
+                "unicode-normalization",
                 "rustix"
             ]
         );
@@ -1435,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn rustix_and_crc32fast_must_be_optional_and_only_file_store_enables_them() {
+    fn gated_dependencies_must_be_optional_and_only_their_features_enable_them() {
         // A non-optional rustix fails.
         let required = changed(AGENT_CORE, |p| {
             for d in p["dependencies"].as_array_mut().expect("deps") {
@@ -1490,6 +1654,221 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("no `crc32fast`"))
         );
+    }
+
+    #[test]
+    fn fs_sandbox_may_enable_rustix_but_not_crc32fast() {
+        // The good metadata has `fs-sandbox` enabling `rustix` and `unicode-normalization`.
+        assert!(check_optional(&good_metadata()).is_empty());
+        let leaked = changed(AGENT_CORE, |p| {
+            p["features"]["fs-sandbox"] =
+                json!(["dep:rustix", "dep:unicode-normalization", "dep:crc32fast"]);
+        });
+        let problems = check_optional(&leaked);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("fs-sandbox") && problems[0].contains("crc32fast"));
+    }
+
+    #[test]
+    fn fs_sandbox_must_enable_rustix_and_unicode_normalization_and_must_exist() {
+        let no_rustix = changed(AGENT_CORE, |p| {
+            p["features"]["fs-sandbox"] = json!(["dep:unicode-normalization"]);
+        });
+        let problems = check_optional(&no_rustix);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("fs-sandbox") && problems[0].contains("dep:rustix"));
+
+        let no_normalization = changed(AGENT_CORE, |p| {
+            p["features"]["fs-sandbox"] = json!(["dep:rustix"]);
+        });
+        let problems = check_optional(&no_normalization);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("dep:unicode-normalization"));
+
+        let gone = changed(AGENT_CORE, |p| {
+            p["features"]
+                .as_object_mut()
+                .expect("features")
+                .remove("fs-sandbox");
+        });
+        let problems = check_optional(&gone);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("no `fs-sandbox` feature")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn blocking_must_not_enable_rustix_or_unicode_normalization() {
+        for entry in [
+            "dep:rustix",
+            "rustix/fs",
+            "dep:unicode-normalization",
+            "unicode-normalization",
+        ] {
+            let leaked = changed(AGENT_CORE, |p| p["features"]["blocking"] = json!([entry]));
+            let problems = check_optional(&leaked);
+            assert_eq!(problems.len(), 1, "{entry}: {problems:?}");
+            assert!(problems[0].contains("blocking"), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn unicode_normalization_must_be_optional() {
+        let required = changed(AGENT_CORE, |p| {
+            for d in p["dependencies"].as_array_mut().expect("deps") {
+                if d["name"] == "unicode-normalization" {
+                    d["optional"] = json!(false);
+                }
+            }
+        });
+        let problems = check_optional(&required);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("unicode-normalization") && problems[0].contains("optional"));
+    }
+
+    fn io_scan(source: &str) -> Vec<String> {
+        check_policy_io_source("deny.rs", source, true, false).expect("rules")
+    }
+
+    #[test]
+    fn each_file_system_form_in_a_policy_file_fails() {
+        for planted in [
+            "use std::fs;",
+            "use std::{fs, io};",
+            "fn f() { let _ = std::fs::read(\"x\"); }",
+            "fn f() { let _ = fs::metadata(\"x\"); }",
+            "use rustix::fs::stat;",
+            "fn f(p: &Path) { let _ = p.symlink_metadata(); }",
+            "fn f(p: &Path) { let _ = p . symlink_metadata (); }",
+            "fn f(p: &Path) { let _ = fs2::canonicalize (p); }",
+        ] {
+            let problems = io_scan(planted);
+            assert!(!problems.is_empty(), "not caught: {planted}");
+            assert!(problems[0].starts_with("deny.rs:1:"), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn file_system_text_in_comments_and_literals_or_other_words_passes() {
+        for fine in [
+            "// std::fs::read and canonicalize(x) and rustix\nfn f() {}",
+            "/// uses `fs::read` and `.symlink_metadata(`\nfn f() {}",
+            "fn f() -> &'static str { \"std::fs rustix canonicalize(\" }",
+            "fn f() { let x = Probe::lstat_kind(); let _ = x; }",
+            "fn f() { let ifs = 1; let _ = ifs; }",
+            "fn f() { let _ = canonical_dir(); let _ = rustixes(); }",
+        ] {
+            assert!(io_scan(fine).is_empty(), "flagged: {fine}");
+        }
+    }
+
+    #[test]
+    fn rest_mint_is_allowed_only_in_lexical() {
+        let call = "fn f() { let _ = Rest::mint(&[], vec![], op); }";
+        let denied = check_policy_io_source("deny.rs", call, true, false).expect("rules");
+        assert_eq!(denied.len(), 1, "{denied:?}");
+        assert!(denied[0].contains("`mint(`"), "{denied:?}");
+        let spaced = "fn f() { let _ = Rest :: mint (&[], vec![], op); }";
+        assert_eq!(
+            check_policy_io_source("unix.rs", spaced, false, false)
+                .expect("rules")
+                .len(),
+            1
+        );
+        assert!(
+            check_policy_io_source("lexical.rs", call, true, true)
+                .expect("rules")
+                .is_empty()
+        );
+        let in_comment = "// Rest::mint(x)\nfn f() {}";
+        assert!(
+            check_policy_io_source("deny.rs", in_comment, true, false)
+                .expect("rules")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_wrapper_an_alias_and_a_fn_pointer_do_not_get_past_the_mint_rule() {
+        for planted in [
+            "fn f() { let _ = lexical::mint(&[], vec![], op, set, input); }",
+            "fn f() { let _ = mint (&[], vec![], op, set, input); }",
+            "use super::permit::Rest as R;",
+            "fn f() { let m = Rest::mint; let _ = m; }",
+            "fn f() { let t = (Rest::mint, 1); let _ = t; }",
+        ] {
+            let problems = check_policy_io_source("unix.rs", planted, false, false).expect("rules");
+            assert!(!problems.is_empty(), "not caught: {planted}");
+        }
+        // The two files that own it are still allowed.
+        let own = "fn mint() {}\nfn f() { let _ = mint(1); let _ = Rest::mint(1); }";
+        assert!(
+            check_policy_io_source("permit.rs", own, true, true)
+                .expect("rules")
+                .is_empty()
+        );
+        // A word that only contains `mint` is fine.
+        assert!(
+            check_policy_io_source("unix.rs", "fn f() { let _ = admint(1); }", false, false)
+                .expect("rules")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn path_io_methods_and_libc_in_a_policy_file_fail() {
+        for planted in [
+            "fn f(p: &Path) { let _ = p.exists(); }",
+            "fn f(p: &Path) { let _ = p.try_exists(); }",
+            "fn f(p: &Path) { let _ = p.is_dir(); }",
+            "fn f(p: &Path) { let _ = p.is_file(); }",
+            "fn f(p: &Path) { let _ = p.is_symlink(); }",
+            "fn f(p: &Path) { let _ = p.metadata(); }",
+            "fn f(p: &Path) { let _ = p.read_dir(); }",
+            "fn f(p: &Path) { let _ = p.read_link(); }",
+            "fn f(p: &Path) { let _ = p . exists (); }",
+            "fn f() { let _ = libc::getpid(); }",
+        ] {
+            let problems = io_scan(planted);
+            assert!(!problems.is_empty(), "not caught: {planted}");
+        }
+        // The same calls are fine in a file that does I/O.
+        assert!(
+            check_policy_io_source(
+                "unix.rs",
+                "fn f(p: &Path) { let _ = p.exists(); }",
+                false,
+                false
+            )
+            .expect("rules")
+            .is_empty()
+        );
+        // And a method of another name is not flagged.
+        assert!(
+            io_scan("fn f(x: &Set) { let _ = x.exists_in(1); let _ = x.is_dir_rule(); }")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn non_policy_files_may_do_io() {
+        let source = "use std::fs;\nfn f() { let _ = fs::read(\"x\"); let _ = canonicalize(p); }";
+        assert!(
+            check_policy_io_source("unix.rs", source, false, false)
+                .expect("rules")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_policy_io_scan_reports_one_problem_per_line_and_rule() {
+        let source = "fn f() {\n    let _ = fs::read(\"a\");\n    let _ = fs::read(\"b\"); let _ = fs::read(\"c\");\n}";
+        let problems = io_scan(source);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("deny.rs:2:") && problems[1].starts_with("deny.rs:3:"));
     }
 
     fn locals(core: &str, client: &str) -> BTreeMap<String, Version> {

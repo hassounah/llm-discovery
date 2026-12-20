@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+src/notes.txt: refused, it is not a regular file (folder, pipe, socket or device). List a folder to see what it holds; give a file path to read.

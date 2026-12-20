@@ -54,6 +54,14 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
+      # A second mount for the fs_sandbox mount-boundary test (H64). The path is one no tempfile fixture uses.
+      - name: fs_sandbox test mount
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /tmp/fs-sandbox-mnt/sub
+          sudo mount -t tmpfs -o size=1m tmpfs /tmp/fs-sandbox-mnt/sub
+          sudo chown -R "$USER" /tmp/fs-sandbox-mnt
+          echo "FS_SANDBOX_TEST_MOUNT=/tmp/fs-sandbox-mnt" >> "$GITHUB_ENV"
       - run: cargo test --workspace --all-features --locked
       - name: Synthetic fixture count
         run: cargo test -p llm-discovery --test fixtures_schema --locked -- --nocapture counts_synthetic_fixtures
@@ -249,7 +257,7 @@ jobs:
       - run: rustup toolchain install --profile minimal
       - run: cargo doc --no-deps --workspace --locked
       # The agent crates' docs.rs feature set: the facade's glob re-export must resolve every link.
-      - run: cargo doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store --locked
+      - run: cargo doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store,fs-sandbox --locked
 
   docs-nightly:
     name: docs-nightly
@@ -265,7 +273,7 @@ jobs:
       # The client's docs.rs feature set, not --all-features (which adds the test hooks).
       - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery-client --features blocking,schemars --locked
       # The agent crates' docs.rs feature set.
-      - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store --locked
+      - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store,fs-sandbox --locked
 
   package:
     name: package

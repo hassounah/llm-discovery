@@ -229,3 +229,82 @@ async fn the_file_store_and_its_settings_construct_from_outside() {
     assert!(state.records.is_empty() && report.is_clean());
     assert!(store.list().await.unwrap().is_empty());
 }
+
+/// `fs_sandbox` (TRD 8.3): everything an app builds, built from outside the crate.
+#[cfg(feature = "fs-sandbox")]
+mod fs_sandbox_construct {
+    use llm_discovery_agent_core::fs_sandbox::{
+        Access, AllowedEntry, CanonicalDir, Expect, Sandbox, SandboxBuildError,
+        SandboxBuildErrorKind, SandboxError, SandboxErrorKind, WriteOptions,
+    };
+
+    #[test]
+    fn write_options_and_expect_construct() {
+        let options = WriteOptions::new()
+            .with_create_dirs(true)
+            .with_expect(Expect::Absent);
+        assert!(format!("{options:?}").contains("Absent"));
+        let _ = WriteOptions::default().with_expect(Expect::Any);
+    }
+
+    #[test]
+    fn a_dir_an_entry_and_a_sandbox_construct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CanonicalDir::new(tmp.path()).unwrap();
+        let entry = AllowedEntry::new(dir.clone(), Access::ReadWrite);
+        assert_eq!(entry.access(), Access::ReadWrite);
+        let built = Sandbox::builder(dir.clone())
+            .entry(entry)
+            .protect(tmp.path().join(".app"))
+            .build()
+            .unwrap();
+        assert_eq!(built.entries().len(), 1);
+        assert_eq!(built.anchor().display(), dir.display());
+        let quick = Sandbox::for_dir(tmp.path(), Access::Read).unwrap();
+        assert_eq!(quick.entries()[0].access(), Access::Read);
+    }
+
+    #[test]
+    fn a_builder_without_a_protection_choice_does_not_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CanonicalDir::new(tmp.path()).unwrap();
+        let error = Sandbox::builder(dir).build().unwrap_err();
+        assert_eq!(error.kind(), SandboxBuildErrorKind::ProtectionUnset);
+    }
+
+    /// A build error is for the developer: it names the path the app gave, and it is not a `SandboxError`.
+    #[test]
+    fn a_build_error_names_the_app_path_and_is_not_a_sandbox_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CanonicalDir::new(tmp.path()).unwrap();
+        let error = Sandbox::builder(dir)
+            .protect("not/absolute/app-config")
+            .build()
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxBuildErrorKind::NotAbsolute);
+        assert!(
+            error.to_string().contains("not/absolute/app-config"),
+            "{error}"
+        );
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(error);
+        assert!(boxed.downcast_ref::<SandboxError>().is_none());
+        assert!(boxed.downcast_ref::<SandboxBuildError>().is_some());
+        let missing = CanonicalDir::new(tmp.path().join("gone")).unwrap_err();
+        assert_eq!(missing.kind(), SandboxBuildErrorKind::Io);
+        assert!(missing.to_string().contains("gone"), "{missing}");
+    }
+
+    /// A stamp only comes from an open file, so `Expect::Unchanged` is built from a real read.
+    #[test]
+    fn expect_unchanged_takes_the_stamp_of_an_open_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), b"one").unwrap();
+        let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite).unwrap();
+        let file = sandbox.open_file("a.txt").unwrap();
+        let options = WriteOptions::new().with_expect(Expect::Unchanged(file.stamp()));
+        sandbox.write_file("a.txt", b"two", &options).unwrap();
+        // The stamp is now old: a second write with it is refused.
+        let error = sandbox.write_file("a.txt", b"three", &options).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Changed);
+    }
+}

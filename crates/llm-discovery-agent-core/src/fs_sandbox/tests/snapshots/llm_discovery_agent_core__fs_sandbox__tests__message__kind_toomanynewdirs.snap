@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+src/notes.txt: refused, it needs more than 8 new folders. Create a shallower path.

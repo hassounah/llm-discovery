@@ -1,0 +1,1197 @@
+#![doc = include_str!("../../docs/fs-sandbox.md")]
+#![warn(missing_docs)]
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+mod build_error;
+mod canonical;
+mod deny;
+mod display;
+mod error;
+mod fold;
+mod grant;
+mod lexical;
+mod message;
+mod permit;
+mod shape;
+mod syntax;
+
+#[cfg(target_vendor = "apple")]
+mod apple;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod linux;
+// On unix the Windows resolver is compiled for its unit tests only: it is written on `std::fs`, so they run there.
+#[cfg(any(not(unix), test))]
+#[cfg_attr(
+    unix,
+    allow(
+        dead_code,
+        reason = "on unix only the unit tests use the portable resolver"
+    )
+)]
+mod portable;
+#[cfg(unix)]
+mod unix;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(not(unix))]
+use portable as platform;
+#[cfg(unix)]
+use unix as platform;
+
+pub use build_error::{SandboxBuildError, SandboxBuildErrorKind};
+pub use canonical::CanonicalDir;
+pub use error::{DenyKind, ErrorClass, SandboxError, SandboxErrorKind};
+pub use grant::{Grant, GrantScope};
+
+use error::Op;
+use lexical::Want;
+
+/// The longest path a model may give, in bytes.
+pub const MAX_PATH_BYTES: usize = 4096;
+/// The longest single component, in bytes.
+pub const MAX_COMPONENT_BYTES: usize = 255;
+/// The most components in a path.
+pub const MAX_COMPONENTS: usize = 64;
+/// The most new folders a single write may create.
+pub const MAX_NEW_DIRS: usize = 8;
+/// The most bytes one [`Sandbox::write_file`] takes unless [`WriteOptions::with_max_bytes`] says otherwise:
+/// 16 MiB. A larger write is refused as `TooLarge` before any folder or temp file is made (B-M4).
+pub const MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+/// The most entries a [`Sandbox`] holds.
+pub const MAX_ENTRIES: usize = 256;
+/// The most grants a [`Sandbox`] holds at once. A long session that grants "once" many times reaches it unless the
+/// app calls [`Sandbox::without_grants`] at the end of each turn.
+pub const MAX_GRANTS: usize = 256;
+/// Names [`SandboxDir::entries`] reads before sorting; past it the listing is truncated (D162).
+pub const MAX_DIR_NAMES: usize = 100_000;
+/// Display strings are capped at this many bytes, middle-elided (D153).
+pub const MAX_DISPLAY_BYTES: usize = 256;
+
+/// What a caller may do in a folder.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// Read files and list folders.
+    Read,
+    /// Read, write and create.
+    ReadWrite,
+}
+
+impl Access {
+    /// Whether an entry with this access allows a call that needs `need`.
+    pub fn covers(self, need: Access) -> bool {
+        match (self, need) {
+            (Access::ReadWrite, _) | (Access::Read, Access::Read) => true,
+            (Access::Read, Access::ReadWrite) => false,
+        }
+    }
+
+    /// A stable name: `read` or `read_write`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::ReadWrite => "read_write",
+        }
+    }
+}
+
+/// An allowed folder: a canonical directory and the access it gives. This is the only word for one in the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedEntry {
+    dir: CanonicalDir,
+    access: Access,
+}
+
+impl AllowedEntry {
+    /// An entry for `dir` with `access`.
+    pub fn new(dir: CanonicalDir, access: Access) -> Self {
+        Self { dir, access }
+    }
+
+    /// The folder.
+    pub fn dir(&self) -> &CanonicalDir {
+        &self.dir
+    }
+
+    /// What the entry allows.
+    pub fn access(&self) -> Access {
+        self.access
+    }
+}
+
+/// One protected dir (D154): the lexical form, and the canonical form of its nearest existing ancestor plus
+/// the missing tail. `complete` is false while the dir does not exist, so the canonical form is recomputed.
+#[derive(Debug, Clone)]
+struct Protected {
+    /// Its components, `.` and empty parts dropped.
+    lexical: Vec<String>,
+    /// The canonical form at `build`: the canonical nearest existing ancestor plus the missing tail.
+    canonical: Vec<String>,
+    /// Whether the whole path existed at `build`.
+    complete: bool,
+}
+
+/// The canonical form of the absolute path `lexical` (components): the canonical nearest existing ancestor
+/// plus the missing tail, and whether nothing was missing. `None` when no prefix canonicalizes or the form is
+/// not UTF-8. It reads the file system only through `probe`, and only for paths the app named.
+fn canonical_form(lexical: &[String]) -> Option<(Vec<String>, bool)> {
+    for end in (0..=lexical.len()).rev() {
+        if let Ok(real) = canonical::probe::real_path(&canonical::join_components(&lexical[..end]))
+        {
+            let mut form: Vec<String> = canonical::split_components(real.to_str()?)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            form.extend(lexical[end..].iter().cloned());
+            return Some((form, end == lexical.len()));
+        }
+    }
+    None
+}
+
+/// Whether the components `comps` (a dir) are the root of the platform: `/` on unix, a drive on Windows.
+fn is_root(comps: &[&str], windows: bool) -> bool {
+    comps.len() <= usize::from(windows)
+}
+
+/// The `bin` dir under home as a list of forms for the deny set: a write there puts a program on the user's PATH,
+/// so it is an auto-run dir (S-M2). No home gives no form.
+fn home_bin(home: Option<&CanonicalDir>) -> Vec<Vec<String>> {
+    home.map(|home| {
+        let mut form: Vec<String> = home.components().into_iter().map(str::to_owned).collect();
+        form.push("bin".to_owned());
+        form
+    })
+    .into_iter()
+    .collect()
+}
+
+/// Whether a dir may be offered as "always" (the pure part of `always_eligible`): not a root, not home or an
+/// ancestor of home, not in or under a system, secret or auto-run dir rule. Protected dirs and unusual names
+/// are the caller's check. `windows` selects the root rule of the Windows flavour.
+fn eligible_components(comps: &[&str], home: Option<&[&str]>, windows: bool) -> bool {
+    if is_root(comps, windows) || deny::is_dir_never_eligible(comps) {
+        return false;
+    }
+    let folded: Vec<String> = comps.iter().map(|c| fold::fold(c)).collect();
+    if let Some(home) = home {
+        let home: Vec<String> = home.iter().map(|c| fold::fold(c)).collect();
+        // The dir is home, or an ancestor of it.
+        if home.starts_with(&folded) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The shared, immutable state of a [`Sandbox`] and its clones.
+#[derive(Debug, Clone)]
+struct Inner {
+    /// Tells a grant which sandbox minted it (PS-L4). Derived sandboxes (`with_entry`) keep it.
+    id: u64,
+    anchor: CanonicalDir,
+    /// At most `MAX_ENTRIES`, longest first. The three vectors are shared slices, so a derived sandbox that does
+    /// not change one of them clones a pointer, not the elements.
+    entries: Arc<[AllowedEntry]>,
+    /// At most `MAX_GRANTS`, with no equal pair.
+    grants: Arc<[Grant]>,
+    protected: Arc<[Protected]>,
+    /// The folded forms of `protected`, built once at `build` and shared with every permit.
+    protected_set: Arc<deny::ProtectedSet>,
+    home: Option<CanonicalDir>,
+}
+
+/// The next sandbox id.
+fn next_sandbox_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Checks a model's path against allowed folders and a fixed deny set, then opens it on held file
+/// descriptors. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    inner: Arc<Inner>,
+}
+
+/// Builds a [`Sandbox`].
+#[derive(Debug)]
+pub struct SandboxBuilder {
+    anchor: CanonicalDir,
+    entries: Vec<AllowedEntry>,
+    protect: Vec<PathBuf>,
+    no_protected: bool,
+    home: Option<PathBuf>,
+}
+
+impl Sandbox {
+    /// Starts a builder whose relative paths join `anchor`, the launch dir. The anchor need not be an entry.
+    pub fn builder(anchor: CanonicalDir) -> SandboxBuilder {
+        SandboxBuilder {
+            anchor,
+            entries: Vec::new(),
+            protect: Vec::new(),
+            no_protected: false,
+            home: None,
+        }
+    }
+
+    /// Shortcut: the anchor and the only entry are `dir`, `home` is defaulted, and there are no protected
+    /// dirs. An app with its own config or session dirs must use the builder and `protect` them (D166).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`CanonicalDir::new`] and of [`SandboxBuilder::build`].
+    pub fn for_dir(
+        dir: impl AsRef<std::path::Path>,
+        access: Access,
+    ) -> Result<Sandbox, SandboxBuildError> {
+        let dir = CanonicalDir::new(dir)?;
+        Sandbox::builder(dir.clone())
+            .entry(AllowedEntry::new(dir, access))
+            .no_protected_dirs()
+            .build()
+    }
+
+    /// The protected dirs as the deny check sees them: the lexical form, the canonical form from `build`, and,
+    /// while the dir did not exist at `build`, a canonical form recomputed now (D154). The recomputation reads
+    /// the file system, but only along paths the app named with `protect`, never along the model's input.
+    fn protected_set(&self) -> Arc<deny::ProtectedSet> {
+        if self.inner.protected.iter().all(|p| p.complete) {
+            return Arc::clone(&self.inner.protected_set);
+        }
+        let mut forms: Vec<Vec<String>> = Vec::new();
+        for protected in self.inner.protected.iter() {
+            forms.push(protected.lexical.clone());
+            forms.push(protected.canonical.clone());
+            if !protected.complete
+                && let Some((now, _)) = canonical_form(&protected.lexical)
+            {
+                forms.push(now);
+            }
+        }
+        Arc::new(deny::ProtectedSet::new(forms).with_auto_run(home_bin(self.inner.home.as_ref())))
+    }
+
+    /// The dir that relative paths join.
+    pub fn anchor(&self) -> &CanonicalDir {
+        &self.inner.anchor
+    }
+
+    /// The entries, longest dir first.
+    pub fn entries(&self) -> &[AllowedEntry] {
+        &self.inner.entries
+    }
+
+    /// Adds `entry`. A replacement for an entry with the same dir keeps the old identity, and fails with
+    /// `EntryReplaced` if the identities differ (D170).
+    ///
+    /// # Errors
+    ///
+    /// `EntryDenied` for a dir in or under a deny dir; `TooManyEntries` past [`MAX_ENTRIES`].
+    pub fn with_entry(&self, entry: AllowedEntry) -> Result<Sandbox, SandboxBuildError> {
+        let at = || Some(entry.dir().path());
+        if let Some(kind) = deny::evaluate_dir(&entry.dir().components(), &self.protected_set()) {
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::EntryDenied(kind),
+                at(),
+            ));
+        }
+        let mut entries = self.inner.entries.to_vec();
+        match entries.iter().position(|e| e.dir() == entry.dir()) {
+            Some(index) => {
+                // A replacement keeps the identity recorded first (D170).
+                let old = &entries[index];
+                if !old.dir().same_identity(entry.dir()) {
+                    return Err(SandboxBuildError::new(
+                        SandboxBuildErrorKind::EntryReplaced,
+                        at(),
+                    ));
+                }
+                entries[index] = AllowedEntry::new(old.dir().clone(), entry.access());
+            }
+            None => {
+                if entries.len() >= MAX_ENTRIES {
+                    return Err(SandboxBuildError::new(
+                        SandboxBuildErrorKind::TooManyEntries,
+                        at(),
+                    ));
+                }
+                entries.push(entry);
+            }
+        }
+        // Longest dir first, so that the first match is the longest; the sort is stable.
+        entries.sort_by_key(|e| std::cmp::Reverse(e.dir().components().len()));
+        Ok(self.derived(|inner| inner.entries = Arc::from(entries)))
+    }
+
+    /// A sandbox without the entry for `dir`, and without the grants whose dir is `dir` or lies under it: a
+    /// revoked folder leaves no grant behind that still opens it (UX-H4).
+    #[must_use]
+    pub fn without_entry(&self, dir: &CanonicalDir) -> Sandbox {
+        let under = dir.components();
+        self.derived(|inner| {
+            inner.entries = inner
+                .entries
+                .iter()
+                .filter(|e| e.dir() != dir)
+                .cloned()
+                .collect();
+            inner.grants = inner
+                .grants
+                .iter()
+                .filter(|grant| {
+                    let comps: Vec<String> = grant
+                        .dir()
+                        .components()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    !lexical::is_prefix(&under, &comps)
+                })
+                .cloned()
+                .collect();
+        })
+    }
+
+    /// A copy of this sandbox with `change` applied. It keeps the id, so the grants stay valid. The vectors are
+    /// shared slices, so this clones a few pointers and the small fields, not the entries, grants or protected
+    /// dirs.
+    fn derived(&self, change: impl FnOnce(&mut Inner)) -> Sandbox {
+        let mut inner = (*self.inner).clone();
+        change(&mut inner);
+        Sandbox {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// A sandbox that also honours `grant` (D152). The grant must come from this sandbox or one of its clones
+    /// or derived sandboxes (PS-L4). An equal grant that is already held is not added twice.
+    ///
+    /// The cost is a copy of the grant list (at most [`MAX_GRANTS`]) and of a few pointers; the entries and the
+    /// protected dirs are shared.
+    ///
+    /// # Errors
+    ///
+    /// `ForeignGrant` when another sandbox minted `grant`, and `TooManyGrants` past [`MAX_GRANTS`].
+    pub fn with_grant(&self, grant: &Grant) -> Result<Sandbox, SandboxBuildError> {
+        let at = || Some(grant.dir().path());
+        if grant.owner != self.inner.id {
+            // No path: the grant of another sandbox is not an input that this sandbox's app chose, and its dir
+            // has no part in this error.
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::ForeignGrant,
+                None,
+            ));
+        }
+        if self.inner.grants.iter().any(|held| held.same_as(grant)) {
+            return Ok(self.clone());
+        }
+        if self.inner.grants.len() >= MAX_GRANTS {
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::TooManyGrants,
+                at(),
+            ));
+        }
+        let mut grants = self.inner.grants.to_vec();
+        grants.push(grant.clone());
+        Ok(self.derived(|inner| inner.grants = Arc::from(grants)))
+    }
+
+    /// A sandbox with none of the grants of this one: the end of a turn, or a "forget what I allowed".
+    #[must_use]
+    pub fn without_grants(&self) -> Sandbox {
+        self.derived(|inner| inner.grants = Arc::from(Vec::new()))
+    }
+
+    /// False for `/` and drive roots, home and its ancestors, any dir in or under a system, protected, secret
+    /// or auto-run rule, any dir with unusual characters, and any dir whose shown form is cut because the path
+    /// is long (a person could not tell which dir it is, UX-M2).
+    pub fn always_eligible(&self, dir: &CanonicalDir) -> bool {
+        if dir.has_unusual_chars() || dir.is_elided() {
+            return false;
+        }
+        let comps = dir.components();
+        let home = self.inner.home.as_ref().map(CanonicalDir::components);
+        if !eligible_components(&comps, home.as_deref(), cfg!(windows)) {
+            return false;
+        }
+        // `~/bin` is on the user's PATH: a file written there runs the next time the user types its name, so it
+        // is never offered as "always" (S-M2). `.local/bin` is an auto-run dir rule, checked below.
+        if let Some(home) = &home {
+            let bin = [home.as_slice(), &["bin"]].concat();
+            if comps.len() >= bin.len()
+                && comps
+                    .iter()
+                    .zip(&bin)
+                    .all(|(have, want)| lexical::same_name(have, want))
+            {
+                return false;
+            }
+        }
+        // With no known home (the default one could not be found), fail closed: a dir that shallow could be
+        // home or one of its ancestors (`/home`, `/Users`, `C:\Users\name`).
+        if home.is_none() && comps.len() <= 2 + usize::from(cfg!(windows)) {
+            return false;
+        }
+        // In or under a protected dir is never eligible; the dir rules above are the static ones.
+        deny::evaluate_dir(&comps, &self.protected_set()).is_none()
+    }
+
+    /// Tool side. Steps 1 to 6 lexical, then the fd steps. Needs `Read`.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`] when the path is refused or cannot be opened.
+    pub fn open_file(&self, path: &str) -> Result<SandboxFile, SandboxError> {
+        // The front half mints the permit (shape, syntax, deny, entry or grant), then the resolver opens it on
+        // fds below the pinned dir, and checks the real path again.
+        let front = self.front(path, Want::File)?;
+        match platform::resolve(&front.base, &front.rest, How::Read)? {
+            Resolved::File(file) => Ok(file),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
+    }
+
+    /// Tool side. A directory handle for listing (zero components below the entry are allowed). Needs `Read`.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`] when the path is refused or cannot be opened.
+    pub fn open_dir(&self, path: &str) -> Result<SandboxDir, SandboxError> {
+        let front = self.front(path, Want::Dir)?;
+        match platform::resolve(&front.base, &front.rest, How::Dir)? {
+            Resolved::Dir(dir) => Ok(dir),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
+    }
+
+    /// Tool side. An atomic create-or-replace. Needs `ReadWrite`.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`] when the path is refused, `contents` is over the write limit (`TooLarge`, checked
+    /// before anything is created; [`MAX_WRITE_BYTES`] unless [`WriteOptions::with_max_bytes`] says otherwise),
+    /// `Expect` fails, or the write fails.
+    pub fn write_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        options: &WriteOptions,
+    ) -> Result<WriteReport, SandboxError> {
+        let front = self.front(path, Want::Write)?;
+        let cap = options.max_bytes.unwrap_or(MAX_WRITE_BYTES);
+        if u64::try_from(contents.len()).unwrap_or(u64::MAX) > cap {
+            return Err(SandboxError::input(SandboxErrorKind::TooLarge, path));
+        }
+        platform::write(
+            &front.base,
+            &front.rest,
+            contents,
+            options,
+            front.grant_new_dirs,
+        )
+    }
+}
+
+impl SandboxBuilder {
+    /// Adds an entry.
+    #[must_use]
+    pub fn entry(mut self, entry: AllowedEntry) -> Self {
+        self.entries.push(entry);
+        self
+    }
+
+    /// An app dir that is hard-denied for every access. Must be absolute; need not exist. Canonicalized at
+    /// `build` as nearest existing ancestor plus tail, and again on each operation while the dir is missing
+    /// (D154).
+    #[must_use]
+    pub fn protect(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.protect.push(dir.into());
+        self
+    }
+
+    /// Says on purpose that this app has no protected dirs. `build` fails unless `protect` or this was called.
+    #[must_use]
+    pub fn no_protected_dirs(mut self) -> Self {
+        self.no_protected = true;
+        self
+    }
+
+    /// Overrides the default home (`std::env::home_dir`, canonicalized; D155).
+    #[must_use]
+    pub fn home(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.home = Some(dir.into());
+        self
+    }
+
+    /// Builds the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// `ProtectionUnset` when neither `protect` nor `no_protected_dirs` was called; then the errors of
+    /// [`Sandbox::with_entry`] for each entry.
+    pub fn build(self) -> Result<Sandbox, SandboxBuildError> {
+        if self.protect.is_empty() && !self.no_protected {
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::ProtectionUnset,
+                None,
+            ));
+        }
+        let mut protected = Vec::new();
+        for raw in self.protect {
+            let text = raw.to_str().ok_or_else(|| {
+                SandboxBuildError::new(SandboxBuildErrorKind::NonUtf8, Some(&raw))
+            })?;
+            let lexical: Vec<String> = canonical::split_components(text)
+                .into_iter()
+                .filter(|c| *c != ".")
+                .map(str::to_owned)
+                .collect();
+            // `protect` takes an absolute path with no `..`: a `..` could name a dir that the lexical
+            // form does not.
+            if !raw.is_absolute() {
+                return Err(SandboxBuildError::new(
+                    SandboxBuildErrorKind::NotAbsolute,
+                    Some(&raw),
+                ));
+            }
+            if lexical.iter().any(|c| c == "..") {
+                return Err(SandboxBuildError::new(
+                    SandboxBuildErrorKind::ParentComponent,
+                    Some(&raw),
+                ));
+            }
+            // A root, or a path no prefix of which can be resolved, would protect nothing; failing the build
+            // is better than a silent hole (L1).
+            // On Windows the root of a drive is `C:` and nothing more.
+            if lexical.is_empty()
+                || (cfg!(windows) && lexical.len() == 1 && canonical::is_drive(&lexical[0]))
+            {
+                return Err(SandboxBuildError::new(
+                    SandboxBuildErrorKind::ProtectRoot,
+                    Some(&raw),
+                ));
+            }
+            let (canonical, complete) = canonical_form(&lexical).ok_or_else(|| {
+                SandboxBuildError::new(SandboxBuildErrorKind::ProtectUnresolvable, Some(&raw))
+            })?;
+            protected.push(Protected {
+                lexical,
+                canonical,
+                complete,
+            });
+        }
+        let home = match self.home {
+            Some(dir) => Some(CanonicalDir::new(dir)?),
+            None => std::env::home_dir().and_then(|dir| CanonicalDir::new(dir).ok()),
+        };
+        let protected_set = Arc::new(
+            deny::ProtectedSet::new(
+                protected
+                    .iter()
+                    .flat_map(|p| [p.lexical.clone(), p.canonical.clone()]),
+            )
+            .with_auto_run(home_bin(home.as_ref())),
+        );
+        let mut sandbox = Sandbox {
+            inner: Arc::new(Inner {
+                id: next_sandbox_id(),
+                anchor: self.anchor,
+                entries: Arc::from(Vec::new()),
+                grants: Arc::from(Vec::new()),
+                protected: Arc::from(protected),
+                protected_set,
+                home,
+            }),
+        };
+        for entry in self.entries {
+            sandbox = sandbox.with_entry(entry)?;
+        }
+        Ok(sandbox)
+    }
+}
+
+/// Whether `name` is a temp-file name of `write_file` (`.<name>.<16 hex>.tmp`). Listings hide these.
+pub fn is_temp_name(name: &str) -> bool {
+    let Some(inner) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((stem, hex)) = inner.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && hex.len() == 16
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Where a checked path stands. **A wildcard arm on this enum must map to Ask or Deny, never to Allow**
+/// (D161).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Inside an entry whose access covers the need.
+    Allowed,
+    /// Inside a `Read` entry (the longest match), and the need is `ReadWrite`.
+    NeedsWrite,
+    /// In no entry. `dir` and `display` are in canonical form.
+    Outside,
+}
+
+/// The policy-side result. Informational: the tool checks again. Not `Serialize`, because it holds an
+/// identity.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    standing: Standing,
+    need: Access,
+    entry: Option<AllowedEntry>,
+    dir: CanonicalDir,
+    display: String,
+    created_dirs: usize,
+    target_exists: bool,
+    always_eligible: bool,
+    suggestion: Option<String>,
+    /// The folded anchored input, for a `Target` grant.
+    lexical: Vec<String>,
+    /// The components below `dir` that the target needs.
+    canonical_rest: Vec<String>,
+    /// The id of the sandbox that checked it.
+    owner: u64,
+}
+
+impl Checked {
+    /// Where the path stands.
+    pub fn standing(&self) -> Standing {
+        self.standing
+    }
+
+    /// The access the call needs.
+    pub fn need(&self) -> Access {
+        self.need
+    }
+
+    /// The entry the path is in, for `Allowed` and `NeedsWrite`.
+    pub fn entry(&self) -> Option<&AllowedEntry> {
+        self.entry.as_ref()
+    }
+
+    /// The covering dir: canonical, with identity (D153).
+    pub fn dir(&self) -> &CanonicalDir {
+        &self.dir
+    }
+
+    /// The target for a prompt, escaped and capped.
+    ///
+    /// Inside an entry it is the path relative to the entry; outside, it is the canonical absolute target, so
+    /// a person sees where the file really is.
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// std::fs::create_dir(tmp.path().join("src"))?;
+    /// let sandbox = Sandbox::for_dir(tmp.path(), Access::Read)?;
+    /// let checked = sandbox.check("./src/lib.rs", Access::Read)?;
+    /// assert_eq!(checked.display(), "src/lib.rs");
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// A link in the prefix of a path outside every entry shows the canonical target, not the name the model
+    /// used:
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox, Standing};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// let root = tmp.path().join("root");
+    /// let other = tmp.path().join("other");
+    /// std::fs::create_dir(&root)?;
+    /// std::fs::create_dir(&other)?;
+    /// std::os::unix::fs::symlink(&other, tmp.path().join("alias"))?;
+    /// let sandbox = Sandbox::for_dir(&root, Access::Read)?;
+    /// let input = tmp.path().join("alias").join("notes.txt");
+    /// let checked = sandbox.check(input.to_str().unwrap(), Access::Read)?;
+    /// assert_eq!(checked.standing(), Standing::Outside);
+    /// let real = std::fs::canonicalize(&other)?.join("notes.txt");
+    /// assert_eq!(checked.display(), real.to_str().unwrap());
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// A hidden character in a name is shown as an escape, never raw:
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// let other = tmp.path().join("other");
+    /// std::fs::create_dir(&other)?;
+    /// std::fs::create_dir(tmp.path().join("root"))?;
+    /// let odd = other.join("a\u{202e}b");
+    /// std::fs::write(&odd, b"x")?;
+    /// std::os::unix::fs::symlink(&odd, tmp.path().join("l"))?;
+    /// let sandbox = Sandbox::for_dir(tmp.path().join("root"), Access::Read)?;
+    /// let checked = sandbox.check(tmp.path().join("l").to_str().unwrap(), Access::Read)?;
+    /// assert!(checked.display().ends_with("a\\u{202E}b"));
+    /// assert!(!checked.display().contains('\u{202e}'));
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    /// The levels `create_dirs` would make (0 when the parent exists).
+    pub fn created_dirs(&self) -> usize {
+        self.created_dirs
+    }
+
+    /// Whether the target existed at check time (racy; for "create" versus "overwrite").
+    pub fn target_exists(&self) -> bool {
+        self.target_exists
+    }
+
+    /// `Sandbox::always_eligible(dir)`, and also false when `created_dirs() > 0` (D152), when the target is not
+    /// directly in [`dir`](Self::dir) (a fallback to an ancestor of an unreadable dir would cover more than the
+    /// target, UX-M3), and when [`display`](Self::display) is cut because it is long (UX-M2).
+    pub fn always_eligible(&self) -> bool {
+        self.always_eligible
+    }
+
+    /// For an outside path whose canonical target lies inside an entry: the entry-relative path the model may
+    /// use instead. It is safe to name, because it is inside an entry (Q-1).
+    pub fn suggestion(&self) -> Option<&str> {
+        self.suggestion.as_deref()
+    }
+
+    /// "Once": scope `Target`, bound to this exact target and the `created_dirs()` new levels (OD-5).
+    pub fn grant_once(&self) -> Grant {
+        grant::once(self)
+    }
+
+    /// "Always" or "for this turn": scope `Dir` on `dir()`. `None` when not `always_eligible` (OD-5).
+    pub fn grant_dir(&self) -> Option<Grant> {
+        grant::dir(self)
+    }
+}
+
+/// What a resolver is asked to open (PB-H2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// A regular file for reading.
+    Read,
+    /// A directory for listing.
+    Dir,
+    /// The parent dir of a write target. `MAX_NEW_DIRS` is checked inside the resolver, which picks
+    /// `TooManyNewDirs` or `Changed`. Only the resolver tests ask for it: `write` walks to the parent itself.
+    #[cfg(test)]
+    WriteParent {
+        create_dirs: bool,
+        grant_new_dirs: Option<usize>,
+    },
+}
+
+/// What a resolver returns.
+#[derive(Debug)]
+enum Resolved {
+    File(SandboxFile),
+    Dir(SandboxDir),
+    #[cfg(test)]
+    Parent,
+}
+
+/// A file opened on a held fd, for reading.
+#[derive(Debug)]
+pub struct SandboxFile {
+    file: std::fs::File,
+    stamp: FileStamp,
+    size: u64,
+    base: CanonicalDir,
+    /// Relative to `base`, `/` separators, escaped.
+    relative_display: String,
+    /// The same, unescaped, for error text (which escapes it once).
+    raw_relative: String,
+}
+
+impl SandboxFile {
+    /// Wraps an open file. `raw_relative` is the unescaped relative path.
+    fn new(
+        file: std::fs::File,
+        stamp: FileStamp,
+        size: u64,
+        base: CanonicalDir,
+        raw_relative: String,
+    ) -> Self {
+        Self {
+            file,
+            stamp,
+            size,
+            base,
+            relative_display: display::escape_capped(&raw_relative),
+            raw_relative,
+        }
+    }
+
+    /// The entry or grant dir the path resolved in.
+    pub fn base(&self) -> &CanonicalDir {
+        &self.base
+    }
+
+    /// Relative to [`base`](Self::base), `/` separators, escaped.
+    pub fn relative_display(&self) -> &str {
+        &self.relative_display
+    }
+
+    /// `st_size` at open; a hint only.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The stamp taken at open, for `Expect::Unchanged`.
+    pub fn stamp(&self) -> FileStamp {
+        self.stamp
+    }
+
+    /// Reads at most `cap.saturating_add(1)` bytes; `truncated` when the file holds more than `cap` (B-L2).
+    ///
+    /// This reads from, and moves, the position of the file: a second call goes on where the first stopped. To
+    /// read a part of the file at an offset, whatever was read before, use [`read_range`](Self::read_range).
+    ///
+    /// # Errors
+    ///
+    /// `Io` when the read fails.
+    pub fn read_capped(&mut self, cap: usize) -> Result<CappedRead, SandboxError> {
+        let limit = u64::try_from(cap.saturating_add(1)).unwrap_or(u64::MAX);
+        let mut bytes = Vec::new();
+        (&mut self.file)
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| SandboxError::io(Op::Read, &self.raw_relative, e))?;
+        let truncated = bytes.len() > cap;
+        bytes.truncate(cap);
+        Ok(CappedRead { bytes, truncated })
+    }
+
+    /// Reads at most `len` bytes starting at byte `offset` of the file (UX-M10). `truncated` is true when the
+    /// file holds more after the range. A range that starts past the end gives no bytes, and one that crosses
+    /// the end gives what is there; neither is an error.
+    ///
+    /// The offset is absolute: the result does not depend on an earlier [`read_capped`](Self::read_capped) or
+    /// `read_range`. On unix a read of a range does not move the position that `read_capped` uses; on Windows it
+    /// does (`seek_read`), so do not mix the two on one file there without an offset of your own.
+    ///
+    /// # Errors
+    ///
+    /// `Io` when the read fails.
+    pub fn read_range(&self, offset: u64, len: usize) -> Result<CappedRead, SandboxError> {
+        // One byte more than asked tells whether the file goes on.
+        let want = len.saturating_add(1);
+        let mut bytes = Vec::new();
+        let mut at = offset;
+        while bytes.len() < want {
+            let mut chunk = vec![0; (want - bytes.len()).min(READ_RANGE_CHUNK)];
+            match platform::read_at(&self.file, &mut chunk, at) {
+                Ok(0) => break,
+                Ok(read) => {
+                    bytes.extend_from_slice(&chunk[..read]);
+                    at = at.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return Err(SandboxError::io(Op::Read, &self.raw_relative, error));
+                }
+            }
+        }
+        let truncated = bytes.len() > len;
+        bytes.truncate(len);
+        Ok(CappedRead { bytes, truncated })
+    }
+}
+
+/// The most that one positional read asks for, so that a huge `len` does not allocate at once.
+const READ_RANGE_CHUNK: usize = 64 * 1024;
+
+/// The result of [`SandboxFile::read_capped`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CappedRead {
+    /// At most `cap` bytes.
+    pub bytes: Vec<u8>,
+    /// Whether the file held more than `cap` bytes.
+    pub truncated: bool,
+}
+
+/// What a file looked like at open: unix `(dev, ino, size, mtime ns, ctime ns)`, Windows `(creation,
+/// last-write, size)`. Opaque (B-H4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    /// Five slots; a platform fills the ones it has and zeroes the rest.
+    parts: [i128; 5],
+}
+
+impl FileStamp {
+    /// A stamp from the platform's `parts`.
+    fn from_parts(parts: [i128; 5]) -> Self {
+        Self { parts }
+    }
+}
+
+/// A directory opened on a held fd, for listing and for opening its children.
+#[derive(Debug)]
+pub struct SandboxDir {
+    handle: platform::DirHandle,
+    base: CanonicalDir,
+    /// Relative to `base`, `/` separators, escaped.
+    relative_display: String,
+    /// The full folded components, base first, for the deny check on a child.
+    full: Vec<String>,
+    depth: usize,
+}
+
+impl SandboxDir {
+    /// The entry or grant dir the path resolved in.
+    pub fn base(&self) -> &CanonicalDir {
+        &self.base
+    }
+
+    /// Relative to [`base`](Self::base), `/` separators, escaped. Empty for the base itself.
+    pub fn relative_display(&self) -> &str {
+        &self.relative_display
+    }
+
+    /// The number of components below the base.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Names sorted bytewise, the first `limit` kept, then lstat'ed (D162).
+    ///
+    /// # Errors
+    ///
+    /// `Io` when the directory cannot be read.
+    pub fn entries(&self, limit: usize) -> Result<Listing, SandboxError> {
+        platform::entries(self, limit)
+    }
+
+    /// Opens the child directory `name`.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`] when `name` is refused or cannot be opened.
+    pub fn open_dir(&self, name: &str) -> Result<SandboxDir, SandboxError> {
+        match platform::open_child(self, name, How::Dir)? {
+            Resolved::Dir(dir) => Ok(dir),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
+    }
+
+    /// Opens the child file `name`.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`] when `name` is refused or cannot be opened.
+    pub fn open_file(&self, name: &str) -> Result<SandboxFile, SandboxError> {
+        match platform::open_child(self, name, How::Read)? {
+            Resolved::File(file) => Ok(file),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
+    }
+}
+
+/// The names in a directory, sorted and bounded.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct Listing {
+    /// At most `limit` entries, in bytewise name order.
+    pub entries: Vec<DirEntry>,
+    /// Whether names were left out, by `limit` or by [`MAX_DIR_NAMES`].
+    pub truncated: bool,
+}
+
+/// One name in a listing.
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    name: Option<String>,
+    display_name: String,
+    kind: EntryKind,
+    size: u64,
+    denied: Option<DenyKind>,
+    other_mount: bool,
+    is_temp: bool,
+    unreadable: bool,
+}
+
+impl DirEntry {
+    /// `None` for a non-UTF-8 name, which cannot be addressed.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Lossy and escaped (D153).
+    pub fn display(&self) -> &str {
+        &self.display_name
+    }
+
+    /// What the name is, from lstat.
+    pub fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
+    /// From lstat; 0 for non-files.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The deny rule a read would hit, evaluated on the full path (S-H1).
+    pub fn denied(&self) -> Option<DenyKind> {
+        self.denied
+    }
+
+    /// Whether the name is on another mounted file system.
+    pub fn other_mount(&self) -> bool {
+        self.other_mount
+    }
+
+    /// `is_temp_name(name)`.
+    pub fn is_temp(&self) -> bool {
+        self.is_temp
+    }
+
+    /// Whether the name could not be looked at (the `lstat` of this one name failed for a reason other than
+    /// "gone": permission, an I/O error). The name is kept, with [`EntryKind::Other`] and size 0, so one bad
+    /// name never fails the whole listing (B-M6).
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Whether a model-facing tool should show this name. It is `false` for a name that a read would deny, a
+    /// temp name of this sandbox, a symlink and a non-UTF-8 name (which cannot be addressed), and `true` for
+    /// the rest, including a name on [`other_mount`](Self::other_mount) and an [`unreadable`](Self::unreadable)
+    /// one, which the tool marks (UX-M5).
+    pub fn offer_to_model(&self) -> bool {
+        self.denied.is_none()
+            && !self.is_temp
+            && self.kind != EntryKind::Symlink
+            && self.name.is_some()
+    }
+}
+
+/// What a listed name is, from lstat.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// A symbolic link. Never followed.
+    Symlink,
+    /// A pipe, socket, device or anything else.
+    Other,
+}
+
+/// Options of [`Sandbox::write_file`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct WriteOptions {
+    create_dirs: bool,
+    expect: Expect,
+    max_bytes: Option<u64>,
+}
+
+impl WriteOptions {
+    /// The defaults: no new folders, `Expect::Any`, at most [`MAX_WRITE_BYTES`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether missing folders on the way are created (at most [`MAX_NEW_DIRS`], and what a grant allows).
+    #[must_use]
+    pub fn with_create_dirs(mut self, on: bool) -> Self {
+        self.create_dirs = on;
+        self
+    }
+
+    /// What the target must look like for the write to go ahead.
+    #[must_use]
+    pub fn with_expect(mut self, expect: Expect) -> Self {
+        self.expect = expect;
+        self
+    }
+
+    /// The most bytes the write may hold, instead of [`MAX_WRITE_BYTES`]. A larger `contents` is refused as
+    /// `TooLarge` before any folder or temp file is made.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max: u64) -> Self {
+        self.max_bytes = Some(max);
+        self
+    }
+}
+
+/// What the target of a write must look like.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Expect {
+    /// Anything: create, or replace.
+    #[default]
+    Any,
+    /// The target must not exist.
+    Absent,
+    /// The target must still have this stamp (from [`SandboxFile::stamp`]), else `Changed`.
+    Unchanged(FileStamp),
+}
+
+/// What a write did.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteReport {
+    /// Whether the file was created or replaced.
+    pub outcome: WriteOutcome,
+    /// The bytes written.
+    pub size: u64,
+    /// The folders that were created on the way.
+    pub created_dirs: usize,
+    /// The entry or grant dir the path resolved in.
+    pub base: CanonicalDir,
+    /// Relative to `base`, `/` separators, escaped.
+    pub relative_display: String,
+    /// Whether the write reached stable storage as far as the platform can confirm. The file is in place
+    /// either way. `false` means a flush failed after the file was committed (the parent folder could not be
+    /// synced on unix), so the new content may not survive a crash. It is not an error and nothing was rolled
+    /// back. On a volume that cannot sync a folder at all (some network and FUSE file systems) the file's own
+    /// sync is all there is to confirm, and `durable` is `true`. On Windows it means the file's `sync_all`
+    /// succeeded; there is no parent sync.
+    pub durable: bool,
+}
+
+/// Whether a write created the file or replaced it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The file did not exist.
+    Created,
+    /// The file existed and was replaced.
+    #[non_exhaustive]
+    Overwrote {
+        /// The size of the file that was replaced.
+        old_size: u64,
+    },
+}

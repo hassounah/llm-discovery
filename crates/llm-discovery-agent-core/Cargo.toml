@@ -14,13 +14,14 @@ categories = ["asynchronous", "api-bindings"]
 include = ["src/**", "!src/**/snapshots/**", "docs/**", "/README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [package.metadata.docs.rs]
-features = ["blocking", "schemars", "context", "file-store"]
+features = ["blocking", "schemars", "context", "file-store", "fs-sandbox"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["context", "file-store"]
 context = []
 file-store = ["dep:crc32fast", "dep:rustix"]
+fs-sandbox = ["dep:rustix", "dep:unicode-normalization"]
 blocking = ["tokio/rt-multi-thread"]
 schemars = ["llm-discovery-client/schemars"]
 __test-support = ["blocking"]
@@ -39,6 +40,7 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2.0"
 tracing = "0.1"
 crc32fast = { version = "1.5", optional = true }
+unicode-normalization = { version = "0.1.24", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process"], optional = true }
@@ -47,6 +49,7 @@ rustix = { version = "1", default-features = false, features = ["std", "fs", "pr
 insta = { version = "1", features = ["json"] }
 static_assertions = "1.1"
 tempfile = "3"
+unicode-general-category = "1"
 tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 llm-discovery-client = { path = "../llm-discovery-client", version = "0.1.2", features = ["__test-support"] } # floor: 0.1.1 (A-5 `MockChatModel::with_token_count` and A-6; first use steps 3.4 and 2.2)
 
@@ -61,6 +64,10 @@ required-features = ["blocking"]
 [[test]]
 name = "file_store"
 required-features = ["file-store"]
+
+[[test]]
+name = "fs_sandbox"
+required-features = ["fs-sandbox"]
 
 [[test]]
 name = "context"

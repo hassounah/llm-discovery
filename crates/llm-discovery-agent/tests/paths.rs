@@ -110,6 +110,9 @@ fn quick_start_paths_resolve() {
 /// Every module of the core crate is reachable through the facade, under the same name.
 #[test]
 fn every_module_resolves() {
+    #[cfg(feature = "fs-sandbox")]
+    #[allow(unused_imports)]
+    use llm_discovery_agent::fs_sandbox;
     #[allow(unused_imports)]
     use llm_discovery_agent::{
         agent, config, context, error, event, fence, ids, outcome, policy, pool, redact, run,
@@ -133,6 +136,8 @@ fn every_module_resolves() {
     let _: Option<llm_discovery_agent::sub::AgentTool<(), ()>> = None;
     let _: Option<llm_discovery_agent::supervisor::Supervisor> = None;
     let _: Option<llm_discovery_agent::tool::ToolSet<()>> = None;
+    #[cfg(feature = "fs-sandbox")]
+    let _: Option<llm_discovery_agent::fs_sandbox::Sandbox> = None;
 }
 
 /// The types the examples and the quick start use, each through the crate root.
@@ -226,5 +231,59 @@ mod file_store_paths {
         let _ = (Durability::Fsync, Recovery::Tolerant, Retention::All);
         let _: Option<llm_discovery_agent::FileStore> = None;
         let _: Option<llm_discovery_agent::FileStoreBuilder> = None;
+    }
+}
+
+#[cfg(feature = "fs-sandbox")]
+mod fs_sandbox_paths {
+    use llm_discovery_agent::fs_sandbox::{
+        Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind,
+        ErrorClass, Expect, FileStamp, Grant, GrantScope, Listing, MAX_COMPONENT_BYTES,
+        MAX_COMPONENTS, MAX_DIR_NAMES, MAX_DISPLAY_BYTES, MAX_ENTRIES, MAX_GRANTS, MAX_NEW_DIRS,
+        MAX_PATH_BYTES, Sandbox, SandboxBuildError, SandboxBuildErrorKind, SandboxBuilder,
+        SandboxDir, SandboxError, SandboxErrorKind, SandboxFile, Standing, WriteOptions,
+        WriteOutcome, WriteReport, is_temp_name,
+    };
+
+    #[test]
+    fn fs_sandbox_paths_resolve() {
+        let _: Option<Access> = None;
+        let _: Option<AllowedEntry> = None;
+        let _: Option<CanonicalDir> = None;
+        let _: Option<CappedRead> = None;
+        let _: Option<Checked> = None;
+        let _: Option<DenyKind> = None;
+        let _: Option<DirEntry> = None;
+        let _: Option<EntryKind> = None;
+        let _: Option<Expect> = None;
+        let _: Option<FileStamp> = None;
+        let _: Option<Grant> = None;
+        let _: Option<GrantScope> = None;
+        let _: Option<Listing> = None;
+        let _: Option<Sandbox> = None;
+        let _: Option<SandboxBuilder> = None;
+        let _: Option<SandboxBuildError> = None;
+        let _: Option<SandboxBuildErrorKind> = None;
+        let _: Option<ErrorClass> = None;
+        let _: Option<SandboxDir> = None;
+        let _: Option<SandboxError> = None;
+        let _: Option<SandboxErrorKind> = None;
+        let _: Option<SandboxFile> = None;
+        let _: Option<Standing> = None;
+        let _: Option<WriteOptions> = None;
+        let _: Option<WriteOutcome> = None;
+        let _: Option<WriteReport> = None;
+        let limits = [
+            MAX_COMPONENT_BYTES,
+            MAX_COMPONENTS,
+            MAX_DIR_NAMES,
+            MAX_DISPLAY_BYTES,
+            MAX_ENTRIES,
+            MAX_GRANTS,
+            MAX_NEW_DIRS,
+            MAX_PATH_BYTES,
+        ];
+        assert_eq!(limits.len(), 8);
+        assert!(is_temp_name(".a.0123456789abcdef.tmp"));
     }
 }
