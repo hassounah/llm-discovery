@@ -622,6 +622,11 @@ fn advance_last_write(file: &File, old: &Metadata) {
 }
 
 /// The part of a write after the temp file exists: data, the `Unchanged` re-check, then the commit.
+///
+/// Overwrite policy (B-H1, S-L2): unix refuses to replace a file that its owner cannot write, and keeps its
+/// group. Windows has neither. A rename onto a file with the READONLY attribute may fail with an access error
+/// (which reaches the caller as `Io`) or may not, and the replacement is a new file that carries the ACL of its
+/// folder, not the old file's ACL. That is documented as a Windows limit (D1).
 fn fill_and_commit(
     mut file: File,
     tmp: &Path,

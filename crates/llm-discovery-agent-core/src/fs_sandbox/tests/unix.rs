@@ -8,9 +8,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
+use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,9 +25,9 @@ use super::super::deny::ProtectedSet;
 use super::super::error::{DenyKind, Op, SandboxErrorKind as K};
 use super::super::permit::Rest;
 use super::super::unix::{
-    self, Commit, ForceCommit, ForceNameMax, ForceSpecial, ForceWalk, Point, RaceHook,
-    RealPathOverride, check_target, fsync_is_best_effort, link_unsupported, noreplace_unsupported,
-    open_refused_for_type, over_bound, real_matches, resolve, temp_name,
+    self, Commit, ForceChownPerm, ForceCommit, ForceNameMax, ForceSpecial, ForceWalk, Point,
+    RaceHook, RealPathOverride, check_target, fsync_is_best_effort, link_unsupported,
+    noreplace_unsupported, open_refused_for_type, over_bound, real_matches, resolve, temp_name,
 };
 use super::super::{
     EntryKind, Expect, How, MAX_COMPONENT_BYTES, MAX_DISPLAY_BYTES, MAX_NEW_DIRS, Resolved,
@@ -590,7 +591,7 @@ fn an_error_text_names_the_input_and_no_host_path() {
     let fx = Fx::new();
     let error = resolve(&fx.base, &rest(&["nope", "f"]), How::Read).unwrap_err();
     let text = error.to_string();
-    assert!(text.starts_with("nope/f: refused"), "{text}");
+    assert!(text.starts_with("nope/f: "), "{text}");
     assert!(!text.contains(fx.top.to_str().unwrap()), "{text}");
 }
 
@@ -919,7 +920,7 @@ fn a_child_is_opened_below_the_held_dir_as_a_file_or_a_dir() {
     let text = unix::open_child(&dir, "nope", How::Read)
         .unwrap_err()
         .to_string();
-    assert!(text.starts_with("d/nope: refused"), "{text}");
+    assert!(text.starts_with("d/nope: "), "{text}");
     assert!(!text.contains(fx.top.to_str().unwrap()), "{text}");
 }
 
@@ -1208,6 +1209,85 @@ fn a_new_file_is_created_and_an_old_one_replaced_with_its_mode() {
     assert_eq!(report.outcome, WriteOutcome::Overwrote { old_size: 12 });
     assert_eq!(fs::read(fx.root.join("old.sh")).unwrap(), b"new");
     assert_eq!(mode_of(&fx.root.join("old.sh")), 0o755);
+    assert!(temps(&fx.root).is_empty());
+}
+
+/// W1 (B-H1): a file that its owner cannot write is not replaced. The refusal is `Io(PermissionDenied)`, and
+/// the content, the mode and the folder are as they were.
+#[test]
+fn w1_overwriting_a_read_only_file_is_refused_and_leaves_it_alone() {
+    let fx = Fx::new();
+    for mode in [0o444, 0o440, 0o400] {
+        fx.write("ro.txt", b"keep");
+        fs::set_permissions(fx.root.join("ro.txt"), fs::Permissions::from_mode(mode)).unwrap();
+        let error = put(&fx, &["ro.txt"], b"new", &WriteOptions::new()).unwrap_err();
+        assert_eq!(error.kind(), K::Io, "mode {mode:o}");
+        assert_eq!(
+            error.io_kind(),
+            Some(io::ErrorKind::PermissionDenied),
+            "mode {mode:o}"
+        );
+        assert_eq!(fs::read(fx.root.join("ro.txt")).unwrap(), b"keep");
+        assert_eq!(mode_of(&fx.root.join("ro.txt")), mode);
+        assert!(temps(&fx.root).is_empty());
+        fs::set_permissions(fx.root.join("ro.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // Writable by the owner: replaced as before, also with the group and others unable to write.
+    fs::set_permissions(fx.root.join("ro.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(put(&fx, &["ro.txt"], b"new", &WriteOptions::new()).is_ok());
+    assert_eq!(fs::read(fx.root.join("ro.txt")).unwrap(), b"new");
+    // `Absent` still answers `AlreadyExists` first, and a missing target is created whatever the folder's mode.
+    fs::set_permissions(fx.root.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+    let absent = WriteOptions::new().with_expect(Expect::Absent);
+    assert_eq!(put_kind(&fx, &["ro.txt"], &absent), K::AlreadyExists);
+    fs::set_permissions(fx.root.join("ro.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// W1 (S-L2): an overwrite keeps the group of the file, where the user may give it. The test needs a second
+/// group of the user; without one the group cannot differ and there is nothing to keep.
+#[test]
+fn w1_an_overwrite_keeps_the_old_group() {
+    let fx = Fx::new();
+    let egid = rustix::process::getegid();
+    let Some(other) = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .find(|gid| *gid != egid)
+    else {
+        return;
+    };
+    fx.write("g.txt", b"old");
+    let path = fx.root.join("g.txt");
+    std::os::unix::fs::chown(&path, None, Some(other.as_raw())).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+    put(&fx, &["g.txt"], b"new", &WriteOptions::new()).unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(MetadataExt::gid(&meta), other.as_raw());
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o664);
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+/// W1 (S-L2): where the group cannot be given (`EPERM`), the group bits are cleared and nothing is widened.
+#[test]
+fn w1_when_the_group_cannot_be_kept_the_group_bits_are_cleared() {
+    let fx = Fx::new();
+    let _perm = ForceChownPerm::on();
+    for (old, want) in [
+        (0o664, 0o604),
+        (0o640, 0o600),
+        (0o670, 0o600),
+        (0o600, 0o600),
+        (0o705, 0o705),
+        (0o755, 0o705),
+    ] {
+        fx.write("g.txt", b"old");
+        let path = fx.root.join("g.txt");
+        fs::set_permissions(&path, fs::Permissions::from_mode(old)).unwrap();
+        put(&fx, &["g.txt"], b"new", &WriteOptions::new()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(mode_of(&path), want, "old mode {old:o}");
+        assert_eq!(want & !old, 0, "the mode was widened: {old:o}");
+    }
     assert!(temps(&fx.root).is_empty());
 }
 

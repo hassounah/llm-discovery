@@ -616,6 +616,7 @@ thread_local! {
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     static FORCE_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
     static FORCE_SPECIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_CHOWN_PERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1064,12 +1065,56 @@ struct Job<'a> {
     held: Option<&'a OwnedFd>,
 }
 
+/// Gives the temp file the group of the file it replaces, and returns the mode to set on it. A user who is not a
+/// member of that group gets `EPERM`: the file then keeps the group that it was made with, and the group bits
+/// are cleared, so the replacement never gives a group that it did not have more access than the old file gave
+/// (S-L2). The mode is never widened.
+fn keep_group(
+    temp: &OwnedFd,
+    gid: u32,
+    mode: rustix::fs::RawMode,
+) -> Result<rustix::fs::RawMode, Fail> {
+    match chown_group(temp, gid) {
+        Ok(()) => Ok(mode),
+        Err(Errno::PERM) => Ok(mode & !0o070),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+/// `fchown(temp, None, Some(gid))`; a test can make it say `EPERM`.
+fn chown_group(temp: &OwnedFd, gid: u32) -> Result<(), Errno> {
+    #[cfg(test)]
+    if FORCE_CHOWN_PERM.with(std::cell::Cell::get) {
+        return Err(Errno::PERM);
+    }
+    rustix::fs::fchown(temp, None, Some(rustix::fs::Gid::from_raw(gid)))
+}
+
+/// Makes the group change of every write on this thread fail with `EPERM`, until it is dropped (S-L2).
+#[cfg(test)]
+pub(super) struct ForceChownPerm;
+
+#[cfg(test)]
+impl ForceChownPerm {
+    pub(super) fn on() -> Self {
+        FORCE_CHOWN_PERM.with(|flag| flag.set(true));
+        ForceChownPerm
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceChownPerm {
+    fn drop(&mut self) {
+        FORCE_CHOWN_PERM.with(|flag| flag.set(false));
+    }
+}
+
 /// Fills the temp file, re-checks `Expect`, and commits it. The caller removes the temp file on an error.
 fn fill_and_commit(
     job: &Job<'_>,
     temp_fd: OwnedFd,
     contents: &[u8],
-    old_mode: Option<rustix::fs::RawMode>,
+    old_perms: Option<(rustix::fs::RawMode, u32)>,
 ) -> Result<(), Fail> {
     let Job {
         parent,
@@ -1078,8 +1123,10 @@ fn fill_and_commit(
         expect,
         held,
     } = *job;
-    if let Some(mode) = old_mode {
-        // Before the data and the fsync, so that the mode is durable with it (B-H3).
+    if let Some((mode, gid)) = old_perms {
+        // The group first, then the mode, so that the mode is the last word (a `chown` can clear bits), and both
+        // before the data and the fsync, so that they are durable with it (B-H3, S-L2).
+        let mode = keep_group(&temp_fd, gid, mode)?;
         rustix::fs::fchmod(&temp_fd, Mode::from_bits_truncate(mode))?;
     }
     let mut file = std::fs::File::from(temp_fd);
@@ -1114,10 +1161,19 @@ fn write_target(
 ) -> Result<WriteOutcome, Fail> {
     let target = open_target(parent, name)?;
     check_expect(expect, target.as_ref().map(|(_, stat)| stat))?;
+    // A file that its owner cannot write is not replaced: the rename would not care, but the owner asked for it
+    // to be read-only (B-H1). It is `Io(PermissionDenied)`, as a write to it would be.
+    if target
+        .as_ref()
+        .is_some_and(|(_, stat)| stat.st_mode & 0o200 == 0)
+    {
+        return Err(Errno::ACCESS.into());
+    }
     let old = target.as_ref().map(|(_, stat)| {
         (
             stat.st_mode & 0o7777 & !0o6000,
             u64::try_from(stat.st_size).unwrap_or(0),
+            stat.st_gid,
         )
     });
     let temp_mode = if old.is_some() { 0o600 } else { 0o666 };
@@ -1130,7 +1186,12 @@ fn write_target(
         expect,
         held,
     };
-    let done = fill_and_commit(&job, temp_fd, contents, old.map(|(mode, _)| mode));
+    let done = fill_and_commit(
+        &job,
+        temp_fd,
+        contents,
+        old.map(|(mode, _, gid)| (mode, gid)),
+    );
     if let Err(failed) = done {
         // Best effort (D143 step 8): a crash can still leave a temp file, which `is_temp_name` hides.
         let _ = rustix::fs::unlinkat(parent, temp.as_str(), AtFlags::empty());
@@ -1145,7 +1206,7 @@ fn write_target(
     }
     Ok(match old {
         None => WriteOutcome::Created,
-        Some((_, old_size)) => WriteOutcome::Overwrote { old_size },
+        Some((_, old_size, _)) => WriteOutcome::Overwrote { old_size },
     })
 }
 
