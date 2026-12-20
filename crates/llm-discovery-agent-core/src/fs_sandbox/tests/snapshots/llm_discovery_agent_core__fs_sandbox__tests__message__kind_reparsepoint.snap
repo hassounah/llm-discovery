@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+src/notes.txt: refused, a part of the path is a link or cloud placeholder (reparse point) and is not followed. Tell the user it is a cloud or link placeholder and ask them to move it into the folder; do not try other paths.

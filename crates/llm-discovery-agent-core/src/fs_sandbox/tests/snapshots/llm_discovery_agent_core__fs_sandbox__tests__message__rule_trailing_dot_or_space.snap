@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+dir./x: refused, this is not a valid Windows file name (trailing dot or space). Use a plain name.

@@ -195,7 +195,8 @@ pub enum SandboxErrorKind {
     RootRelative,
     /// A UNC or verbatim network path.
     UncPath,
-    /// A Windows device path (`\\.\`, `CON`).
+    /// A Windows device or verbatim path (`\\.\`, `\\?\`, `\??\`). A bare device name such as `CON` is
+    /// `ReservedName`.
     DevicePath,
     /// A Windows name holds a `:`.
     Colon,

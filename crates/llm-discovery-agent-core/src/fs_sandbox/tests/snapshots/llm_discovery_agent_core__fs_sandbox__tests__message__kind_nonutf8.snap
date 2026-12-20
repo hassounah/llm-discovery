@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+the path: refused, a folder name is not valid UTF-8 and cannot be used. Tell the user the path; it cannot be opened by this tool.

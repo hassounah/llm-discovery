@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+the path: refused, the path is too long (max 4096 bytes, 255 per name, 64 parts). Use a shorter path.
