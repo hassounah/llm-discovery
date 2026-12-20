@@ -31,9 +31,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .protect(project.path().join(".my-app"))
         .build()?;
 
-    // 2. Policy: `check` blocks, so it runs on a blocking thread, on a cheap clone.
+    // 2. Policy: `check` blocks, so it runs on a blocking thread, on a cheap clone. This tool reads and then
+    //    writes, so it checks with the strongest access the whole call needs: `ReadWrite`.
     let policy = sandbox.clone();
-    let checked = tokio::task::spawn_blocking(move || policy.check("notes.txt", Access::Read)).await?;
+    let checked =
+        tokio::task::spawn_blocking(move || policy.check("notes.txt", Access::ReadWrite)).await?;
 
     // 3. Decide. An error is a Deny with the refusal text for the model.
     let checked = match checked {
@@ -104,13 +106,19 @@ What each call says about a path, and what a caller usually does with it.
 
 # Which call
 
-| Call | Use |
-|---|---|
-| `check` | in the policy, through `spawn_blocking` on a cloned sandbox |
-| `open_file` + `read_capped` | read tools, and the read half of an edit |
-| `open_dir` + `entries` | list and search tools |
-| `write_file` | write tools, and the write half of an edit |
-| `with_grant` | in the tool, before any of the above, when the app holds a grant for this call |
+| Call | `check` with | Use |
+|---|---|---|
+| `check` | | in the policy, through `spawn_blocking` on a cloned sandbox |
+| `open_file` + `read_capped` or `read_range` | `Read` | read tools |
+| `open_dir` + `entries` | `Read` | list and search tools |
+| `write_file` | `ReadWrite` | write tools |
+| `open_file`, then `write_file` | `ReadWrite` | an edit: it needs the strongest access of its two halves |
+| `with_grant` | | in the tool, before any of the above, when the app holds a grant for this call |
+
+The `check with` column is the `need` to pass to [`Sandbox::check`]. Check with the access the whole call needs, so
+the person is asked once and the answer covers both halves of an edit. `read_capped` moves the position of the
+file, so a second call goes on where the first stopped; [`SandboxFile::read_range`] reads a part at an offset and
+does not depend on an earlier read (on Windows it moves the position, so do not mix the two there).
 
 A [`SandboxDir`] opens its own children with `open_dir` and `open_file`. A child name is one plain name: it is
 checked and denied before anything is opened, and a child on another mounted file system is not opened.
@@ -197,8 +205,12 @@ arbitrary subset. Each entry says what it is without following a link, and:
 - A name that is not valid UTF-8 has `name()` of `None`, and an escaped, lossy `display()`.
 - `other_mount()` is set for a name on another mounted file system. Opening it as a child gives `MountBoundary`.
 - `is_temp()` is set for the temp names of a write. Hide those too.
-- A name that is removed while the listing is made is left out. Any other error on a name fails the whole
-  listing with `Io`.
+- A name that is removed while the listing is made is left out. Any other error on one name (permission, an I/O
+  error) keeps the name, as `EntryKind::Other` with size 0 and `unreadable()` set, so one bad name never fails the
+  listing. An error of the folder itself still fails it with `Io`.
+- `offer_to_model()` answers "should a tool show this name": it is `false` for a denied name, a temp name, a
+  symlink and a name that is not UTF-8, and `true` for the rest, including `other_mount()` and `unreadable()`
+  names, which the tool can mark. Prefer it to your own filter.
 
 # Writing
 
@@ -215,18 +227,32 @@ A new file is committed with a rename that cannot replace a file it did not see.
 - **Umask.** New folders are made `0o777` and new files `0o666`, both reduced by the process umask. Under a umask
   of `0` they are world-writable. Set a sane umask in the app.
 - **Existing targets.** A target that belongs to another user, or has several hard links, is not replaced
-  (`NotOwned`, `MultipleLinks`). A target that is writable but not readable (mode `0o200`) gives `Io` with
-  `permission denied`, even with `Expect::Absent`.
-- **Durability.** If syncing the parent folder fails after the file was committed, the write returns an `Io`
-  error but the file is in place ("written, durability unknown"). A retry with `Expect::Absent` then gets
-  `AlreadyExists`. Treat that as success of the first try.
+  (`NotOwned`, `MultipleLinks`). A file without the owner write bit (a read-only file, mode `0o444` for example)
+  is not replaced either: the write gives `Io` with `permission denied`, as a write to it would, and the file is
+  left as it was. On Windows a rename onto a file with the READONLY attribute may fail with an access error
+  (which reaches the caller as `Io`) or may not.
+- **Size.** A write of more than [`MAX_WRITE_BYTES`] (16 MiB) is refused as `TooLarge` before any folder or temp
+  file is made. [`WriteOptions::with_max_bytes`] sets another limit for one call.
+- **Durability.** [`WriteReport::durable`] says whether the write reached stable storage as far as the platform
+  can confirm. The file is in place whatever it says. `false` means that a flush failed after the commit (the
+  parent folder could not be synced on unix), so the new content may not survive a crash; it is not an error
+  and nothing is rolled back. A volume that cannot sync a folder at all (some network and FUSE file systems)
+  gives `durable: true`, because the file's own sync is all there is to confirm. On Windows `durable` means the
+  file's own `sync_all` succeeded before the rename; there is no parent sync. Do not retry a write because
+  `durable` is `false`: the file is already there, and a retry with `Expect::Absent` gives `AlreadyExists`.
+- **New folders.** Each folder that `with_create_dirs` makes is synced in its parent, so a crash after the commit
+  cannot lose the folder that holds the file. A folder that the user may search but not read (mode `0o300`) is
+  not synced and is not an error.
 - **Leftovers.** A crash leaves a temp file. A failed write can leave the folders that `with_create_dirs` made.
   When the file is committed with a hard link and the temp name cannot be removed, the write still succeeds and
   the temp name stays as a second name for the file.
 - **No atomic create on FAT and exFAT.** These file systems have neither a no-replace rename nor hard links, so
   the last fallback looks for the target and then renames. A file created by someone else in those few
   system calls can be replaced while the write reports `Created`. Every other file system decides in the kernel.
-- **The replace** drops the old file's group, extended attributes and ACLs.
+- **The replace** drops the old file's extended attributes and ACLs. On unix it keeps the old file's group when the
+  process may set it; a user who is not a member of that group gets the group the file was made with, and the
+  group bits are cleared, so the replacement never gives a group more access than the old file did. On Windows
+  the replacement is a new file that carries the ACL of its folder, not the old file's ACL.
 
 # Platforms
 
@@ -281,8 +307,9 @@ What the sandbox does not close:
   write, and a file system that rounds the time, such as FAT, can still miss it. A file that is dated in the
   future passes that date on: its replacement is dated 1 ms later, not at the clock. An outside writer that keeps the
   size, lands in the same tick as the read and keeps the creation time (NTFS file-name tunneling) is not seen.
-- A bind mount of a protected folder, and any alias of one that the sandbox does not resolve (macOS
-  `/System/Volumes/Data/...`), are not matched. Using such a path still needs a person's approval.
+- A bind mount of a protected folder, and any alias of one that the sandbox does not resolve, are not matched.
+  Using such a path still needs a person's approval. On macOS the `/System/Volumes` tree, where the data volume
+  is mounted a second time, is a `SystemDir` by itself.
 - `check` can trigger an automount outside the fixed roots, for example a site autofs or `x-systemd.automount`
   mount, or a link into `/net/host`. That needs a link or mount that the model cannot make. Run `check` through
   `spawn_blocking` and bound the number of file calls at once.
@@ -311,16 +338,40 @@ What the sandbox does not close:
    them, or the error chain, to the model.
 8. **The prompt names the scope.** For "once" show [`Checked::display`] and [`Checked::created_dirs`]. For
    "always" show [`Checked::dir`] "and everything under it", and offer it only when [`Checked::grant_dir`] is
-   `Some`.
+   `Some`. For `NeedsWrite`, also show the folder of [`Checked::entry`] (`entry().map(AllowedEntry::dir)`) next to
+   the display: with two entries, the display alone does not say which folder is asking for write access. A
+   [`SandboxFile`] or [`SandboxDir`] shows its folder as `base().display()`.
 9. **A grant belongs to the sandbox that minted it,** and to its clones and derived sandboxes. `with_grant` with
    the grant of a different sandbox is a `SandboxBuildError` (`ForeignGrant`). An equal grant is kept once, and a
-   sandbox holds at most [`MAX_GRANTS`]: call [`Sandbox::without_grants`] at the end of a turn.
-   [`Sandbox::without_entry`] also drops the grants at or under the folder it removes.
+   sandbox holds at most [`MAX_GRANTS`]. Attach grants per call to a grant-free base sandbox, and never store a
+   sandbox that holds a grant: the grant then outlives the call that the person answered. If you do keep them,
+   call [`Sandbox::without_grants`] at the end of the turn. [`Sandbox::without_entry`] also drops the grants at or
+   under the folder it removes.
 10. **A "once" grant opens through the folder that was pinned when it was made.** If that folder was replaced
     since, the call fails with `RootChanged`. A write that fails its second deny check after `create_dirs` leaves
     the folders it made.
 11. **Only a [`SandboxDir`] stops at a mount.** `open_file` and `write_file` by path can cross one; the children of
     a [`SandboxDir`] cannot, and give `MountBoundary`.
+12. **Check with the strongest access the whole call needs.** An edit that reads and then writes checks with
+    `ReadWrite`, so the person is asked once. A `Read` check followed by a write asks twice, or fails with
+    `ReadOnly` in the tool.
+13. **Cancelling a write.** A `spawn_blocking` closure cannot be stopped. Never report "cancelled" to the model once
+    a write closure has started: the write may still complete, so say that the outcome is unknown. Hold the
+    concurrency permit (item 2) inside the closure, so a cancelled caller does not free it while the write still
+    runs.
+14. **Keep the stamp with its content.** Take [`FileStamp`] from the same [`SandboxFile`] that supplied the
+    content, and pass it to `Expect::Unchanged`. Treat `Changed` as "re-read": read the file again and redo the
+    edit. `Expect::Unchanged` cannot see a rewrite in the same tick at the same size (see the threat model).
+15. **Persist "always" as data.** An "always" answer is an entry: store `dir().path()` and `access()` as text
+    (`Access::as_str` gives `read` or `read_write`), and on load call [`CanonicalDir::new`] on the path, map the
+    text back with a `match` of your own (an unknown text is "forget it"), and call `with_entry` with
+    `AllowedEntry::new(dir, access)`. Treat a [`SandboxBuildError`] on load (the folder is gone, or is now
+    denied, or its path is not UTF-8 and so is not an entry to keep) as "forget this entry", and log it. Do not store a [`Grant`]: it is valid for one sandbox only.
+16. **Retry by class.** [`SandboxError::class`] tells a retry loop what to do: `Retryable` kinds can be shown to
+    the model so it tries again; a `Refusal` is final for that request; a `Bug` goes to the developer. Show the
+    text to the model in every case.
+17. **`~/bin` and `.local/bin`.** A write under the `bin` folder of home, or under `.local/bin`, is denied as
+    `AutoRun`, because a file there runs when the user types its name. They are never offered as "always".
 
 # What an app cannot do
 

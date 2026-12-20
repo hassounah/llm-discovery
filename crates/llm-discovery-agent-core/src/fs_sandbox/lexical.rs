@@ -196,7 +196,9 @@ impl Sandbox {
     /// # Errors
     ///
     /// A [`SandboxError`] for a bad shape or syntax, a deny hit, or a link or a file in the middle of a path
-    /// below an entry.
+    /// below an entry (`Symlink`, `NotADirectory`). Below an entry the walk reads the file system, so it can
+    /// also fail with `Io` (a folder that cannot be searched) or `NonUtf8` (a canonical form that is not UTF-8).
+    /// Treat an unknown kind as Deny.
     pub fn check(&self, path: &str, need: Access) -> Result<Checked, SandboxError> {
         let op = match need {
             Access::Read => Op::Read,
@@ -424,7 +426,9 @@ impl Sandbox {
 
     /// The tool-side front half (D137, D138, D152, D156, D159, B-M1): shape, syntax and anchoring; the deny
     /// check; the longest matching entry, or else a grant of this sandbox; and the permit. The result before
-    /// any syscall is `NotAllowed`, `ReadOnly` or `Denied`. There is no lstat walk and no canonicalize here.
+    /// any syscall is `NotAllowed`, `ReadOnly` or `Denied`. There is no lstat walk and no canonicalize of the
+    /// model's path here. The one file access is the app's own: a `protect` dir that did not exist at `build` is
+    /// canonicalized again on each call (B-M2, D156), along paths the app named and never along the input.
     pub(super) fn front(&self, path: &str, want: Want) -> Result<Front, SandboxError> {
         let need = want.need();
         let op = want.op();
