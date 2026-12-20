@@ -239,7 +239,7 @@ mod fs_sandbox_paths {
     use llm_discovery_agent::fs_sandbox::{
         Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind,
         ErrorClass, Expect, FileStamp, Grant, GrantScope, Listing, MAX_COMPONENT_BYTES,
-        MAX_COMPONENTS, MAX_DIR_NAMES, MAX_DISPLAY_BYTES, MAX_ENTRIES, MAX_NEW_DIRS,
+        MAX_COMPONENTS, MAX_DIR_NAMES, MAX_DISPLAY_BYTES, MAX_ENTRIES, MAX_GRANTS, MAX_NEW_DIRS,
         MAX_PATH_BYTES, Sandbox, SandboxBuildError, SandboxBuildErrorKind, SandboxBuilder,
         SandboxDir, SandboxError, SandboxErrorKind, SandboxFile, Standing, WriteOptions,
         WriteOutcome, WriteReport, is_temp_name,
@@ -279,10 +279,11 @@ mod fs_sandbox_paths {
             MAX_DIR_NAMES,
             MAX_DISPLAY_BYTES,
             MAX_ENTRIES,
+            MAX_GRANTS,
             MAX_NEW_DIRS,
             MAX_PATH_BYTES,
         ];
-        assert_eq!(limits.len(), 7);
+        assert_eq!(limits.len(), 8);
         assert!(is_temp_name(".a.0123456789abcdef.tmp"));
     }
 }

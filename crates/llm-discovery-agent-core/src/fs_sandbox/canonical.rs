@@ -63,6 +63,7 @@ pub struct CanonicalDir {
     key: String,
     id: DirId,
     unusual: bool,
+    elided: bool,
 }
 
 impl CanonicalDir {
@@ -100,6 +101,7 @@ impl CanonicalDir {
         };
         Ok(Self {
             unusual: display::has_unusual(&shown),
+            elided: display::is_elided(&shown),
             display: display::escape_capped(&shown),
             key,
             id,
@@ -128,6 +130,12 @@ impl CanonicalDir {
     /// `always_eligible`.
     pub fn has_unusual_chars(&self) -> bool {
         self.unusual
+    }
+
+    /// Whether [`as_str`](Self::as_str) had to cut the middle out of a long path. Such a dir is never
+    /// `always_eligible`: what a person reads is not the whole path (UX-M2).
+    pub(super) fn is_elided(&self) -> bool {
+        self.elided
     }
 
     /// The identity, for the resolvers.

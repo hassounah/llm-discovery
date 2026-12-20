@@ -311,7 +311,7 @@ mod policy {
         assert_eq!(error.kind(), SandboxErrorKind::ReadOnly);
         assert_template(&error, "new.txt", &fx);
         assert!(!fx.root.path().join("new.txt").exists());
-        let granted = sandbox.with_grant(&checked.grant_once());
+        let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
         granted
             .write_file("new.txt", b"x", &WriteOptions::new())
             .unwrap();
@@ -453,9 +453,9 @@ mod policy {
         let error = sandbox.open_file(&input).unwrap_err();
         assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
         assert_template(&error, &input, &fx);
-        let once = sandbox.with_grant(&checked.grant_once());
+        let once = sandbox.with_grant(&checked.grant_once()).unwrap();
         assert_eq!(read_all(once.open_file(&input).unwrap()), b"x");
-        let always = sandbox.with_grant(&checked.grant_dir().unwrap());
+        let always = sandbox.with_grant(&checked.grant_dir().unwrap()).unwrap();
         assert_eq!(read_all(always.open_file(&input).unwrap()), b"x");
         // A read grant does not write.
         let error = once
@@ -554,7 +554,7 @@ mod policy {
             sandbox.open_file(input).unwrap_err().kind(),
             SandboxErrorKind::NotAllowed
         );
-        let granted = sandbox.with_grant(&checked.grant_once());
+        let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
         assert_eq!(read_all(granted.open_file(input).unwrap()), OUTSIDE_BYTES);
     }
 
@@ -574,7 +574,7 @@ mod policy {
         // grant rightly answers `RootChanged`.
         let sandbox = fx.sandbox(Access::Read);
         let result = sandbox.check(&input, Access::Read).map(|checked| {
-            let granted = sandbox.with_grant(&checked.grant_once());
+            let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
             (
                 checked.standing(),
                 checked.display().to_owned(),
@@ -818,7 +818,7 @@ mod policy {
             let error = sandbox.open_file(&input).unwrap_err();
             assert_eq!(error.kind(), SandboxErrorKind::NotAllowed, "{rel}");
             assert_template(&error, &input, &fx);
-            let granted = sandbox.with_grant(&checked.grant_once());
+            let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
             assert_eq!(granted.open_file(&input).unwrap_err().kind(), kind, "{rel}");
         }
     }
@@ -887,7 +887,7 @@ mod policy {
             assert_template(&error, input, &fx);
         }
         // With it, the exact target opens and its sibling does not.
-        let granted = sandbox.with_grant(&grant);
+        let granted = sandbox.with_grant(&grant).unwrap();
         assert_eq!(read_all(granted.open_file(&b).unwrap()), b"granted");
         let error = granted.open_file(&c).unwrap_err();
         assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
@@ -900,14 +900,15 @@ mod policy {
                 .kind(),
             SandboxErrorKind::NotAllowed
         );
+        let other = fx.sandbox(Access::ReadWrite);
         assert_eq!(
-            fx.sandbox(Access::ReadWrite)
-                .with_grant(&grant)
-                .open_file(&b)
-                .unwrap_err()
-                .kind(),
-            SandboxErrorKind::NotAllowed,
+            other.with_grant(&grant).unwrap_err().kind(),
+            SandboxBuildErrorKind::ForeignGrant,
             "a grant belongs to the sandbox that minted it"
+        );
+        assert_eq!(
+            other.open_file(&b).unwrap_err().kind(),
+            SandboxErrorKind::NotAllowed
         );
     }
 
@@ -931,7 +932,7 @@ mod policy {
         assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
         assert!(!outside.path().join("new").exists());
         // With it, exactly two levels and the file; a sibling name is still not allowed.
-        let granted = sandbox.with_grant(&checked.grant_once());
+        let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
         let report = granted.write_file(&input, b"x", &options).unwrap();
         assert_eq!(report.created_dirs, 2);
         assert_eq!(

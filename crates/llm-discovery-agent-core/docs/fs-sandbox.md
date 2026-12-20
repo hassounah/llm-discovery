@@ -48,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tool = match checked.standing() {
         Standing::Allowed => sandbox.clone(),
         // `NeedsWrite`, `Outside` or any later variant: a wildcard arm must Ask or Deny, never Allow.
-        _ => sandbox.with_grant(&checked.grant_once()),
+        _ => sandbox.with_grant(&checked.grant_once())?,
     };
 
     // 5. Tool: open on held fds, then read at most 8 MiB.
@@ -312,8 +312,10 @@ What the sandbox does not close:
 8. **The prompt names the scope.** For "once" show [`Checked::display`] and [`Checked::created_dirs`]. For
    "always" show [`Checked::dir`] "and everything under it", and offer it only when [`Checked::grant_dir`] is
    `Some`.
-9. **A grant belongs to the sandbox that minted it,** and to its clones and derived sandboxes. `with_grant` on a
-   different sandbox is not honoured.
+9. **A grant belongs to the sandbox that minted it,** and to its clones and derived sandboxes. `with_grant` with
+   the grant of a different sandbox is a `SandboxBuildError` (`ForeignGrant`). An equal grant is kept once, and a
+   sandbox holds at most [`MAX_GRANTS`]: call [`Sandbox::without_grants`] at the end of a turn.
+   [`Sandbox::without_entry`] also drops the grants at or under the folder it removes.
 10. **A "once" grant opens through the folder that was pinned when it was made.** If that folder was replaced
     since, the call fails with `RootChanged`. A write that fails its second deny check after `create_dirs` leaves
     the folders it made.
@@ -495,7 +497,8 @@ match c {
 # fn f(k: B) {
 match k {
     B::NotAbsolute | B::ParentComponent | B::ProtectRoot | B::ProtectUnresolvable | B::ProtectionUnset
-    | B::TooManyEntries | B::EntryDenied(_) | B::EntryReplaced | B::NonUtf8 | B::NotADirectory | B::Io => {}
+    | B::TooManyEntries | B::EntryDenied(_) | B::EntryReplaced | B::ForeignGrant | B::TooManyGrants
+    | B::NonUtf8 | B::NotADirectory | B::Io => {}
 }
 # }
 ```

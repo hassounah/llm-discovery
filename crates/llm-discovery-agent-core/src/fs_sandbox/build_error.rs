@@ -8,8 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::MAX_ENTRIES;
 use super::error::{DenyKind, SandboxError, SandboxErrorKind};
+use super::{MAX_ENTRIES, MAX_GRANTS};
 
 /// What is wrong with the way a sandbox was set up. A `match` on this enum needs a wildcard arm.
 #[non_exhaustive]
@@ -32,6 +32,10 @@ pub enum SandboxBuildErrorKind {
     /// An entry replaces another entry for the same folder, but the folder is another one now (its identity
     /// differs).
     EntryReplaced,
+    /// `with_grant` was given a grant that another sandbox minted.
+    ForeignGrant,
+    /// More than `MAX_GRANTS` grants held at once.
+    TooManyGrants,
     /// A path is not valid UTF-8 (a `protect` path, or the canonical form of a folder).
     NonUtf8,
     /// A folder that must be a directory is not one.
@@ -128,6 +132,10 @@ impl SandboxBuildError {
             SandboxBuildErrorKind::EntryReplaced => format!(
                 "entry `{path}` is already an entry, but its folder is another one now (it was replaced)"
             ),
+            SandboxBuildErrorKind::ForeignGrant => "the grant was minted by another sandbox. A grant belongs to the sandbox, or its clones, that checked the path".to_owned(),
+            SandboxBuildErrorKind::TooManyGrants => format!(
+                "the grant for `{path}` is one too many: a sandbox holds at most {MAX_GRANTS} grants. Call `without_grants` at the end of a turn"
+            ),
             SandboxBuildErrorKind::NonUtf8 => format!("path `{path}` is not valid UTF-8"),
             SandboxBuildErrorKind::NotADirectory => format!("`{path}` is not a directory"),
             SandboxBuildErrorKind::Io => match self.io {
@@ -144,7 +152,7 @@ mod tests {
 
     use super::*;
 
-    const KINDS: [SandboxBuildErrorKind; 11] = [
+    const KINDS: [SandboxBuildErrorKind; 13] = [
         SandboxBuildErrorKind::NotAbsolute,
         SandboxBuildErrorKind::ParentComponent,
         SandboxBuildErrorKind::ProtectRoot,
@@ -153,6 +161,8 @@ mod tests {
         SandboxBuildErrorKind::TooManyEntries,
         SandboxBuildErrorKind::EntryDenied(DenyKind::Secret),
         SandboxBuildErrorKind::EntryReplaced,
+        SandboxBuildErrorKind::ForeignGrant,
+        SandboxBuildErrorKind::TooManyGrants,
         SandboxBuildErrorKind::NonUtf8,
         SandboxBuildErrorKind::NotADirectory,
         SandboxBuildErrorKind::Io,
@@ -170,9 +180,11 @@ mod tests {
             SandboxBuildErrorKind::TooManyEntries => 5,
             SandboxBuildErrorKind::EntryDenied(_) => 6,
             SandboxBuildErrorKind::EntryReplaced => 7,
-            SandboxBuildErrorKind::NonUtf8 => 8,
-            SandboxBuildErrorKind::NotADirectory => 9,
-            SandboxBuildErrorKind::Io => 10,
+            SandboxBuildErrorKind::ForeignGrant => 8,
+            SandboxBuildErrorKind::TooManyGrants => 9,
+            SandboxBuildErrorKind::NonUtf8 => 10,
+            SandboxBuildErrorKind::NotADirectory => 11,
+            SandboxBuildErrorKind::Io => 12,
         }
     }
 
@@ -191,6 +203,9 @@ mod tests {
             let text = error.to_string();
             if kind == SandboxBuildErrorKind::ProtectionUnset {
                 assert!(text.contains("no_protected_dirs"), "{text}");
+            } else if kind == SandboxBuildErrorKind::ForeignGrant {
+                // The grant of another sandbox is not an input of this one: its dir is not in the text.
+                assert!(!text.contains("some-dir"), "{text}");
             } else {
                 assert!(text.contains("/srv/app/some-dir"), "{kind:?}: {text}");
             }

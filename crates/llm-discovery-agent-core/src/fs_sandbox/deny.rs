@@ -197,6 +197,30 @@ pub(super) const RULES: &[Rule] = &[
     secret_seq(&["appdata", "local", "microsoft", "credentials"]),
     secret_seq(&[".m2", "settings.xml"]),
     secret_seq(&[".gradle", "gradle.properties"]),
+    // Secret, agent and cloud tool credentials (S-M2). The rest of `.claude/` is readable; it is AutoRun for
+    // writes below.
+    secret_seq(&[".claude", ".credentials.json"]),
+    secret_seq(&[".codex", "auth.json"]),
+    secret_seq(&[".config", "github-copilot"]),
+    secret_seq(&[".huggingface", "token"]),
+    secret_seq(&[".cache", "huggingface", "token"]),
+    secret_seq(&[".config", "containers", "auth.json"]),
+    secret_any(".terraform.d"),
+    secret_any(".oci"),
+    secret_seq(&[".config", "doctl"]),
+    secret_seq(&[".composer", "auth.json"]),
+    // Secret, browser profiles (cookies, saved logins).
+    secret_seq(&["library", "application support", "google", "chrome"]),
+    secret_seq(&["library", "application support", "firefox"]),
+    secret_seq(&["library", "application support", "bravesoftware"]),
+    secret_seq(&["library", "application support", "microsoft edge"]),
+    secret_seq(&["appdata", "local", "google", "chrome", "user data"]),
+    secret_seq(&["appdata", "local", "microsoft", "edge", "user data"]),
+    // Brave keeps its profile one folder lower (`BraveSoftware\Brave-Browser\User Data`), so the whole folder.
+    secret_seq(&["appdata", "local", "bravesoftware"]),
+    secret_seq(&["appdata", "roaming", "mozilla"]),
+    secret_seq(&[".config", "bravesoftware"]),
+    secret_seq(&[".config", "microsoft-edge"]),
     // Secret, last component.
     secret_exact(".env"),
     secret_final(Pat::Prefix(".env."), ENV_TEMPLATES),
@@ -227,6 +251,8 @@ pub(super) const RULES: &[Rule] = &[
     secret_exact(".my.cnf"),
     secret_final(Pat::Between(".", "_history"), &[]),
     secret_exact(".lesshst"),
+    secret_final(Pat::Suffix(".tfstate"), &[]),
+    secret_final(Pat::Suffix(".tfstate.backup"), &[]),
     // AutoRun, any component: dirs whose contents run on their own.
     auto_any(".git"),
     auto_any(".direnv"),
@@ -238,7 +264,19 @@ pub(super) const RULES: &[Rule] = &[
     auto_any(".devcontainer"),
     auto_any(".vim"),
     auto_any(".ipython"),
+    // Agent and editor config that a tool runs on its own (S-M2). Writes only: the rest of `.claude/` is
+    // readable, and `.claude/.credentials.json` is a Secret above.
+    auto_any(".claude"),
+    auto_any(".cursor"),
+    auto_any(".zed"),
+    auto_any(".emacs.d"),
     // AutoRun, consecutive components.
+    auto_seq(&[".helix", "languages.toml"]),
+    auto_seq(&[".config", "emacs"]),
+    auto_seq(&[".config", "powershell"]),
+    auto_seq(&["documents", "powershell"]),
+    auto_seq(&["documents", "windowspowershell"]),
+    auto_seq(&[".local", "bin"]),
     auto_seq(&[".config", "autostart"]),
     auto_seq(&[".config", "git"]),
     auto_seq(&[".config", "fish"]),
@@ -258,6 +296,42 @@ pub(super) const RULES: &[Rule] = &[
     ]),
     // AutoRun, last component.
     auto_exact(".envrc"),
+    auto_exact(".mcp.json"),
+    auto_exact(".devcontainer.json"),
+    auto_exact("lefthook.yml"),
+    auto_exact(".lefthook.yml"),
+    auto_exact("lefthook-local.yml"),
+    auto_exact(".overcommit.yml"),
+    auto_exact(".nvim.lua"),
+    auto_exact(".nvimrc"),
+    auto_exact(".emacs"),
+    auto_exact(".hgrc"),
+    auto_exact(".screenrc"),
+    auto_exact("desktop.ini"),
+    auto_run(Matcher::Final {
+        pat: Pat::Suffix(".code-workspace"),
+        except: &[],
+    }),
+    auto_run(Matcher::Final {
+        pat: Pat::Suffix(".url"),
+        except: &[],
+    }),
+    auto_run(Matcher::Final {
+        pat: Pat::Suffix(".lnk"),
+        except: &[],
+    }),
+    auto_run(Matcher::Final {
+        pat: Pat::Suffix(".scf"),
+        except: &[],
+    }),
+    auto_run(Matcher::Final {
+        pat: Pat::Suffix(".library-ms"),
+        except: &[],
+    }),
+    auto_run(Matcher::Final {
+        pat: Pat::Suffix(".searchconnector-ms"),
+        except: &[],
+    }),
     auto_exact("build.rs"),
     auto_run(Matcher::Final {
         pat: Pat::Suffix("makefile"),
@@ -383,9 +457,33 @@ impl Matcher {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ProtectedSet {
     forms: Vec<Vec<String>>,
+    /// Dirs known only at run time that are auto-run dirs for writes (`~/bin`, on the user's PATH): a write in or
+    /// under one is `AutoRun`, a read is allowed.
+    auto_run: Vec<Vec<String>>,
 }
 
 impl ProtectedSet {
+    /// This set, also refusing writes in or under each of `forms` as `AutoRun` (S-M2).
+    pub(super) fn with_auto_run<I, S>(mut self, forms: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.auto_run = forms
+            .into_iter()
+            .map(|form| form.into_iter().map(|c| deny_fold(c.as_ref())).collect())
+            .collect();
+        self
+    }
+
+    /// Whether `folded` is in or under a run-time auto-run dir.
+    fn auto_run_hit(&self, folded: &[String]) -> bool {
+        self.auto_run
+            .iter()
+            .any(|form| !form.is_empty() && folded.starts_with(form))
+    }
+
     /// A set from the component lists of each form. The components are folded here.
     pub(super) fn new<I, S>(forms: I) -> Self
     where
@@ -398,6 +496,7 @@ impl ProtectedSet {
                 .into_iter()
                 .map(|form| form.into_iter().map(|c| deny_fold(c.as_ref())).collect())
                 .collect(),
+            auto_run: Vec::new(),
         }
     }
 
@@ -424,6 +523,19 @@ fn deny_fold(name: &str) -> String {
     folded.trim_end_matches(['.', ' ']).to_owned()
 }
 
+/// Whether `folded` is under `/System/Volumes`, where macOS mounts the data volume a second time
+/// (`/System/Volumes/Data/Users/<u>` is `/Users/<u>`). A path in that form would slip past the home and ancestor
+/// rules, which know the other spelling, so it is a system dir on macOS, for reads and writes: it fails closed
+/// (S-M1). Other platforms have no such tree, so there it is never a hit.
+fn is_apple_volume_path(folded: &[String]) -> bool {
+    cfg!(target_vendor = "apple") && under_system_volumes(folded)
+}
+
+/// The pure part of [`is_apple_volume_path`]: the first two components are `System` and `Volumes`, folded.
+pub(super) fn under_system_volumes(folded: &[String]) -> bool {
+    folded.first().is_some_and(|c| c == "system") && folded.get(1).is_some_and(|c| c == "volumes")
+}
+
 fn folded(full: &[&str]) -> Vec<String> {
     full.iter().map(|c| deny_fold(c)).collect()
 }
@@ -441,6 +553,9 @@ pub(super) fn evaluate(full: &[&str], op: Op, protected: &ProtectedSet) -> Optio
 pub(super) fn evaluate_dir(full: &[&str], protected: &ProtectedSet) -> Option<DenyKind> {
     let folded = folded(full);
     for kind in [DenyKind::SystemDir, DenyKind::Protected, DenyKind::Secret] {
+        if kind == DenyKind::SystemDir && is_apple_volume_path(&folded) {
+            return Some(kind);
+        }
         if kind == DenyKind::Protected {
             if protected.hit(&folded) {
                 return Some(kind);
@@ -475,7 +590,7 @@ fn hit_in(
                 && r.matcher.matches(folded)
         })
     };
-    if rule_hit(DenyKind::SystemDir) {
+    if rule_hit(DenyKind::SystemDir) || is_apple_volume_path(folded) {
         return Some(DenyKind::SystemDir);
     }
     if protected.hit(folded) {
@@ -484,7 +599,7 @@ fn hit_in(
     if rule_hit(DenyKind::Secret) {
         return Some(DenyKind::Secret);
     }
-    if rule_hit(DenyKind::AutoRun) {
+    if rule_hit(DenyKind::AutoRun) || (write && protected.auto_run_hit(folded)) {
         return Some(DenyKind::AutoRun);
     }
     None
@@ -494,11 +609,12 @@ fn hit_in(
 /// auto-run dir rule. Protected dirs are the sandbox's own check. Components are folded here.
 pub(super) fn is_dir_never_eligible(full: &[&str]) -> bool {
     let folded = folded(full);
-    RULES.iter().any(|r| {
-        matches!(
-            r.kind,
-            DenyKind::SystemDir | DenyKind::Secret | DenyKind::AutoRun
-        ) && r.matcher.is_dir_rule()
-            && r.matcher.matches(&folded)
-    })
+    is_apple_volume_path(&folded)
+        || RULES.iter().any(|r| {
+            matches!(
+                r.kind,
+                DenyKind::SystemDir | DenyKind::Secret | DenyKind::AutoRun
+            ) && r.matcher.is_dir_rule()
+                && r.matcher.matches(&folded)
+        })
 }

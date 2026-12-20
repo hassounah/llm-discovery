@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::super::deny::{
     Matcher, Pat, ProtectedSet, RULES, Scope, evaluate, evaluate_dir, is_dir_never_eligible,
+    under_system_volumes,
 };
 use super::super::error::{DenyKind, Op, SandboxErrorKind};
 use super::super::fold::fold;
@@ -37,6 +38,35 @@ fn allowed(path: &str) {
 fn auto_run(path: &str) {
     assert_eq!(write(path), Some(DenyKind::AutoRun), "write {path:?}");
     assert_eq!(read(path), None, "read {path:?}");
+}
+
+/// S-M1: `/System/Volumes/Data/Users/<u>` is the data volume's second spelling of `/Users/<u>`: on macOS it is a
+/// system dir for reads, writes and as an entry, and never an "always" dir. Other platforms have no such rule.
+#[test]
+fn s_m1_the_system_volumes_tree_is_a_system_dir_on_macos_only() {
+    let folded: Vec<String> = ["System", "Volumes", "Data", "Users", "u"]
+        .iter()
+        .map(|c| fold(c))
+        .collect();
+    assert!(under_system_volumes(&folded));
+    assert!(!under_system_volumes(&folded[1..]));
+    assert!(!under_system_volumes(&folded[..1]));
+    let path = "/System/Volumes/Data/Users/u/notes.txt";
+    let dir = "/System/Volumes/Data/Users/u";
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(read(path), Some(DenyKind::SystemDir));
+        assert_eq!(write(path), Some(DenyKind::SystemDir));
+        assert_eq!(
+            evaluate_dir(&parts(dir), &ProtectedSet::default()),
+            Some(DenyKind::SystemDir)
+        );
+        assert!(is_dir_never_eligible(&parts(dir)));
+        // Any case, as the file system folds it.
+        assert_eq!(read("/system/VOLUMES/data/x"), Some(DenyKind::SystemDir));
+    } else {
+        allowed(path);
+        assert!(!is_dir_never_eligible(&parts(dir)));
+    }
 }
 
 #[test]
@@ -230,6 +260,88 @@ fn h37_the_fold_catches_kelvin_and_case_variants_of_auto_run_names() {
     }
     // The Kelvin sign folds to `k`, so `.\u{212A}it` is `.kit`, not `.git`.
     assert_eq!(write(".\u{212A}it/x"), None);
+    // S-L1: a capital sharp s folds to `ss`, so `.\u{1E9E}h` is `.ssh`, and a name that is already folded is the same.
+    secret(".\u{1E9E}h/id_x");
+    secret(".\u{1E9E}H/config");
+    secret(".ssh/config");
+}
+
+/// S-M2: one write sample (H36) for every new auto-run row and one read sample (H69) for every new secret row.
+/// An auto-run name is denied for writes and readable; a secret is denied for both.
+#[test]
+fn s_m2_the_agent_editor_and_credential_names_are_denied() {
+    for path in [
+        ".claude/settings.json",
+        ".claude/hooks/pre.sh",
+        "p/.claude/settings.local.json",
+        ".mcp.json",
+        ".cursor/rules/x.mdc",
+        ".zed/settings.json",
+        ".helix/languages.toml",
+        ".devcontainer.json",
+        "x.code-workspace",
+        "lefthook.yml",
+        ".lefthook.yml",
+        "lefthook-local.yml",
+        ".overcommit.yml",
+        ".nvim.lua",
+        ".nvimrc",
+        ".emacs",
+        ".emacs.d/init.el",
+        ".config/emacs/init.el",
+        ".hgrc",
+        ".screenrc",
+        "Documents/PowerShell/profile.ps1",
+        "Documents/WindowsPowerShell/profile.ps1",
+        ".config/powershell/profile.ps1",
+        ".local/bin/tool",
+        "desktop.ini",
+        "a.url",
+        "a.LNK",
+        "a.scf",
+        "a.library-ms",
+        "a.searchConnector-ms",
+    ] {
+        auto_run(path);
+    }
+    // The rest of `.claude/` is readable; only a write is denied (owner decision).
+    allowed(".claude/projects/notes.md");
+    allowed(".claude/settings.json");
+    // A near name is not a hit.
+    allowed("claude/settings.json");
+    allowed("a.urls");
+    allowed("lefthook.yaml.bak");
+
+    for path in [
+        ".claude/.credentials.json",
+        ".codex/auth.json",
+        ".config/github-copilot/hosts.json",
+        ".huggingface/token",
+        ".cache/huggingface/token",
+        ".config/containers/auth.json",
+        ".terraform.d/credentials.tfrc.json",
+        "infra/terraform.tfstate",
+        "infra/terraform.tfstate.backup",
+        ".oci/config",
+        ".config/doctl/config.yaml",
+        ".composer/auth.json",
+        "Library/Application Support/Google/Chrome/Default/Cookies",
+        "Library/Application Support/Firefox/Profiles/x/logins.json",
+        "Library/Application Support/BraveSoftware/x",
+        "Library/Application Support/Microsoft Edge/x",
+        "AppData/Local/Google/Chrome/User Data/Default/Login Data",
+        "AppData/Local/Microsoft/Edge/User Data/x",
+        "AppData/Local/BraveSoftware/Brave-Browser/User Data/x",
+        "AppData/Roaming/Mozilla/Firefox/Profiles/x",
+        ".config/BraveSoftware/x",
+        ".config/microsoft-edge/Default/Cookies",
+    ] {
+        secret(path);
+    }
+    // Only the credential file is secret, not the rest of the folder.
+    allowed(".codex/config.toml");
+    allowed(".huggingface/other");
+    allowed(".config/containers/registries.conf");
 }
 
 #[test]

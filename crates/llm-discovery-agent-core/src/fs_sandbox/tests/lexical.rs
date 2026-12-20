@@ -5,12 +5,15 @@
 
 use std::fs;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
+use std::sync::Arc;
 
 use tempfile::TempDir;
 
 use super::super::canonical::{counter, probe};
 use super::super::lexical::{OutsideRefusal, Want, mint_child};
-use super::super::{SandboxBuildError, SandboxBuildErrorKind, eligible_components, is_root};
+use super::super::{
+    MAX_GRANTS, SandboxBuildError, SandboxBuildErrorKind, eligible_components, is_root,
+};
 use super::*;
 
 /// A base dir with a `root` (anchor and entry), an `outside` holding a `SECRET` file, and a `home`.
@@ -617,7 +620,7 @@ fn h25_an_outside_path_is_not_allowed_without_a_grant_and_opens_with_one() {
     let checked = sandbox.check(&input, Access::Read).unwrap();
     assert_eq!(checked.standing(), Standing::Outside);
     assert_eq!(checked.dir(), &fx.outside);
-    let granted = sandbox.with_grant(&checked.grant_once());
+    let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
     let front = granted.front(&input, Want::File).unwrap();
     assert_eq!(front.base, fx.outside);
     assert_eq!(front.rest.components(), ["SECRET"]);
@@ -636,7 +639,7 @@ fn h26_a_write_under_a_read_entry_is_read_only_without_a_grant() {
     assert!(probe::calls().is_empty());
     let checked = sandbox.check("x", Access::ReadWrite).unwrap();
     assert_eq!(checked.standing(), Standing::NeedsWrite);
-    let granted = sandbox.with_grant(&checked.grant_once());
+    let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
     let front = granted.front("x", Want::Write).unwrap();
     assert_eq!(front.rest.components(), ["x"]);
     assert_eq!(front.base, fx.root);
@@ -649,7 +652,9 @@ fn h75_a_target_grant_is_exact() {
     let fx = Fx::new();
     let sandbox = fx.sandbox(Access::ReadWrite);
     let a = fx.abs(&fx.outside, "a/b.txt");
-    let granted = sandbox.with_grant(&sandbox.check(&a, Access::Read).unwrap().grant_once());
+    let granted = sandbox
+        .with_grant(&sandbox.check(&a, Access::Read).unwrap().grant_once())
+        .unwrap();
     assert!(granted.front(&a, Want::File).is_ok());
     for other in ["a/c.txt", "a/b.txt/x", "b.txt", "a"] {
         assert_eq!(
@@ -681,7 +686,7 @@ fn h76_a_deep_create_is_once_only_and_bound_to_its_new_levels() {
     assert_eq!(checked.dir(), &fx.outside);
     assert!(!checked.always_eligible());
     assert!(checked.grant_dir().is_none());
-    let granted = sandbox.with_grant(&checked.grant_once());
+    let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
     let front = granted.front(&input, Want::Write).unwrap();
     assert_eq!(front.grant_new_dirs, Some(2));
     assert_eq!(front.rest.components(), ["new", "deep", "x.md"]);
@@ -704,7 +709,7 @@ fn a_dir_grant_works_like_an_entry_on_its_dir() {
     assert!(checked.always_eligible());
     let grant = checked.grant_dir().unwrap();
     assert_eq!(grant.scope(), GrantScope::Dir);
-    let granted = sandbox.with_grant(&grant);
+    let granted = sandbox.with_grant(&grant).unwrap();
     let front = granted.front(&input, Want::Write).unwrap();
     assert_eq!(
         (front.base.clone(), front.grant_new_dirs),
@@ -730,23 +735,114 @@ fn a_grant_belongs_to_the_sandbox_that_minted_it() {
     let other = fx.sandbox(Access::ReadWrite);
     let input = fx.abs(&fx.outside, "SECRET");
     let grant = one.check(&input, Access::Read).unwrap().grant_once();
-    assert!(one.with_grant(&grant).front(&input, Want::File).is_ok());
+    assert!(
+        one.with_grant(&grant)
+            .unwrap()
+            .front(&input, Want::File)
+            .is_ok()
+    );
     // A clone and a derived sandbox keep the id; a separate build does not.
     assert!(
         one.clone()
             .with_grant(&grant)
+            .unwrap()
             .front(&input, Want::File)
             .is_ok()
     );
     let derived = one
         .with_grant(&grant)
+        .unwrap()
         .with_entry(AllowedEntry::new(fx.home.clone(), Access::Read))
         .unwrap();
     assert!(derived.front(&input, Want::File).is_ok());
+    // Another sandbox's grant is an error that names the grant's dir (UX-H4), and it never opens anything.
+    let error = other.with_grant(&grant).unwrap_err();
+    assert_eq!(error.kind(), SandboxBuildErrorKind::ForeignGrant);
+    assert!(error.path().is_none());
+    let dir_text = plain(grant.dir().path()).to_str().unwrap().to_owned();
+    assert!(!error.to_string().contains(&dir_text), "{error}");
     assert_eq!(
-        kind(other.with_grant(&grant).front(&input, Want::File)),
+        kind(other.front(&input, Want::File)),
         SandboxErrorKind::NotAllowed
     );
+}
+
+/// UX-H4, B-M1: an equal grant is held once, the number of grants is capped, `without_grants` clears them, and
+/// `without_entry` drops the grants at or under the folder it removes.
+#[test]
+fn the_grant_lifecycle_dedups_caps_and_revokes() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let input = fx.abs(&fx.outside, "SECRET");
+    let grant = sandbox.check(&input, Access::Read).unwrap().grant_once();
+    let one = sandbox.with_grant(&grant).unwrap();
+    let again = one.with_grant(&grant).unwrap();
+    assert_eq!(again.inner.grants.len(), 1, "an equal grant is a no-op");
+    assert!(Arc::ptr_eq(&one.inner, &again.inner));
+    // `without_grants` clears them all and keeps the entries.
+    let cleared = again.without_grants();
+    assert_eq!(cleared.inner.grants.len(), 0);
+    assert_eq!(cleared.entries().len(), sandbox.entries().len());
+    assert_eq!(
+        kind(cleared.front(&input, Want::File)),
+        SandboxErrorKind::NotAllowed
+    );
+    // The grant that was dropped can be added again.
+    assert_eq!(cleared.with_grant(&grant).unwrap().inner.grants.len(), 1);
+    // The cap: `MAX_GRANTS` distinct grants, and the next one is refused. No public call makes this many distinct
+    // grants cheaply, so the test changes the private `lexical` field to tell them apart.
+    let mut capped = sandbox.clone();
+    let mut first = grant.clone();
+    for n in 0..MAX_GRANTS {
+        let mut distinct = grant.clone();
+        distinct.lexical = vec![format!("g{n}")];
+        if n == 0 {
+            first = distinct.clone();
+        }
+        capped = capped.with_grant(&distinct).unwrap();
+    }
+    assert_eq!(capped.inner.grants.len(), MAX_GRANTS);
+    let mut one_more = grant.clone();
+    one_more.lexical = vec!["one-more".to_owned()];
+    let error = capped.with_grant(&one_more).unwrap_err();
+    assert_eq!(error.kind(), SandboxBuildErrorKind::TooManyGrants);
+    assert!(error.to_string().contains("without_grants"), "{error}");
+    // An equal grant at the cap is still a no-op, not an error.
+    assert_eq!(
+        capped.with_grant(&first).unwrap().inner.grants.len(),
+        MAX_GRANTS
+    );
+}
+
+/// UX-H4: removing an entry revokes the grants for that folder and below, and keeps the others.
+#[test]
+fn without_entry_revokes_the_grants_under_the_folder() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let outside_grant = sandbox
+        .check(&fx.abs(&fx.outside, "f.txt"), Access::Read)
+        .unwrap()
+        .grant_dir()
+        .unwrap();
+    assert_eq!(outside_grant.scope(), GrantScope::Dir);
+    let with = sandbox.with_grant(&outside_grant).unwrap();
+    let both = with
+        .with_entry(AllowedEntry::new(fx.outside.clone(), Access::Read))
+        .unwrap();
+    assert_eq!(both.inner.grants.len(), 1);
+    // A grant for the root dir is not touched by removing another entry.
+    let root_grant = sandbox
+        .check(&fx.abs(&fx.root, "g.txt"), Access::Read)
+        .unwrap()
+        .grant_once();
+    let held = both.with_grant(&root_grant).unwrap();
+    assert_eq!(held.inner.grants.len(), 2);
+    let removed = held.without_entry(&fx.outside);
+    assert_eq!(removed.inner.grants.len(), 1);
+    assert_eq!(removed.inner.grants[0].dir(), &fx.root);
+    assert!(removed.entries().iter().all(|e| e.dir() != &fx.outside));
+    // Removing an entry that is not there changes nothing.
+    assert_eq!(removed.without_entry(&fx.home).inner.grants.len(), 1);
 }
 
 #[test]
@@ -757,7 +853,11 @@ fn an_entry_that_covers_is_used_before_any_grant() {
         .check(&fx.abs(&fx.outside, "SECRET"), Access::Read)
         .unwrap()
         .grant_once();
-    let front = sandbox.with_grant(&grant).front("f", Want::Write).unwrap();
+    let front = sandbox
+        .with_grant(&grant)
+        .unwrap()
+        .front("f", Want::Write)
+        .unwrap();
     assert_eq!(front.base, fx.root);
     assert_eq!(front.grant_new_dirs, None);
 }
@@ -793,12 +893,18 @@ fn ps_m1_a_grant_is_denied_on_its_canonical_form_too() {
     let mut forged = honest.clone();
     forged.canonical_rest = vec![".ssh".to_owned(), "k".to_owned()];
     assert_eq!(
-        kind(sandbox.with_grant(&forged).front(&input, Want::File)),
+        kind(
+            sandbox
+                .with_grant(&forged)
+                .unwrap()
+                .front(&input, Want::File)
+        ),
         SandboxErrorKind::Denied(DenyKind::Secret)
     );
     assert!(
         sandbox
             .with_grant(&honest)
+            .unwrap()
             .front(&input, Want::File)
             .is_ok()
     );
@@ -1222,6 +1328,120 @@ fn too_many_entries_is_refused_past_the_limit_and_a_replacement_still_works() {
             .with_entry(AllowedEntry::new(fx.root.clone(), Access::ReadWrite))
             .is_ok()
     );
+}
+
+/// S-M2: `~/bin` and `~/.local/bin` are on the user's PATH, so a dir at or under them is never "always"; another
+/// dir under home is not affected by that rule.
+#[test]
+fn the_home_bin_dirs_are_never_always_eligible() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::Read);
+    for rel in ["bin", "bin/sub", ".local/bin", ".local/bin/x"] {
+        fs::create_dir_all(fx.home.path().join(rel)).unwrap();
+        let dir = CanonicalDir::new(fx.home.path().join(rel)).unwrap();
+        assert!(!sandbox.always_eligible(&dir), "{rel}");
+    }
+    fs::create_dir_all(fx.home.path().join("work/bin")).unwrap();
+    let work = CanonicalDir::new(fx.home.path().join("work")).unwrap();
+    let nested = CanonicalDir::new(fx.home.path().join("work/bin")).unwrap();
+    assert!(sandbox.always_eligible(&work));
+    assert!(
+        sandbox.always_eligible(&nested),
+        "only `bin` directly under home"
+    );
+}
+
+/// S-M2: a write in or under `~/bin` is denied as `AutoRun` (it is on the user's PATH), a read is not, and
+/// `~/work/bin` is not affected.
+#[test]
+fn a_write_under_home_bin_is_denied_but_a_read_is_not() {
+    let fx = Fx::new();
+    fs::create_dir_all(fx.home.path().join("bin/sub")).unwrap();
+    fs::create_dir_all(fx.home.path().join("work/bin")).unwrap();
+    fs::write(fx.home.path().join("bin/tool"), b"x").unwrap();
+    let base = fx.sandbox(Access::ReadWrite);
+    let bin = CanonicalDir::new(fx.home.path().join("bin")).unwrap();
+    let work = CanonicalDir::new(fx.home.path().join("work")).unwrap();
+    let sandbox = base
+        .with_entry(AllowedEntry::new(bin, Access::ReadWrite))
+        .unwrap()
+        .with_entry(AllowedEntry::new(work, Access::ReadWrite))
+        .unwrap();
+    let home = CanonicalDir::new(fx.home.path()).unwrap();
+    for rel in ["bin/tool", "bin/new", "bin/sub/x"] {
+        assert_eq!(
+            kind(sandbox.check(&fx.abs(&home, rel), Access::ReadWrite)),
+            SandboxErrorKind::Denied(DenyKind::AutoRun),
+            "{rel}"
+        );
+    }
+    assert!(
+        sandbox
+            .check(&fx.abs(&home, "bin/tool"), Access::Read)
+            .is_ok()
+    );
+    assert!(
+        sandbox
+            .check(&fx.abs(&home, "work/bin/x"), Access::ReadWrite)
+            .is_ok()
+    );
+}
+
+/// UX-M2: a dir whose shown form is cut (a long path) is never offered as "always", and `grant_dir` is `None`:
+/// a person who reads the prompt could not tell which dir it is. A short dir beside it is still eligible.
+#[test]
+fn a_long_canonical_dir_is_never_always_eligible() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::Read);
+    let long = fx
+        .outside
+        .path()
+        .join("a".repeat(120))
+        .join("b".repeat(120))
+        .join("c".repeat(120));
+    fs::create_dir_all(&long).unwrap();
+    let long_dir = CanonicalDir::new(&long).unwrap();
+    assert!(
+        long_dir.as_str().contains('\u{2026}'),
+        "{}",
+        long_dir.as_str()
+    );
+    assert!(long_dir.is_elided());
+    assert!(!sandbox.always_eligible(&long_dir));
+    let target = format!("{}/f.txt", plain(&long).to_str().unwrap());
+    let checked = sandbox.check(&target, Access::Read).unwrap();
+    assert_eq!(checked.standing(), Standing::Outside);
+    assert!(!checked.always_eligible());
+    assert!(checked.grant_dir().is_none());
+    // The control: a short dir outside is eligible, and a once-grant still works for the long one.
+    let short = sandbox
+        .check(&fx.abs(&fx.outside, "f.txt"), Access::Read)
+        .unwrap();
+    assert!(!fx.outside.is_elided());
+    assert!(sandbox.always_eligible(&fx.outside));
+    assert!(short.always_eligible());
+    assert!(short.grant_dir().is_some());
+}
+
+/// UX-M2: the shown target of a prompt is cut too: an elided display is never "always".
+#[test]
+fn a_cut_display_is_never_always_eligible_even_in_a_short_dir() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::Read);
+    let name = format!("{}.txt", "n".repeat(240));
+    let dir = plain(fx.outside.path()).to_str().unwrap().to_owned();
+    let target = format!("{dir}{MAIN_SEPARATOR_STR}{name}");
+    let checked = sandbox.check(&target, Access::Read).unwrap();
+    assert_eq!(checked.created_dirs(), 0);
+    assert!(!fx.outside.is_elided(), "the dir itself is short");
+    assert!(sandbox.always_eligible(&fx.outside));
+    assert!(
+        checked.display().contains('\u{2026}'),
+        "{}",
+        checked.display()
+    );
+    assert!(!checked.always_eligible());
+    assert!(checked.grant_dir().is_none());
 }
 
 /// UX-H1: a build error names the app path, and a model-facing error from a built sandbox never holds an entry,

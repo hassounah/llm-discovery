@@ -309,10 +309,23 @@ fn fold_maps_the_documented_cases() {
 
 #[test]
 fn fold_is_idempotent() {
-    for sample in ["Straße", "İstanbul", "ǅ", "A\u{30A}", "plain"] {
+    // `U+1E9E` (capital sharp s) is the case that upper-then-lower did not settle: it gave `ß`, and `ß` gave `ss`.
+    for sample in [
+        "Straße",
+        "İstanbul",
+        "ǅ",
+        "A\u{30A}",
+        "plain",
+        "\u{1E9E}",
+        ".\u{1E9E}h",
+        "\u{1E9E}\u{1E9E}",
+        "ΌΣΟΣ",
+    ] {
         let once = fold(sample);
         assert_eq!(fold(&once), once, "{sample}");
     }
+    assert_eq!(fold("\u{1E9E}"), "ss");
+    assert_eq!(fold(".\u{1E9E}h"), ".ssh");
 }
 
 #[test]

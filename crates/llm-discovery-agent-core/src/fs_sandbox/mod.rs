@@ -67,6 +67,9 @@ pub const MAX_ENTRIES: usize = 256;
 /// Names [`SandboxDir::entries`] reads before sorting; past it the listing is truncated (D162).
 pub const MAX_DIR_NAMES: usize = 100_000;
 /// Display strings are capped at this many bytes, middle-elided (D153).
+/// The most grants a [`Sandbox`] holds at once. A long session that grants "once" many times reaches it unless the
+/// app calls [`Sandbox::without_grants`] at the end of each turn.
+pub const MAX_GRANTS: usize = 256;
 pub const MAX_DISPLAY_BYTES: usize = 256;
 
 /// What a caller may do in a folder.
@@ -160,6 +163,18 @@ fn is_root(comps: &[&str], windows: bool) -> bool {
 /// Whether a dir may be offered as "always" (the pure part of `always_eligible`): not a root, not home or an
 /// ancestor of home, not in or under a system, secret or auto-run dir rule. Protected dirs and unusual names
 /// are the caller's check. `windows` selects the root rule of the Windows flavour.
+/// The `bin` dir under home as a list of forms for the deny set: a write there puts a program on the user's PATH,
+/// so it is an auto-run dir (S-M2). No home gives no form.
+fn home_bin(home: Option<&CanonicalDir>) -> Vec<Vec<String>> {
+    home.map(|home| {
+        let mut form: Vec<String> = home.components().into_iter().map(str::to_owned).collect();
+        form.push("bin".to_owned());
+        form
+    })
+    .into_iter()
+    .collect()
+}
+
 fn eligible_components(comps: &[&str], home: Option<&[&str]>, windows: bool) -> bool {
     if is_root(comps, windows) || deny::is_dir_never_eligible(comps) {
         return false;
@@ -181,10 +196,12 @@ struct Inner {
     /// Tells a grant which sandbox minted it (PS-L4). Derived sandboxes (`with_entry`) keep it.
     id: u64,
     anchor: CanonicalDir,
-    /// At most `MAX_ENTRIES`, longest first.
-    entries: Vec<AllowedEntry>,
-    grants: Vec<Grant>,
-    protected: Vec<Protected>,
+    /// At most `MAX_ENTRIES`, longest first. The three vectors are shared slices, so a derived sandbox that does
+    /// not change one of them clones a pointer, not the elements.
+    entries: Arc<[AllowedEntry]>,
+    /// At most `MAX_GRANTS`, with no equal pair.
+    grants: Arc<[Grant]>,
+    protected: Arc<[Protected]>,
     /// The folded forms of `protected`, built once at `build` and shared with every permit.
     protected_set: Arc<deny::ProtectedSet>,
     home: Option<CanonicalDir>,
@@ -250,7 +267,7 @@ impl Sandbox {
             return Arc::clone(&self.inner.protected_set);
         }
         let mut forms: Vec<Vec<String>> = Vec::new();
-        for protected in &self.inner.protected {
+        for protected in self.inner.protected.iter() {
             forms.push(protected.lexical.clone());
             forms.push(protected.canonical.clone());
             if !protected.complete
@@ -259,7 +276,7 @@ impl Sandbox {
                 forms.push(now);
             }
         }
-        Arc::new(deny::ProtectedSet::new(forms))
+        Arc::new(deny::ProtectedSet::new(forms).with_auto_run(home_bin(self.inner.home.as_ref())))
     }
 
     /// The dir that relative paths join.
@@ -286,7 +303,7 @@ impl Sandbox {
                 at(),
             ));
         }
-        let mut entries = self.inner.entries.clone();
+        let mut entries = self.inner.entries.to_vec();
         match entries.iter().position(|e| e.dir() == entry.dir()) {
             Some(index) => {
                 // A replacement keeps the identity recorded first (D170).
@@ -311,15 +328,41 @@ impl Sandbox {
         }
         // Longest dir first, so that the first match is the longest; the sort is stable.
         entries.sort_by_key(|e| std::cmp::Reverse(e.dir().components().len()));
-        Ok(self.derived(|inner| inner.entries = entries))
+        Ok(self.derived(|inner| inner.entries = Arc::from(entries)))
     }
 
-    /// A sandbox without the entry for `dir`.
+    /// A sandbox without the entry for `dir`, and without the grants whose dir is `dir` or lies under it: a
+    /// revoked folder leaves no grant behind that still opens it (UX-H4).
+    #[must_use]
     pub fn without_entry(&self, dir: &CanonicalDir) -> Sandbox {
-        self.derived(|inner| inner.entries.retain(|e| e.dir() != dir))
+        let under = dir.components();
+        self.derived(|inner| {
+            inner.entries = inner
+                .entries
+                .iter()
+                .filter(|e| e.dir() != dir)
+                .cloned()
+                .collect();
+            inner.grants = inner
+                .grants
+                .iter()
+                .filter(|grant| {
+                    let comps: Vec<String> = grant
+                        .dir()
+                        .components()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    !lexical::is_prefix(&under, &comps)
+                })
+                .cloned()
+                .collect();
+        })
     }
 
-    /// A copy of this sandbox with `change` applied. It keeps the id, so the grants stay valid.
+    /// A copy of this sandbox with `change` applied. It keeps the id, so the grants stay valid. The vectors are
+    /// shared slices, so this clones a few pointers and the small fields, not the entries, grants or protected
+    /// dirs.
     fn derived(&self, change: impl FnOnce(&mut Inner)) -> Sandbox {
         let mut inner = (*self.inner).clone();
         change(&mut inner);
@@ -328,20 +371,50 @@ impl Sandbox {
         }
     }
 
-    /// A sandbox that also honours `grant` (D152). Cheap: one `Arc` clone plus a small vec. A grant belongs to
-    /// the sandbox, or its clones, that minted it (PS-L4).
-    pub fn with_grant(&self, grant: &Grant) -> Sandbox {
-        let mut inner = (*self.inner).clone();
-        inner.grants.push(grant.clone());
-        Sandbox {
-            inner: Arc::new(inner),
+    /// A sandbox that also honours `grant` (D152). The grant must come from this sandbox or one of its clones
+    /// or derived sandboxes (PS-L4). An equal grant that is already held is not added twice.
+    ///
+    /// The cost is a copy of the grant list (at most [`MAX_GRANTS`]) and of a few pointers; the entries and the
+    /// protected dirs are shared.
+    ///
+    /// # Errors
+    ///
+    /// `ForeignGrant` when another sandbox minted `grant`, and `TooManyGrants` past [`MAX_GRANTS`].
+    pub fn with_grant(&self, grant: &Grant) -> Result<Sandbox, SandboxBuildError> {
+        let at = || Some(grant.dir().path());
+        if grant.owner != self.inner.id {
+            // No path: the grant of another sandbox is not an input that this sandbox's app chose, and its dir
+            // has no part in this error.
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::ForeignGrant,
+                None,
+            ));
         }
     }
 
     /// False for `/` and drive roots, home and its ancestors, any dir in or under a system, protected, secret
-    /// or auto-run rule, and any dir with unusual characters.
+        if self.inner.grants.iter().any(|held| held.same_as(grant)) {
+            return Ok(self.clone());
+        }
+        if self.inner.grants.len() >= MAX_GRANTS {
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::TooManyGrants,
+                at(),
+            ));
+        }
+        let mut grants = self.inner.grants.to_vec();
+        grants.push(grant.clone());
+        Ok(self.derived(|inner| inner.grants = Arc::from(grants)))
+    }
+
+    /// A sandbox with none of the grants of this one: the end of a turn, or a "forget what I allowed".
+    #[must_use]
+    pub fn without_grants(&self) -> Sandbox {
+        self.derived(|inner| inner.grants = Arc::from(Vec::new()))
+    /// or auto-run rule, any dir with unusual characters, and any dir whose shown form is cut because the path
+    /// is long (a person could not tell which dir it is, UX-M2).
     pub fn always_eligible(&self, dir: &CanonicalDir) -> bool {
-        if dir.has_unusual_chars() {
+        if dir.has_unusual_chars() || dir.is_elided() {
             return false;
         }
         let comps = dir.components();
@@ -352,6 +425,19 @@ impl Sandbox {
         // With no known home (the default one could not be found), fail closed: a dir that shallow could be
         // home or one of its ancestors (`/home`, `/Users`, `C:\Users\name`).
         if home.is_none() && comps.len() <= 2 + usize::from(cfg!(windows)) {
+        // `~/bin` is on the user's PATH: a file written there runs the next time the user types its name, so it
+        // is never offered as "always" (S-M2). `.local/bin` is an auto-run dir rule, checked below.
+        if let Some(home) = &home {
+            let bin = [home.as_slice(), &["bin"]].concat();
+            if comps.len() >= bin.len()
+                && comps
+                    .iter()
+                    .zip(&bin)
+                    .all(|(have, want)| lexical::same_name(have, want))
+            {
+                return false;
+            }
+        }
             return false;
         }
         // In or under a protected dir is never eligible; the dir rules above are the static ones.
@@ -500,18 +586,21 @@ impl SandboxBuilder {
             Some(dir) => Some(CanonicalDir::new(dir)?),
             None => std::env::home_dir().and_then(|dir| CanonicalDir::new(dir).ok()),
         };
-        let protected_set = Arc::new(deny::ProtectedSet::new(
-            protected
-                .iter()
-                .flat_map(|p| [p.lexical.clone(), p.canonical.clone()]),
-        ));
+        let protected_set = Arc::new(
+            deny::ProtectedSet::new(
+                protected
+                    .iter()
+                    .flat_map(|p| [p.lexical.clone(), p.canonical.clone()]),
+            )
+            .with_auto_run(home_bin(home.as_ref())),
+        );
         let mut sandbox = Sandbox {
             inner: Arc::new(Inner {
                 id: next_sandbox_id(),
                 anchor: self.anchor,
-                entries: Vec::new(),
-                grants: Vec::new(),
-                protected,
+                entries: Arc::from(Vec::new()),
+                grants: Arc::from(Vec::new()),
+                protected: Arc::from(protected),
                 protected_set,
                 home,
             }),
@@ -671,7 +760,9 @@ impl Checked {
         self.target_exists
     }
 
-    /// `Sandbox::always_eligible(dir)`, and also false when `created_dirs() > 0` (D152).
+    /// `Sandbox::always_eligible(dir)`, and also false when `created_dirs() > 0` (D152), when the target is not
+    /// directly in [`dir`](Self::dir) (a fallback to an ancestor of an unreadable dir would cover more than the
+    /// target, UX-M3), and when [`display`](Self::display) is cut because it is long (UX-M2).
     pub fn always_eligible(&self) -> bool {
         self.always_eligible
     }

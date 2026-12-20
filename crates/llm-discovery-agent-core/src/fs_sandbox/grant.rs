@@ -48,6 +48,19 @@ impl Grant {
         &self.display
     }
 
+    /// Whether `other` gives exactly the same permission: the same sandbox, scope, access, dir (identity
+    /// included), target and new levels. `with_grant` keeps one of two equal grants.
+    pub(super) fn same_as(&self, other: &Grant) -> bool {
+        self.owner == other.owner
+            && self.scope == other.scope
+            && self.access == other.access
+            && self.dir == other.dir
+            && self.dir.same_identity(&other.dir)
+            && self.lexical == other.lexical
+            && self.canonical_rest == other.canonical_rest
+            && self.new_dirs == other.new_dirs
+    }
+
     /// The entry an "always" answer persists: `Some` for scope `Dir` only.
     pub fn to_entry(&self) -> Option<AllowedEntry> {
         match self.scope {

@@ -185,9 +185,9 @@ fn skeleton() -> (tempfile::TempDir, Sandbox) {
     let inner = Inner {
         id: next_sandbox_id(),
         anchor: anchor.clone(),
-        entries: vec![AllowedEntry::new(anchor, Access::ReadWrite)],
-        grants: Vec::new(),
-        protected: Vec::new(),
+        entries: Arc::from(vec![AllowedEntry::new(anchor, Access::ReadWrite)]),
+        grants: Arc::from(Vec::new()),
+        protected: Arc::from(Vec::new()),
         protected_set: Arc::default(),
         home: None,
     };
@@ -266,7 +266,7 @@ fn grant_once_binds_the_target_and_grant_dir_needs_eligibility() {
 fn with_grant_adds_the_grant_to_a_new_sandbox_and_leaves_the_old_one_alone() {
     let (_guard, sandbox) = skeleton();
     let grant = checked(&sandbox, true).grant_once();
-    let with = sandbox.with_grant(&grant);
+    let with = sandbox.with_grant(&grant).unwrap();
     assert_eq!(sandbox.inner.grants.len(), 0);
     assert_eq!(with.inner.grants.len(), 1);
     assert_eq!(with.inner.id, sandbox.inner.id);

@@ -124,7 +124,7 @@ impl OutsideRefusal {
 
 /// Whether the fold-aware names `a` and `b` are the same entry-side name: folded on macOS and Windows, exact
 /// elsewhere.
-fn same_name(a: &str, b: &str) -> bool {
+pub(super) fn same_name(a: &str, b: &str) -> bool {
     if fold::allow_side() {
         fold::fold(a) == fold::fold(b)
     } else {
@@ -133,7 +133,7 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 /// Whether `prefix` is a component-wise prefix of `full`, under the allow-side fold.
-fn is_prefix(prefix: &[&str], full: &[String]) -> bool {
+pub(super) fn is_prefix(prefix: &[&str], full: &[String]) -> bool {
     prefix.len() <= full.len() && prefix.iter().zip(full).all(|(p, f)| same_name(p, f))
 }
 
@@ -293,7 +293,9 @@ impl Sandbox {
             standing,
             need,
             entry: Some(entry.clone()),
-            always_eligible: created_dirs == 0 && self.always_eligible(&dir),
+            always_eligible: created_dirs == 0
+                && !display::is_elided(&shown)
+                && self.always_eligible(&dir),
             dir,
             display: display::escape_capped(&shown),
             created_dirs,
@@ -398,6 +400,7 @@ impl Sandbox {
                 below.join("/")
             })
         });
+        let shown_target = join_text(&canon);
         Ok(Checked {
             standing: Standing::Outside,
             need,
@@ -406,8 +409,9 @@ impl Sandbox {
             // fallback to an ancestor (an unreadable dir) it would cover more than the target.
             always_eligible: created_dirs == 0
                 && canonical_rest.len() <= 1
+                && !display::is_elided(&shown_target)
                 && self.always_eligible(&dir),
-            display: display::escape_capped(&join_text(&canon)),
+            display: display::escape_capped(&shown_target),
             dir,
             created_dirs,
             target_exists,
@@ -499,7 +503,7 @@ impl Sandbox {
         }
         // A grant is consulted only when the standing would not be `Allowed` (D152), and only if this
         // sandbox, or a clone of it, minted the grant (PS-L4).
-        for grant in &self.inner.grants {
+        for grant in self.inner.grants.iter() {
             if grant.owner != self.inner.id || !grant.access.covers(need) {
                 continue;
             }

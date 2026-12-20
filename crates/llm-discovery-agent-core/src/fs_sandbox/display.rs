@@ -122,6 +122,13 @@ pub(super) fn has_unusual(s: &str) -> bool {
     s.chars().any(|c| is_hidden(c) || (cfg!(unix) && c == '\\'))
 }
 
+/// Whether [`escape_capped`] cuts `s`: the escaped text is over [`MAX_DISPLAY_BYTES`], so the shown form leaves a
+/// middle out and names more than one path (UX-M2). A person who is asked to allow such a dir cannot tell which
+/// one it is, so it is never offered as "always".
+pub(super) fn is_elided(s: &str) -> bool {
+    units(s).0.iter().map(String::len).sum::<usize>() > MAX_DISPLAY_BYTES
+}
+
 /// `s` escaped, with no cap.
 #[cfg(test)]
 pub(super) fn escape(s: &str) -> String {
