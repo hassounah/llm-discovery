@@ -101,7 +101,11 @@ fn h39c_a_denied_input_never_reaches_a_resolver() {
     if cfg!(unix) {
         denied.push("/dev/null".to_owned());
     } else {
-        denied.push(r"C:\Windows\System32\x".to_owned());
+        // Windows has no system-dir deny rule (TRD 3.10), so the Windows cases are shape refusals: a device
+        // name, a colon in a name and a trailing dot.
+        denied.push(fx.abs("NUL"));
+        denied.push(fx.abs("a:b"));
+        denied.push(fx.abs("x."));
     }
     if cfg!(target_os = "linux") {
         denied.push("/proc/self/environ".to_owned());

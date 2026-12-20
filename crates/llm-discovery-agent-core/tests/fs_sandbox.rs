@@ -549,7 +549,9 @@ mod policy {
         fs::create_dir_all(&real).unwrap();
         let fx = Fixture::new();
         let input = format!("/tmp/{name}/f");
-        let result = fx.sandbox(Access::Read).check(&input, Access::Read);
+        // One sandbox for the check and the tool call: a grant belongs to the sandbox that minted it.
+        let sandbox = fx.sandbox(Access::Read);
+        let result = sandbox.check(&input, Access::Read);
         fs::remove_dir_all(&real).unwrap();
         let checked = result.unwrap();
         assert_eq!(checked.standing(), Standing::Outside);
@@ -557,7 +559,6 @@ mod policy {
         // The tool column: the grant opens the file under the private form.
         fs::create_dir_all(&real).unwrap();
         fs::write(real.join("f"), OUTSIDE_BYTES).unwrap();
-        let sandbox = fx.sandbox(Access::Read);
         let granted = sandbox.with_grant(&checked.grant_once());
         let opened = granted.open_file(&input).map(read_all);
         fs::remove_dir_all(&real).unwrap();
