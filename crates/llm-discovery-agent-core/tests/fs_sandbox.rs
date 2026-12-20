@@ -100,8 +100,13 @@ impl Fixture {
 
 /// An absolute input built only from the canonical form of `dir`, with `\\?\` stripped on Windows.
 fn abs(dir: &CanonicalDir, rel: &str) -> String {
-    let joined = dir.path().join(rel);
-    let text = joined.to_str().unwrap();
+    plain(&dir.path().join(rel))
+}
+
+/// `path` as text, without the Windows `\\?\` prefix: the form a model gives. A verbatim input is a device
+/// path to the sandbox, so a test of another rule must not build its input from one.
+fn plain(path: &Path) -> String {
+    let text = path.to_str().unwrap();
     text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
 }
 
@@ -253,8 +258,8 @@ mod policy {
     #[test]
     fn h38_a_protected_dir_is_denied_even_before_it_exists() {
         let fx = Fixture::new();
-        let input = fx.protected.join("allowed-dirs.json");
-        let input = input.to_str().unwrap();
+        let input = plain(&fx.protected.join("allowed-dirs.json"));
+        let input = input.as_str();
         let error = fx
             .sandbox(Access::ReadWrite)
             .check(input, Access::Read)
@@ -409,7 +414,7 @@ mod policy {
     fn h11_every_parent_component_is_refused() {
         let fx = Fixture::new();
         let sandbox = fx.sandbox(Access::ReadWrite);
-        let absolute = format!("{}/../etc", fx.root.path().display());
+        let absolute = abs(&fx.root, "../etc");
         for input in ["../x", "a/../b", "a/..", absolute.as_str()] {
             let error = sandbox.check(input, Access::Read).unwrap_err();
             assert_eq!(error.kind(), SandboxErrorKind::ParentComponent, "{input}");
@@ -547,21 +552,26 @@ mod policy {
         let name = format!("fssbx-h28b-{}", std::process::id());
         let real = Path::new("/private/tmp").join(&name);
         fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("f"), OUTSIDE_BYTES).unwrap();
         let fx = Fixture::new();
         let input = format!("/tmp/{name}/f");
-        // One sandbox for the check and the tool call: a grant belongs to the sandbox that minted it.
+        // One sandbox for the check and the tool call: a grant belongs to the sandbox that minted it. The dir
+        // stays in place between the two: a dir that is removed and made again has a new identity, and the
+        // grant rightly answers `RootChanged`.
         let sandbox = fx.sandbox(Access::Read);
-        let result = sandbox.check(&input, Access::Read);
+        let result = sandbox.check(&input, Access::Read).map(|checked| {
+            let granted = sandbox.with_grant(&checked.grant_once());
+            (
+                checked.standing(),
+                checked.display().to_owned(),
+                granted.open_file(&input).map(read_all),
+            )
+        });
         fs::remove_dir_all(&real).unwrap();
-        let checked = result.unwrap();
-        assert_eq!(checked.standing(), Standing::Outside);
-        assert!(checked.display().starts_with("/private/tmp"));
+        let (standing, display, opened) = result.unwrap();
+        assert_eq!(standing, Standing::Outside);
+        assert!(display.starts_with("/private/tmp"));
         // The tool column: the grant opens the file under the private form.
-        fs::create_dir_all(&real).unwrap();
-        fs::write(real.join("f"), OUTSIDE_BYTES).unwrap();
-        let granted = sandbox.with_grant(&checked.grant_once());
-        let opened = granted.open_file(&input).map(read_all);
-        fs::remove_dir_all(&real).unwrap();
         assert_eq!(opened.unwrap(), OUTSIDE_BYTES);
     }
 

@@ -885,6 +885,15 @@ pub(super) fn entries(dir: &SandboxDir, limit: usize) -> Result<Listing, Sandbox
 /// Opens the child `name` of `dir`, as a directory or a file according to `how` (`Dir` or `Read`).
 #[cfg(not(unix))]
 pub(super) fn open_child(dir: &SandboxDir, name: &str, how: How) -> Result<Resolved, SandboxError> {
+    // The name is checked and denied first, and its error is returned as it is (as on unix): model input never
+    // reaches the `Internal` guard of `child`, which only a caller inside the crate can trip.
+    let op = match how {
+        How::Read => Op::Read,
+        How::Dir => Op::Open,
+        #[cfg(test)]
+        How::WriteParent { .. } => return Err(SandboxError::path(SandboxErrorKind::Internal)),
+    };
+    lexical::mint_child(&dir.full, name, op, Arc::clone(&dir.handle.protected))?;
     let mut parts = dir.handle.below.clone();
     parts.push(name.to_owned());
     let input = parts.join("/");

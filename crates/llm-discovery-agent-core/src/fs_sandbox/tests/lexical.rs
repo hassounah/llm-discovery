@@ -66,6 +66,40 @@ fn kind<T: std::fmt::Debug>(result: Result<T, SandboxError>) -> SandboxErrorKind
     result.unwrap_err().kind()
 }
 
+/// F4: vfat and SMB strip trailing dots and spaces, so a write to `.x.<16 hex>.tmp.` would land on a name that
+/// listings hide. The refusal tries the name trimmed, in the name or in a folder on the way. A read is not
+/// refused, and an ordinary name with a trailing dot is not either. Unix only: on Windows the syntax step
+/// refuses a trailing dot or space first (`TrailingDotOrSpace`).
+#[cfg(unix)]
+#[test]
+fn a_write_to_a_temp_name_with_trailing_dots_or_spaces_is_refused() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    for name in [
+        ".x.0123456789abcdef.tmp",
+        ".x.0123456789abcdef.tmp.",
+        ".x.0123456789abcdef.tmp..",
+        ".x.0123456789abcdef.tmp ",
+        ".x.0123456789abcdef.tmp. .",
+    ] {
+        for input in [
+            fx.abs(&fx.root, name),
+            fx.abs(&fx.root, &format!("{name}/y")),
+        ] {
+            let error = sandbox.front(&input, Want::Write).err().unwrap();
+            assert_eq!(error.kind(), SandboxErrorKind::ReservedName, "{name:?}");
+            if name.ends_with('.') || name.ends_with(' ') {
+                // The read of the same name is not refused.
+                assert!(sandbox.front(&input, Want::File).is_ok(), "{name:?}");
+            }
+        }
+    }
+    for name in ["x.", "x. ", ".x.tmp.", ".x.0123456789abcdeg.tmp."] {
+        let input = fx.abs(&fx.root, name);
+        assert!(sandbox.front(&input, Want::Write).is_ok(), "{name:?}");
+    }
+}
+
 #[test]
 fn a_path_inside_an_entry_is_allowed_with_its_relative_display() {
     let fx = Fx::new();

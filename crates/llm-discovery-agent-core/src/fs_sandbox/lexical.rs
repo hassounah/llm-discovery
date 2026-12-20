@@ -464,8 +464,13 @@ impl Sandbox {
         }
         // CR-5 N2: a write may not create a name that a listing hides (`.<name>.<16 hex>.tmp`), whether a file
         // or a folder on the way: it would be a stash that nobody sees. The sandbox's own temp files never go
-        // through here.
-        if want == Want::Write && rest.iter().any(|c| super::is_temp_name(c)) {
+        // through here. The name is also tried without trailing dots and spaces, which vfat and SMB strip, so
+        // `.x.<16 hex>.tmp.` would land on a hidden name too (F4).
+        if want == Want::Write
+            && rest.iter().any(|c| {
+                super::is_temp_name(c) || super::is_temp_name(c.trim_end_matches(['.', ' ']))
+            })
+        {
             return Err(SandboxError::rule(
                 SandboxErrorKind::ReservedName,
                 path,
