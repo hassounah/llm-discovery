@@ -764,8 +764,8 @@ pub(super) fn write(
         outcome: written.outcome,
         size: written.size,
         created_dirs: written.created_dirs,
-        entry: base.clone(),
-        relative: display::escape_capped(&input),
+        base: base.clone(),
+        relative_display: display::escape_capped(&input),
         durable: WINDOWS_DURABLE,
     })
 }
@@ -889,8 +889,8 @@ fn sandbox_dir(
     let depth = handle.below.len();
     SandboxDir {
         handle,
-        entry: entry.clone(),
-        relative: display::escape_capped(input),
+        base: entry.clone(),
+        relative_display: display::escape_capped(input),
         full,
         depth,
     }
@@ -947,20 +947,20 @@ pub(super) fn open_child(dir: &SandboxDir, name: &str, how: How) -> Result<Resol
     let mut parts = dir.handle.below.clone();
     parts.push(name.to_owned());
     let input = parts.join("/");
-    let opened = child(&dir.handle, &dir.full, &dir.entry, name, how)
+    let opened = child(&dir.handle, &dir.full, &dir.base, name, how)
         .map_err(|fail| fail.error(Op::Open, &input))?;
     match opened {
         Opened::File { file, stamp, size } => Ok(Resolved::File(SandboxFile::new(
             file,
             stamp,
             size,
-            dir.entry.clone(),
+            dir.base.clone(),
             input,
         ))),
         Opened::Dir(handle) => {
             let mut full = dir.full.clone();
             full.push(fold::fold(name));
-            Ok(Resolved::Dir(sandbox_dir(handle, &dir.entry, full, &input)))
+            Ok(Resolved::Dir(sandbox_dir(handle, &dir.base, full, &input)))
         }
         #[cfg(test)]
         Opened::Parent(_) => Err(SandboxError::path(SandboxErrorKind::Internal)),

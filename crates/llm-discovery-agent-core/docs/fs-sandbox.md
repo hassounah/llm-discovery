@@ -194,7 +194,7 @@ arbitrary subset. Each entry says what it is without following a link, and:
 
 - A denied name is still listed, with `denied()` set. Hide it or mark it: the model is better off not being
   pointed at a name that every call will refuse.
-- A name that is not valid UTF-8 has `name()` of `None`, and an escaped, lossy `display_name()`.
+- A name that is not valid UTF-8 has `name()` of `None`, and an escaped, lossy `display()`.
 - `other_mount()` is set for a name on another mounted file system. Opening it as a child gives `MountBoundary`.
 - `is_temp()` is set for the temp names of a write. Hide those too.
 - A name that is removed while the listing is made is left out. Any other error on a name fails the whole
@@ -298,7 +298,7 @@ What the sandbox does not close:
    runtime thread.
 2. **Bound the file calls.** A hung network or FUSE file system pins a blocking-pool thread, so limit the number
    of calls in flight, for example with a semaphore of 4.
-3. **Tell the model its working directory.** Use `sandbox.anchor().as_str()` in the system prompt: "Your working
+3. **Tell the model its working directory.** Use `sandbox.anchor().display()` in the system prompt: "Your working
    directory is `<anchor>`. Paths may be relative to it or absolute. `~`, `..` and symbolic links are refused.
    Reads and writes outside the allowed folders ask the user. Some files (secrets, build and start-up files,
    this app's settings) are always refused: tell the user instead of trying another path."
@@ -352,13 +352,13 @@ A result type cannot be built with a struct literal:
 
 ```compile_fail,E0639
 # use llm_discovery_agent_core::fs_sandbox::{CanonicalDir, WriteOutcome, WriteReport};
-# fn forge(entry: CanonicalDir) {
+# fn forge(base: CanonicalDir) {
 let _ = WriteReport {
     outcome: WriteOutcome::Created,
     size: 0,
     created_dirs: 0,
-    entry,
-    relative: String::new(),
+    base,
+    relative_display: String::new(),
 };
 # }
 ```

@@ -116,7 +116,7 @@ impl CanonicalDir {
 
     /// The display form: `\\?\` stripped, control, format, line-separator and invisible characters escaped,
     /// capped at `MAX_DISPLAY_BYTES` (D153).
-    pub fn as_str(&self) -> &str {
+    pub fn display(&self) -> &str {
         &self.display
     }
 
@@ -126,13 +126,13 @@ impl CanonicalDir {
         self.id == other.id
     }
 
-    /// Whether the real name holds a character that [`as_str`](Self::as_str) had to escape. Such a dir is never
+    /// Whether the real name holds a character that [`display`](Self::display) had to escape. Such a dir is never
     /// `always_eligible`.
     pub fn has_unusual_chars(&self) -> bool {
         self.unusual
     }
 
-    /// Whether [`as_str`](Self::as_str) had to cut the middle out of a long path. Such a dir is never
+    /// Whether [`display`](Self::display) had to cut the middle out of a long path. Such a dir is never
     /// `always_eligible`: what a person reads is not the whole path (UX-M2).
     pub(super) fn is_elided(&self) -> bool {
         self.elided
@@ -396,8 +396,8 @@ mod tests {
         let dir = CanonicalDir::new(&real).unwrap();
         assert_eq!(dir.path(), real);
         // The display form has no `\\?\` prefix; `path()` keeps it.
-        assert_eq!(dir.as_str(), strip_verbatim(real.to_str().unwrap()));
-        assert_eq!(dir.to_string(), dir.as_str());
+        assert_eq!(dir.display(), strip_verbatim(real.to_str().unwrap()));
+        assert_eq!(dir.to_string(), dir.display());
         assert!(!dir.has_unusual_chars());
         assert!(dir.same_identity(&dir.clone()));
     }
@@ -518,8 +518,8 @@ mod tests {
         std::fs::create_dir(real.join("a\u{200b}b")).unwrap();
         let dir = CanonicalDir::new(real.join("a\u{200b}b")).unwrap();
         assert!(dir.has_unusual_chars());
-        assert!(dir.as_str().ends_with("a\\u{200B}b"), "{dir}");
-        assert!(!dir.as_str().contains('\u{200b}'));
+        assert!(dir.display().ends_with("a\\u{200B}b"), "{dir}");
+        assert!(!dir.display().contains('\u{200b}'));
         // The real path is kept for opening.
         assert!(dir.path().to_str().unwrap().contains('\u{200b}'));
     }
@@ -531,7 +531,7 @@ mod tests {
         std::fs::create_dir(real.join("a\\b")).unwrap();
         let dir = CanonicalDir::new(real.join("a\\b")).unwrap();
         assert!(dir.has_unusual_chars());
-        assert!(dir.as_str().ends_with("a\\\\b"), "{dir}");
+        assert!(dir.display().ends_with("a\\\\b"), "{dir}");
     }
 
     #[test]
@@ -540,7 +540,7 @@ mod tests {
         let long = real.join("d".repeat(200)).join("e".repeat(200));
         std::fs::create_dir_all(&long).unwrap();
         let dir = CanonicalDir::new(&long).unwrap();
-        assert!(dir.as_str().len() <= super::super::MAX_DISPLAY_BYTES);
+        assert!(dir.display().len() <= super::super::MAX_DISPLAY_BYTES);
         assert_eq!(dir.path(), long);
     }
 

@@ -1402,9 +1402,9 @@ fn a_long_canonical_dir_is_never_always_eligible() {
     fs::create_dir_all(&long).unwrap();
     let long_dir = CanonicalDir::new(&long).unwrap();
     assert!(
-        long_dir.as_str().contains('\u{2026}'),
+        long_dir.display().contains('\u{2026}'),
         "{}",
-        long_dir.as_str()
+        long_dir.display()
     );
     assert!(long_dir.is_elided());
     assert!(!sandbox.always_eligible(&long_dir));

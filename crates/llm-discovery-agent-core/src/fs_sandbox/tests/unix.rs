@@ -90,7 +90,7 @@ fn reduce(result: Result<Resolved, super::super::SandboxError>) -> Got {
     match result {
         Ok(Resolved::File(mut file)) => Got::File(file.read_capped(1 << 20).unwrap().bytes),
         Ok(Resolved::Dir(dir)) => Got::Dir {
-            relative: dir.relative().to_owned(),
+            relative: dir.relative_display().to_owned(),
             depth: dir.depth(),
         },
         Ok(Resolved::Parent) => Got::Parent,
@@ -146,9 +146,9 @@ fn the_file_reports_its_entry_relative_path_size_and_stamp() {
     let Resolved::File(file) = resolve(&fx.base, &rest(&["a", "f.txt"]), How::Read).unwrap() else {
         panic!("not a file");
     };
-    assert_eq!(file.relative(), "a/f.txt");
+    assert_eq!(file.relative_display(), "a/f.txt");
     assert_eq!(file.size(), 5);
-    assert!(file.entry().same_identity(&fx.base));
+    assert!(file.base().same_identity(&fx.base));
     let first = file.stamp();
     fs::write(fx.root.join("a/f.txt"), b"123456789").unwrap();
     let Resolved::File(again) = resolve(&fx.base, &rest(&["a", "f.txt"]), How::Read).unwrap()
@@ -418,7 +418,7 @@ fn a_directory_is_opened_with_its_relative_path_and_depth() {
     let Resolved::Dir(listing_dir) = resolve(&fx.base, &rest(&["a"]), How::Dir).unwrap() else {
         panic!("not a dir");
     };
-    assert!(listing_dir.entry().same_identity(&fx.base));
+    assert!(listing_dir.base().same_identity(&fx.base));
 }
 
 #[test]
@@ -429,14 +429,14 @@ fn a_hidden_character_in_the_relative_path_is_escaped() {
     let Resolved::Dir(found) = resolve(&fx.base, &rest(&[name]), How::Dir).unwrap() else {
         panic!("not a dir");
     };
-    assert_eq!(found.relative(), "a\\u{202E}b");
+    assert_eq!(found.relative_display(), "a\\u{202E}b");
     // 60 characters of 3 bytes fit a file name, and escape to 480 bytes, which the display cap cuts.
     let long = "\u{200b}".repeat(60);
     fx.write(&format!("{long}/f"), b"x");
     let Resolved::Dir(found) = resolve(&fx.base, &rest(&[&long]), How::Dir).unwrap() else {
         panic!("not a dir");
     };
-    assert!(found.relative().len() <= MAX_DISPLAY_BYTES);
+    assert!(found.relative_display().len() <= MAX_DISPLAY_BYTES);
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn names(dir: &SandboxDir, limit: usize) -> Vec<String> {
         .unwrap()
         .entries
         .iter()
-        .map(|e| e.display_name().to_owned())
+        .map(|e| e.display().to_owned())
         .collect()
 }
 
@@ -900,11 +900,7 @@ fn h65_a_listing_has_kinds_sizes_and_flags() {
     }
     if has_bad {
         let bad = listing.entries.iter().find(|e| e.name().is_none()).unwrap();
-        assert!(
-            bad.display_name().starts_with("bad"),
-            "{}",
-            bad.display_name()
-        );
+        assert!(bad.display().starts_with("bad"), "{}", bad.display());
     }
     // A link child is refused when it is opened.
     assert_eq!(child_kind(&dir, "link", How::Dir), K::Symlink);
@@ -969,7 +965,7 @@ fn a_name_that_vanishes_between_the_read_and_the_stat_is_left_out() {
     let got: Vec<_> = listing
         .entries
         .iter()
-        .map(|e| e.display_name().to_owned())
+        .map(|e| e.display().to_owned())
         .collect();
     assert_eq!(got, ["a", "c"]);
     assert!(!listing.truncated);
@@ -1024,18 +1020,18 @@ fn a_child_is_opened_below_the_held_dir_as_a_file_or_a_dir() {
     let Resolved::File(mut file) = unix::open_child(&dir, "f.txt", How::Read).unwrap() else {
         panic!("not a file");
     };
-    assert_eq!(file.relative(), "d/f.txt");
+    assert_eq!(file.relative_display(), "d/f.txt");
     assert_eq!(file.read_capped(100).unwrap().bytes, b"child");
     let Resolved::Dir(sub) = unix::open_child(&dir, "sub", How::Dir).unwrap() else {
         panic!("not a dir");
     };
-    assert_eq!((sub.relative(), sub.depth()), ("d/sub", 2));
-    assert!(sub.entry().same_identity(&fx.base));
+    assert_eq!((sub.relative_display(), sub.depth()), ("d/sub", 2));
+    assert!(sub.base().same_identity(&fx.base));
     // A grandchild resolves through the child's own fd and path.
     let Resolved::File(mut deep) = unix::open_child(&sub, "deep.txt", How::Read).unwrap() else {
         panic!("not a file");
     };
-    assert_eq!(deep.relative(), "d/sub/deep.txt");
+    assert_eq!(deep.relative_display(), "d/sub/deep.txt");
     assert_eq!(deep.read_capped(100).unwrap().bytes, b"deeper");
     // The wrong kind, and a missing name.
     assert_eq!(child_kind(&dir, "f.txt", How::Dir), K::NotADirectory);
@@ -1104,7 +1100,7 @@ fn h38b_a_protected_dir_is_listed_as_denied_and_refused_when_opened() {
     let denied: Vec<_> = listing
         .entries
         .iter()
-        .map(|e| (e.display_name().to_owned(), e.denied()))
+        .map(|e| (e.display().to_owned(), e.denied()))
         .collect();
     assert_eq!(
         denied,
@@ -1132,7 +1128,7 @@ fn the_deny_on_a_child_sees_the_dirs_own_components() {
     let denied: Vec<_> = listing
         .entries
         .iter()
-        .map(|e| (e.display_name().to_owned(), e.denied()))
+        .map(|e| (e.display().to_owned(), e.denied()))
         .collect();
     assert_eq!(
         denied,
@@ -1164,15 +1160,15 @@ fn h64_the_mount_boundary_stops_a_child_on_another_device() {
     // The dir is recorded on another device than its children: a child is on a "mount" below it.
     let SandboxDir {
         handle,
-        entry,
-        relative,
+        base,
+        relative_display,
         full,
         depth,
     } = dir;
     let other = SandboxDir {
         handle: handle.with_dev(-1),
-        entry,
-        relative,
+        base,
+        relative_display,
         full,
         depth,
     };
@@ -1323,8 +1319,8 @@ fn a_new_file_is_created_and_an_old_one_replaced_with_its_mode() {
     let report = put(&fx, &["new.txt"], b"hello", &WriteOptions::new()).unwrap();
     assert_eq!(report.outcome, WriteOutcome::Created);
     assert_eq!((report.size, report.created_dirs), (5, 0));
-    assert_eq!(report.relative, "new.txt");
-    assert!(report.entry.same_identity(&fx.base));
+    assert_eq!(report.relative_display, "new.txt");
+    assert!(report.base.same_identity(&fx.base));
     assert_eq!(fs::read(fx.root.join("new.txt")).unwrap(), b"hello");
     // The umask applies and nothing is executable (B-H3).
     assert_eq!(mode_of(&fx.root.join("new.txt")) & 0o7111, 0);

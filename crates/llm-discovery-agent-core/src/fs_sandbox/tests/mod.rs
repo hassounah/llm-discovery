@@ -144,11 +144,11 @@ fn read_capped_with_cap_zero_and_with_the_maximum() {
 #[test]
 fn a_sandbox_file_shows_its_entry_relative_path_and_stamp() {
     let (_guard, file) = read_only_file(b"abc");
-    assert_eq!(file.relative(), "f.txt");
+    assert_eq!(file.relative_display(), "f.txt");
     assert_eq!(file.size(), 3);
     assert_eq!(file.stamp(), FileStamp::from_parts([1, 2, 3, 4, 5]));
     assert_ne!(file.stamp(), FileStamp::from_parts([1, 2, 3, 4, 6]));
-    assert!(file.entry().as_str().len() <= MAX_DISPLAY_BYTES);
+    assert!(file.base().display().len() <= MAX_DISPLAY_BYTES);
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn the_relative_path_of_a_file_is_escaped_for_display() {
         entry,
         "a\u{202e}b".to_owned(),
     );
-    assert_eq!(file.relative(), "a\\u{202E}b");
+    assert_eq!(file.relative_display(), "a\\u{202E}b");
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn grant_once_binds_the_target_and_grant_dir_needs_eligibility() {
 
     let dir = eligible.grant_dir().unwrap();
     assert_eq!(dir.scope(), GrantScope::Dir);
-    assert_eq!(dir.display(), sandbox.anchor().as_str());
+    assert_eq!(dir.display(), sandbox.anchor().display());
     let entry = dir.to_entry().unwrap();
     assert_eq!(entry.access(), Access::ReadWrite);
     assert_eq!(entry.dir(), sandbox.anchor());

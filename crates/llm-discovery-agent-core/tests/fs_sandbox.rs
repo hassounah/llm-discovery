@@ -1221,8 +1221,8 @@ mod windows {
 #[test]
 fn the_fixture_has_unique_markers_in_its_canonical_dirs() {
     let fixture = Fixture::new();
-    assert!(fixture.root.as_str().contains("ROOTMARK7f3a"));
-    assert!(fixture.home.as_str().contains("HOMEMARK91c2"));
+    assert!(fixture.root.display().contains("ROOTMARK7f3a"));
+    assert!(fixture.home.display().contains("HOMEMARK91c2"));
     assert!(fixture.protected.to_str().unwrap().contains("PROTMARKd04e"));
     assert!(!fixture.protected.exists());
     assert_eq!(fixture.markers.len(), 3);
@@ -1232,7 +1232,7 @@ fn the_fixture_has_unique_markers_in_its_canonical_dirs() {
 fn abs_builds_from_the_canonical_form() {
     let fixture = Fixture::new();
     let input = abs(&fixture.root, "src/main.rs");
-    assert!(input.starts_with(fixture.root.as_str()) || cfg!(windows));
+    assert!(input.starts_with(fixture.root.display()) || cfg!(windows));
     assert!(input.ends_with("main.rs"));
     assert!(!input.starts_with(r"\\?\"));
 }

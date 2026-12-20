@@ -91,7 +91,7 @@ fn w5_read_range_is_not_affected_by_the_cursor() {
 fn h44_the_entry_itself_is_a_dir_and_never_a_file_or_a_write_target() {
     let fx = Fixture::new();
     let sandbox = fx.sandbox(Access::ReadWrite);
-    let root = fx.root.as_str().trim_start_matches(r"\\?\").to_owned();
+    let root = fx.root.display().trim_start_matches(r"\\?\").to_owned();
     let error = sandbox.open_file(&root).unwrap_err();
     assert_eq!(error.kind(), SandboxErrorKind::NotRegular);
     assert_template(&error, &root, &fx);
@@ -101,7 +101,7 @@ fn h44_the_entry_itself_is_a_dir_and_never_a_file_or_a_write_target() {
     assert_eq!(error.kind(), SandboxErrorKind::NotRegular);
     let dir = sandbox.open_dir(&root).unwrap();
     assert_eq!(dir.depth(), 0);
-    assert_eq!(dir.relative(), "");
+    assert_eq!(dir.relative_display(), "");
     // The relative forms of the same dir: the entry itself is a dir, never a file or a write target.
     for input in [".", "./", &format!("{root}/")] {
         assert_eq!(
@@ -174,7 +174,7 @@ fn h59_new_levels_are_bounded_and_nothing_is_made_past_the_bound() {
         .unwrap();
     assert_eq!(report.created_dirs, 8);
     assert_eq!(report.outcome, WriteOutcome::Created);
-    assert_eq!(report.relative, "a/b/c/d/e/f/g/h/f.txt");
+    assert_eq!(report.relative_display, "a/b/c/d/e/f/g/h/f.txt");
     assert_eq!(report.size, 1);
 }
 
@@ -346,7 +346,7 @@ fn h38_a_protected_dir_below_an_entry_is_denied_for_every_tool() {
     );
     // H38b: through a held dir, the name is listed as denied and refused when opened.
     let dir = sandbox
-        .open_dir(fx.root.as_str().trim_start_matches(r"\\?\"))
+        .open_dir(fx.root.display().trim_start_matches(r"\\?\"))
         .unwrap();
     let listing = dir.entries(10).unwrap();
     let cfg = listing
@@ -396,7 +396,7 @@ fn h65_a_listing_has_kinds_sizes_and_flags() {
     fs::create_dir(fx.root.path().join("d/sub")).unwrap();
     let sandbox = fx.sandbox(Access::Read);
     let dir = sandbox.open_dir("d").unwrap();
-    assert_eq!((dir.relative(), dir.depth()), ("d", 1));
+    assert_eq!((dir.relative_display(), dir.depth()), ("d", 1));
     let listing = dir.entries(100).unwrap();
     assert!(!listing.truncated);
     let find = |name: &str| {
@@ -980,7 +980,7 @@ mod unix_tools {
             fs::write(fx.root.path().join("d").join(bad), b"x").unwrap();
             let listing = dir.entries(100).unwrap();
             let entry = listing.entries.iter().find(|e| e.name().is_none()).unwrap();
-            assert!(entry.display_name().starts_with("bad"));
+            assert!(entry.display().starts_with("bad"));
         }
         assert_eq!(
             dir.open_dir("link").unwrap_err().kind(),
@@ -1004,15 +1004,11 @@ mod unix_tools {
         let fx = Fixture::new();
         put_file(&fx, "a\u{202E}b/f", b"x");
         let sandbox = fx.sandbox(Access::Read);
-        let dir = sandbox.open_dir(fx.root.as_str()).unwrap();
+        let dir = sandbox.open_dir(fx.root.display()).unwrap();
         let listing = dir.entries(10).unwrap();
         let entry = &listing.entries[0];
         assert_eq!(entry.kind(), EntryKind::Dir);
-        assert!(
-            entry.display_name().contains("\\u{202E}"),
-            "{}",
-            entry.display_name()
-        );
+        assert!(entry.display().contains("\\u{202E}"), "{}", entry.display());
         let error = sandbox.open_file("a\u{202E}b/f").unwrap_err();
         assert_eq!(error.kind(), SandboxErrorKind::ControlCharacter);
         assert!(

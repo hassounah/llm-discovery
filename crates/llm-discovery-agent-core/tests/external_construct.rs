@@ -259,7 +259,7 @@ mod fs_sandbox_construct {
             .build()
             .unwrap();
         assert_eq!(built.entries().len(), 1);
-        assert_eq!(built.anchor().as_str(), dir.as_str());
+        assert_eq!(built.anchor().display(), dir.display());
         let quick = Sandbox::for_dir(tmp.path(), Access::Read).unwrap();
         assert_eq!(quick.entries()[0].access(), Access::Read);
     }

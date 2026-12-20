@@ -543,8 +543,8 @@ fn finish_dir(
         .collect();
     Ok(Resolved::Dir(SandboxDir {
         handle: DirHandle::new(fd, below.to_vec(), rest.protected_arc())?,
-        entry: base.clone(),
-        relative: display::escape_capped(input),
+        base: base.clone(),
+        relative_display: display::escape_capped(input),
         full,
         depth: below.len(),
     }))
@@ -1305,8 +1305,8 @@ pub(super) fn write(
         outcome,
         size: u64::try_from(contents.len()).unwrap_or(u64::MAX),
         created_dirs,
-        entry: base.clone(),
-        relative: display::escape_capped(&input),
+        base: base.clone(),
+        relative_display: display::escape_capped(&input),
         durable,
     })
 }
@@ -1464,8 +1464,8 @@ fn open_child_fd(
         return Err(Fail::Kind(SandboxErrorKind::MountBoundary));
     }
     match how {
-        How::Read => finish_file(fd, &dir.entry, &below, rest, input),
-        _ => finish_dir(fd, &dir.entry, &below, rest, input),
+        How::Read => finish_file(fd, &dir.base, &below, rest, input),
+        _ => finish_dir(fd, &dir.base, &below, rest, input),
     }
 }
 

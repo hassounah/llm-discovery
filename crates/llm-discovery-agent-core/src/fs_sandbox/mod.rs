@@ -824,9 +824,9 @@ pub struct SandboxFile {
     file: std::fs::File,
     stamp: FileStamp,
     size: u64,
-    entry: CanonicalDir,
-    /// Relative to `entry`, `/` separators, escaped.
-    relative: String,
+    base: CanonicalDir,
+    /// Relative to `base`, `/` separators, escaped.
+    relative_display: String,
     /// The same, unescaped, for error text (which escapes it once).
     raw_relative: String,
 }
@@ -837,27 +837,27 @@ impl SandboxFile {
         file: std::fs::File,
         stamp: FileStamp,
         size: u64,
-        entry: CanonicalDir,
+        base: CanonicalDir,
         raw_relative: String,
     ) -> Self {
         Self {
             file,
             stamp,
             size,
-            entry,
-            relative: display::escape_capped(&raw_relative),
+            base,
+            relative_display: display::escape_capped(&raw_relative),
             raw_relative,
         }
     }
 
     /// The entry or grant dir the path resolved in.
-    pub fn entry(&self) -> &CanonicalDir {
-        &self.entry
+    pub fn base(&self) -> &CanonicalDir {
+        &self.base
     }
 
-    /// Relative to [`entry`](Self::entry), `/` separators, escaped.
-    pub fn relative(&self) -> &str {
-        &self.relative
+    /// Relative to [`base`](Self::base), `/` separators, escaped.
+    pub fn relative_display(&self) -> &str {
+        &self.relative_display
     }
 
     /// `st_size` at open; a hint only.
@@ -958,26 +958,26 @@ impl FileStamp {
 #[derive(Debug)]
 pub struct SandboxDir {
     handle: platform::DirHandle,
-    entry: CanonicalDir,
-    /// Relative to `entry`, `/` separators, escaped.
-    relative: String,
-    /// The full folded components, entry first, for the deny check on a child.
+    base: CanonicalDir,
+    /// Relative to `base`, `/` separators, escaped.
+    relative_display: String,
+    /// The full folded components, base first, for the deny check on a child.
     full: Vec<String>,
     depth: usize,
 }
 
 impl SandboxDir {
     /// The entry or grant dir the path resolved in.
-    pub fn entry(&self) -> &CanonicalDir {
-        &self.entry
+    pub fn base(&self) -> &CanonicalDir {
+        &self.base
     }
 
-    /// Relative to [`entry`](Self::entry), `/` separators, escaped. Empty for the entry itself.
-    pub fn relative(&self) -> &str {
-        &self.relative
+    /// Relative to [`base`](Self::base), `/` separators, escaped. Empty for the base itself.
+    pub fn relative_display(&self) -> &str {
+        &self.relative_display
     }
 
-    /// The number of components below the entry.
+    /// The number of components below the base.
     pub fn depth(&self) -> usize {
         self.depth
     }
@@ -1046,7 +1046,7 @@ impl DirEntry {
     }
 
     /// Lossy and escaped (D153).
-    pub fn display_name(&self) -> &str {
+    pub fn display(&self) -> &str {
         &self.display_name
     }
 
@@ -1170,9 +1170,9 @@ pub struct WriteReport {
     /// The folders that were created on the way.
     pub created_dirs: usize,
     /// The entry or grant dir the path resolved in.
-    pub entry: CanonicalDir,
-    /// Relative to `entry`, `/` separators, escaped.
-    pub relative: String,
+    pub base: CanonicalDir,
+    /// Relative to `base`, `/` separators, escaped.
+    pub relative_display: String,
     /// Whether the write reached stable storage as far as the platform can confirm. The file is in place
     /// either way. `false` means a flush failed after the file was committed (the parent folder could not be
     /// synced on unix), so the new content may not survive a crash. It is not an error and nothing was rolled

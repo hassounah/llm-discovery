@@ -411,7 +411,7 @@ fn a_dir_is_opened_and_its_names_are_listed_sorted_and_bounded() {
     let handle = fx.handle(&["d"]);
     assert_eq!(handle.below, ["d"]);
     let listing = portable::list(&handle, &fx.full(&["d"]), 100).unwrap();
-    let names: Vec<_> = listing.entries.iter().map(|e| e.display_name()).collect();
+    let names: Vec<_> = listing.entries.iter().map(|e| e.display()).collect();
     assert_eq!(names, ["Z", "a", "b", "c", "sub"], "bytewise order");
     assert!(!listing.truncated);
     let kinds: Vec<_> = listing.entries.iter().map(|e| e.kind()).collect();

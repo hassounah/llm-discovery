@@ -104,7 +104,7 @@ pub(super) fn dir(checked: &Checked) -> Option<Grant> {
         scope: GrantScope::Dir,
         access: checked.need,
         dir: checked.dir.clone(),
-        display: checked.dir.as_str().to_owned(),
+        display: checked.dir.display().to_owned(),
         lexical: Vec::new(),
         canonical_rest: Vec::new(),
         new_dirs: 0,
