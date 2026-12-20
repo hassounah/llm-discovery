@@ -187,6 +187,7 @@ fn skeleton() -> (tempfile::TempDir, Sandbox) {
         entries: vec![AllowedEntry::new(anchor, Access::ReadWrite)],
         grants: Vec::new(),
         protected: Vec::new(),
+        protected_set: Arc::default(),
         home: None,
     };
     (
@@ -225,10 +226,6 @@ fn the_stubs_fail_closed_with_unimplemented() {
     let (_guard, sandbox) = skeleton();
     let kind = |e: SandboxError| e.kind();
     assert_eq!(
-        kind(sandbox.check("a", Access::Read).unwrap_err()),
-        SandboxErrorKind::Unimplemented
-    );
-    assert_eq!(
         kind(sandbox.open_file("a").unwrap_err()),
         SandboxErrorKind::Unimplemented
     );
@@ -244,16 +241,6 @@ fn the_stubs_fail_closed_with_unimplemented() {
         ),
         SandboxErrorKind::Unimplemented
     );
-    assert!(!sandbox.always_eligible(sandbox.anchor()));
-    assert_eq!(
-        kind(
-            Sandbox::builder(sandbox.anchor().clone())
-                .build()
-                .unwrap_err()
-        ),
-        SandboxErrorKind::Unimplemented
-    );
-    assert!(sandbox.with_entry(sandbox.entries()[0].clone()).is_err());
 }
 
 fn checked(sandbox: &Sandbox, always_eligible: bool) -> Checked {

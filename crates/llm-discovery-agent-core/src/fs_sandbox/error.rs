@@ -159,6 +159,7 @@ impl SandboxError {
                 | SandboxErrorKind::Changed
                 | SandboxErrorKind::AlreadyExists
                 | SandboxErrorKind::TooManyNewDirs
+                | SandboxErrorKind::Internal
         )
     }
 
@@ -254,6 +255,9 @@ pub enum SandboxErrorKind {
     ProtectionUnset,
     /// A stub of the skeleton that no later step has filled yet. None remains after step 9 (U-M6).
     Unimplemented,
+    /// An internal check failed: a bug in this crate, not a refusal of the model's path. It never depends on the
+    /// input, and it stays after step 9.
+    Internal,
     /// An operating-system error. See [`SandboxError::io_kind`].
     Io,
 }
@@ -324,6 +328,7 @@ mod tests {
             K::TooManyEntries,
             K::ProtectionUnset,
             K::Unimplemented,
+            K::Internal,
             K::Io,
         ]
     }
@@ -342,6 +347,7 @@ mod tests {
                 SandboxErrorKind::TooManyNewDirs,
                 SandboxErrorKind::AlreadyExists,
                 SandboxErrorKind::Changed,
+                SandboxErrorKind::Internal,
                 SandboxErrorKind::Io,
             ]
         );

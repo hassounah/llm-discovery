@@ -9,7 +9,7 @@ use super::super::syntax::{Flavor, parse};
 use super::super::{MAX_COMPONENT_BYTES, MAX_COMPONENTS, MAX_NEW_DIRS, MAX_PATH_BYTES};
 
 /// Every kind, in the order of the snapshots. A new variant must be added here and to [`sample`].
-const ALL: [K; 43] = [
+const ALL: [K; 44] = [
     K::Empty,
     K::TooLong,
     K::ComponentTooLong,
@@ -52,6 +52,7 @@ const ALL: [K; 43] = [
     K::TooManyEntries,
     K::ProtectionUnset,
     K::Unimplemented,
+    K::Internal,
     K::Io,
 ];
 
@@ -72,7 +73,8 @@ fn sample(kind: K, input: &str) -> SandboxError {
         | K::NotAbsolute
         | K::TooManyEntries
         | K::ProtectionUnset
-        | K::Unimplemented => SandboxError::path(kind),
+        | K::Unimplemented
+        | K::Internal => SandboxError::path(kind),
         K::Io => SandboxError::io(
             Op::Read,
             input,
@@ -127,6 +129,7 @@ fn echoes_input(kind: K) -> bool {
             | K::TooManyEntries
             | K::ProtectionUnset
             | K::Unimplemented
+            | K::Internal
     )
 }
 
@@ -151,7 +154,7 @@ fn snapshot_name(kind: K) -> String {
 
 #[test]
 fn the_list_of_kinds_is_complete_and_has_no_repeat() {
-    assert_eq!(ALL.len(), 43);
+    assert_eq!(ALL.len(), 44);
     for (i, a) in ALL.iter().enumerate() {
         assert!(!ALL[i + 1..].contains(a), "{a:?} is listed twice");
     }
@@ -325,6 +328,7 @@ fn the_is_refusal_allow_list_holds_over_every_kind() {
         K::Changed,
         K::AlreadyExists,
         K::TooManyNewDirs,
+        K::Internal,
     ];
     for kind in ALL {
         assert_eq!(

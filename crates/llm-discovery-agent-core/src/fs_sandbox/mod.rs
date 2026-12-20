@@ -119,9 +119,55 @@ impl AllowedEntry {
 /// the missing tail. `complete` is false while the dir does not exist, so the canonical form is recomputed.
 #[derive(Debug, Clone)]
 struct Protected {
-    lexical: String,
-    canonical: String,
+    /// The path as the app gave it, for the recomputation.
+    raw: PathBuf,
+    /// Its components, `.` and empty parts dropped.
+    lexical: Vec<String>,
+    /// The canonical form at `build`: the canonical nearest existing ancestor plus the missing tail.
+    canonical: Vec<String>,
+    /// Whether the whole path existed at `build`.
     complete: bool,
+}
+
+/// The canonical form of the absolute path `lexical` (components): the canonical nearest existing ancestor
+/// plus the missing tail, and whether nothing was missing. `None` when no prefix canonicalizes or the form is
+/// not UTF-8. It reads the file system only through `probe`, and only for paths the app named.
+fn canonical_form(lexical: &[String]) -> Option<(Vec<String>, bool)> {
+    for end in (0..=lexical.len()).rev() {
+        if let Ok(real) = canonical::probe::real_path(&canonical::join_components(&lexical[..end]))
+        {
+            let mut form: Vec<String> = canonical::split_components(real.to_str()?)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            form.extend(lexical[end..].iter().cloned());
+            return Some((form, end == lexical.len()));
+        }
+    }
+    None
+}
+
+/// Whether the components `comps` (a dir) are the root of the platform: `/` on unix, a drive on Windows.
+fn is_root(comps: &[&str], windows: bool) -> bool {
+    comps.len() <= usize::from(windows)
+}
+
+/// Whether a dir may be offered as "always" (the pure part of `always_eligible`): not a root, not home or an
+/// ancestor of home, not in or under a system, secret or auto-run dir rule. Protected dirs and unusual names
+/// are the caller's check. `windows` selects the root rule of the Windows flavour.
+fn eligible_components(comps: &[&str], home: Option<&[&str]>, windows: bool) -> bool {
+    if is_root(comps, windows) || deny::is_dir_never_eligible(comps) {
+        return false;
+    }
+    let folded: Vec<String> = comps.iter().map(|c| fold::fold(c)).collect();
+    if let Some(home) = home {
+        let home: Vec<String> = home.iter().map(|c| fold::fold(c)).collect();
+        // The dir is home, or an ancestor of it.
+        if home.starts_with(&folded) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The shared, immutable state of a [`Sandbox`] and its clones.
@@ -134,6 +180,8 @@ struct Inner {
     entries: Vec<AllowedEntry>,
     grants: Vec<Grant>,
     protected: Vec<Protected>,
+    /// The folded forms of `protected`, built once at `build` and shared with every permit.
+    protected_set: Arc<deny::ProtectedSet>,
     home: Option<CanonicalDir>,
 }
 
@@ -182,8 +230,31 @@ impl Sandbox {
         dir: impl AsRef<std::path::Path>,
         access: Access,
     ) -> Result<Sandbox, SandboxError> {
-        let _ = (dir.as_ref(), access);
-        Err(SandboxError::construction(SandboxErrorKind::Unimplemented)) // STUB(step 3)
+        let dir = CanonicalDir::new(dir)?;
+        Sandbox::builder(dir.clone())
+            .entry(AllowedEntry::new(dir, access))
+            .no_protected_dirs()
+            .build()
+    }
+
+    /// The protected dirs as the deny check sees them: the lexical form, the canonical form from `build`, and,
+    /// while the dir did not exist at `build`, a canonical form recomputed now (D154). The recomputation reads
+    /// the file system, but only along paths the app named with `protect`, never along the model's input.
+    fn protected_set(&self) -> Arc<deny::ProtectedSet> {
+        if self.inner.protected.iter().all(|p| p.complete) {
+            return Arc::clone(&self.inner.protected_set);
+        }
+        let mut forms: Vec<Vec<String>> = Vec::new();
+        for protected in &self.inner.protected {
+            forms.push(protected.lexical.clone());
+            forms.push(protected.canonical.clone());
+            if !protected.complete
+                && let Some((now, _)) = canonical_form(&protected.lexical)
+            {
+                forms.push(now);
+            }
+        }
+        Arc::new(deny::ProtectedSet::new(forms))
     }
 
     /// The dir that relative paths join.
@@ -203,14 +274,43 @@ impl Sandbox {
     ///
     /// `Denied` for a dir in or under a deny dir; `TooManyEntries` past [`MAX_ENTRIES`].
     pub fn with_entry(&self, entry: AllowedEntry) -> Result<Sandbox, SandboxError> {
-        let _ = entry;
-        Err(SandboxError::construction(SandboxErrorKind::Unimplemented)) // STUB(step 3)
+        if let Some(kind) = deny::evaluate_dir(&entry.dir().components(), &self.protected_set()) {
+            return Err(SandboxError::construction(SandboxErrorKind::Denied(kind)));
+        }
+        let mut entries = self.inner.entries.clone();
+        match entries.iter().position(|e| e.dir() == entry.dir()) {
+            Some(index) => {
+                // A replacement keeps the identity recorded first (D170).
+                let old = &entries[index];
+                if !old.dir().same_identity(entry.dir()) {
+                    return Err(SandboxError::construction(SandboxErrorKind::RootChanged));
+                }
+                entries[index] = AllowedEntry::new(old.dir().clone(), entry.access());
+            }
+            None => {
+                if entries.len() >= MAX_ENTRIES {
+                    return Err(SandboxError::construction(SandboxErrorKind::TooManyEntries));
+                }
+                entries.push(entry);
+            }
+        }
+        // Longest dir first, so that the first match is the longest; the sort is stable.
+        entries.sort_by_key(|e| std::cmp::Reverse(e.dir().components().len()));
+        Ok(self.derived(|inner| inner.entries = entries))
     }
 
     /// A sandbox without the entry for `dir`.
     pub fn without_entry(&self, dir: &CanonicalDir) -> Sandbox {
-        let _ = dir;
-        self.clone() // STUB(step 3)
+        self.derived(|inner| inner.entries.retain(|e| e.dir() != dir))
+    }
+
+    /// A copy of this sandbox with `change` applied. It keeps the id, so the grants stay valid.
+    fn derived(&self, change: impl FnOnce(&mut Inner)) -> Sandbox {
+        let mut inner = (*self.inner).clone();
+        change(&mut inner);
+        Sandbox {
+            inner: Arc::new(inner),
+        }
     }
 
     /// A sandbox that also honours `grant` (D152). Cheap: one `Arc` clone plus a small vec. A grant belongs to
@@ -226,19 +326,21 @@ impl Sandbox {
     /// False for `/` and drive roots, home and its ancestors, any dir in or under a system, protected, secret
     /// or auto-run rule, and any dir with unusual characters.
     pub fn always_eligible(&self, dir: &CanonicalDir) -> bool {
-        let _ = dir;
-        false // STUB(step 3): fails closed
-    }
-
-    /// Policy side. **Blocking:** call it through `spawn_blocking`. Lexical steps 1 to 6 run first with no
-    /// I/O; then an lstat walk below a matched entry, or a canonicalize of the prefix for an outside path.
-    ///
-    /// # Errors
-    ///
-    /// A [`SandboxError`] for a bad shape or syntax, a deny hit, or a link below an entry.
-    pub fn check(&self, path: &str, need: Access) -> Result<Checked, SandboxError> {
-        let _ = (path, need);
-        Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 3)
+        if dir.has_unusual_chars() {
+            return false;
+        }
+        let comps = dir.components();
+        let home = self.inner.home.as_ref().map(CanonicalDir::components);
+        if !eligible_components(&comps, home.as_deref(), cfg!(windows)) {
+            return false;
+        }
+        // With no known home (the default one could not be found), fail closed: a dir that shallow could be
+        // home or one of its ancestors (`/home`, `/Users`, `C:\Users\name`).
+        if home.is_none() && comps.len() <= 2 + usize::from(cfg!(windows)) {
+            return false;
+        }
+        // In or under a protected dir is never eligible; the dir rules above are the static ones.
+        deny::evaluate_dir(&comps, &self.protected_set()).is_none()
     }
 
     /// Tool side. Steps 1 to 6 lexical, then the fd steps. Needs `Read`.
@@ -315,7 +417,64 @@ impl SandboxBuilder {
     /// `ProtectionUnset` when neither `protect` nor `no_protected_dirs` was called; then the errors of
     /// [`Sandbox::with_entry`] for each entry.
     pub fn build(self) -> Result<Sandbox, SandboxError> {
-        Err(SandboxError::construction(SandboxErrorKind::Unimplemented)) // STUB(step 3)
+        if self.protect.is_empty() && !self.no_protected {
+            return Err(SandboxError::construction(
+                SandboxErrorKind::ProtectionUnset,
+            ));
+        }
+        let mut protected = Vec::new();
+        for raw in self.protect {
+            let text = raw
+                .to_str()
+                .ok_or_else(|| SandboxError::construction(SandboxErrorKind::NonUtf8))?;
+            let lexical: Vec<String> = canonical::split_components(text)
+                .into_iter()
+                .filter(|c| *c != ".")
+                .map(str::to_owned)
+                .collect();
+            // `protect` takes an absolute path with no `..`: a `..` could name a dir that the lexical
+            // form does not.
+            if !raw.is_absolute() || lexical.iter().any(|c| c == "..") {
+                return Err(SandboxError::construction(SandboxErrorKind::NotAbsolute));
+            }
+            // A root, or a path no prefix of which can be resolved, would protect nothing; failing the build
+            // is better than a silent hole (L1).
+            let unset = || SandboxError::construction(SandboxErrorKind::ProtectionUnset);
+            if lexical.is_empty() {
+                return Err(unset());
+            }
+            let (canonical, complete) = canonical_form(&lexical).ok_or_else(unset)?;
+            protected.push(Protected {
+                raw,
+                lexical,
+                canonical,
+                complete,
+            });
+        }
+        let home = match self.home {
+            Some(dir) => Some(CanonicalDir::new(dir)?),
+            None => std::env::home_dir().and_then(|dir| CanonicalDir::new(dir).ok()),
+        };
+        let protected_set = Arc::new(deny::ProtectedSet::new(
+            protected
+                .iter()
+                .flat_map(|p| [p.lexical.clone(), p.canonical.clone()]),
+        ));
+        let mut sandbox = Sandbox {
+            inner: Arc::new(Inner {
+                id: next_sandbox_id(),
+                anchor: self.anchor,
+                entries: Vec::new(),
+                grants: Vec::new(),
+                protected,
+                protected_set,
+                home,
+            }),
+        };
+        for entry in self.entries {
+            sandbox = sandbox.with_entry(entry)?;
+        }
+        Ok(sandbox)
     }
 }
 
@@ -393,6 +552,66 @@ impl Checked {
     }
 
     /// The target for a prompt, escaped and capped.
+    ///
+    /// Inside an entry it is the path relative to the entry; outside, it is the canonical absolute target, so
+    /// a person sees where the file really is.
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// std::fs::create_dir(tmp.path().join("src"))?;
+    /// let sandbox = Sandbox::for_dir(tmp.path(), Access::Read)?;
+    /// let checked = sandbox.check("./src/lib.rs", Access::Read)?;
+    /// assert_eq!(checked.display(), "src/lib.rs");
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// A link in the prefix of a path outside every entry shows the canonical target, not the name the model
+    /// used:
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox, Standing};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// let root = tmp.path().join("root");
+    /// let other = tmp.path().join("other");
+    /// std::fs::create_dir(&root)?;
+    /// std::fs::create_dir(&other)?;
+    /// std::os::unix::fs::symlink(&other, tmp.path().join("alias"))?;
+    /// let sandbox = Sandbox::for_dir(&root, Access::Read)?;
+    /// let input = tmp.path().join("alias").join("notes.txt");
+    /// let checked = sandbox.check(input.to_str().unwrap(), Access::Read)?;
+    /// assert_eq!(checked.standing(), Standing::Outside);
+    /// let real = std::fs::canonicalize(&other)?.join("notes.txt");
+    /// assert_eq!(checked.display(), real.to_str().unwrap());
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// A hidden character in a name is shown as an escape, never raw:
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// let other = tmp.path().join("other");
+    /// std::fs::create_dir(&other)?;
+    /// std::fs::create_dir(tmp.path().join("root"))?;
+    /// let odd = other.join("a\u{202e}b");
+    /// std::fs::write(&odd, b"x")?;
+    /// std::os::unix::fs::symlink(&odd, tmp.path().join("l"))?;
+    /// let sandbox = Sandbox::for_dir(tmp.path().join("root"), Access::Read)?;
+    /// let checked = sandbox.check(tmp.path().join("l").to_str().unwrap(), Access::Read)?;
+    /// assert!(checked.display().ends_with("a\\u{202E}b"));
+    /// assert!(!checked.display().contains('\u{202e}'));
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn display(&self) -> &str {
         &self.display
     }

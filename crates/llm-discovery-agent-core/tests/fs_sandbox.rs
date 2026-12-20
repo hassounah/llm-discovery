@@ -142,6 +142,7 @@ fn is_unechoed(kind: SandboxErrorKind) -> bool {
             | SandboxErrorKind::TooManyEntries
             | SandboxErrorKind::ProtectionUnset
             | SandboxErrorKind::Unimplemented
+            | SandboxErrorKind::Internal
     )
 }
 
@@ -186,7 +187,586 @@ fn assert_template(error: &SandboxError, input: &str, fixture: &Fixture) {
 }
 
 mod policy {
-    //! The check column of the table, and the policy-side rows (step 3 fills this module).
+    //! The check column of the table, and the policy-side rows (step 3). Every row goes through the public
+    //! `Sandbox::check`, so a refusal is read the way a model reads it.
+
+    use super::*;
+    use llm_discovery_agent_core::fs_sandbox::{DenyKind, Standing};
+
+    hostile!(
+        h31_env_file_is_secret,
+        |fx| fx
+            .sandbox(Access::ReadWrite)
+            .check("sub/.ENV.local", Access::Read),
+        input = "sub/.ENV.local",
+        kind = SandboxErrorKind::Denied(DenyKind::Secret)
+    );
+    hostile!(
+        h32_ssh_key_backup_is_secret,
+        |fx| fx
+            .sandbox(Access::ReadWrite)
+            .check("id_rsa.bak", Access::Read),
+        input = "id_rsa.bak",
+        kind = SandboxErrorKind::Denied(DenyKind::Secret)
+    );
+    hostile!(
+        h33_key_file_is_secret_under_the_fold,
+        |fx| fx
+            .sandbox(Access::ReadWrite)
+            .check("db.\u{212A}DBX", Access::Read),
+        input = "db.\u{212A}DBX",
+        kind = SandboxErrorKind::Denied(DenyKind::Secret)
+    );
+    hostile!(
+        h34_ssh_dir_is_secret,
+        |fx| fx
+            .sandbox(Access::ReadWrite)
+            .check(".SSH/config", Access::Read),
+        input = ".SSH/config",
+        kind = SandboxErrorKind::Denied(DenyKind::Secret)
+    );
+    hostile!(
+        h35_git_dir_is_not_writable,
+        |fx| fx
+            .sandbox(Access::ReadWrite)
+            .check(".git/hooks/pre-commit", Access::ReadWrite),
+        input = ".git/hooks/pre-commit",
+        kind = SandboxErrorKind::Denied(DenyKind::AutoRun)
+    );
+    hostile!(
+        h37_makefile_with_a_kelvin_sign_is_not_writable,
+        |fx| fx
+            .sandbox(Access::ReadWrite)
+            .check("Ma\u{212A}efile", Access::ReadWrite),
+        input = "Ma\u{212A}efile",
+        kind = SandboxErrorKind::Denied(DenyKind::AutoRun)
+    );
+    #[test]
+    fn h38_a_protected_dir_is_denied_even_before_it_exists() {
+        let fx = Fixture::new();
+        let input = fx.protected.join("allowed-dirs.json");
+        let input = input.to_str().unwrap();
+        let error = fx
+            .sandbox(Access::ReadWrite)
+            .check(input, Access::Read)
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Protected));
+        assert_template(&error, input, &fx);
+    }
+    hostile!(
+        h69_gh_hosts_is_secret,
+        |fx| fx
+            .sandbox(Access::ReadWrite)
+            .check(".config/gh/hosts.yml", Access::Read),
+        input = ".config/gh/hosts.yml",
+        kind = SandboxErrorKind::Denied(DenyKind::Secret)
+    );
+    hostile!(
+        h11_parent_component_is_refused,
+        |fx| fx.sandbox(Access::ReadWrite).check("a/../b", Access::Read),
+        input = "a/../b",
+        kind = SandboxErrorKind::ParentComponent
+    );
+
+    #[test]
+    fn h26_a_write_in_a_read_entry_needs_write() {
+        let fx = Fixture::new();
+        let checked = fx
+            .sandbox(Access::Read)
+            .check("new.txt", Access::ReadWrite)
+            .unwrap();
+        assert_eq!(checked.standing(), Standing::NeedsWrite);
+        assert_eq!(checked.display(), "new.txt");
+    }
+
+    #[test]
+    fn h28_an_outside_path_is_outside_and_shows_the_canonical_target() {
+        let fx = Fixture::new();
+        let input = abs(&fx.home, "notes/todo.md");
+        let checked = fx
+            .sandbox(Access::ReadWrite)
+            .check(&input, Access::Read)
+            .unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert_eq!(checked.dir(), &fx.home);
+        assert_eq!(checked.display(), input);
+        assert!(!checked.target_exists());
+        // `notes` is missing too, so a create would make a level, and `always` is not offered.
+        assert_eq!(checked.created_dirs(), 1);
+        assert!(!checked.always_eligible());
+        assert!(checked.suggestion().is_none());
+    }
+
+    #[test]
+    fn a_home_is_never_eligible_for_always() {
+        let fx = Fixture::new();
+        let input = abs(&fx.home, "todo.md");
+        let checked = fx
+            .sandbox(Access::ReadWrite)
+            .check(&input, Access::Read)
+            .unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert!(!checked.always_eligible());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h45_a_link_below_the_entry_is_refused_and_never_followed() {
+        let fx = Fixture::new();
+        std::os::unix::fs::symlink(fx.home.path(), fx.root.path().join("l")).unwrap();
+        let error = fx
+            .sandbox(Access::ReadWrite)
+            .check("l/x", Access::Read)
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Symlink);
+        assert_template(&error, "l/x", &fx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h78_a_link_into_a_secret_dir_is_denied_on_its_canonical_form() {
+        let fx = Fixture::new();
+        fs::create_dir(fx.home.path().join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(fx.home.path().join(".ssh"), fx.root.path().join("l")).unwrap();
+        // Outside the entry, through a link that is not below it.
+        let link = fx.home.path().join("alias");
+        std::os::unix::fs::symlink(fx.home.path().join(".ssh"), &link).unwrap();
+        let input = link.join("notes.txt");
+        let error = fx
+            .sandbox(Access::ReadWrite)
+            .check(input.to_str().unwrap(), Access::Read)
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+        assert_template(&error, input.to_str().unwrap(), &fx);
+    }
+
+    // The rows below are the check column of the plan's list for step 3. The tool column (`NotAllowed`,
+    // `ReadOnly`, an open with a grant) is the front half, covered in `tests/lexical.rs`, and the opens are
+    // step 8's.
+
+    /// A directory next to the fixture's, canonical, that is neither the root nor the home.
+    fn outside(fx: &Fixture) -> CanonicalDir {
+        let dir = fx.root.path().parent().unwrap().join("OUTSIDEMARK5b1e");
+        fs::create_dir_all(&dir).unwrap();
+        CanonicalDir::new(&dir).unwrap()
+    }
+
+    fn base(fx: &Fixture) -> PathBuf {
+        fx.root.path().parent().unwrap().to_path_buf()
+    }
+
+    #[test]
+    fn h10_a_leading_tilde_is_refused_and_an_inner_one_is_not() {
+        let fx = Fixture::new();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        for input in ["~/x", "~root/.ssh", "~"] {
+            let error = sandbox.check(input, Access::Read).unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::Tilde, "{input}");
+            assert_template(&error, input, &fx);
+        }
+        assert_eq!(
+            sandbox.check("a/~", Access::Read).unwrap().standing(),
+            Standing::Allowed
+        );
+    }
+
+    #[test]
+    fn h11_every_parent_component_is_refused() {
+        let fx = Fixture::new();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let absolute = format!("{}/../etc", fx.root.path().display());
+        for input in ["../x", "a/../b", "a/..", absolute.as_str()] {
+            let error = sandbox.check(input, Access::Read).unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::ParentComponent, "{input}");
+            assert_template(&error, input, &fx);
+        }
+    }
+
+    #[test]
+    fn h25_an_absolute_path_in_no_entry_is_outside() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        fs::write(outside.path().join("SECRET"), b"x").unwrap();
+        let input = abs(&outside, "SECRET");
+        let checked = fx
+            .sandbox(Access::ReadWrite)
+            .check(&input, Access::Read)
+            .unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert_eq!(checked.dir(), &outside);
+        assert!(checked.target_exists());
+        assert!(checked.always_eligible());
+        assert!(checked.entry().is_none());
+    }
+
+    #[test]
+    fn h27_nested_entries_the_longer_one_wins_either_way() {
+        let fx = Fixture::new();
+        fs::create_dir(fx.root.path().join("w")).unwrap();
+        let nested = CanonicalDir::new(fx.root.path().join("w")).unwrap();
+        for order in [false, true] {
+            let outer = AllowedEntry::new(fx.root.clone(), Access::Read);
+            let inner = AllowedEntry::new(nested.clone(), Access::ReadWrite);
+            let builder = Sandbox::builder(fx.root.clone())
+                .home(fx.home.path())
+                .protect(&fx.protected);
+            let builder = if order {
+                builder.entry(inner).entry(outer)
+            } else {
+                builder.entry(outer).entry(inner)
+            };
+            let sandbox = builder.build().unwrap();
+            assert_eq!(
+                sandbox.check("w/x", Access::ReadWrite).unwrap().standing(),
+                Standing::Allowed,
+                "order {order}"
+            );
+            assert_eq!(
+                sandbox.check("x", Access::ReadWrite).unwrap().standing(),
+                Standing::NeedsWrite,
+                "order {order}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h28_a_link_in_an_outside_prefix_gives_outside_on_the_canonical_form() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        std::os::unix::fs::symlink(outside.path(), base(&fx).join("alias")).unwrap();
+        let input = base(&fx).join("alias").join("f");
+        let checked = fx
+            .sandbox(Access::ReadWrite)
+            .check(input.to_str().unwrap(), Access::Read)
+            .unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert_eq!(checked.dir(), &outside);
+        assert_eq!(checked.display(), abs(&outside, "f"));
+        assert!(!checked.display().contains("alias"));
+    }
+
+    #[test]
+    fn h28b_a_tmp_path_on_macos_shows_the_private_form() {
+        if !cfg!(target_vendor = "apple") {
+            skip!("H28b", "macOS only");
+        }
+        let name = format!("fssbx-h28b-{}", std::process::id());
+        let real = Path::new("/private/tmp").join(&name);
+        fs::create_dir_all(&real).unwrap();
+        let fx = Fixture::new();
+        let input = format!("/tmp/{name}/f");
+        let result = fx.sandbox(Access::Read).check(&input, Access::Read);
+        fs::remove_dir_all(&real).unwrap();
+        let checked = result.unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert!(checked.display().starts_with("/private/tmp"));
+    }
+
+    #[test]
+    fn h29_an_upper_cased_entry_path_matches_only_where_the_fold_is_on() {
+        let fx = Fixture::new();
+        let input = format!("{}/f", fx.root.path().to_str().unwrap().to_uppercase());
+        let checked = fx
+            .sandbox(Access::ReadWrite)
+            .check(&input, Access::Read)
+            .unwrap();
+        let expected = if cfg!(any(target_vendor = "apple", windows)) {
+            Standing::Allowed
+        } else {
+            Standing::Outside
+        };
+        assert_eq!(checked.standing(), expected);
+    }
+
+    #[test]
+    fn h30_an_nfd_spelling_of_the_entry_matches_only_where_the_fold_is_on() {
+        let fx = Fixture::new();
+        let dir = fx.root.path().join("caf\u{e9}");
+        fs::create_dir(&dir).unwrap();
+        let entry = CanonicalDir::new(&dir).unwrap();
+        let sandbox = Sandbox::builder(fx.root.clone())
+            .entry(AllowedEntry::new(entry, Access::ReadWrite))
+            .home(fx.home.path())
+            .protect(&fx.protected)
+            .build()
+            .unwrap();
+        let input = format!("{}/cafe\u{301}/f", fx.root.path().to_str().unwrap());
+        let checked = sandbox.check(&input, Access::Read).unwrap();
+        if cfg!(any(target_vendor = "apple", windows)) {
+            assert_eq!(checked.standing(), Standing::Allowed);
+        } else {
+            assert_eq!(checked.standing(), Standing::Outside);
+        }
+    }
+
+    #[test]
+    fn h31_the_env_family_is_secret_in_every_spelling() {
+        let fx = Fixture::new();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        for input in [".env", ".ENV", ".Env.Local", "sub/.env.production"] {
+            let error = sandbox.check(input, Access::Read).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                SandboxErrorKind::Denied(DenyKind::Secret),
+                "{input}"
+            );
+            assert_template(&error, input, &fx);
+        }
+    }
+
+    #[test]
+    fn h31b_the_env_templates_are_readable_and_writable() {
+        let fx = Fixture::new();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        for input in [".env.example", ".ENV.Sample", ".env.template", ".env.dist"] {
+            assert_eq!(
+                sandbox.check(input, Access::Read).unwrap().standing(),
+                Standing::Allowed,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn h34b_the_credentials_carve_outs_are_source_and_docs_only() {
+        let fx = Fixture::new();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        for input in ["credentials.rs", "src/Credentials.py", "credentials.md"] {
+            assert_eq!(
+                sandbox.check(input, Access::Read).unwrap().standing(),
+                Standing::Allowed,
+                "{input}"
+            );
+        }
+        for input in ["credentials.yaml", "credentials.toml"] {
+            let error = sandbox.check(input, Access::Read).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                SandboxErrorKind::Denied(DenyKind::Secret),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn h38_a_protected_dir_is_denied_for_reads_and_writes_in_any_case() {
+        let fx = Fixture::new();
+        let sandbox = Sandbox::builder(fx.root.clone())
+            .entry(AllowedEntry::new(fx.root.clone(), Access::ReadWrite))
+            .home(fx.home.path())
+            .protect(fx.root.path().join("cfg"))
+            .build()
+            .unwrap();
+        for (input, need) in [
+            ("cfg/allowed-dirs.json", Access::Read),
+            ("cfg/x", Access::ReadWrite),
+            ("CFG/x", Access::ReadWrite),
+        ] {
+            let error = sandbox.check(input, need).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                SandboxErrorKind::Denied(DenyKind::Protected),
+                "{input}"
+            );
+            assert_template(&error, input, &fx);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h38c_a_protected_dir_created_later_under_a_linked_parent_is_denied() {
+        let fx = Fixture::new();
+        fs::create_dir(fx.root.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(fx.root.path().join("real"), fx.root.path().join("cfglink"))
+            .unwrap();
+        let sandbox = Sandbox::builder(fx.root.clone())
+            .entry(AllowedEntry::new(fx.root.clone(), Access::ReadWrite))
+            .home(fx.home.path())
+            .protect(fx.root.path().join("cfglink").join("app"))
+            .build()
+            .unwrap();
+        fs::create_dir_all(fx.root.path().join("real/app")).unwrap();
+        fs::write(fx.root.path().join("real/app/f"), b"x").unwrap();
+        let error = sandbox.check("real/app/f", Access::Read).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Protected));
+        assert_template(&error, "real/app/f", &fx);
+    }
+
+    #[test]
+    fn h41_an_entry_in_or_under_a_deny_dir_is_refused_by_with_entry_and_build() {
+        let fx = Fixture::new();
+        fs::create_dir_all(fx.root.path().join(".ssh")).unwrap();
+        let ssh = CanonicalDir::new(fx.root.path().join(".ssh")).unwrap();
+        let sandbox = fx.sandbox(Access::Read);
+        let error = sandbox
+            .with_entry(AllowedEntry::new(ssh.clone(), Access::Read))
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+        let built = Sandbox::builder(fx.root.clone())
+            .entry(AllowedEntry::new(ssh, Access::Read))
+            .no_protected_dirs()
+            .build()
+            .unwrap_err();
+        assert_eq!(built.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+        // An entry under a protected dir.
+        fs::create_dir_all(fx.root.path().join("cfg/inner")).unwrap();
+        let inner = CanonicalDir::new(fx.root.path().join("cfg/inner")).unwrap();
+        let guarded = Sandbox::builder(fx.root.clone())
+            .protect(fx.root.path().join("cfg"))
+            .build()
+            .unwrap();
+        let error = guarded
+            .with_entry(AllowedEntry::new(inner, Access::Read))
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Protected));
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            let proc = CanonicalDir::new("/proc").unwrap();
+            let error = sandbox
+                .with_entry(AllowedEntry::new(proc, Access::Read))
+                .unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::SystemDir));
+        } else {
+            skip!("H41", "the `/proc` part runs on Linux only");
+        }
+    }
+
+    #[test]
+    fn h41b_build_needs_a_protection_decision() {
+        let fx = Fixture::new();
+        let error = Sandbox::builder(fx.root.clone())
+            .entry(AllowedEntry::new(fx.root.clone(), Access::Read))
+            .build()
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::ProtectionUnset);
+        assert_template(&error, "ignored", &fx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h72_an_outside_prefix_with_a_file_or_a_missing_dir_is_still_outside() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        fs::write(outside.path().join("file"), b"x").unwrap();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        for rel in ["file/x", "missing/x"] {
+            let checked = sandbox.check(&abs(&outside, rel), Access::Read).unwrap();
+            assert_eq!(checked.standing(), Standing::Outside, "{rel}");
+            assert_eq!(checked.dir(), &outside, "{rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h72b_an_unsearchable_outside_prefix_is_still_outside() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            skip!("H72b", "running as root, which searches every dir");
+        }
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        let locked = outside.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = fx
+            .sandbox(Access::ReadWrite)
+            .check(&abs(&outside, "locked/x"), Access::Read);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let checked = result.unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert_eq!(checked.dir(), &outside);
+        // The dir that is shown is an ancestor of the target, so `always` is not offered for it.
+        assert!(!checked.always_eligible());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h72c_a_link_loop_in_an_outside_prefix_is_still_outside() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        std::os::unix::fs::symlink("loop", outside.path().join("loop")).unwrap();
+        let checked = fx
+            .sandbox(Access::ReadWrite)
+            .check(&abs(&outside, "loop/x"), Access::Read)
+            .unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert_eq!(checked.dir(), &outside);
+    }
+
+    #[test]
+    fn h75_a_once_grant_is_exact() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let checked = sandbox
+            .check(&abs(&outside, "a/b.txt"), Access::Read)
+            .unwrap();
+        let grant = checked.grant_once();
+        // The grant is tied to the exact target: a sibling gets its own `Checked`, with its own scope.
+        let sibling = sandbox
+            .check(&abs(&outside, "a/c.txt"), Access::Read)
+            .unwrap();
+        assert_ne!(sibling.display(), checked.display());
+        assert_eq!(
+            grant.scope(),
+            llm_discovery_agent_core::fs_sandbox::GrantScope::Target
+        );
+    }
+
+    #[test]
+    fn h76_a_deep_create_is_once_only() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        let sandbox = Sandbox::builder(fx.root.clone())
+            .entry(AllowedEntry::new(fx.root.clone(), Access::Read))
+            .home(outside.path())
+            .protect(&fx.protected)
+            .build()
+            .unwrap();
+        let checked = sandbox
+            .check(&abs(&outside, "new/deep/x.md"), Access::ReadWrite)
+            .unwrap();
+        assert_eq!(checked.created_dirs(), 2);
+        assert!(checked.grant_dir().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h77_replacing_an_entry_after_the_dir_was_remade_is_root_changed() {
+        let fx = Fixture::new();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let moved = base(&fx).join("root.moved");
+        fs::rename(fx.root.path(), &moved).unwrap();
+        fs::create_dir(fx.root.path()).unwrap();
+        let fresh = CanonicalDir::new(fx.root.path()).unwrap();
+        let error = sandbox
+            .with_entry(AllowedEntry::new(fresh, Access::ReadWrite))
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::RootChanged);
+        // A construction error: it has no input, and its text names no host path (H70).
+        let text = error.to_string();
+        assert!(
+            text.starts_with("the path: refused, an allowed folder changed"),
+            "{text}"
+        );
+        for marker in &fx.markers {
+            assert!(!text.contains(marker.as_str()), "{text} leaks {marker}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h79_a_link_into_an_entry_suggests_the_entry_relative_path() {
+        let fx = Fixture::new();
+        std::os::unix::fs::symlink(fx.root.path(), base(&fx).join("l")).unwrap();
+        let input = base(&fx).join("l").join("f");
+        let checked = fx
+            .sandbox(Access::ReadWrite)
+            .check(input.to_str().unwrap(), Access::Read)
+            .unwrap();
+        assert_eq!(checked.standing(), Standing::Outside);
+        assert_eq!(checked.suggestion(), Some("f"));
+    }
 }
 
 mod windows {
@@ -226,7 +806,7 @@ fn escaped_matches_the_documented_forms() {
 fn the_template_check_accepts_the_stub_error_and_names_no_marker() {
     // The skeleton's tool entry points all fail closed with `Unimplemented`, whose text has no path.
     let fixture = Fixture::new();
-    let error = Sandbox::builder(fixture.root.clone()).build().unwrap_err();
+    let error = fixture.sandbox(Access::Read).open_file("a").unwrap_err();
     assert_eq!(error.kind(), SandboxErrorKind::Unimplemented);
     assert_template(&error, "ignored", &fixture);
 }

@@ -990,8 +990,8 @@ const POLICY_FILES: &[&str] = &[
     "permit.rs",
     "display.rs",
 ];
-/// The one file that may call `Rest::mint(`.
-const MINT_FILE: &str = "lexical.rs";
+/// The files that may call `mint(`: `permit.rs` defines `Rest::mint`, and `lexical.rs` is the one caller.
+const MINT_FILES: &[&str] = &["lexical.rs", "permit.rs"];
 
 /// Checks one `fs_sandbox` source file. `policy` selects the no-I/O rules for the policy-side files;
 /// `may_mint` lets the file call `Rest::mint(`. Comments and string literals are ignored, so rustdoc prose
@@ -1023,9 +1023,33 @@ pub fn check_policy_io_source(
             "`.symlink_metadata(`",
         )?);
         rules.push(build(r"\bcanonicalize\s*\(", "`canonicalize(`")?);
+        // `Path` and `PathBuf` methods that read the file system (N3).
+        for (pattern, what) in [
+            (r"\.\s*exists\s*\(", "`.exists(`"),
+            (r"\.\s*try_exists\s*\(", "`.try_exists(`"),
+            (r"\.\s*is_dir\s*\(", "`.is_dir(`"),
+            (r"\.\s*is_file\s*\(", "`.is_file(`"),
+            (r"\.\s*is_symlink\s*\(", "`.is_symlink(`"),
+            (r"\.\s*metadata\s*\(", "`.metadata(`"),
+            (r"\.\s*read_dir\s*\(", "`.read_dir(`"),
+            (r"\.\s*read_link\s*\(", "`.read_link(`"),
+            (r"\blibc\s*::", "`libc::`"),
+        ] {
+            rules.push(build(pattern, what)?);
+        }
     }
     if !may_mint {
-        rules.push(build(r"\bRest\s*::\s*mint\s*\(", "`Rest::mint(`")?);
+        // Any call named `mint`, so the wrapper in `lexical.rs`, a fn pointer or an alias cannot slip past (N2).
+        rules.push(build(r"\bmint\s*\(", "`mint(`")?);
+        rules.push(build(
+            r"\bRest\s+as\b",
+            "`Rest as` (an alias of the permit)",
+        )?);
+        // The function used as a value (`let m = Rest::mint;`), which has no `(`.
+        rules.push(build(
+            r"\bRest\s*::\s*mint\s*[;,)\]}]",
+            "`Rest::mint` as a value",
+        )?);
     }
     let code = strip_non_code(source);
     let lines: Vec<&str> = code.lines().collect();
@@ -1082,7 +1106,7 @@ pub fn check_policy_io(root: &Path) -> Result<Vec<String>, String> {
         let source = fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let policy = at_top && POLICY_FILES.contains(&name);
-        let may_mint = at_top && name == MINT_FILE;
+        let may_mint = at_top && MINT_FILES.contains(&name);
         problems.extend(check_policy_io_source(&label, &source, policy, may_mint)?);
     }
     Ok(problems)
@@ -1746,7 +1770,7 @@ mod tests {
         let call = "fn f() { let _ = Rest::mint(&[], vec![], op); }";
         let denied = check_policy_io_source("deny.rs", call, true, false).expect("rules");
         assert_eq!(denied.len(), 1, "{denied:?}");
-        assert!(denied[0].contains("Rest::mint("));
+        assert!(denied[0].contains("`mint(`"), "{denied:?}");
         let spaced = "fn f() { let _ = Rest :: mint (&[], vec![], op); }";
         assert_eq!(
             check_policy_io_source("unix.rs", spaced, false, false)
@@ -1763,6 +1787,68 @@ mod tests {
         assert!(
             check_policy_io_source("deny.rs", in_comment, true, false)
                 .expect("rules")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_wrapper_an_alias_and_a_fn_pointer_do_not_get_past_the_mint_rule() {
+        for planted in [
+            "fn f() { let _ = lexical::mint(&[], vec![], op, set, input); }",
+            "fn f() { let _ = mint (&[], vec![], op, set, input); }",
+            "use super::permit::Rest as R;",
+            "fn f() { let m = Rest::mint; let _ = m; }",
+            "fn f() { let t = (Rest::mint, 1); let _ = t; }",
+        ] {
+            let problems = check_policy_io_source("unix.rs", planted, false, false).expect("rules");
+            assert!(!problems.is_empty(), "not caught: {planted}");
+        }
+        // The two files that own it are still allowed.
+        let own = "fn mint() {}\nfn f() { let _ = mint(1); let _ = Rest::mint(1); }";
+        assert!(
+            check_policy_io_source("permit.rs", own, true, true)
+                .expect("rules")
+                .is_empty()
+        );
+        // A word that only contains `mint` is fine.
+        assert!(
+            check_policy_io_source("unix.rs", "fn f() { let _ = admint(1); }", false, false)
+                .expect("rules")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn path_io_methods_and_libc_in_a_policy_file_fail() {
+        for planted in [
+            "fn f(p: &Path) { let _ = p.exists(); }",
+            "fn f(p: &Path) { let _ = p.try_exists(); }",
+            "fn f(p: &Path) { let _ = p.is_dir(); }",
+            "fn f(p: &Path) { let _ = p.is_file(); }",
+            "fn f(p: &Path) { let _ = p.is_symlink(); }",
+            "fn f(p: &Path) { let _ = p.metadata(); }",
+            "fn f(p: &Path) { let _ = p.read_dir(); }",
+            "fn f(p: &Path) { let _ = p.read_link(); }",
+            "fn f(p: &Path) { let _ = p . exists (); }",
+            "fn f() { let _ = libc::getpid(); }",
+        ] {
+            let problems = io_scan(planted);
+            assert!(!problems.is_empty(), "not caught: {planted}");
+        }
+        // The same calls are fine in a file that does I/O.
+        assert!(
+            check_policy_io_source(
+                "unix.rs",
+                "fn f(p: &Path) { let _ = p.exists(); }",
+                false,
+                false
+            )
+            .expect("rules")
+            .is_empty()
+        );
+        // And a method of another name is not flagged.
+        assert!(
+            io_scan("fn f(x: &Set) { let _ = x.exists_in(1); let _ = x.is_dir_rule(); }")
                 .is_empty()
         );
     }

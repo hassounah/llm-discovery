@@ -130,8 +130,69 @@ impl CanonicalDir {
 
     /// The components of the path, without the verbatim prefix.
     pub(super) fn components(&self) -> Vec<&str> {
-        let shown = self.open.to_str().map_or("", strip_verbatim);
-        shown.split(['/', '\\']).filter(|c| !c.is_empty()).collect()
+        split_components(self.open.to_str().unwrap_or(""))
+    }
+}
+
+/// The components of an absolute path text, without the verbatim prefix and without empty parts. On unix only
+/// `/` separates, because `\` is a legal name character there.
+pub(super) fn split_components(path: &str) -> Vec<&str> {
+    let shown = strip_verbatim(path);
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    shown.split(separators).filter(|c| !c.is_empty()).collect()
+}
+
+/// Whether `component` is a Windows drive: one ASCII letter and a colon.
+pub(super) fn is_drive(component: &str) -> bool {
+    let mut chars = component.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(letter), Some(':'), None) if letter.is_ascii_alphabetic()
+    )
+}
+
+/// The path of a component list: `/a/b` on unix, `C:\a\b` on Windows (the first component is the drive). An
+/// empty list is the root of the platform on unix, and `\` on Windows.
+pub(super) fn join_components<S: AsRef<str>>(components: &[S]) -> PathBuf {
+    let mut path = PathBuf::new();
+    if cfg!(windows) {
+        let mut parts = components.iter();
+        match parts.next() {
+            Some(drive) if is_drive(drive.as_ref()) => {
+                path.push(format!("{}\\", drive.as_ref()));
+                path.extend(parts.map(|c| c.as_ref()));
+            }
+            // A canonical form with no drive is a UNC share (`server`, `share`, ...), whose verbatim
+            // form is `\\?\UNC\server\share\...`. It is never a path relative to the current dir (N1).
+            Some(server) => {
+                let mut text = format!(r"\\?\UNC\{}", server.as_ref());
+                for part in parts {
+                    text.push('\\');
+                    text.push_str(part.as_ref());
+                }
+                path.push(text);
+            }
+            None => path.push("\\"),
+        }
+    } else {
+        path.push("/");
+        path.extend(components.iter().map(|c| c.as_ref()));
+    }
+    path
+}
+
+/// The text of a component list for display: `/a/b` on unix, `C:\a\b` on Windows.
+pub(super) fn join_text<S: AsRef<str>>(components: &[S]) -> String {
+    let separator = if cfg!(windows) { "\\" } else { "/" };
+    let body = components
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(separator);
+    if cfg!(windows) {
+        body
+    } else {
+        format!("/{body}")
     }
 }
 
@@ -518,5 +579,36 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(counter::count(), 1);
+    }
+
+    #[test]
+    fn a_drive_is_one_letter_and_a_colon() {
+        for drive in ["C:", "z:", "a:"] {
+            assert!(is_drive(drive), "{drive}");
+        }
+        for other in ["", "C", "C:x", "CC:", "1:", ":", "server", "C:\\"] {
+            assert!(!is_drive(other), "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn join_components_builds_a_rooted_path_on_unix() {
+        assert_eq!(join_components::<&str>(&[]), PathBuf::from("/"));
+        assert_eq!(join_components(&["a", "b"]), PathBuf::from("/a/b"));
+        assert_eq!(join_text(&["a", "b"]), "/a/b");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn join_components_never_makes_a_path_relative_to_the_current_drive() {
+        // N1: a drive is `C:\`, a UNC form is verbatim, and nothing is drive-relative or cwd-relative.
+        assert_eq!(join_components(&["C:", "a"]), PathBuf::from(r"C:\a"));
+        assert_eq!(join_components(&["C:"]), PathBuf::from(r"C:\"));
+        assert_eq!(
+            join_components(&["server", "share", "x"]),
+            PathBuf::from(r"\\?\UNC\server\share\x")
+        );
+        assert!(join_components(&["server", "share"]).is_absolute());
     }
 }
