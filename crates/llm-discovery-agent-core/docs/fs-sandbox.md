@@ -242,7 +242,8 @@ A new file is committed with a rename that cannot replace a file it did not see.
   `durable` is `false`: the file is already there, and a retry with `Expect::Absent` gives `AlreadyExists`.
 - **New folders.** Each folder that `with_create_dirs` makes is synced in its parent, so a crash after the commit
   cannot lose the folder that holds the file. A folder that the user may search but not read (mode `0o300`) is
-  not synced and is not an error.
+  not synced and is not an error. On macOS a folder that the user may write and search but not read cannot be
+  walked at all, so a write below it gives `Io` (permission denied) before any folder is made.
 - **Leftovers.** A crash leaves a temp file. A failed write can leave the folders that `with_create_dirs` made.
   When the file is committed with a hard link and the temp name cannot be removed, the write still succeeds and
   the temp name stays as a second name for the file.
