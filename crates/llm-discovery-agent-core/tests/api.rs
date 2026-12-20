@@ -360,3 +360,87 @@ fn question_mark_converts_every_error_type() {
     assert_eq!(converted.unwrap_err().kind(), K::Skill);
     let _: Option<EndpointUrlError> = None;
 }
+
+/// `fs_sandbox` (TRD 8.3): auto traits, the error traits, the `?` chain, and the `#[non_exhaustive]` enums.
+#[cfg(feature = "fs-sandbox")]
+mod fs_sandbox_api {
+    use llm_discovery_agent_core::fs_sandbox::{
+        Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind,
+        Expect, FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuilder, SandboxDir,
+        SandboxError, SandboxErrorKind, SandboxFile, Standing, WriteOptions, WriteOutcome,
+        WriteReport,
+    };
+
+    use super::{assert_error, assert_send, assert_send_sync};
+
+    #[test]
+    fn the_handles_and_values_are_send_and_sync() {
+        assert_send_sync::<Sandbox>();
+        assert_send_sync::<SandboxBuilder>();
+        assert_send_sync::<SandboxDir>();
+        assert_send_sync::<SandboxFile>();
+        assert_send_sync::<Checked>();
+        assert_send_sync::<Grant>();
+        assert_send_sync::<CanonicalDir>();
+        assert_send_sync::<AllowedEntry>();
+        assert_send_sync::<Listing>();
+        assert_send_sync::<DirEntry>();
+        assert_send_sync::<CappedRead>();
+        assert_send_sync::<FileStamp>();
+        assert_send_sync::<WriteOptions>();
+        assert_send_sync::<WriteReport>();
+        // A file or a dir moves to a blocking thread.
+        assert_send::<SandboxFile>();
+        assert_send::<SandboxDir>();
+    }
+
+    #[test]
+    fn a_sandbox_error_is_an_error_that_clones() {
+        assert_error::<SandboxError>();
+        fn is_clone<T: Clone>() {}
+        is_clone::<SandboxError>();
+        is_clone::<Sandbox>();
+        is_clone::<Checked>();
+        is_clone::<Grant>();
+    }
+
+    /// The `?` chain: a `SandboxError` converts into a boxed error, and its text is the model-facing one.
+    #[test]
+    fn a_sandbox_error_converts_with_the_question_mark() {
+        fn build() -> Result<Sandbox, Box<dyn std::error::Error + Send + Sync>> {
+            let dir = tempfile::tempdir()?;
+            let sandbox = Sandbox::for_dir(dir.path().join("missing"), Access::Read)?;
+            Ok(sandbox)
+        }
+        let error = build().unwrap_err();
+        let text = error.to_string();
+        assert!(!text.is_empty());
+        // The text is the model-facing one: no host path and no operating system message.
+        assert!(
+            !text.contains("missing") && !text.contains("os error"),
+            "{text}"
+        );
+        assert!(error.downcast_ref::<SandboxError>().is_some());
+    }
+
+    /// These enums are `#[non_exhaustive]`: an outside crate must write a wildcard arm, which maps to Ask or Deny.
+    #[test]
+    fn the_enums_need_a_wildcard_arm_outside_the_crate() {
+        fn standing(s: Standing) -> &'static str {
+            match s {
+                Standing::Allowed => "allow",
+                _ => "ask",
+            }
+        }
+        fn kind(k: SandboxErrorKind) -> &'static str {
+            match k {
+                SandboxErrorKind::Denied(DenyKind::Secret) => "deny",
+                _ => "other",
+            }
+        }
+        assert_eq!(standing(Standing::Outside), "ask");
+        assert_eq!(kind(SandboxErrorKind::Symlink), "other");
+        let _ = (EntryKind::File, GrantScope::Target, WriteOutcome::Created);
+        let _ = (Expect::Any, Expect::Absent);
+    }
+}

@@ -3,7 +3,8 @@ A sandbox for the file paths a model gives you.
 `fs_sandbox` turns an untrusted path into one of three things: a policy-side [`Checked`] that says where the path
 stands and which grants can be offered, an open [`SandboxFile`] or [`SandboxDir`] held on file descriptors, or an
 atomic write. The policy side and the tool side both apply the same lexical rules. The tool side then resolves the
-path on held fds, refuses links on every part of it, and enforces a fixed deny set before any syscall runs.
+path on held fds, refuses links on every part of it, and enforces a fixed deny set before any syscall runs. That is
+the unix story; Windows has no fd-relative open and is best-effort (see Platforms).
 
 Switch it on with the `fs-sandbox` feature.
 
@@ -12,7 +13,7 @@ Switch it on with the `fs-sandbox` feature.
 The first thing most callers need is the whole round trip: build a sandbox, check a path in the policy, ask the
 person when the answer is not a plain yes, then open, read and write in the tool.
 
-```no_run
+```
 #![deny(warnings)]
 use llm_discovery_agent_core::fs_sandbox::{
     Access, AllowedEntry, CanonicalDir, Expect, Sandbox, SandboxError, Standing, WriteOptions,
@@ -85,4 +86,388 @@ The model reads *folder*; the API says *dir*.
 | refused | the one verb in model-facing messages, for every error |
 | outside | in no entry ([`Standing::Outside`]); askable |
 
-This page is checked by the `Docs` job with `broken_intra_doc_links`, so every link above must resolve.
+Every link on this page is resolved when the docs are built, so a link that points nowhere fails the build.
+
+# Situations
+
+What each call says about a path, and what a caller usually does with it.
+
+| Situation | [`Sandbox::check`] | Tool (no grant) | Usual verdict |
+|---|---|---|---|
+| inside an entry that covers the need | `Ok(Allowed)` | Ok | Allow |
+| write inside a `Read` entry | `Ok(NeedsWrite)` | `ReadOnly` | Ask ([`Checked::grant_once`]; [`Checked::grant_dir`] when it is `Some`) |
+| in no entry (any links in the prefix) | `Ok(Outside)`, canonical `dir` and `display` | `NotAllowed` | Ask, or Deny naming [`Checked::suggestion`] when it is `Some` |
+| below an entry, through a link | `Err(Symlink)` | `Symlink` | Deny |
+| in the fixed deny set, as written or in canonical form | `Err(Denied(kind))` | `Denied(kind)` | Deny |
+| bad shape or syntax | `Err(..)` | the same | Deny |
+| any future [`Standing`] or [`SandboxErrorKind`] | | | Ask or Deny, never Allow |
+
+# Which call
+
+| Call | Use |
+|---|---|
+| `check` | in the policy, through `spawn_blocking` on a cloned sandbox |
+| `open_file` + `read_capped` | read tools, and the read half of an edit |
+| `open_dir` + `entries` | list and search tools |
+| `write_file` | write tools, and the write half of an edit |
+| `with_grant` | in the tool, before any of the above, when the app holds a grant for this call |
+
+A [`SandboxDir`] opens its own children with `open_dir` and `open_file`. A child name is one plain name: it is
+checked and denied before anything is opened, and a child on another mounted file system is not opened.
+
+# Common refusals
+
+Every refusal reads `<input>: refused, <reason>. <next step>.` where `<input>` is the model's own text, escaped
+and capped, or `the path` when the input is not safe to echo. The table gives the reason and next step, the text
+after `<input>: refused, `. Show it to the model unchanged: it never holds an allowed folder, the home dir, a
+protected dir or a canonical path.
+Match on [`SandboxErrorKind`] to decide, never on the text.
+
+| Kind | Text |
+|---|---|
+| `Empty` | `the path is empty. Give a file or folder path.` |
+| `TooLong`, `ComponentTooLong`, `TooManyComponents` | `the path is too long (max 4096 bytes, 255 per name, 64 parts). Use a shorter path.` |
+| `ControlCharacter` | `the path contains a control or invisible character. Retype it without them.` |
+| `Tilde` | `"~" is not expanded. Use an absolute path or one relative to the working directory.` |
+| `ParentComponent` | `".." is not allowed. For a file outside the working directory give its absolute path; the user will be asked.` |
+| `Backslash` | `"\" is not a separator here. Use "/".` |
+| `DriveRelative`, `RootRelative` | `give a full path with a drive ("C:\…") or a relative one.` |
+| `UncPath`, `DevicePath` | `network and device paths are not allowed. Use a local path.` |
+| `Colon` | `this is not a valid Windows file name (colon). Use a plain name.` |
+| `InvalidCharacter` | `this is not a valid Windows file name (invalid character). Use a plain name.` |
+| `ReservedName` | `this is not a valid Windows file name (reserved device name). Use a plain name.` |
+| `ReservedName`, for a write | `a write cannot use a temporary file name (".<name>.<16 hex digits>.tmp"), which listings hide. Use another name.` |
+| `TrailingDotOrSpace` | `this is not a valid Windows file name (trailing dot or space). Use a plain name.` |
+| `ShortName` | `short "~1" names are not accepted. Use the full name.` |
+| `NotAllowed` | `it is not in an allowed folder. Ask the user to allow it; do not try other paths to the same file.` |
+| `ReadOnly` | `the folder is read-only for you. Ask the user for write access, or tell them the change.` |
+| `Denied(Secret)` | `secret files are never readable or writable. Do not retry with another spelling; ask the user for the value you need.` |
+| `Denied(AutoRun)` | `writing build, hook or start-up files is not allowed (reading is fine). Tell the user the change; they can apply it.` |
+| `Denied(SystemDir)` | `system folders are never accessible. Tell the user what you need.` |
+| `Denied(Protected)` | `this app's own settings are never accessible. Tell the user what you need.` |
+| `Symlink` | `a part of the path is a symbolic link, and links are not followed. Use the real path inside the allowed folder.` |
+| `ReparsePoint` | `a part of the path is a link or cloud placeholder (reparse point) and is not followed. Tell the user it is a cloud or link placeholder and ask them to move it into the folder; do not try other paths.` |
+| `Alias` | `the path names a file by another spelling. Use the exact name as listed.` |
+| `NotADirectory` | `a part of the path is a file, not a folder. Check the path by listing the folder.` |
+| `NotFound` | `it does not exist. Check the name by listing the folder.` |
+| `NotRegular` | `it is not a regular file (folder, pipe, socket or device). Give a file path.` |
+| `SpecialFilesystem` | `kernel and device file systems are never readable. Tell the user what you need.` |
+| `RootChanged` | `an allowed folder changed on disk since it was allowed. Ask the user to allow it again.` |
+| `MountBoundary` | `it is on another mounted file system and listings do not cross mounts. Open it by its path instead.` |
+| `NotOwned` | `the file belongs to another user and is not replaced. Write under a new name or tell the user.` |
+| `MultipleLinks` | `the file has several hard links and is not replaced. Write under a new name or tell the user.` |
+| `TooManyNewDirs` | `it needs more than 8 new folders. Create a shallower path.` |
+| `AlreadyExists` | `it already exists. Read it first, or overwrite on purpose.` |
+| `Changed` | `it changed since you read it. Read it again, then redo the edit.` |
+| `NonUtf8` | `a folder name is not valid UTF-8 and cannot be used. Tell the user the path; it cannot be opened by this tool.` |
+| `NotAbsolute` | `the sandbox was not built correctly (a folder that must be absolute is not). Tell the user.` |
+| `TooManyEntries` | `the sandbox was not built correctly (too many allowed folders). Tell the user.` |
+| `ProtectionUnset` | `the sandbox was not built correctly (protected folders were not set). Tell the user.` |
+| `Internal` | `the sandbox was not built correctly (an internal check failed). Tell the user.` |
+| `Io` | `could not <op> it (<kind>). Tell the user if it keeps happening.` |
+
+`<op>` is `read`, `open`, `list`, `write` or `create folder`, and `<kind>` is the `std::io::ErrorKind` text, for
+example `permission denied`. The operating system's own message is dropped from `Display`.
+[`SandboxError::is_refusal`] is false only for the operational kinds `NotFound`, `Io`, `Changed`, `AlreadyExists`,
+`TooManyNewDirs` and `Internal`. It is true for every other kind, including kinds added later, so a caller that
+treats a refusal as final stays safe.
+
+# Listings
+
+[`SandboxDir::entries`] returns at most `limit` entries. `truncated` is set when names were left out, by `limit` or
+by the read cap [`MAX_DIR_NAMES`]. Below the cap the names are in bytewise order; above it the kept names are an
+arbitrary subset. Each entry says what it is without following a link, and:
+
+- A denied name is still listed, with `denied()` set. Hide it or mark it: the model is better off not being
+  pointed at a name that every call will refuse.
+- A name that is not valid UTF-8 has `name()` of `None`, and an escaped, lossy `display_name()`.
+- `other_mount()` is set for a name on another mounted file system. Opening it as a child gives `MountBoundary`.
+- `is_temp()` is set for the temp names of a write. Hide those too.
+- A name that is removed while the listing is made is left out. Any other error on a name fails the whole
+  listing with `Io`.
+
+# Writing
+
+A write goes to a temp file next to the target (`.<name>.<16 hex digits>.tmp`), is synced, and is then committed.
+A new file is committed with a rename that cannot replace a file it did not see. An overwrite is checked against
+`Expect` just before a plain rename, so a write by another process in that gap is replaced without notice.
+[`is_temp_name`] and `DirEntry::is_temp` find the temp names, so a listing can hide them.
+
+- **Temp-style names.** A write path may not name a temp-style file or folder (`.<name>.<16 hex digits>.tmp`). It
+  is refused as `ReservedName`, so a listing never hides a file that the model made.
+- **Modes.** A new file is never executable. An overwrite keeps the old file's mode, minus setuid and setgid, so
+  replacing the contents of an executable script leaves it executable. "Never executable" holds on unix only:
+  Windows has no exec bit.
+- **Umask.** New folders are made `0o777` and new files `0o666`, both reduced by the process umask. Under a umask
+  of `0` they are world-writable. Set a sane umask in the app.
+- **Existing targets.** A target that belongs to another user, or has several hard links, is not replaced
+  (`NotOwned`, `MultipleLinks`). A target that is writable but not readable (mode `0o200`) gives `Io` with
+  `permission denied`, even with `Expect::Absent`.
+- **Durability.** If syncing the parent folder fails after the file was committed, the write returns an `Io`
+  error but the file is in place ("written, durability unknown"). A retry with `Expect::Absent` then gets
+  `AlreadyExists`. Treat that as success of the first try.
+- **Leftovers.** A crash leaves a temp file. A failed write can leave the folders that `with_create_dirs` made.
+  When the file is committed with a hard link and the temp name cannot be removed, the write still succeeds and
+  the temp name stays as a second name for the file.
+- **No atomic create on FAT and exFAT.** These file systems have neither a no-replace rename nor hard links, so
+  the last fallback looks for the target and then renames. A file created by someone else in those few
+  system calls can be replaced while the write reports `Created`. Every other file system decides in the kernel.
+- **The replace** drops the old file's group, extended attributes and ACLs.
+
+# Platforms
+
+- **Linux** resolves a path with `openat2` where it exists and walks the path with `openat` otherwise. If `/proc`
+  is not mounted, the check of the real path after the open is skipped, and with it the second deny check after a
+  `create_dirs` write. The walk is still the authority.
+- **macOS** has no `openat2`, so it always walks. A folder in the path with mode `0711` gives `Io` with
+  `permission denied`, because the walk needs to read it. `/tmp` and `/var` are links into `/private`: give
+  [`CanonicalDir::new`] the real path, which it makes for you.
+- **Windows is best-effort.** There is no fd-relative open, so each part of the path is checked, then the file is
+  opened, then its real path is compared with what was asked. A window remains between the check and the open,
+  and the final rename resolves its paths again: a junction swapped in after the check can send the committed
+  file outside the entry. That needs a second, hostile local process; the model has no tool that makes links.
+- **OneDrive and other cloud placeholders are refused on purpose.** Any reparse point that is not a symlink or a
+  junction (a cloud placeholder, a deduplicated file) gives `ReparsePoint`. Documents and Desktop often sit under
+  OneDrive. The message tells the model to ask the user to move the file into the folder.
+- **8.3 short names** (`CREDEN~1.JSO`) are refused on every platform as `ShortName`, because a FAT, exFAT or
+  NTFS mount on Linux or macOS can answer to them.
+- **The deny set is a second line, not a guarantee.** The `build.rs` and `Makefile` rules cannot stop
+  `Cargo.toml` pointing `build = "x.rs"` at any file. Do not run what the model wrote without a person looking.
+
+# Threat model
+
+The model is untrusted and can write any path string. It cannot make links, mounts or other processes. The
+sandbox is not a boundary against a hostile local process.
+
+| Threat | What stops it |
+|---|---|
+| `..`, `~`, drive, UNC and device forms, control and invisible characters | refused by shape and syntax, with no I/O |
+| a link in the path, below an entry | refused: `Symlink` (and `ReparsePoint` on Windows). On unix it is never followed; Windows is best-effort, see Platforms |
+| a link in the path of a file outside every entry | the canonical form is checked, then a person is asked |
+| secrets, build and start-up files, system and kernel folders, the app's own folders | a fixed deny set that an app can only add to with `protect`; `build` makes the app say it chose |
+| a folder swapped for a link between check and open | the path is held on fds and walked with no link followed (unix) |
+| a changed file between read and write | `Expect::Unchanged` with the stamp of the read |
+| a fifo, socket, device or special file system | `NotRegular`, `SpecialFilesystem` |
+| an automount reached through `/net`, `/misc`, `/afs`, `/Network` | the fixed roots are denied by name |
+
+What the sandbox does not close:
+
+- Hard links that existed before are readable.
+- A [`SandboxDir`] that is held keeps working in a folder that an outside process renames away mid-call.
+- The Windows windows above, and a Windows identity that is a creation time, which any writer can set.
+- The identity of an entry can repeat after it is deleted and recreated (inode reuse).
+- `Expect::Unchanged` compares times and size. On a file system with coarse or no change time, a change inside
+  one tick can be missed.
+- A bind mount of a protected folder, and any alias of one that the sandbox does not resolve (macOS
+  `/System/Volumes/Data/...`), are not matched. Using such a path still needs a person's approval.
+- `check` can trigger an automount outside the fixed roots, for example a site autofs or `x-systemd.automount`
+  mount, or a link into `/net/host`. That needs a link or mount that the model cannot make. Run `check` through
+  `spawn_blocking` and bound the number of file calls at once.
+- For a path in no entry, `Err(NonUtf8)` tells the model that the canonical form is not UTF-8, and `Denied`
+  tells it that a link points into a denied folder. Both are one bit, and the model sees no name.
+- A write that fails after `create_dirs` made folders does not remove them.
+- An overwrite is checked against `Expect` just before a plain rename, so a write by another process in that gap
+  is replaced without notice. Only a new file is committed with a rename that cannot replace a file it did not see.
+
+# Handing off to the tool layer
+
+1. **`check` blocks.** Call it through `tokio::task::spawn_blocking` on a cloned [`Sandbox`], never on the
+   runtime thread.
+2. **Bound the file calls.** A hung network or FUSE file system pins a blocking-pool thread, so limit the number
+   of calls in flight, for example with a semaphore of 4.
+3. **Tell the model its working directory.** Use `sandbox.anchor().as_str()` in the system prompt: "Your working
+   directory is `<anchor>`. Paths may be relative to it or absolute. `~`, `..` and symbolic links are refused.
+   Reads and writes outside the allowed folders ask the user. Some files (secrets, build and start-up files,
+   this app's settings) are always refused: tell the user instead of trying another path."
+4. **Binary files and lossy UTF-8** belong to the read tool. The sandbox returns bytes.
+5. **Hide temp names** in listings with `DirEntry::is_temp` or [`is_temp_name`].
+6. **A wildcard arm on [`Standing`] and on [`SandboxErrorKind`] must map to Ask or Deny,** never to Allow.
+7. **Show a `SandboxError` as it is.** Do not add a list of the allowed folders. `Display` drops the operating
+   system's message, but `source()` still returns it, and the `Debug` form of [`Sandbox`], [`Checked`], [`Grant`],
+   [`CanonicalDir`], [`SandboxFile`] and [`SandboxDir`] holds real paths. Log those if you must, and never send
+   them, or the error chain, to the model.
+8. **The prompt names the scope.** For "once" show [`Checked::display`] and [`Checked::created_dirs`]. For
+   "always" show [`Checked::dir`] "and everything under it", and offer it only when [`Checked::grant_dir`] is
+   `Some`.
+9. **A grant belongs to the sandbox that minted it,** and to its clones and derived sandboxes. `with_grant` on a
+   different sandbox is not honoured.
+10. **A "once" grant opens through the folder that was pinned when it was made.** If that folder was replaced
+    since, the call fails with `RootChanged`. A write that fails its second deny check after `create_dirs` leaves
+    the folders it made.
+11. **Only a [`SandboxDir`] stops at a mount.** `open_file` and `write_file` by path can cross one; the children of
+    a [`SandboxDir`] cannot, and give `MountBoundary`.
+
+# What an app cannot do
+
+The types that carry a decision cannot be forged from outside the crate: their fields are private, and the
+result types and every enum are `#[non_exhaustive]`. These examples are compiled with the page, so a change that
+opens one of them fails the build. The first example is the control: every name used below resolves.
+
+```
+# use llm_discovery_agent_core::fs_sandbox::{
+#     Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind, Expect,
+#     FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuilder, SandboxDir, SandboxError,
+#     SandboxErrorKind, SandboxFile, Standing, WriteOptions, WriteOutcome, WriteReport,
+# };
+# fn names(_: (Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind)) {}
+# fn more(_: (Expect, FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuilder, SandboxDir)) {}
+# fn rest(_: (SandboxError, SandboxErrorKind, SandboxFile, Standing, WriteOptions, WriteOutcome, WriteReport)) {}
+fn kind(standing: Standing) -> &'static str {
+    match standing {
+        Standing::Allowed => "allow",
+        // A wildcard arm is required, and it must be Ask or Deny.
+        _ => "ask",
+    }
+}
+```
+
+A result type cannot be built with a struct literal:
+
+```compile_fail,E0639
+# use llm_discovery_agent_core::fs_sandbox::{CanonicalDir, WriteOutcome, WriteReport};
+# fn forge(entry: CanonicalDir) {
+let _ = WriteReport {
+    outcome: WriteOutcome::Created,
+    size: 0,
+    created_dirs: 0,
+    entry,
+    relative: String::new(),
+};
+# }
+```
+
+```compile_fail,E0639
+# use llm_discovery_agent_core::fs_sandbox::CappedRead;
+# fn forge() {
+let _ = CappedRead { bytes: Vec::new(), truncated: false };
+# }
+```
+
+```compile_fail,E0639
+# use llm_discovery_agent_core::fs_sandbox::Listing;
+# fn forge() {
+let _ = Listing { entries: Vec::new(), truncated: false };
+# }
+```
+
+A decision cannot be read or changed through a field:
+
+```compile_fail,E0616
+# use llm_discovery_agent_core::fs_sandbox::Checked;
+# fn peek(checked: &Checked) {
+let _ = &checked.need;
+# }
+```
+
+```compile_fail,E0616
+# use llm_discovery_agent_core::fs_sandbox::Grant;
+# fn peek(grant: &Grant) {
+let _ = &grant.scope;
+# }
+```
+
+```compile_fail,E0616
+# use llm_discovery_agent_core::fs_sandbox::SandboxFile;
+# fn peek(file: &SandboxFile) {
+let _ = &file.file;
+# }
+```
+
+```compile_fail,E0616
+# use llm_discovery_agent_core::fs_sandbox::SandboxDir;
+# fn peek(dir: &SandboxDir) {
+let _ = &dir.handle;
+# }
+```
+
+```compile_fail,E0616
+# use llm_discovery_agent_core::fs_sandbox::CanonicalDir;
+# fn peek(dir: &CanonicalDir) {
+let _ = &dir.open;
+# }
+```
+
+```compile_fail,E0616
+# use llm_discovery_agent_core::fs_sandbox::SandboxError;
+# fn peek(error: &SandboxError) {
+let _ = &error.kind;
+# }
+```
+
+The permit that the tool side needs is not nameable:
+
+```compile_fail,E0432
+use llm_discovery_agent_core::fs_sandbox::Rest;
+```
+
+Every public enum needs a wildcard arm. Listing all of the variants is not enough:
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::Standing;
+# fn f(s: Standing) {
+match s {
+    Standing::Allowed | Standing::NeedsWrite | Standing::Outside => {}
+}
+# }
+```
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::DenyKind;
+# fn f(k: DenyKind) {
+match k {
+    DenyKind::SystemDir | DenyKind::Protected | DenyKind::Secret | DenyKind::AutoRun => {}
+}
+# }
+```
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::GrantScope;
+# fn f(s: GrantScope) {
+match s {
+    GrantScope::Target | GrantScope::Dir => {}
+}
+# }
+```
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::EntryKind;
+# fn f(k: EntryKind) {
+match k {
+    EntryKind::File | EntryKind::Dir | EntryKind::Symlink | EntryKind::Other => {}
+}
+# }
+```
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::Expect;
+# fn f(e: Expect) {
+match e {
+    Expect::Any | Expect::Absent | Expect::Unchanged(_) => {}
+}
+# }
+```
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::WriteOutcome;
+# fn f(o: WriteOutcome) {
+match o {
+    WriteOutcome::Created | WriteOutcome::Overwrote { .. } => {}
+}
+# }
+```
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::{DenyKind, SandboxErrorKind as K};
+# fn f(kind: K) {
+match kind {
+    K::Empty | K::TooLong | K::ComponentTooLong | K::TooManyComponents | K::ControlCharacter | K::Tilde
+    | K::ParentComponent | K::Backslash | K::DriveRelative | K::RootRelative | K::UncPath | K::DevicePath
+    | K::Colon | K::ReservedName | K::TrailingDotOrSpace | K::InvalidCharacter | K::ShortName
+    | K::NotAllowed | K::ReadOnly | K::Denied(_) | K::Symlink | K::ReparsePoint | K::Alias
+    | K::NotADirectory | K::NotFound | K::NotRegular | K::SpecialFilesystem | K::RootChanged
+    | K::MountBoundary | K::NotOwned | K::MultipleLinks | K::TooManyNewDirs | K::AlreadyExists
+    | K::Changed | K::NonUtf8 | K::NotAbsolute | K::TooManyEntries | K::ProtectionUnset
+    | K::Unimplemented | K::Internal | K::Io => {}
+}
+# }
+```

@@ -9,7 +9,7 @@ use super::super::syntax::{Flavor, parse};
 use super::super::{MAX_COMPONENT_BYTES, MAX_COMPONENTS, MAX_NEW_DIRS, MAX_PATH_BYTES};
 
 /// Every kind, in the order of the snapshots. A new variant must be added here and to [`sample`].
-const ALL: [K; 44] = [
+pub(super) const ALL: [K; 44] = [
     K::Empty,
     K::TooLong,
     K::ComponentTooLong,
@@ -61,7 +61,7 @@ const SNAPSHOTS: usize = ALL.len() + 5 + 4;
 
 /// An error of `kind`, built the way its owner builds it, over `input`. The match has no wildcard arm, so a
 /// new kind does not compile until it is listed here (and in the message table).
-fn sample(kind: K, input: &str) -> SandboxError {
+pub(super) fn sample(kind: K, input: &str) -> SandboxError {
     match kind {
         // Step 1 and construction: the text says "the path".
         K::Empty
@@ -134,7 +134,7 @@ fn echoes_input(kind: K) -> bool {
 }
 
 /// The text after `<input>: `.
-fn after_input(error: &SandboxError, input: &str) -> String {
+pub(super) fn after_input(error: &SandboxError, input: &str) -> String {
     let text = error.to_string();
     let shown = if echoes_input(error.kind()) {
         input
