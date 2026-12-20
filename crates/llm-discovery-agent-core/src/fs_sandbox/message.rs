@@ -92,7 +92,6 @@ impl SandboxError {
             K::NotAbsolute => format!("{MISBUILT} (a folder that must be absolute is not). Tell the user."),
             K::TooManyEntries => format!("{MISBUILT} (too many allowed folders). Tell the user."),
             K::ProtectionUnset => format!("{MISBUILT} (protected folders were not set). Tell the user."),
-            K::Unimplemented => format!("{MISBUILT} (this part is not available yet). Tell the user."),
             K::Internal => format!("{MISBUILT} (an internal check failed). Tell the user."),
             // The caller handles `Io` before it asks for a reason.
             K::Io => self.io_text(),

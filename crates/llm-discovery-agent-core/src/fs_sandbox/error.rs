@@ -253,8 +253,6 @@ pub enum SandboxErrorKind {
     TooManyEntries,
     /// `build` with neither `protect` nor `no_protected_dirs` (D155).
     ProtectionUnset,
-    /// A stub of the skeleton that no later step has filled yet. None remains after step 9 (U-M6).
-    Unimplemented,
     /// An internal check failed: a bug in this crate, not a refusal of the model's path. It never depends on the
     /// input, and it stays after step 9.
     Internal,
@@ -327,7 +325,6 @@ mod tests {
             K::NotAbsolute,
             K::TooManyEntries,
             K::ProtectionUnset,
-            K::Unimplemented,
             K::Internal,
             K::Io,
         ]

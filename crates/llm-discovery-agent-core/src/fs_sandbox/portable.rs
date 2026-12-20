@@ -49,6 +49,7 @@ use super::deny::{self, ProtectedSet};
 use super::display;
 use super::error::{Op, SandboxError, SandboxErrorKind};
 use super::fold;
+use super::lexical;
 use super::permit::Rest;
 use super::{
     DirEntry, EntryKind, Expect, FileStamp, How, Listing, MAX_DIR_NAMES, MAX_NEW_DIRS,
@@ -114,6 +115,7 @@ pub(super) enum Opened {
         size: u64,
     },
     Dir(DirHandle),
+    #[cfg(test)]
     Parent(DirHandle),
 }
 
@@ -489,6 +491,7 @@ pub(super) fn open(base: &CanonicalDir, rest: &Rest, how: How) -> Result<Opened,
             )?;
             Ok(Opened::Dir(handle))
         }
+        #[cfg(test)]
         How::WriteParent {
             create_dirs,
             grant_new_dirs,
@@ -793,14 +796,13 @@ pub(super) fn child(
     let op = match how {
         How::Read => Op::Read,
         How::Dir => Op::Open,
+        #[cfg(test)]
         How::WriteParent { .. } => return Err(Fail::Kind(SandboxErrorKind::Internal)),
     };
     recheck_dir(handle)?;
-    let mut path_parts: Vec<&str> = full.iter().map(String::as_str).collect();
-    path_parts.push(name);
-    if let Some(kind) = deny::evaluate(&path_parts, op, &handle.protected) {
-        return Err(Fail::Kind(SandboxErrorKind::Denied(kind)));
-    }
+    // The name is checked as one plain component and denied by the one mint site, as on unix (N2).
+    lexical::mint_child(full, name, op, Arc::clone(&handle.protected))
+        .map_err(|error| Fail::Kind(error.kind()))?;
     // Counted only once the name has passed the deny: a refused name leaves the counter at zero (H39c).
     counter::bump("open_child");
     let path = handle.path.join(name);
@@ -867,7 +869,8 @@ pub(super) fn resolve(
                 .collect();
             Resolved::Dir(sandbox_dir(handle, base, full, &input))
         }
-        Opened::Parent(handle) => Resolved::Parent(handle),
+        #[cfg(test)]
+        Opened::Parent(_) => Resolved::Parent,
     })
 }
 
@@ -900,6 +903,7 @@ pub(super) fn open_child(dir: &SandboxDir, name: &str, how: How) -> Result<Resol
             full.push(fold::fold(name));
             Ok(Resolved::Dir(sandbox_dir(handle, &dir.entry, full, &input)))
         }
+        #[cfg(test)]
         Opened::Parent(_) => Err(SandboxError::path(SandboxErrorKind::Internal)),
     }
 }

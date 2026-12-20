@@ -45,6 +45,7 @@ pub(super) enum Pat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Matcher {
     /// The first components of an absolute path (`/proc`).
+    #[cfg_attr(windows, allow(dead_code, reason = "the root rules are unix paths"))]
     Root(&'static str),
     /// Any one component.
     Any(&'static str),
@@ -65,6 +66,7 @@ pub(super) struct Rule {
     pub(super) matcher: Matcher,
 }
 
+#[cfg_attr(windows, allow(dead_code, reason = "the root rules are unix paths"))]
 const fn system_root(name: &'static str) -> Rule {
     Rule {
         kind: DenyKind::SystemDir,
@@ -407,6 +409,7 @@ impl ProtectedSet {
     }
 
     /// Whether the set holds no form.
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.forms.is_empty()
     }

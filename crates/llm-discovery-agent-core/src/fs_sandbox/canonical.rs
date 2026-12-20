@@ -128,11 +128,6 @@ impl CanonicalDir {
         self.id
     }
 
-    /// The folded path that `Eq` and `Hash` compare.
-    pub(super) fn key(&self) -> &str {
-        &self.key
-    }
-
     /// The components of the path, without the verbatim prefix.
     pub(super) fn components(&self) -> Vec<&str> {
         split_components(self.open.to_str().unwrap_or(""))

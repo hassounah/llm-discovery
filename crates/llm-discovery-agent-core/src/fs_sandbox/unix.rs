@@ -90,10 +90,18 @@ impl From<Errno> for Fail {
 #[derive(Debug)]
 pub(super) enum Beneath {
     /// The file is open.
+    #[cfg_attr(
+        target_vendor = "apple",
+        allow(dead_code, reason = "only `openat2` on Linux answers")
+    )]
     Opened(OwnedFd),
     /// `openat2` cannot answer here: walk the components instead.
     Walk,
     /// The open failed with this answer.
+    #[cfg_attr(
+        target_vendor = "apple",
+        allow(dead_code, reason = "only `openat2` on Linux answers")
+    )]
     Failed(Fail),
 }
 
@@ -565,6 +573,7 @@ pub(super) fn resolve(
             };
             finish_dir(fd, base, rest.components(), rest, &input).map_err(fail)
         }
+        #[cfg(test)]
         How::WriteParent {
             create_dirs,
             grant_new_dirs,
@@ -579,9 +588,8 @@ pub(super) fn resolve(
             )
             .map_err(fail)?;
             let parents = rest.components()[..rest.components().len() - 1].to_vec();
-            Ok(Resolved::Parent(
-                DirHandle::new(fd, parents, rest.protected_arc()).map_err(fail)?,
-            ))
+            DirHandle::new(fd, parents, rest.protected_arc()).map_err(fail)?;
+            Ok(Resolved::Parent)
         }
     }
 }
@@ -831,6 +839,7 @@ fn open_write_parent<'r>(
 
 /// A temp-file name for `name`: `.<name'>.<16 hex>.tmp`, at most `MAX_COMPONENT_BYTES` (`is_temp_name` knows
 /// it). `name'` is `name`, cut at a character boundary when it is too long.
+#[cfg(test)]
 pub(super) fn temp_name(name: &str) -> String {
     temp_name_cut(name, MAX_COMPONENT_BYTES - TEMP_OVERHEAD)
 }
@@ -1278,6 +1287,7 @@ fn open_child_fd(
     let fd = match how {
         How::Read => open_final_file(dir.handle.fd(), name)?,
         How::Dir => open_component(dir.handle.fd(), name, OFlags::empty())?,
+        #[cfg(test)]
         How::WriteParent { .. } => return Err(Fail::Kind(SandboxErrorKind::Internal)),
     };
     // A child on another mounted file system is not opened (D145). The dir's own path may cross one.
@@ -1298,7 +1308,9 @@ fn open_child_fd(
 pub(super) fn open_child(dir: &SandboxDir, name: &str, how: How) -> Result<Resolved, SandboxError> {
     let op = match how {
         How::Read => Op::Read,
-        How::Dir | How::WriteParent { .. } => Op::Open,
+        How::Dir => Op::Open,
+        #[cfg(test)]
+        How::WriteParent { .. } => Op::Open,
     };
     let rest = lexical::mint_child(&dir.full, name, op, Arc::clone(&dir.handle.protected))?;
     // Counted only once the name is allowed: a refused name never reaches the resolver (H39c).

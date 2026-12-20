@@ -467,7 +467,7 @@ match kind {
     | K::NotADirectory | K::NotFound | K::NotRegular | K::SpecialFilesystem | K::RootChanged
     | K::MountBoundary | K::NotOwned | K::MultipleLinks | K::TooManyNewDirs | K::AlreadyExists
     | K::Changed | K::NonUtf8 | K::NotAbsolute | K::TooManyEntries | K::ProtectionUnset
-    | K::Unimplemented | K::Internal | K::Io => {}
+    | K::Internal | K::Io => {}
 }
 # }
 ```

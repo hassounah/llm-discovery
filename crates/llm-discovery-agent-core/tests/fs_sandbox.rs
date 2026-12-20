@@ -141,7 +141,6 @@ fn is_unechoed(kind: SandboxErrorKind) -> bool {
             | SandboxErrorKind::NotAbsolute
             | SandboxErrorKind::TooManyEntries
             | SandboxErrorKind::ProtectionUnset
-            | SandboxErrorKind::Unimplemented
             | SandboxErrorKind::Internal
     )
 }

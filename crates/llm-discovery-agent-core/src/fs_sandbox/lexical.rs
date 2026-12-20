@@ -10,10 +10,9 @@
 //! The one thing that reads the file system before the deny check is the recomputation of a protected dir
 //! that does not exist yet, and its paths come from the app's own `protect` call, never from the input.
 
-use std::io;
 use std::sync::Arc;
 
-use super::canonical::{self, CanonicalDir, join_components, join_text, probe, split_components};
+use super::canonical::{CanonicalDir, join_components, join_text, probe, split_components};
 use super::deny::{self, ProtectedSet};
 use super::display;
 use super::error::{DenyKind, Op, SandboxError, SandboxErrorKind};
@@ -59,8 +58,6 @@ pub(super) struct Front {
     pub(super) rest: Rest,
     /// The new levels a `Target` grant allows, for a write; `None` when an entry or a `Dir` grant covers it.
     pub(super) grant_new_dirs: Option<usize>,
-    /// `rest` joined with `/`, unescaped, for the report and error text.
-    pub(super) relative: String,
 }
 
 /// Mints the permit for `rest` below `full`, running the deny check, and shows `input` in a refusal. Private
@@ -475,7 +472,6 @@ impl Sandbox {
                 super::message::TEMP_NAME_RULE,
             ));
         }
-        let relative = rest.join("/");
         let rest = mint(&refs(&full), rest, op, protected, path)?;
         Ok(Front {
             base,
@@ -485,7 +481,6 @@ impl Sandbox {
             } else {
                 None
             },
-            relative,
         })
     }
 

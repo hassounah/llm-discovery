@@ -90,7 +90,7 @@ fn reduce(result: Result<Resolved, super::super::SandboxError>) -> Got {
             relative: dir.relative().to_owned(),
             depth: dir.depth(),
         },
-        Ok(Resolved::Parent(_)) => Got::Parent,
+        Ok(Resolved::Parent) => Got::Parent,
         Err(error) => Got::Refused(error.kind()),
     }
 }

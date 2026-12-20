@@ -32,8 +32,7 @@ fn reason(error: &SandboxError, input: &str) -> String {
 #[test]
 fn every_kind_text_is_on_the_page_verbatim() {
     for kind in ALL {
-        // A step-1 stub that step 9 removes; no caller can see it once the wire-up is done.
-        if kind == K::Unimplemented || has_own_check(kind) {
+        if has_own_check(kind) {
             continue;
         }
         let text = reason(&sample(kind, INPUT), INPUT);

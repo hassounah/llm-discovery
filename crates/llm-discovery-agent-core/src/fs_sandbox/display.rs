@@ -123,6 +123,7 @@ pub(super) fn has_unusual(s: &str) -> bool {
 }
 
 /// `s` escaped, with no cap.
+#[cfg(test)]
 pub(super) fn escape(s: &str) -> String {
     units(s).0.concat()
 }

@@ -573,7 +573,6 @@ fn h25_an_outside_path_is_not_allowed_without_a_grant_and_opens_with_one() {
     let front = granted.front(&input, Want::File).unwrap();
     assert_eq!(front.base, fx.outside);
     assert_eq!(front.rest.components(), ["SECRET"]);
-    assert_eq!(front.relative, "SECRET");
     assert_eq!(front.grant_new_dirs, None);
 }
 

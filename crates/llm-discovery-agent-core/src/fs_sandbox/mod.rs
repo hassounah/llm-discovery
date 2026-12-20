@@ -1,8 +1,6 @@
 #![doc = include_str!("../../docs/fs-sandbox.md")]
 #![warn(missing_docs)]
-#![allow(dead_code, unused_imports)] // B1 stubs: removed in step 9
 
-use std::fmt;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,7 +26,13 @@ mod apple;
 mod linux;
 // On unix the Windows resolver is compiled for its unit tests only: it is written on `std::fs`, so they run there.
 #[cfg(any(not(unix), test))]
-#[cfg_attr(unix, allow(dead_code))]
+#[cfg_attr(
+    unix,
+    allow(
+        dead_code,
+        reason = "on unix only the unit tests use the portable resolver"
+    )
+)]
 mod portable;
 #[cfg(unix)]
 mod unix;
@@ -45,10 +49,8 @@ pub use canonical::CanonicalDir;
 pub use error::{DenyKind, SandboxError, SandboxErrorKind};
 pub use grant::{Grant, GrantScope};
 
-use canonical::{DirId, counter};
 use error::Op;
 use lexical::Want;
-use permit::Rest;
 
 /// The longest path a model may give, in bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -122,8 +124,6 @@ impl AllowedEntry {
 /// the missing tail. `complete` is false while the dir does not exist, so the canonical form is recomputed.
 #[derive(Debug, Clone)]
 struct Protected {
-    /// The path as the app gave it, for the recomputation.
-    raw: PathBuf,
     /// Its components, `.` and empty parts dropped.
     lexical: Vec<String>,
     /// The canonical form at `build`: the canonical nearest existing ancestor plus the missing tail.
@@ -465,7 +465,6 @@ impl SandboxBuilder {
             }
             let (canonical, complete) = canonical_form(&lexical).ok_or_else(unset)?;
             protected.push(Protected {
-                raw,
                 lexical,
                 canonical,
                 complete,
@@ -676,7 +675,8 @@ enum How {
     /// A directory for listing.
     Dir,
     /// The parent dir of a write target. `MAX_NEW_DIRS` is checked inside the resolver, which picks
-    /// `TooManyNewDirs` or `Changed`.
+    /// `TooManyNewDirs` or `Changed`. Only the resolver tests ask for it: `write` walks to the parent itself.
+    #[cfg(test)]
     WriteParent {
         create_dirs: bool,
         grant_new_dirs: Option<usize>,
@@ -688,7 +688,8 @@ enum How {
 enum Resolved {
     File(SandboxFile),
     Dir(SandboxDir),
-    Parent(platform::DirHandle),
+    #[cfg(test)]
+    Parent,
 }
 
 /// A file opened on a held fd, for reading.
