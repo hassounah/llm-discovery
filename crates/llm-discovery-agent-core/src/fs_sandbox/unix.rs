@@ -17,6 +17,7 @@
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,13 +26,16 @@ use rustix::io::Errno;
 
 use super::canonical::{CanonicalDir, DirId, counter};
 use super::deny;
+use super::deny::ProtectedSet;
 use super::display;
 use super::error::{Op, SandboxError, SandboxErrorKind};
 use super::fold;
+use super::lexical;
 use super::permit::Rest;
 use super::{
-    Expect, FileStamp, How, Listing, MAX_COMPONENT_BYTES, MAX_NEW_DIRS, Resolved, SandboxDir,
-    SandboxFile, WriteOptions, WriteOutcome, WriteReport,
+    DirEntry, EntryKind, Expect, FileStamp, How, Listing, MAX_COMPONENT_BYTES, MAX_DIR_NAMES,
+    MAX_NEW_DIRS, Resolved, SandboxDir, SandboxFile, WriteOptions, WriteOutcome, WriteReport,
+    is_temp_name,
 };
 
 #[cfg(target_vendor = "apple")]
@@ -98,16 +102,30 @@ pub(super) enum Beneath {
 pub(super) struct DirHandle {
     fd: OwnedFd,
     dev: i128,
+    /// The real names below the entry, not folded: a child's real path must equal the entry plus these plus its
+    /// name.
+    below: Vec<String>,
+    /// The protected dirs that a child is denied against.
+    protected: Arc<ProtectedSet>,
 }
 
 impl DirHandle {
     /// Wraps an open directory `fd`, reading its `st_dev`.
-    fn new(fd: OwnedFd) -> Result<Self, Fail> {
+    fn new(fd: OwnedFd, below: Vec<String>, protected: Arc<ProtectedSet>) -> Result<Self, Fail> {
         let stat = rustix::fs::fstat(&fd)?;
         Ok(Self {
             fd,
             dev: i128::from(stat.st_dev),
+            below,
+            protected,
         })
+    }
+
+    /// The same handle with another recorded device, to test the mount boundary.
+    #[cfg(test)]
+    pub(super) fn with_dev(mut self, dev: i128) -> Self {
+        self.dev = dev;
+        self
     }
 
     /// The directory's fd.
@@ -266,13 +284,16 @@ pub(super) fn walk_read(start: BorrowedFd<'_>, rest: &[String]) -> Result<OwnedF
     };
     check_components(rest)?;
     let parent = walk_dirs(start, parents, false)?;
-    match rustix::fs::openat(&parent, name.as_str(), OFlags::RDONLY | FILE, Mode::empty()) {
+    open_final_file(parent.as_fd(), name)
+}
+
+/// The final open of a file for reading: `name` below `parent`, `RDONLY|NOFOLLOW|NONBLOCK|NOCTTY`.
+fn open_final_file(parent: BorrowedFd<'_>, name: &str) -> Result<OwnedFd, Fail> {
+    match rustix::fs::openat(parent, name, OFlags::RDONLY | FILE, Mode::empty()) {
         Ok(fd) => Ok(fd),
         Err(Errno::LOOP | Errno::MLINK) => Err(Fail::Kind(SandboxErrorKind::Symlink)),
-        Err(errno) if open_refused_for_type(errno) => {
-            Err(classify_unopenable(parent.as_fd(), name, errno))
-        }
-        Err(Errno::NOTDIR) => Err(classify_not_a_dir(parent.as_fd(), name)),
+        Err(errno) if open_refused_for_type(errno) => Err(classify_unopenable(parent, name, errno)),
+        Err(Errno::NOTDIR) => Err(classify_not_a_dir(parent, name)),
         Err(Errno::NOENT) => Err(Fail::Kind(SandboxErrorKind::NotFound)),
         Err(errno) => Err(errno.into()),
     }
@@ -472,6 +493,7 @@ fn stamp(stat: &rustix::fs::Stat) -> FileStamp {
 fn finish_file(
     fd: OwnedFd,
     base: &CanonicalDir,
+    below: &[String],
     rest: &Rest,
     input: &str,
 ) -> Result<Resolved, Fail> {
@@ -481,7 +503,7 @@ fn finish_file(
         return Err(Fail::Kind(SandboxErrorKind::NotRegular));
     }
     check_filesystem(&fd)?;
-    check_real_path(&fd, base, rest.components(), None, rest)?;
+    check_real_path(&fd, base, below, None, rest)?;
     // The open was `NONBLOCK` only to keep a FIFO from hanging; the file the caller reads is a regular one.
     let flags = rustix::fs::fcntl_getfl(&fd)?;
     rustix::fs::fcntl_setfl(&fd, flags - OFlags::NONBLOCK)?;
@@ -499,23 +521,24 @@ fn finish_file(
 fn finish_dir(
     fd: OwnedFd,
     base: &CanonicalDir,
+    below: &[String],
     rest: &Rest,
     input: &str,
 ) -> Result<Resolved, Fail> {
     check_filesystem(&fd)?;
-    check_real_path(&fd, base, rest.components(), None, rest)?;
+    check_real_path(&fd, base, below, None, rest)?;
     let full: Vec<String> = base
         .components()
         .into_iter()
         .map(fold::fold)
-        .chain(rest.components().iter().map(|c| fold::fold(c)))
+        .chain(below.iter().map(|c| fold::fold(c)))
         .collect();
     Ok(Resolved::Dir(SandboxDir {
-        handle: DirHandle::new(fd)?,
+        handle: DirHandle::new(fd, below.to_vec(), rest.protected_arc())?,
         entry: base.clone(),
         relative: display::escape_capped(input),
         full,
-        depth: rest.components().len(),
+        depth: below.len(),
     }))
 }
 
@@ -532,7 +555,7 @@ pub(super) fn resolve(
     match how {
         How::Read => {
             let fd = open_read(pinned.as_fd(), rest.components()).map_err(fail)?;
-            finish_file(fd, base, rest, &input).map_err(fail)
+            finish_file(fd, base, rest.components(), rest, &input).map_err(fail)
         }
         How::Dir => {
             let fd = if rest.components().is_empty() {
@@ -540,7 +563,7 @@ pub(super) fn resolve(
             } else {
                 open_dir(pinned.as_fd(), rest.components()).map_err(fail)?
             };
-            finish_dir(fd, base, rest, &input).map_err(fail)
+            finish_dir(fd, base, rest.components(), rest, &input).map_err(fail)
         }
         How::WriteParent {
             create_dirs,
@@ -555,7 +578,10 @@ pub(super) fn resolve(
                 &Expect::Any,
             )
             .map_err(fail)?;
-            Ok(Resolved::Parent(DirHandle::new(fd).map_err(fail)?))
+            let parents = rest.components()[..rest.components().len() - 1].to_vec();
+            Ok(Resolved::Parent(
+                DirHandle::new(fd, parents, rest.protected_arc()).map_err(fail)?,
+            ))
         }
     }
 }
@@ -570,6 +596,8 @@ pub(super) enum Point {
     AfterSync,
     /// After the data is synced and `Expect` re-checked, before the commit. The hook gets the target's name.
     BeforeCommit,
+    /// In a listing, after the names are read and before the first is stat'ed. The hook gets an empty name.
+    AfterNames,
 }
 
 #[cfg(test)]
@@ -580,6 +608,14 @@ thread_local! {
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     static FORCE_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
     static FORCE_SPECIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
+}
+
+/// The commit strategy that the last new-file commit on this thread ended with (the proof that a forced strategy
+/// was the one that ran).
+#[cfg(test)]
+pub(super) fn last_commit() -> Option<Commit> {
+    LAST_COMMIT.with(std::cell::Cell::get)
 }
 
 /// Makes every file system check on this thread say `SpecialFilesystem`, until it is dropped (M2).
@@ -796,29 +832,80 @@ fn open_write_parent<'r>(
 /// A temp-file name for `name`: `.<name'>.<16 hex>.tmp`, at most `MAX_COMPONENT_BYTES` (`is_temp_name` knows
 /// it). `name'` is `name`, cut at a character boundary when it is too long.
 pub(super) fn temp_name(name: &str) -> String {
+    temp_name_cut(name, MAX_COMPONENT_BYTES - TEMP_OVERHEAD)
+}
+
+/// The dot, the dot, 16 hex digits and `.tmp`.
+const TEMP_OVERHEAD: usize = 1 + 1 + 16 + 4;
+
+/// The stem kept when a file system's name limit is below the default (N1): the temp name is then at most 38
+/// bytes, and still has the `.<name'>.<16 hex>.tmp` form that `is_temp_name` knows.
+const SHORT_STEM: usize = 16;
+
+/// [`temp_name`] with `name'` cut to at most `max_stem` bytes.
+fn temp_name_cut(name: &str, max_stem: usize) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    // The dot, the dot, 16 hex digits and `.tmp`.
-    const OVERHEAD: usize = 1 + 1 + 16 + 4;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(0));
     let salt = nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(40);
     let token = RandomState::new().hash_one(salt);
-    let mut keep = name.len().min(MAX_COMPONENT_BYTES - OVERHEAD);
+    let mut keep = name.len().min(max_stem);
     while !name.is_char_boundary(keep) {
         keep -= 1;
     }
     format!(".{}.{token:016x}.tmp", &name[..keep])
 }
 
-/// Creates the temp file for `name` in `parent`, with `mode` (the umask applies), trying up to 8 names.
+#[cfg(test)]
+thread_local! {
+    static NAME_MAX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes a name longer than `limit` bytes fail with `ENAMETOOLONG` in the temp open on this thread, as on a file
+/// system with a small name limit (N1), until it is dropped.
+#[cfg(test)]
+pub(super) struct ForceNameMax;
+
+#[cfg(test)]
+impl ForceNameMax {
+    pub(super) fn on(limit: usize) -> Self {
+        NAME_MAX.with(|slot| slot.set(Some(limit)));
+        ForceNameMax
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceNameMax {
+    fn drop(&mut self) {
+        NAME_MAX.with(|slot| slot.set(None));
+    }
+}
+
+/// `openat` of the temp file, or `ENAMETOOLONG` when a test says the name is over the limit.
+fn open_temp(parent: &OwnedFd, temp: &str, flags: OFlags, mode: Mode) -> Result<OwnedFd, Errno> {
+    #[cfg(test)]
+    if NAME_MAX
+        .with(std::cell::Cell::get)
+        .is_some_and(|limit| temp.len() > limit)
+    {
+        return Err(Errno::NAMETOOLONG);
+    }
+    rustix::fs::openat(parent, temp, flags, mode)
+}
+
+/// Creates the temp file for `name` in `parent`, with `mode` (the umask applies), trying up to 8 names. On a
+/// file system whose name limit is below the name's own length plus the temp suffix (`ENAMETOOLONG`), the stem
+/// is cut short once and the open tried again (N1).
 fn create_temp(parent: &OwnedFd, name: &str, mode: Mode) -> Result<(OwnedFd, String), Fail> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut stem = MAX_COMPONENT_BYTES - TEMP_OVERHEAD;
     for _ in 0..8 {
-        let temp = temp_name(name);
-        match rustix::fs::openat(parent, temp.as_str(), flags, mode) {
+        let temp = temp_name_cut(name, stem);
+        match open_temp(parent, temp.as_str(), flags, mode) {
             Ok(fd) => return Ok((fd, temp)),
             Err(Errno::EXIST) => {}
+            Err(Errno::NAMETOOLONG) if stem > SHORT_STEM => stem = SHORT_STEM,
             Err(errno) => return Err(errno.into()),
         }
     }
@@ -886,6 +973,8 @@ fn commit_new(parent: &OwnedFd, temp: &str, name: &str) -> Result<(), CommitFail
     let mut strategy = forced.unwrap_or(Commit::NoReplace);
     loop {
         let may_fall = forced.is_none();
+        #[cfg(test)]
+        LAST_COMMIT.with(|slot| slot.set(Some(strategy)));
         match strategy {
             Commit::NoReplace => match sys::rename_noreplace(parent.as_fd(), temp, name) {
                 Ok(()) => return Ok(()),
@@ -1084,18 +1173,145 @@ pub(super) fn write(
     })
 }
 
+/// Whether a child on device `child` is on another mounted file system than its dir on device `dir` (D145).
+/// A pure predicate (H64).
+pub(super) fn is_other_mount(dir: i128, child: i128) -> bool {
+    dir != child
+}
+
+/// What a listed name is, from the mode of its `lstat`.
+fn entry_kind(mode: rustix::fs::RawMode) -> EntryKind {
+    match FileType::from_raw_mode(mode) {
+        FileType::RegularFile => EntryKind::File,
+        FileType::Directory => EntryKind::Dir,
+        FileType::Symlink => EntryKind::Symlink,
+        _ => EntryKind::Other,
+    }
+}
+
+/// The names of `dir`, as bytes, up to `MAX_DIR_NAMES`; and whether there were more. `.` and `..` are left out.
+fn read_names(dir: &SandboxDir) -> Result<(Vec<Vec<u8>>, bool), Fail> {
+    // `read_from` reads through a new descriptor, so the held fd keeps its own offset.
+    let reader = rustix::fs::Dir::read_from(dir.handle.fd())?;
+    let mut names = Vec::new();
+    let mut truncated = false;
+    for item in reader {
+        let item = item?;
+        let bytes = item.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if names.len() >= MAX_DIR_NAMES {
+            truncated = true;
+            break;
+        }
+        names.push(bytes.to_vec());
+    }
+    Ok((names, truncated))
+}
+
+/// The listing of `dir`: names sorted bytewise, the first `limit` kept, then lstat'ed (D162). The `lstat` cost
+/// is bounded by `limit`, and a name that is gone by then is left out. The order is deterministic only when the
+/// read cap (`MAX_DIR_NAMES`) did not cut the names: above it the kept names are an arbitrary subset (readdir
+/// order). A failing `statat` other than `ENOENT` (for example `EACCES`) fails the whole listing as `Io`, and when
+/// the real path is unavailable the real-path deny is skipped (CR-4).
+fn list(dir: &SandboxDir, limit: usize) -> Result<Listing, Fail> {
+    let (mut names, mut truncated) = read_names(dir)?;
+    names.sort_unstable();
+    if names.len() > limit {
+        names.truncate(limit);
+        truncated = true;
+    }
+    #[cfg(test)]
+    fire(Point::AfterNames, "");
+    let mut entries = Vec::with_capacity(names.len());
+    for bytes in names {
+        let stat = match rustix::fs::statat(
+            dir.handle.fd(),
+            bytes.as_slice(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(errno) => return Err(errno.into()),
+        };
+        let lossy = String::from_utf8_lossy(&bytes).into_owned();
+        let name = String::from_utf8(bytes).ok();
+        let mut path: Vec<&str> = dir.full.iter().map(String::as_str).collect();
+        path.push(&lossy);
+        let kind = entry_kind(stat.st_mode);
+        entries.push(DirEntry {
+            display_name: display::escape_capped(&lossy),
+            size: if kind == EntryKind::File {
+                u64::try_from(stat.st_size).unwrap_or(0)
+            } else {
+                0
+            },
+            // The rule a read would hit, on the full path (S-H1).
+            denied: deny::evaluate(&path, Op::Read, &dir.handle.protected),
+            other_mount: is_other_mount(dir.handle.dev(), i128::from(stat.st_dev)),
+            is_temp: name.as_deref().is_some_and(is_temp_name),
+            name,
+            kind,
+        });
+    }
+    Ok(Listing { entries, truncated })
+}
+
 /// The listing of `dir`: names sorted bytewise, the first `limit` kept, then lstat'ed (D162).
 pub(super) fn entries(dir: &SandboxDir, limit: usize) -> Result<Listing, SandboxError> {
     counter::bump("entries");
-    let _ = (dir, limit);
-    Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 6)
+    list(dir, limit).map_err(|fail| fail.error(Op::List, &dir.handle.below.join("/")))
 }
 
-/// Opens the child `name` of `dir`, as a directory or a file according to `how` (`Dir` or `Read`).
+/// Opens the child `name` of `dir` on the held fd: the file or the directory, with no link followed, on the
+/// same device as `dir`, and then the checks of any open.
+fn open_child_fd(
+    dir: &SandboxDir,
+    name: &str,
+    how: How,
+    rest: &Rest,
+    input: &str,
+) -> Result<Resolved, Fail> {
+    let mut below = dir.handle.below.clone();
+    below.push(name.to_owned());
+    let fd = match how {
+        How::Read => open_final_file(dir.handle.fd(), name)?,
+        How::Dir => open_component(dir.handle.fd(), name, OFlags::empty())?,
+        How::WriteParent { .. } => return Err(Fail::Kind(SandboxErrorKind::Internal)),
+    };
+    // A child on another mounted file system is not opened (D145). The dir's own path may cross one.
+    let stat = rustix::fs::fstat(&fd)?;
+    if is_other_mount(dir.handle.dev(), i128::from(stat.st_dev)) {
+        return Err(Fail::Kind(SandboxErrorKind::MountBoundary));
+    }
+    match how {
+        How::Read => finish_file(fd, &dir.entry, &below, rest, input),
+        _ => finish_dir(fd, &dir.entry, &below, rest, input),
+    }
+}
+
+/// Opens the child `name` of `dir`, as a directory or a file according to `how` (`Dir` or `Read`). The name
+/// passes `check_child`, and the deny runs on the dir's full components plus the name, before any open, in
+/// `lexical::mint_child`, the only place a permit is made (N2). The permit that opening needs carries the op, so
+/// a write through a dir must mint again with a write op.
 pub(super) fn open_child(dir: &SandboxDir, name: &str, how: How) -> Result<Resolved, SandboxError> {
+    let op = match how {
+        How::Read => Op::Read,
+        How::Dir | How::WriteParent { .. } => Op::Open,
+    };
+    let rest = lexical::mint_child(&dir.full, name, op, Arc::clone(&dir.handle.protected))?;
+    // Counted only once the name is allowed: a refused name never reaches the resolver (H39c).
     counter::bump("open_child");
-    let _ = (dir, name, how);
-    Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 6)
+    let input = dir
+        .handle
+        .below
+        .iter()
+        .map(String::as_str)
+        .chain([name])
+        .collect::<Vec<_>>()
+        .join("/");
+    open_child_fd(dir, name, how, &rest, &input).map_err(|fail| fail.error(op, &input))
 }
 
 /// The platform layer of a unix that is neither Linux, Android nor an Apple target: every open walks, there is

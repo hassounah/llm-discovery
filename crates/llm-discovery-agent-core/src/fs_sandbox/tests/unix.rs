@@ -9,12 +9,13 @@
 
 use std::fs;
 use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tempfile::TempDir;
 
@@ -23,13 +24,13 @@ use super::super::deny::ProtectedSet;
 use super::super::error::{DenyKind, Op, SandboxErrorKind as K};
 use super::super::permit::Rest;
 use super::super::unix::{
-    self, Commit, ForceCommit, ForceSpecial, ForceWalk, Point, RaceHook, RealPathOverride,
-    check_target, fsync_is_best_effort, link_unsupported, noreplace_unsupported,
+    self, Commit, ForceCommit, ForceNameMax, ForceSpecial, ForceWalk, Point, RaceHook,
+    RealPathOverride, check_target, fsync_is_best_effort, link_unsupported, noreplace_unsupported,
     open_refused_for_type, over_bound, real_matches, resolve, temp_name,
 };
 use super::super::{
-    Expect, How, MAX_COMPONENT_BYTES, MAX_DISPLAY_BYTES, MAX_NEW_DIRS, Resolved, SandboxError,
-    WriteOptions, WriteOutcome, WriteReport, is_temp_name,
+    EntryKind, Expect, How, MAX_COMPONENT_BYTES, MAX_DISPLAY_BYTES, MAX_NEW_DIRS, Resolved,
+    SandboxDir, SandboxError, WriteOptions, WriteOutcome, WriteReport, is_temp_name,
 };
 
 /// A temp dir (canonical) with a canonical base dir `root` inside it, and `outside` next to it holding a marker.
@@ -457,7 +458,7 @@ fn the_write_parent_is_the_dir_that_holds_the_target() {
 }
 
 #[test]
-fn the_post_open_real_path_deny_refuses_a_protected_dir() {
+fn h80b_the_post_open_real_path_deny_refuses_a_protected_dir() {
     if !Path::new("/proc/self/fd").exists() && !cfg!(target_vendor = "apple") {
         return;
     }
@@ -706,6 +707,441 @@ fn h80_the_comparator_compares_component_wise() {
         true
     ));
     assert!(real_matches(&[], &[], &[], false));
+}
+
+// Step 6: the listing and the children of a dir.
+
+/// The dir `parts` below the entry, as a `SandboxDir` (no protected dirs).
+fn listing_dir(fx: &Fx, parts: &[&str]) -> SandboxDir {
+    match resolve(&fx.base, &rest(parts), How::Dir).unwrap() {
+        Resolved::Dir(dir) => dir,
+        other => panic!("not a dir: {other:?}"),
+    }
+}
+
+fn child_kind(dir: &SandboxDir, name: &str, how: How) -> K {
+    unix::open_child(dir, name, how).unwrap_err().kind()
+}
+
+fn names(dir: &SandboxDir, limit: usize) -> Vec<String> {
+    unix::entries(dir, limit)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.display_name().to_owned())
+        .collect()
+}
+
+#[test]
+fn h65_a_listing_has_kinds_sizes_and_flags() {
+    let fx = Fx::new();
+    fx.write("d/file.txt", b"12345");
+    fx.write("d/.env", b"KEY=1");
+    fx.write("d/.note.0123456789abcdef.tmp", b"t");
+    fs::create_dir(fx.root.join("d/sub")).unwrap();
+    symlink(&fx.outside, fx.root.join("d/link")).unwrap();
+    let made = Command::new("mkfifo").arg(fx.root.join("d/pipe")).status();
+    let has_fifo = made.is_ok_and(|status| status.success());
+    let non_utf8 = std::ffi::OsStr::from_bytes(b"bad\xffname");
+    let has_bad =
+        cfg!(target_os = "linux") && fs::write(fx.root.join("d").join(non_utf8), b"x").is_ok();
+    let dir = listing_dir(&fx, &["d"]);
+    let listing = unix::entries(&dir, 100).unwrap();
+    assert!(!listing.truncated);
+    let find = |name: &str| {
+        listing
+            .entries
+            .iter()
+            .find(|e| e.name() == Some(name))
+            .unwrap()
+    };
+    assert_eq!(
+        (find("file.txt").kind(), find("file.txt").size()),
+        (EntryKind::File, 5)
+    );
+    assert_eq!(find("sub").kind(), EntryKind::Dir);
+    assert_eq!(find("sub").size(), 0);
+    // A link is listed as a link and never followed.
+    assert_eq!(find("link").kind(), EntryKind::Symlink);
+    assert_eq!(find(".env").denied(), Some(DenyKind::Secret));
+    assert_eq!(find("file.txt").denied(), None);
+    assert!(find(".note.0123456789abcdef.tmp").is_temp());
+    assert!(!find("file.txt").is_temp());
+    assert!(listing.entries.iter().all(|e| !e.other_mount()));
+    if has_fifo {
+        assert_eq!(find("pipe").kind(), EntryKind::Other);
+    }
+    if has_bad {
+        let bad = listing.entries.iter().find(|e| e.name().is_none()).unwrap();
+        assert!(
+            bad.display_name().starts_with("bad"),
+            "{}",
+            bad.display_name()
+        );
+    }
+    // A link child is refused when it is opened.
+    assert_eq!(child_kind(&dir, "link", How::Dir), K::Symlink);
+    assert_eq!(child_kind(&dir, "link", How::Read), K::Symlink);
+}
+
+#[test]
+fn h65c_the_listing_is_bytewise_sorted_bounded_and_stable() {
+    let fx = Fx::new();
+    for i in 0..50 {
+        fx.write(&format!("d/f{:02}", (i * 7) % 50), b"x");
+    }
+    fx.write("d/Zed", b"x");
+    let dir = listing_dir(&fx, &["d"]);
+    let first = names(&dir, 10);
+    assert_eq!(first, names(&dir, 10), "the same first 10 twice");
+    // Bytewise: an uppercase name sorts before the lowercase ones.
+    assert_eq!(first[0], "Zed");
+    assert_eq!(
+        first[1..],
+        [
+            "f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08"
+        ]
+    );
+    let cut = unix::entries(&dir, 10).unwrap();
+    assert!(cut.truncated);
+    assert_eq!(cut.entries.len(), 10);
+    let all = unix::entries(&dir, 51).unwrap();
+    assert!(!all.truncated);
+    assert_eq!(all.entries.len(), 51);
+    assert_eq!(unix::entries(&dir, 0).unwrap().entries.len(), 0);
+    assert!(unix::entries(&dir, 0).unwrap().truncated);
+}
+
+#[test]
+fn an_empty_dir_lists_nothing_and_a_name_that_vanishes_is_left_out() {
+    let fx = Fx::new();
+    fs::create_dir(fx.root.join("e")).unwrap();
+    let dir = listing_dir(&fx, &["e"]);
+    let listing = unix::entries(&dir, 10).unwrap();
+    assert!(listing.entries.is_empty() && !listing.truncated);
+    // The entry dir itself lists, too.
+    fx.write("top", b"x");
+    assert_eq!(names(&listing_dir(&fx, &[]), 10), ["e", "top"]);
+}
+
+/// A name that is read and then removed before it is stat'ed is left out, and that is not a truncation.
+#[test]
+fn a_name_that_vanishes_between_the_read_and_the_stat_is_left_out() {
+    let fx = Fx::new();
+    for name in ["a", "b", "c"] {
+        fx.write(&format!("d/{name}"), b"x");
+    }
+    let dir = listing_dir(&fx, &["d"]);
+    let victim = fx.root.join("d/b");
+    let _hook = RaceHook::on(move |point, _| {
+        if point == Point::AfterNames {
+            let _ = fs::remove_file(&victim);
+        }
+    });
+    let listing = unix::entries(&dir, 10).unwrap();
+    let got: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|e| e.display_name().to_owned())
+        .collect();
+    assert_eq!(got, ["a", "c"]);
+    assert!(!listing.truncated);
+}
+
+#[test]
+fn h65b_a_child_name_is_one_plain_component() {
+    let fx = Fx::new();
+    fx.write("d/ok", b"x");
+    let dir = listing_dir(&fx, &["d"]);
+    for how in [How::Dir, How::Read] {
+        assert_eq!(child_kind(&dir, "", how), K::Empty);
+        assert_eq!(child_kind(&dir, ".", how), K::Alias);
+        assert_eq!(child_kind(&dir, "..", how), K::ParentComponent);
+        assert_eq!(child_kind(&dir, "a/b", how), K::Alias);
+        assert_eq!(child_kind(&dir, "a\0", how), K::ControlCharacter);
+        assert_eq!(child_kind(&dir, "~", how), K::Tilde);
+    }
+}
+
+/// H39c at the child: a refused name (syntax or deny) never reaches the resolver, so the counter stays 0; a
+/// good name is counted once, as `open_child`.
+#[test]
+fn h65d_a_refused_child_name_leaves_the_resolver_counter_at_zero() {
+    let fx = Fx::new();
+    fx.write("d/ok", b"x");
+    fx.write("d/.env", b"KEY=1");
+    fx.write(".config/gh/hosts.yml", b"token");
+    let dir = listing_dir(&fx, &["d"]);
+    let config = listing_dir(&fx, &[".config"]);
+    counter::reset();
+    assert_eq!(
+        child_kind(&dir, ".env", How::Read),
+        K::Denied(DenyKind::Secret)
+    );
+    assert_eq!(child_kind(&dir, "..", How::Dir), K::ParentComponent);
+    assert_eq!(
+        child_kind(&config, "gh", How::Dir),
+        K::Denied(DenyKind::Secret)
+    );
+    assert_eq!(counter::count(), 0, "{:?}", counter::sites());
+    assert!(unix::open_child(&dir, "ok", How::Read).is_ok());
+    assert_eq!(counter::sites(), ["open_child"]);
+}
+
+#[test]
+fn a_child_is_opened_below_the_held_dir_as_a_file_or_a_dir() {
+    let fx = Fx::new();
+    fx.write("d/f.txt", b"child");
+    fx.write("d/sub/deep.txt", b"deeper");
+    let dir = listing_dir(&fx, &["d"]);
+    let Resolved::File(mut file) = unix::open_child(&dir, "f.txt", How::Read).unwrap() else {
+        panic!("not a file");
+    };
+    assert_eq!(file.relative(), "d/f.txt");
+    assert_eq!(file.read_capped(100).unwrap().bytes, b"child");
+    let Resolved::Dir(sub) = unix::open_child(&dir, "sub", How::Dir).unwrap() else {
+        panic!("not a dir");
+    };
+    assert_eq!((sub.relative(), sub.depth()), ("d/sub", 2));
+    assert!(sub.entry().same_identity(&fx.base));
+    // A grandchild resolves through the child's own fd and path.
+    let Resolved::File(mut deep) = unix::open_child(&sub, "deep.txt", How::Read).unwrap() else {
+        panic!("not a file");
+    };
+    assert_eq!(deep.relative(), "d/sub/deep.txt");
+    assert_eq!(deep.read_capped(100).unwrap().bytes, b"deeper");
+    // The wrong kind, and a missing name.
+    assert_eq!(child_kind(&dir, "f.txt", How::Dir), K::NotADirectory);
+    assert_eq!(child_kind(&dir, "sub", How::Read), K::NotRegular);
+    assert_eq!(child_kind(&dir, "nope", How::Read), K::NotFound);
+    assert_eq!(child_kind(&dir, "nope", How::Dir), K::NotFound);
+    // The error echoes the path of the child, never a host path.
+    let text = unix::open_child(&dir, "nope", How::Read)
+        .unwrap_err()
+        .to_string();
+    assert!(text.starts_with("d/nope: refused"), "{text}");
+    assert!(!text.contains(fx.top.to_str().unwrap()), "{text}");
+}
+
+#[test]
+fn a_child_swapped_for_a_link_after_the_listing_is_refused() {
+    let fx = Fx::new();
+    fx.write("d/f", b"inside");
+    fs::write(fx.outside.join("f"), MARKER).unwrap();
+    let dir = listing_dir(&fx, &["d"]);
+    assert_eq!(names(&dir, 10), ["f"]);
+    fs::remove_file(fx.root.join("d/f")).unwrap();
+    symlink(fx.outside.join("f"), fx.root.join("d/f")).unwrap();
+    assert_eq!(child_kind(&dir, "f", How::Read), K::Symlink);
+}
+
+#[test]
+fn a_listing_still_works_when_the_dir_was_moved_because_the_fd_is_held() {
+    let fx = Fx::new();
+    fx.write("d/f", b"x");
+    let dir = listing_dir(&fx, &["d"]);
+    fs::rename(fx.root.join("d"), fx.root.join("moved")).unwrap();
+    // The held fd still lists the dir, and a child opens from it; the real path no longer says `d/f`, so the
+    // post-open check refuses it (it is no longer where the model named it).
+    assert_eq!(names(&dir, 10), ["f"]);
+    if Path::new("/proc/self/fd").exists() || cfg!(target_vendor = "apple") {
+        assert_eq!(child_kind(&dir, "f", How::Read), K::Alias);
+    }
+}
+
+/// H38b (S-H1): a protected dir reached through the children of a `SandboxDir`.
+#[test]
+fn h38b_a_protected_dir_is_listed_as_denied_and_refused_when_opened() {
+    let fx = Fx::new();
+    fx.write(".config/app/secret.txt", b"settings");
+    fx.write(".config/other/f", b"fine");
+    let mut protected_dir: Vec<String> = fx
+        .base
+        .components()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    protected_dir.extend([".config".to_owned(), "app".to_owned()]);
+    let set = Arc::new(ProtectedSet::new([protected_dir]));
+    let permit = Rest::mint(
+        &["unrelated", ".config"],
+        vec![".config".to_owned()],
+        Op::Open,
+        set,
+    )
+    .unwrap();
+    let Resolved::Dir(dir) = resolve(&fx.base, &permit, How::Dir).unwrap() else {
+        panic!("not a dir");
+    };
+    let listing = unix::entries(&dir, 10).unwrap();
+    let denied: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|e| (e.display_name().to_owned(), e.denied()))
+        .collect();
+    assert_eq!(
+        denied,
+        [
+            ("app".to_owned(), Some(DenyKind::Protected)),
+            ("other".to_owned(), None)
+        ]
+    );
+    assert_eq!(
+        child_kind(&dir, "app", How::Dir),
+        K::Denied(DenyKind::Protected)
+    );
+    assert!(unix::open_child(&dir, "other", How::Dir).is_ok());
+}
+
+/// A child is denied on the dir's full components plus the name, never on the name alone (CR-3 N2).
+#[test]
+fn the_deny_on_a_child_sees_the_dirs_own_components() {
+    let fx = Fx::new();
+    // `.config/gh` is a secret only as a sequence: `gh` alone is an ordinary name.
+    fx.write(".config/gh/hosts.yml", b"token");
+    fx.write(".config/other/f", b"fine");
+    let dir = listing_dir(&fx, &[".config"]);
+    let listing = unix::entries(&dir, 10).unwrap();
+    let denied: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|e| (e.display_name().to_owned(), e.denied()))
+        .collect();
+    assert_eq!(
+        denied,
+        [
+            ("gh".to_owned(), Some(DenyKind::Secret)),
+            ("other".to_owned(), None)
+        ]
+    );
+    assert_eq!(
+        child_kind(&dir, "gh", How::Dir),
+        K::Denied(DenyKind::Secret)
+    );
+    assert!(unix::open_child(&dir, "other", How::Dir).is_ok());
+    // The same name in a dir that does not make it a sequence is fine.
+    fx.write("plain/gh/f", b"x");
+    let plain = listing_dir(&fx, &["plain"]);
+    assert!(unix::open_child(&plain, "gh", How::Dir).is_ok());
+}
+
+#[test]
+fn h64_the_mount_boundary_stops_a_child_on_another_device() {
+    assert!(!unix::is_other_mount(5, 5));
+    assert!(unix::is_other_mount(5, 6));
+    let fx = Fx::new();
+    fx.write("d/f", b"x");
+    fs::create_dir(fx.root.join("d/sub")).unwrap();
+    let dir = listing_dir(&fx, &["d"]);
+    assert!(unix::open_child(&dir, "f", How::Read).is_ok());
+    // The dir is recorded on another device than its children: a child is on a "mount" below it.
+    let SandboxDir {
+        handle,
+        entry,
+        relative,
+        full,
+        depth,
+    } = dir;
+    let other = SandboxDir {
+        handle: handle.with_dev(-1),
+        entry,
+        relative,
+        full,
+        depth,
+    };
+    assert_eq!(child_kind(&other, "f", How::Read), K::MountBoundary);
+    assert_eq!(child_kind(&other, "sub", How::Dir), K::MountBoundary);
+    assert!(
+        unix::entries(&other, 10)
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| e.other_mount())
+    );
+}
+
+#[test]
+fn the_listing_entries_are_counted() {
+    let fx = Fx::new();
+    fx.write("d/f", b"x");
+    let dir = listing_dir(&fx, &["d"]);
+    counter::reset();
+    let _ = unix::entries(&dir, 1).unwrap();
+    let _ = unix::open_child(&dir, "f", How::Read).unwrap();
+    assert_eq!(counter::sites(), ["entries", "open_child"]);
+}
+
+/// H55 on the walk only (PS-H4): a dir flips between a real dir and a link to an outside dir while the walk
+/// reads through it and opens a write parent through it. No outside byte may be read, and the outside dir may
+/// never gain the file the writer makes.
+#[test]
+fn h55_walk_race() {
+    let fx = Fx::new();
+    fx.write("real/f", b"inside");
+    fs::write(fx.outside.join("f"), MARKER).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let flipper = {
+        let (root, outside, done) = (fx.root.clone(), fx.outside.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let (a, real) = (root.join("a"), root.join("real"));
+            fs::rename(&real, &a).unwrap();
+            for _ in 0..2000 {
+                // a (dir) -> link
+                fs::rename(&a, &real).unwrap();
+                symlink(&outside, &a).unwrap();
+                // link -> a (dir)
+                fs::remove_file(&a).unwrap();
+                fs::rename(&real, &a).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        })
+    };
+    let pinned = fs::File::open(&fx.root).unwrap();
+    let parts = ["a".to_owned(), "f".to_owned()];
+    let (mut read_ok, mut parent_ok) = (0_u32, 0_u32);
+    // Control: with `a` a link, both walks refuse it, deterministically (before the flipper is relevant).
+    {
+        let control = fx.top.join("control");
+        fs::create_dir(&control).unwrap();
+        symlink(&fx.outside, control.join("a")).unwrap();
+        let held = fs::File::open(&control).unwrap();
+        let _walk = ForceWalk::on();
+        assert!(unix::walk_read(held.as_fd(), &parts).is_err());
+        assert!(unix::walk_parent(held.as_fd(), &parts).is_err());
+    }
+    while !done.load(Ordering::SeqCst) {
+        let _walk = ForceWalk::on();
+        if let Ok(fd) = unix::walk_read(pinned.as_fd(), &parts) {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut fs::File::from(fd), &mut bytes).unwrap();
+            assert_eq!(bytes, b"inside", "an outside byte was read");
+            read_ok += 1;
+        }
+        if let Ok((parent, name)) = unix::walk_parent(pinned.as_fd(), &parts) {
+            let made = rustix::fs::openat(
+                &parent,
+                "g",
+                rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL,
+                rustix::fs::Mode::from_bits_truncate(0o600),
+            );
+            if made.is_ok() {
+                // Before the unlink: a parent that escaped into `outside` shows `g` there.
+                assert!(
+                    !fx.outside.join("g").exists(),
+                    "the writer's file landed outside"
+                );
+                rustix::fs::unlinkat(&parent, "g", rustix::fs::AtFlags::empty()).unwrap();
+            }
+            assert_eq!(name, "f");
+            parent_ok += 1;
+        }
+        assert!(
+            !fx.outside.join("g").exists(),
+            "the outside dir gained a file"
+        );
+    }
+    flipper.join().unwrap();
+    assert!(read_ok + parent_ok > 0, "the race never let a walk through");
 }
 
 // Step 5: the atomic write.
@@ -1034,6 +1470,8 @@ fn h62_each_commit_strategy_creates_a_file_with_a_plain_mode_and_no_temp() {
             "{strategy:?}"
         );
         assert!(temps(&fx.root).is_empty(), "{strategy:?}");
+        // The override picked the strategy that ran, and none other.
+        assert_eq!(unix::last_commit(), Some(strategy), "{strategy:?}");
         // A replace does not go through the new-file commit, and works the same under each override.
         let report = put(&fx, &["new.txt"], b"more", &WriteOptions::new()).unwrap();
         assert_eq!(report.outcome, WriteOutcome::Overwrote { old_size: 4 });
@@ -1260,22 +1698,58 @@ fn t2_a_level_made_by_someone_else_is_not_counted_against_the_bounds() {
 #[test]
 fn h62b_the_umask_applies_to_a_new_file() {
     const CHILD: &str = "FS_SANDBOX_UMASK_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    // The child writes a sentinel after its assertion, so a child that ran no test (a renamed test) is caught.
+    if let Some(sentinel) = std::env::var_os(CHILD) {
         rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
         let fx = Fx::new();
         put(&fx, &["private.txt"], b"x", &WriteOptions::new()).unwrap();
         assert_eq!(mode_of(&fx.root.join("private.txt")), 0o600);
+        fs::write(sentinel, b"umask 077 checked").unwrap();
         return;
     }
     // The umask is process-wide, so the check runs in a child test process.
     let test = concat!(module_path!(), "::h62b_the_umask_applies_to_a_new_file");
     let test = test.split_once("::").unwrap().1;
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("sentinel");
     let status = Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture"])
-        .env(CHILD, "1")
+        .env(CHILD, &sentinel)
         .status()
         .unwrap();
     assert!(status.success(), "the child run failed");
+    assert_eq!(
+        fs::read(&sentinel).unwrap(),
+        b"umask 077 checked",
+        "the child did not run the check"
+    );
+}
+
+/// N1: on a file system with a small name limit, the temp name is retried with a short stem, and the write
+/// does not fail after the folders were made.
+#[test]
+fn n1_a_small_name_limit_gets_a_short_temp_name() {
+    let fx = Fx::new();
+    let long = "n".repeat(100);
+    {
+        let _limit = ForceNameMax::on(60);
+        let options = WriteOptions::new().with_create_dirs(true);
+        let report = put(&fx, &["a", &long], b"data", &options).unwrap();
+        assert_eq!(report.created_dirs, 1);
+        // An overwrite goes the same way.
+        put(&fx, &["a", &long], b"more", &WriteOptions::new()).unwrap();
+    }
+    assert_eq!(fs::read(fx.root.join("a").join(&long)).unwrap(), b"more");
+    assert!(temps(&fx.root).is_empty());
+    // A limit so small that even the short name does not fit is an error, with nothing left behind.
+    let _limit = ForceNameMax::on(10);
+    assert_eq!(
+        put(&fx, &["b"], b"x", &WriteOptions::new())
+            .unwrap_err()
+            .kind(),
+        K::Io
+    );
+    assert!(temps(&fx.root).is_empty());
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

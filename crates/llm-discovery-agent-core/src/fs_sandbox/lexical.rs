@@ -75,6 +75,27 @@ fn mint(
     Rest::mint(full, rest, op, protected).map_err(|error| error.with_input(input))
 }
 
+/// Mints the permit for the child `name` of an open dir (`SandboxDir::open_dir` and `open_file`): the name is
+/// checked as one component by the syntax rules of the platform, then the deny set runs on `dir_full` (the dir's
+/// folded components, entry first) plus the name. The permit's rest is `[name]`, so the resolver opens it below
+/// the dir's fd. This is the only other mint site besides `front` (the lead's ruling), so no resolver can build a
+/// permit of its own.
+///
+/// # Errors
+///
+/// The syntax refusal of a bad name, or `Denied` from the deny set. The error shows `name`.
+pub(super) fn mint_child(
+    dir_full: &[String],
+    name: &str,
+    op: Op,
+    protected: Arc<ProtectedSet>,
+) -> Result<Rest, SandboxError> {
+    syntax::check_child(name)?;
+    let mut full: Vec<&str> = dir_full.iter().map(String::as_str).collect();
+    full.push(name);
+    mint(&full, vec![name.to_owned()], op, protected, name)
+}
+
 /// Why a path in no entry was refused. Only these three can leave the outside branch, so a "tool only" kind
 /// (`NotADirectory`, `NotFound`, `Io`) cannot reach a model before a person has approved (PS-H3). No file
 /// system error ever leaves it: every error of the walk is absorbed into `Ok(Outside)`, or, when not even the

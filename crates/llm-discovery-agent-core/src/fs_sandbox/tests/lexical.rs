@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use super::super::canonical::{counter, probe};
-use super::super::lexical::{OutsideRefusal, Want};
+use super::super::lexical::{OutsideRefusal, Want, mint_child};
 use super::super::{eligible_components, is_root};
 use super::*;
 
@@ -1465,4 +1465,48 @@ fn a_checked_grant_round_trips_to_an_entry_for_always() {
             .standing(),
         Standing::Allowed
     );
+}
+
+#[test]
+fn a_child_permit_is_the_name_below_the_dir_after_the_syntax_and_deny_checks() {
+    let dir_full: Vec<String> = ["home", "u"].iter().map(|c| (*c).to_owned()).collect();
+    let set = Arc::new(Default::default());
+    let rest = mint_child(&dir_full, "notes.md", Op::Read, Arc::clone(&set)).unwrap();
+    assert_eq!(rest.components(), ["notes.md"]);
+    assert_eq!(rest.op(), Op::Read);
+    // The deny set sees the whole path: a secret name, and a name under a secret dir.
+    let denied = |full: &[String], name: &str, op| {
+        mint_child(full, name, op, Arc::clone(&set))
+            .unwrap_err()
+            .kind()
+    };
+    assert_eq!(
+        denied(&dir_full, ".env", Op::Read),
+        SandboxErrorKind::Denied(DenyKind::Secret)
+    );
+    let ssh: Vec<String> = ["home", "u", ".ssh"]
+        .iter()
+        .map(|c| (*c).to_owned())
+        .collect();
+    assert_eq!(
+        denied(&ssh, "config", Op::Read),
+        SandboxErrorKind::Denied(DenyKind::Secret)
+    );
+    // A write-only rule applies to the write op only.
+    assert!(mint_child(&dir_full, ".git", Op::Read, Arc::clone(&set)).is_ok());
+    assert_eq!(
+        denied(&dir_full, ".git", Op::Write),
+        SandboxErrorKind::Denied(DenyKind::AutoRun)
+    );
+    // A name that is not one plain component is refused by the syntax rules, and shown.
+    for (bad, want) in [
+        ("..", SandboxErrorKind::ParentComponent),
+        (".", SandboxErrorKind::Alias),
+        ("a/b", SandboxErrorKind::Alias),
+        ("~x", SandboxErrorKind::Tilde),
+        ("CREDEN~1.JSO", SandboxErrorKind::ShortName),
+    ] {
+        let error = mint_child(&dir_full, bad, Op::Read, Arc::clone(&set)).unwrap_err();
+        assert_eq!(error.kind(), want, "{bad}");
+    }
 }
