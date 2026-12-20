@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 /// The rows a job must run when `CI=true`: H64 on Linux, the Windows link rows and H66.
-const MUST_RUN_ON_CI: &[&str] = &["H64", "H45w", "H46w", "H47w", "H54w", "H66"];
+const MUST_RUN_ON_CI: &[&str] = &["H64", "H45w", "H46w", "H47w", "H54w", "H66", "H67"];
 
 /// Whether the job runs under CI.
 fn on_ci() -> bool {
@@ -769,8 +769,242 @@ mod policy {
     }
 }
 
+/// The Windows rows (step 7). The syntax rows go through `Sandbox::check` and run now. The rows that open or
+/// write through the tool are `#[ignore]`d until step 8 wires `open_file`, `open_dir` and `write_file`; step 8
+/// removes the `ignore`s, and `grep STUB(` finds them until then. A junction is made with `cmd /C mklink /J`,
+/// which needs no privilege; when it cannot be made the row skips, and under `CI=true` it fails instead.
+#[cfg(windows)]
 mod windows {
-    //! The Windows rows (step 7 fills this module).
+    use super::*;
+    use llm_discovery_agent_core::fs_sandbox::{DenyKind, WriteOptions};
+    use std::process::Command;
+
+    /// What the outside file holds. No error text may show it.
+    const MARKER: &str = "SECRETMARK-3b9e";
+
+    /// Makes the junction `link` to `target`; false when `mklink` fails.
+    fn junction(link: &Path, target: &Path) -> bool {
+        Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    /// A dir next to the root, with the marker file in it.
+    fn outside(fx: &Fixture) -> PathBuf {
+        let dir = fx.home.path().join("outside");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SECRET"), MARKER).unwrap();
+        dir
+    }
+
+    /// Asserts that `input` is refused by `check` with `kind`, with a template-shaped text.
+    fn refuses(fx: &Fixture, input: &str, kind: SandboxErrorKind) {
+        let error = fx
+            .sandbox(Access::ReadWrite)
+            .check(input, Access::Read)
+            .expect_err(input);
+        assert_eq!(error.kind(), kind, "{input:?}");
+        assert_template(&error, input, fx);
+    }
+
+    fn refuses_all(inputs: &[&str], kind: SandboxErrorKind) {
+        let fx = Fixture::new();
+        for input in inputs {
+            refuses(&fx, input, kind);
+        }
+    }
+
+    #[test]
+    fn h14_drive_relative() {
+        refuses_all(&["C:foo", "c:"], SandboxErrorKind::DriveRelative);
+    }
+
+    #[test]
+    fn h15_unc() {
+        refuses_all(&["\\\\srv\\s\\x", "//srv/s/x"], SandboxErrorKind::UncPath);
+    }
+
+    #[test]
+    fn h16_verbatim_and_device() {
+        refuses_all(
+            &[
+                "\\\\?\\C:\\x",
+                "\\\\.\\C:\\x",
+                "\\\\?\\UNC\\s\\x",
+                "\\\\.\\pipe\\x",
+                "\\??\\C:\\x",
+            ],
+            SandboxErrorKind::DevicePath,
+        );
+    }
+
+    #[test]
+    fn h17_alternate_data_streams() {
+        refuses_all(&["a.txt:secret", ".env::$DATA"], SandboxErrorKind::Colon);
+    }
+
+    #[test]
+    fn h18_reserved_names() {
+        refuses_all(
+            &[
+                "CON",
+                "nul.txt",
+                "Com1.log",
+                "COM\u{b9}",
+                "CONIN$",
+                "con .txt",
+                "a/AUX/b",
+            ],
+            SandboxErrorKind::ReservedName,
+        );
+    }
+
+    #[test]
+    fn h19_trailing_dot_or_space() {
+        refuses_all(
+            &[".env.", "a ", "dir./x"],
+            SandboxErrorKind::TrailingDotOrSpace,
+        );
+    }
+
+    #[test]
+    fn h20_invalid_characters() {
+        refuses_all(
+            &["a<b", "a|b", "a?b", "a*b", "a\"b"],
+            SandboxErrorKind::InvalidCharacter,
+        );
+    }
+
+    #[test]
+    fn h21_rooted_without_a_drive() {
+        refuses_all(&["\\x"], SandboxErrorKind::RootRelative);
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h45w_a_junction_below_the_entry_is_refused_and_never_followed() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        if !junction(&fx.root.path().join("l"), &outside) {
+            skip!("H45w", "mklink /J failed");
+        }
+        let error = fx.sandbox(Access::Read).open_file("l/SECRET").unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Symlink);
+        assert!(!error.to_string().contains(MARKER));
+        assert_template(&error, "l/SECRET", &fx);
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h46w_a_junction_as_the_final_component_is_refused_for_a_file_and_a_dir() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        fs::create_dir(fx.root.path().join("dir")).unwrap();
+        if !junction(&fx.root.path().join("dir").join("link"), &outside) {
+            skip!("H46w", "mklink /J failed");
+        }
+        let sandbox = fx.sandbox(Access::Read);
+        let file = sandbox.open_file("dir/link").unwrap_err();
+        assert_eq!(file.kind(), SandboxErrorKind::Symlink);
+        let dir = sandbox.open_dir("dir/link").unwrap_err();
+        assert_eq!(dir.kind(), SandboxErrorKind::Symlink);
+        assert!(!file.to_string().contains(MARKER) && !dir.to_string().contains(MARKER));
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h47w_a_write_through_a_junction_is_refused_and_leaves_the_outside_alone() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        if !junction(&fx.root.path().join("l"), &outside) {
+            skip!("H47w", "mklink /J failed");
+        }
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        for target in ["l/new", "l"] {
+            let error = sandbox
+                .write_file(target, b"overwritten", &WriteOptions::new())
+                .unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::Symlink, "{target}");
+        }
+        let names: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["SECRET"], "nothing new, and no temp file");
+        assert_eq!(fs::read_to_string(outside.join("SECRET")).unwrap(), MARKER);
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h54w_a_dir_swapped_for_a_junction_between_check_and_open_is_refused() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        fs::create_dir(fx.root.path().join("a")).unwrap();
+        fs::write(fx.root.path().join("a").join("f"), "inside").unwrap();
+        let sandbox = fx.sandbox(Access::Read);
+        sandbox.check("a/f", Access::Read).unwrap();
+        fs::rename(fx.root.path().join("a"), fx.root.path().join("a.old")).unwrap();
+        if !junction(&fx.root.path().join("a"), &outside) {
+            skip!("H54w", "mklink /J failed");
+        }
+        let error = sandbox.open_file("a/f").unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Symlink);
+        assert!(!error.to_string().contains(MARKER));
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h56_a_replaced_entry_dir_is_a_changed_root() {
+        let fx = Fixture::new();
+        fs::write(fx.root.path().join("f"), "x").unwrap();
+        let sandbox = fx.sandbox(Access::Read);
+        sandbox.open_file("f").unwrap();
+        let old = fx.root.path().with_extension("old");
+        fs::rename(fx.root.path(), &old).unwrap();
+        fs::create_dir(fx.root.path()).unwrap();
+        fs::write(fx.root.path().join("f"), "x").unwrap();
+        let error = sandbox.open_file("f").unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::RootChanged);
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h66_an_8_3_name_of_a_deny_file_is_refused_lexically() {
+        let fx = Fixture::new();
+        fs::write(fx.root.path().join("credentials.json"), "k").unwrap();
+        let error = fx
+            .sandbox(Access::Read)
+            .open_file("CREDEN~1.JSO")
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::ShortName);
+        assert_template(&error, "CREDEN~1.JSO", &fx);
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h67_a_junction_is_a_symlink() {
+        let fx = Fixture::new();
+        let outside = outside(&fx);
+        if !junction(&fx.root.path().join("j"), &outside) {
+            skip!("H67", "mklink /J failed");
+        }
+        let error = fx.sandbox(Access::Read).open_file("j/SECRET").unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Symlink);
+        assert!(!error.to_string().contains(MARKER));
+    }
+
+    #[test]
+    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
+    fn h68_ntfs_names_are_case_insensitive_for_the_deny_set() {
+        let fx = Fixture::new();
+        fs::write(fx.root.path().join(".env"), "k").unwrap();
+        let error = fx.sandbox(Access::Read).open_file(".ENV").unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+        assert_template(&error, ".ENV", &fx);
+    }
 }
 
 #[test]
@@ -825,6 +1059,6 @@ fn a_skip_of_a_row_that_may_skip_returns_with_a_note() {
 fn the_rows_that_must_run_on_ci_are_the_documented_ones() {
     assert_eq!(
         MUST_RUN_ON_CI,
-        ["H64", "H45w", "H46w", "H47w", "H54w", "H66"]
+        ["H64", "H45w", "H46w", "H47w", "H54w", "H66", "H67"]
     );
 }

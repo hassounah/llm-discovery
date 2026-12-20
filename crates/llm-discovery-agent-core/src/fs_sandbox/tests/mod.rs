@@ -5,6 +5,7 @@ mod deny;
 mod docs;
 mod lexical;
 mod message;
+mod portable;
 mod shape;
 mod syntax;
 #[cfg(unix)]

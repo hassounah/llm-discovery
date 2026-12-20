@@ -26,7 +26,9 @@ mod syntax;
 mod apple;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(not(unix))]
+// On unix the Windows resolver is compiled for its unit tests only: it is written on `std::fs`, so they run there.
+#[cfg(any(not(unix), test))]
+#[cfg_attr(unix, allow(dead_code))]
 mod portable;
 #[cfg(unix)]
 mod unix;
