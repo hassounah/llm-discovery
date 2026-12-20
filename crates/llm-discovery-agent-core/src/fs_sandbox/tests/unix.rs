@@ -1408,7 +1408,9 @@ fn w3_a_folder_sync_that_the_volume_cannot_do_is_ignored_and_a_real_error_is_not
 }
 
 /// W3: a folder that the user can write and search but not read (0o300) cannot be reopened for the sync; a
-/// write with new folders below it still works, as it did before folders were synced.
+/// write with new folders below it still works on Linux, as it did before folders were synced. On macOS the walk
+/// opens every folder `RDONLY` (there is no `O_PATH`, see `apple.rs`), so the walk itself gives
+/// `Io(PermissionDenied)` before any folder is made or synced: the same as before W3, not a W3 error.
 #[test]
 fn w3_a_folder_that_cannot_be_read_is_not_synced_and_not_an_error() {
     if rustix::process::geteuid().is_root() {
@@ -1420,9 +1422,21 @@ fn w3_a_folder_that_cannot_be_read_is_not_synced_and_not_an_error() {
     let options = WriteOptions::new().with_create_dirs(true);
     let result = put(&fx, &["wo", "n1", "n2", "f.txt"], b"ok", &options);
     fs::set_permissions(fx.root.join("wo"), fs::Permissions::from_mode(0o700)).unwrap();
-    let report = result.unwrap();
-    assert_eq!(report.created_dirs, 2);
-    assert_eq!(fs::read(fx.root.join("wo/n1/n2/f.txt")).unwrap(), b"ok");
+    if cfg!(target_vendor = "apple") {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), K::Io);
+        assert_eq!(
+            error.io_kind(),
+            Some(io::ErrorKind::PermissionDenied),
+            "{error}"
+        );
+        assert!(!fx.root.join("wo/n1").exists(), "nothing was made");
+        assert!(temps(&fx.root).is_empty());
+    } else {
+        let report = result.unwrap();
+        assert_eq!(report.created_dirs, 2);
+        assert_eq!(fs::read(fx.root.join("wo/n1/n2/f.txt")).unwrap(), b"ok");
+    }
 }
 
 /// W2 (B-H2): a failure before the commit stays an error and leaves the target alone.
