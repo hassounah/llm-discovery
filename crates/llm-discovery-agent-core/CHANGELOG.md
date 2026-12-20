@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-core-v0.1.1...llm-discovery-agent-core-v0.1.2) - 2026-12-20
+
+### Added
+
+- *(agent-core)* Fs_sandbox, a filesystem sandbox for agent file tools ([#36](https://github.com/hassounah/llm-discovery/pull/36))
+
 ## [0.1.1](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-core-v0.1.0...llm-discovery-agent-core-v0.1.1) - 2026-12-19
 
 ### Added

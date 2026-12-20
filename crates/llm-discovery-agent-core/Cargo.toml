@@ -1,6 +1,6 @@
 [package]
 name = "llm-discovery-agent-core"
-version = "0.1.1"
+version = "0.1.2"
 description = "A typed agent loop for self-hosted LLMs found by llm-discovery: tools, skills, approvals, budgets, context fitting and durable sessions (core crate; depend on `llm-discovery-agent` unless writing an extension)"
 edition.workspace = true
 rust-version = "1.97.1"
@@ -30,8 +30,8 @@ __test-support = ["blocking"]
 # Three parts on purpose. These equal the current local versions (D77); each line gains a
 # `# floor: X (addition, step)` marker in the commit that first uses an addition, and the
 # release PR raises the number to the marker.
-llm-discovery = { path = "../llm-discovery", version = "0.1.4", default-features = false } # floor: 0.1.3 (C-1; first use step 2.2)
-llm-discovery-client = { path = "../llm-discovery-client", version = "0.1.2" } # floor: 0.1.1 (A-1..A-6; first use step 2.1)
+llm-discovery = { path = "../llm-discovery", version = "0.1.5", default-features = false } # floor: 0.1.3 (C-1; first use step 2.2)
+llm-discovery-client = { path = "../llm-discovery-client", version = "0.1.3" } # floor: 0.1.1 (A-1..A-6; first use step 2.1)
 tokio = { version = "1.54", default-features = false, features = ["rt", "time", "sync", "macros"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
@@ -51,7 +51,7 @@ static_assertions = "1.1"
 tempfile = "3"
 unicode-general-category = "1"
 tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
-llm-discovery-client = { path = "../llm-discovery-client", version = "0.1.2", features = ["__test-support"] } # floor: 0.1.1 (A-5 `MockChatModel::with_token_count` and A-6; first use steps 3.4 and 2.2)
+llm-discovery-client = { path = "../llm-discovery-client", version = "0.1.3", features = ["__test-support"] } # floor: 0.1.1 (A-5 `MockChatModel::with_token_count` and A-6; first use steps 3.4 and 2.2)
 
 [[test]]
 name = "blocking"
