@@ -458,7 +458,9 @@ impl SandboxBuilder {
             // is better than a silent hole (L1).
             let unset = || SandboxError::construction(SandboxErrorKind::ProtectionUnset);
             // On Windows the root of a drive is `C:` and nothing more.
-            if lexical.is_empty() || (cfg!(windows) && lexical.len() == 1 && canonical::is_drive(&lexical[0])) {
+            if lexical.is_empty()
+                || (cfg!(windows) && lexical.len() == 1 && canonical::is_drive(&lexical[0]))
+            {
                 return Err(unset());
             }
             let (canonical, complete) = canonical_form(&lexical).ok_or_else(unset)?;
