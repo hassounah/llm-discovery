@@ -9,7 +9,7 @@ use super::super::syntax::{Flavor, parse};
 use super::super::{MAX_COMPONENT_BYTES, MAX_COMPONENTS, MAX_NEW_DIRS, MAX_PATH_BYTES};
 
 /// Every kind, in the order of the snapshots. A new variant must be added here and to [`sample`].
-pub(super) const ALL: [K; 43] = [
+pub(super) const ALL: [K; 41] = [
     K::Empty,
     K::TooLong,
     K::ComponentTooLong,
@@ -47,10 +47,8 @@ pub(super) const ALL: [K; 43] = [
     K::TooManyNewDirs,
     K::AlreadyExists,
     K::Changed,
+    K::TooLarge,
     K::NonUtf8,
-    K::NotAbsolute,
-    K::TooManyEntries,
-    K::ProtectionUnset,
     K::Internal,
     K::Io,
 ];
@@ -69,9 +67,6 @@ pub(super) fn sample(kind: K, input: &str) -> SandboxError {
         | K::TooManyComponents
         | K::ControlCharacter
         | K::NonUtf8
-        | K::NotAbsolute
-        | K::TooManyEntries
-        | K::ProtectionUnset
         | K::Internal => SandboxError::path(kind),
         K::Io => SandboxError::io(
             Op::Read,
@@ -109,7 +104,8 @@ pub(super) fn sample(kind: K, input: &str) -> SandboxError {
         | K::MultipleLinks
         | K::TooManyNewDirs
         | K::AlreadyExists
-        | K::Changed => SandboxError::input(kind, input),
+        | K::Changed
+        | K::TooLarge => SandboxError::input(kind, input),
     }
 }
 
@@ -123,9 +119,6 @@ fn echoes_input(kind: K) -> bool {
             | K::TooManyComponents
             | K::ControlCharacter
             | K::NonUtf8
-            | K::NotAbsolute
-            | K::TooManyEntries
-            | K::ProtectionUnset
             | K::Internal
     )
 }
@@ -151,7 +144,7 @@ fn snapshot_name(kind: K) -> String {
 
 #[test]
 fn the_list_of_kinds_is_complete_and_has_no_repeat() {
-    assert_eq!(ALL.len(), 43);
+    assert_eq!(ALL.len(), 41);
     for (i, a) in ALL.iter().enumerate() {
         assert!(!ALL[i + 1..].contains(a), "{a:?} is listed twice");
     }
@@ -227,6 +220,13 @@ fn every_text_has_the_template_shape() {
                 rest.starts_with("could not read it (permission denied). "),
                 "{rest}"
             );
+        } else if matches!(
+            kind,
+            K::NotFound | K::Changed | K::AlreadyExists | K::RootChanged
+        ) {
+            // An operational error says what happened. It is not a refusal, so it does not say "refused".
+            assert!(!rest.starts_with("refused"), "{kind:?}: {rest}");
+            assert!(!rest.contains("refused"), "{kind:?}: {rest}");
         } else {
             assert!(rest.starts_with("refused, "), "{kind:?}: {rest}");
         }
@@ -324,7 +324,7 @@ fn the_is_refusal_allow_list_holds_over_every_kind() {
         K::Io,
         K::Changed,
         K::AlreadyExists,
-        K::TooManyNewDirs,
+        K::RootChanged,
         K::Internal,
     ];
     for kind in ALL {

@@ -12,7 +12,8 @@ use std::fs;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 
 use llm_discovery_agent_core::fs_sandbox::{
-    Access, AllowedEntry, CanonicalDir, MAX_DISPLAY_BYTES, Sandbox, SandboxError, SandboxErrorKind,
+    Access, AllowedEntry, CanonicalDir, MAX_DISPLAY_BYTES, Sandbox, SandboxBuildErrorKind,
+    SandboxError, SandboxErrorKind,
 };
 use tempfile::TempDir;
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -155,9 +156,6 @@ fn is_unechoed(kind: SandboxErrorKind) -> bool {
             | SandboxErrorKind::TooManyComponents
             | SandboxErrorKind::ControlCharacter
             | SandboxErrorKind::NonUtf8
-            | SandboxErrorKind::NotAbsolute
-            | SandboxErrorKind::TooManyEntries
-            | SandboxErrorKind::ProtectionUnset
             | SandboxErrorKind::Internal
     )
 }
@@ -184,7 +182,8 @@ fn assert_template(error: &SandboxError, input: &str, fixture: &Fixture) {
         let at = text
             .rfind(": refused")
             .or_else(|| text.rfind(": could not"))
-            .unwrap_or_else(|| panic!("{text:?} has no `: refused` or `: could not`"));
+            .or_else(|| text.rfind(": it "))
+            .unwrap_or_else(|| panic!("{text:?} has no `: refused`, `: could not` or `: it `"));
         text[at..].to_owned()
     } else {
         assert!(
@@ -194,8 +193,11 @@ fn assert_template(error: &SandboxError, input: &str, fixture: &Fixture) {
         text[echoed.len()..].to_owned()
     };
     assert!(
-        rest.starts_with(": refused") || rest.starts_with(": could not"),
-        "{text:?}: after the input comes neither `: refused` nor `: could not`"
+        // A refusal says `refused`; an operational error (not found, changed, exists) says `it ...` (UX-M6).
+        rest.starts_with(": refused")
+            || rest.starts_with(": could not")
+            || rest.starts_with(": it "),
+        "{text:?}: after the input comes none of `: refused`, `: could not` and `: it `"
     );
     for marker in &fixture.markers {
         assert!(!rest.contains(marker.as_str()), "{text:?} leaks {marker}");
@@ -745,13 +747,19 @@ mod policy {
         let error = sandbox
             .with_entry(AllowedEntry::new(ssh.clone(), Access::Read))
             .unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+        assert_eq!(
+            error.kind(),
+            SandboxBuildErrorKind::EntryDenied(DenyKind::Secret)
+        );
         let built = Sandbox::builder(fx.root.clone())
             .entry(AllowedEntry::new(ssh, Access::Read))
             .no_protected_dirs()
             .build()
             .unwrap_err();
-        assert_eq!(built.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+        assert_eq!(
+            built.kind(),
+            SandboxBuildErrorKind::EntryDenied(DenyKind::Secret)
+        );
         // An entry under a protected dir.
         fs::create_dir_all(fx.root.path().join("cfg/inner")).unwrap();
         let inner = CanonicalDir::new(fx.root.path().join("cfg/inner")).unwrap();
@@ -762,13 +770,19 @@ mod policy {
         let error = guarded
             .with_entry(AllowedEntry::new(inner, Access::Read))
             .unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Protected));
+        assert_eq!(
+            error.kind(),
+            SandboxBuildErrorKind::EntryDenied(DenyKind::Protected)
+        );
         if cfg!(any(target_os = "linux", target_os = "android")) {
             let proc = CanonicalDir::new("/proc").unwrap();
             let error = sandbox
                 .with_entry(AllowedEntry::new(proc, Access::Read))
                 .unwrap_err();
-            assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::SystemDir));
+            assert_eq!(
+                error.kind(),
+                SandboxBuildErrorKind::EntryDenied(DenyKind::SystemDir)
+            );
         } else {
             skip!("H41", "the `/proc` part runs on Linux only");
         }
@@ -781,8 +795,9 @@ mod policy {
             .entry(AllowedEntry::new(fx.root.clone(), Access::Read))
             .build()
             .unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::ProtectionUnset);
-        assert_template(&error, "ignored", &fx);
+        assert_eq!(error.kind(), SandboxBuildErrorKind::ProtectionUnset);
+        // A build error is for the developer: it is not a `SandboxError` and has no template.
+        assert!(error.to_string().contains("no_protected_dirs"), "{error}");
     }
 
     #[test]
@@ -942,16 +957,10 @@ mod policy {
         let error = sandbox
             .with_entry(AllowedEntry::new(fresh, Access::ReadWrite))
             .unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::RootChanged);
-        // A construction error: it has no input, and its text names no host path (H70).
-        let text = error.to_string();
-        assert!(
-            text.starts_with("the path: refused, an allowed folder changed"),
-            "{text}"
-        );
-        for marker in &fx.markers {
-            assert!(!text.contains(marker.as_str()), "{text} leaks {marker}");
-        }
+        assert_eq!(error.kind(), SandboxBuildErrorKind::EntryReplaced);
+        // A build error is for the developer and names the folder the app gave.
+        assert!(error.path().is_some());
+        assert!(error.to_string().contains("replaced"), "{error}");
     }
 
     #[cfg(unix)]

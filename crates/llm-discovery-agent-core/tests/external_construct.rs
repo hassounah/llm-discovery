@@ -234,7 +234,8 @@ async fn the_file_store_and_its_settings_construct_from_outside() {
 #[cfg(feature = "fs-sandbox")]
 mod fs_sandbox_construct {
     use llm_discovery_agent_core::fs_sandbox::{
-        Access, AllowedEntry, CanonicalDir, Expect, Sandbox, SandboxErrorKind, WriteOptions,
+        Access, AllowedEntry, CanonicalDir, Expect, Sandbox, SandboxBuildError,
+        SandboxBuildErrorKind, SandboxError, SandboxErrorKind, WriteOptions,
     };
 
     #[test]
@@ -268,7 +269,29 @@ mod fs_sandbox_construct {
         let tmp = tempfile::tempdir().unwrap();
         let dir = CanonicalDir::new(tmp.path()).unwrap();
         let error = Sandbox::builder(dir).build().unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::ProtectionUnset);
+        assert_eq!(error.kind(), SandboxBuildErrorKind::ProtectionUnset);
+    }
+
+    /// A build error is for the developer: it names the path the app gave, and it is not a `SandboxError`.
+    #[test]
+    fn a_build_error_names_the_app_path_and_is_not_a_sandbox_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CanonicalDir::new(tmp.path()).unwrap();
+        let error = Sandbox::builder(dir)
+            .protect("not/absolute/app-config")
+            .build()
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxBuildErrorKind::NotAbsolute);
+        assert!(
+            error.to_string().contains("not/absolute/app-config"),
+            "{error}"
+        );
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(error);
+        assert!(boxed.downcast_ref::<SandboxError>().is_none());
+        assert!(boxed.downcast_ref::<SandboxBuildError>().is_some());
+        let missing = CanonicalDir::new(tmp.path().join("gone")).unwrap_err();
+        assert_eq!(missing.kind(), SandboxBuildErrorKind::Io);
+        assert!(missing.to_string().contains("gone"), "{missing}");
     }
 
     /// A stamp only comes from an open file, so `Expect::Unchanged` is built from a real read.

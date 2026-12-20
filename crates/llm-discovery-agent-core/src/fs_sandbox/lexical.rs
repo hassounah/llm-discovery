@@ -256,7 +256,7 @@ impl Sandbox {
         } else {
             let mut dir_path = entry.dir().path().to_path_buf();
             dir_path.extend(&rest[..existing_dirs]);
-            let dir = CanonicalDir::new(dir_path).map_err(|error| error.with_input(path))?;
+            let dir = CanonicalDir::open(&dir_path).map_err(|error| error.with_input(path))?;
             // L3: the walk saw no link, so `dir` must still be inside the entry; a link that appeared since
             // the walk is refused, and the deny set runs again on the canonical form.
             let comps = dir.components();
@@ -362,7 +362,7 @@ impl Sandbox {
         };
         let mut chosen = None;
         for len in (floor..=top).rev() {
-            match CanonicalDir::new(join_components(&canon[..len])) {
+            match CanonicalDir::open(&join_components(&canon[..len])) {
                 Ok(dir) => {
                     chosen = Some((dir, len));
                     break;

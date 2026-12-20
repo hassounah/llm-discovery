@@ -27,6 +27,13 @@ impl SandboxError {
         if self.kind == K::Io {
             return format!("{input}: {}", self.io_text());
         }
+        // An operational error says what happened and what to do, and is not a refusal (UX-M6).
+        if matches!(
+            self.kind,
+            K::NotFound | K::Changed | K::AlreadyExists | K::RootChanged
+        ) {
+            return format!("{input}: {}", self.reason());
+        }
         format!("{input}: refused, {}", self.reason())
     }
 
@@ -65,33 +72,31 @@ impl SandboxError {
                 "this is not a valid Windows file name{}. Use a plain name.",
                 self.rule_text()
             ),
-            K::ShortName => "short \"~1\" names are not accepted. Use the full name.".into(),
+            K::ShortName => "short \"~1\" names are not accepted. Ask the user to rename it.".into(),
             K::NotAllowed => "it is not in an allowed folder. Ask the user to allow it; do not try other paths to the same file.".into(),
             K::ReadOnly => "the folder is read-only for you. Ask the user for write access, or tell them the change.".into(),
             K::Denied(DenyKind::Secret) => "secret files are never readable or writable. Do not retry with another spelling; ask the user for the value you need.".into(),
             K::Denied(DenyKind::AutoRun) => "writing build, hook or start-up files is not allowed (reading is fine). Tell the user the change; they can apply it.".into(),
             K::Denied(DenyKind::SystemDir) => "system folders are never accessible. Tell the user what you need.".into(),
             K::Denied(DenyKind::Protected) => "this app's own settings are never accessible. Tell the user what you need.".into(),
-            K::Symlink => "a part of the path is a symbolic link, and links are not followed. Use the real path inside the allowed folder.".into(),
+            K::Symlink => "a part of the path is a symbolic link, and links are not followed. Tell the user, or ask them to place the file inside the allowed folder.".into(),
             K::ReparsePoint => "a part of the path is a link or cloud placeholder (reparse point) and is not followed. Tell the user it is a cloud or link placeholder and ask them to move it into the folder; do not try other paths.".into(),
             K::Alias => "the path names a file by another spelling. Use the exact name as listed.".into(),
             K::NotADirectory => "a part of the path is a file, not a folder. Check the path by listing the folder.".into(),
             K::NotFound => "it does not exist. Check the name by listing the folder.".into(),
-            K::NotRegular => "it is not a regular file (folder, pipe, socket or device). Give a file path.".into(),
+            K::NotRegular => "it is not a regular file (folder, pipe, socket or device). List a folder to see what it holds; give a file path to read.".into(),
             K::SpecialFilesystem => "kernel and device file systems are never readable. Tell the user what you need.".into(),
-            K::RootChanged => "an allowed folder changed on disk since it was allowed. Ask the user to allow it again.".into(),
-            K::MountBoundary => "it is on another mounted file system and listings do not cross mounts. Open it by its path instead.".into(),
+            K::RootChanged => "it is in an allowed folder that changed on disk since the user allowed it. Ask the user to allow it again.".into(),
+            K::MountBoundary => "it is on another mounted file system, which a listing does not enter. Tell the user.".into(),
             K::NotOwned => "the file belongs to another user and is not replaced. Write under a new name or tell the user.".into(),
             K::MultipleLinks => "the file has several hard links and is not replaced. Write under a new name or tell the user.".into(),
             K::TooManyNewDirs => format!(
                 "it needs more than {MAX_NEW_DIRS} new folders. Create a shallower path."
             ),
-            K::AlreadyExists => "it already exists. Read it first, or overwrite on purpose.".into(),
+            K::AlreadyExists => "it already exists. Read it, then replace it or choose another name.".into(),
+            K::TooLarge => "the content is over the write limit. Write a smaller file, or tell the user.".into(),
             K::Changed => "it changed since you read it. Read it again, then redo the edit.".into(),
             K::NonUtf8 => "a folder name is not valid UTF-8 and cannot be used. Tell the user the path; it cannot be opened by this tool.".into(),
-            K::NotAbsolute => format!("{MISBUILT} (a folder that must be absolute is not). Tell the user."),
-            K::TooManyEntries => format!("{MISBUILT} (too many allowed folders). Tell the user."),
-            K::ProtectionUnset => format!("{MISBUILT} (protected folders were not set). Tell the user."),
             K::Internal => format!("{MISBUILT} (an internal check failed). Tell the user."),
             // The caller handles `Io` before it asks for a reason.
             K::Io => self.io_text(),

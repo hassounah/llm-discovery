@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+mod build_error;
 mod canonical;
 mod deny;
 mod display;
@@ -45,8 +46,9 @@ use portable as platform;
 #[cfg(unix)]
 use unix as platform;
 
+pub use build_error::{SandboxBuildError, SandboxBuildErrorKind};
 pub use canonical::CanonicalDir;
-pub use error::{DenyKind, SandboxError, SandboxErrorKind};
+pub use error::{DenyKind, ErrorClass, SandboxError, SandboxErrorKind};
 pub use grant::{Grant, GrantScope};
 
 use error::Op;
@@ -232,7 +234,7 @@ impl Sandbox {
     pub fn for_dir(
         dir: impl AsRef<std::path::Path>,
         access: Access,
-    ) -> Result<Sandbox, SandboxError> {
+    ) -> Result<Sandbox, SandboxBuildError> {
         let dir = CanonicalDir::new(dir)?;
         Sandbox::builder(dir.clone())
             .entry(AllowedEntry::new(dir, access))
@@ -271,14 +273,18 @@ impl Sandbox {
     }
 
     /// Adds `entry`. A replacement for an entry with the same dir keeps the old identity, and fails with
-    /// `RootChanged` if the identities differ (D170).
+    /// `EntryReplaced` if the identities differ (D170).
     ///
     /// # Errors
     ///
-    /// `Denied` for a dir in or under a deny dir; `TooManyEntries` past [`MAX_ENTRIES`].
-    pub fn with_entry(&self, entry: AllowedEntry) -> Result<Sandbox, SandboxError> {
+    /// `EntryDenied` for a dir in or under a deny dir; `TooManyEntries` past [`MAX_ENTRIES`].
+    pub fn with_entry(&self, entry: AllowedEntry) -> Result<Sandbox, SandboxBuildError> {
+        let at = || Some(entry.dir().path());
         if let Some(kind) = deny::evaluate_dir(&entry.dir().components(), &self.protected_set()) {
-            return Err(SandboxError::construction(SandboxErrorKind::Denied(kind)));
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::EntryDenied(kind),
+                at(),
+            ));
         }
         let mut entries = self.inner.entries.clone();
         match entries.iter().position(|e| e.dir() == entry.dir()) {
@@ -286,13 +292,19 @@ impl Sandbox {
                 // A replacement keeps the identity recorded first (D170).
                 let old = &entries[index];
                 if !old.dir().same_identity(entry.dir()) {
-                    return Err(SandboxError::construction(SandboxErrorKind::RootChanged));
+                    return Err(SandboxBuildError::new(
+                        SandboxBuildErrorKind::EntryReplaced,
+                        at(),
+                    ));
                 }
                 entries[index] = AllowedEntry::new(old.dir().clone(), entry.access());
             }
             None => {
                 if entries.len() >= MAX_ENTRIES {
-                    return Err(SandboxError::construction(SandboxErrorKind::TooManyEntries));
+                    return Err(SandboxBuildError::new(
+                        SandboxBuildErrorKind::TooManyEntries,
+                        at(),
+                    ));
                 }
                 entries.push(entry);
             }
@@ -433,17 +445,18 @@ impl SandboxBuilder {
     ///
     /// `ProtectionUnset` when neither `protect` nor `no_protected_dirs` was called; then the errors of
     /// [`Sandbox::with_entry`] for each entry.
-    pub fn build(self) -> Result<Sandbox, SandboxError> {
+    pub fn build(self) -> Result<Sandbox, SandboxBuildError> {
         if self.protect.is_empty() && !self.no_protected {
-            return Err(SandboxError::construction(
-                SandboxErrorKind::ProtectionUnset,
+            return Err(SandboxBuildError::new(
+                SandboxBuildErrorKind::ProtectionUnset,
+                None,
             ));
         }
         let mut protected = Vec::new();
         for raw in self.protect {
-            let text = raw
-                .to_str()
-                .ok_or_else(|| SandboxError::construction(SandboxErrorKind::NonUtf8))?;
+            let text = raw.to_str().ok_or_else(|| {
+                SandboxBuildError::new(SandboxBuildErrorKind::NonUtf8, Some(&raw))
+            })?;
             let lexical: Vec<String> = canonical::split_components(text)
                 .into_iter()
                 .filter(|c| *c != ".")
@@ -451,19 +464,32 @@ impl SandboxBuilder {
                 .collect();
             // `protect` takes an absolute path with no `..`: a `..` could name a dir that the lexical
             // form does not.
-            if !raw.is_absolute() || lexical.iter().any(|c| c == "..") {
-                return Err(SandboxError::construction(SandboxErrorKind::NotAbsolute));
+            if !raw.is_absolute() {
+                return Err(SandboxBuildError::new(
+                    SandboxBuildErrorKind::NotAbsolute,
+                    Some(&raw),
+                ));
+            }
+            if lexical.iter().any(|c| c == "..") {
+                return Err(SandboxBuildError::new(
+                    SandboxBuildErrorKind::ParentComponent,
+                    Some(&raw),
+                ));
             }
             // A root, or a path no prefix of which can be resolved, would protect nothing; failing the build
             // is better than a silent hole (L1).
-            let unset = || SandboxError::construction(SandboxErrorKind::ProtectionUnset);
             // On Windows the root of a drive is `C:` and nothing more.
             if lexical.is_empty()
                 || (cfg!(windows) && lexical.len() == 1 && canonical::is_drive(&lexical[0]))
             {
-                return Err(unset());
+                return Err(SandboxBuildError::new(
+                    SandboxBuildErrorKind::ProtectRoot,
+                    Some(&raw),
+                ));
             }
-            let (canonical, complete) = canonical_form(&lexical).ok_or_else(unset)?;
+            let (canonical, complete) = canonical_form(&lexical).ok_or_else(|| {
+                SandboxBuildError::new(SandboxBuildErrorKind::ProtectUnresolvable, Some(&raw))
+            })?;
             protected.push(Protected {
                 lexical,
                 canonical,

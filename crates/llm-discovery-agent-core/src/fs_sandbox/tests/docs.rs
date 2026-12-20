@@ -21,9 +21,18 @@ fn has_own_check(kind: K) -> bool {
     )
 }
 
-/// The text after `<input>: refused, `: what the page's table holds.
+/// The text after `<input>: refused, `: what the page's table holds. `NotFound`, `Changed` and `AlreadyExists`
+/// have no `refused, `: the whole text after the input is the row.
 fn reason(error: &SandboxError, input: &str) -> String {
     let text = after_input(error, input);
+    let unrefused = matches!(
+        error.kind(),
+        K::NotFound | K::Changed | K::AlreadyExists | K::RootChanged
+    );
+    if unrefused {
+        assert!(!text.starts_with("refused"), "{text:?}");
+        return text;
+    }
     text.strip_prefix("refused, ")
         .unwrap_or_else(|| panic!("{text:?} is not a refusal"))
         .to_owned()
@@ -152,14 +161,20 @@ fn the_temp_name_refusal_text_is_on_the_page() {
     assert!(PAGE.contains(&format!("`{text}`")), "no row for {text}");
 }
 
-/// The page lists exactly the kinds for which `is_refusal` is false.
+/// The page lists exactly the kinds for which `is_refusal` is false, and says their class.
 #[test]
 fn the_is_refusal_list_matches_the_code() {
     let paragraph = PAGE
-        .split("[`SandboxError::is_refusal`]")
+        .split("[`SandboxError::class`]")
         .nth(1)
         .and_then(|rest| rest.split("\n\n").next())
-        .expect("the page has the is_refusal paragraph");
+        .expect("the page has the class paragraph");
+    assert!(
+        paragraph.contains("[`ErrorClass::Retryable`]")
+            && paragraph.contains("[`ErrorClass::Bug`]")
+            && paragraph.contains("[`ErrorClass::Refusal`]"),
+        "the paragraph names every class"
+    );
     let mut operational: Vec<String> = ALL
         .iter()
         .filter(|kind| !sample(**kind, INPUT).is_refusal())
@@ -210,7 +225,11 @@ fn the_page_keeps_its_limits_and_handoff_notes() {
         "An overwrite is checked against `Expect` just before a plain rename",
         "A write path may not name a temp-style file or folder",
         "Windows has no fd-relative open and is best-effort",
-        "`TooManyNewDirs` and `Internal`",
+        "`AlreadyExists` and `RootChanged` (the model can act on the text)",
+        "Four kinds are not refusals",
+        "retryable only when it depends on state that can change between calls",
+        "# Setup errors",
+        "never holds a path of the app, not even in `Debug`",
         "`source()` still returns it",
         "A denied name is still listed",
         "Only a [`SandboxDir`] stops at a mount",

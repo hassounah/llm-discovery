@@ -2,4 +2,4 @@
 source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
 expression: "sample(kind, \"src/notes.txt\").to_string()"
 ---
-src/notes.txt: refused, an allowed folder changed on disk since it was allowed. Ask the user to allow it again.
+src/notes.txt: it is in an allowed folder that changed on disk since the user allowed it. Ask the user to allow it again.

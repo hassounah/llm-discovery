@@ -238,10 +238,11 @@ mod file_store_paths {
 mod fs_sandbox_paths {
     use llm_discovery_agent::fs_sandbox::{
         Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind,
-        Expect, FileStamp, Grant, GrantScope, Listing, MAX_COMPONENT_BYTES, MAX_COMPONENTS,
-        MAX_DIR_NAMES, MAX_DISPLAY_BYTES, MAX_ENTRIES, MAX_NEW_DIRS, MAX_PATH_BYTES, Sandbox,
-        SandboxBuilder, SandboxDir, SandboxError, SandboxErrorKind, SandboxFile, Standing,
-        WriteOptions, WriteOutcome, WriteReport, is_temp_name,
+        ErrorClass, Expect, FileStamp, Grant, GrantScope, Listing, MAX_COMPONENT_BYTES,
+        MAX_COMPONENTS, MAX_DIR_NAMES, MAX_DISPLAY_BYTES, MAX_ENTRIES, MAX_NEW_DIRS,
+        MAX_PATH_BYTES, Sandbox, SandboxBuildError, SandboxBuildErrorKind, SandboxBuilder,
+        SandboxDir, SandboxError, SandboxErrorKind, SandboxFile, Standing, WriteOptions,
+        WriteOutcome, WriteReport, is_temp_name,
     };
 
     #[test]
@@ -261,6 +262,9 @@ mod fs_sandbox_paths {
         let _: Option<Listing> = None;
         let _: Option<Sandbox> = None;
         let _: Option<SandboxBuilder> = None;
+        let _: Option<SandboxBuildError> = None;
+        let _: Option<SandboxBuildErrorKind> = None;
+        let _: Option<ErrorClass> = None;
         let _: Option<SandboxDir> = None;
         let _: Option<SandboxError> = None;
         let _: Option<SandboxErrorKind> = None;

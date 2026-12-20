@@ -118,13 +118,13 @@ impl SandboxError {
         }
     }
 
-    /// A construction-time failure (`with_entry`, `build`, `protect`, `home`, `CanonicalDir::new`, `for_dir`):
-    /// `input` is `None`, so the text names no path (PU-C1, PS-H1).
+    /// A failure to open a folder on the model path (`CanonicalDir::open`): `input` is `None`, and the caller that
+    /// holds the model's text adds it. The setup calls return a `SandboxBuildError` instead (UX-H1).
     pub(super) fn construction(kind: SandboxErrorKind) -> Self {
         Self::bare(kind)
     }
 
-    /// A construction-time I/O failure (`CanonicalDir::new` on a dir that cannot be opened): like
+    /// An I/O failure of `CanonicalDir::open` on a dir that cannot be opened: like
     /// [`construction`](Self::construction) with `Io`, the `op` and the OS error kind. Added after the seam
     /// table was written, because `construction` has no way to carry them.
     pub(super) fn construction_io(op: Op, source: io::Error) -> Self {
@@ -148,25 +148,52 @@ impl SandboxError {
         self.kind
     }
 
-    /// False only for the operational kinds `NotFound`, `Io`, `Changed`, `AlreadyExists`,
-    /// `TooManyNewDirs` and `Internal`. True for every other kind, including kinds added later (D161): a caller that treats a
-    /// refusal as final stays safe when a new kind appears.
-    pub fn is_refusal(&self) -> bool {
-        !matches!(
-            self.kind,
+    /// What a caller should do with this error: see [`ErrorClass`]. Every kind that is not listed there, including
+    /// kinds added later (D161), is a [`ErrorClass::Refusal`], so a caller that treats a refusal as final stays
+    /// safe when a new kind appears.
+    pub fn class(&self) -> ErrorClass {
+        match self.kind {
             SandboxErrorKind::NotFound
-                | SandboxErrorKind::Io
-                | SandboxErrorKind::Changed
-                | SandboxErrorKind::AlreadyExists
-                | SandboxErrorKind::TooManyNewDirs
-                | SandboxErrorKind::Internal
-        )
+            | SandboxErrorKind::Io
+            | SandboxErrorKind::Changed
+            | SandboxErrorKind::AlreadyExists
+            | SandboxErrorKind::RootChanged => ErrorClass::Retryable,
+            SandboxErrorKind::Internal => ErrorClass::Bug,
+            _ => ErrorClass::Refusal,
+        }
+    }
+
+    /// Whether [`class`](Self::class) is [`ErrorClass::Refusal`]. False for the kinds `NotFound`, `Io`, `Changed`,
+    /// `AlreadyExists` and `RootChanged`, and for `Internal`; true for every other kind, including kinds added
+    /// later.
+    pub fn is_refusal(&self) -> bool {
+        self.class() == ErrorClass::Refusal
     }
 
     /// The kind of the OS error behind an `Io` error, and `None` for every other kind.
     pub fn io_kind(&self) -> Option<io::ErrorKind> {
         self.io
     }
+}
+
+/// What a caller should do with a [`SandboxError`] (see [`SandboxError::class`]). A `match` on this enum needs a
+/// wildcard arm, and that arm must treat the error as a refusal.
+///
+/// The rule: an error is `Retryable` only when it depends on state that can change between calls, and a
+/// `Refusal` when the same call can never succeed unchanged, even if a different request would.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// A verdict on the path or the call: do not retry it as it is (`TooManyNewDirs` and `TooLarge` are
+    /// refusals too: a smaller request is another call). Tell the model the text, or the user.
+    Refusal,
+    /// An error that depends on the state of the disk (`NotFound`, `Changed`, `AlreadyExists`, `RootChanged`,
+    /// `Io`). Its text does not say "refused". The model can act on it: read again, pick another name, or tell
+    /// the user.
+    Retryable,
+    /// A bug in this crate or in the way it was called (`Internal`). Log it and tell the user; the model cannot
+    /// fix it.
+    Bug,
 }
 
 /// Why a path was refused or an operation failed. A `match` on this enum needs a wildcard arm, and that arm
@@ -245,14 +272,11 @@ pub enum SandboxErrorKind {
     AlreadyExists,
     /// The file changed since it was read.
     Changed,
+    /// The content of a write is over the write limit (`MAX_WRITE_BYTES`, or the override in `WriteOptions`).
+    /// Nothing is made on disk.
+    TooLarge,
     /// A canonical path that is not valid UTF-8.
     NonUtf8,
-    /// A path that must be absolute is not (`protect`).
-    NotAbsolute,
-    /// More than `MAX_ENTRIES` entries.
-    TooManyEntries,
-    /// `build` with neither `protect` nor `no_protected_dirs` (D155).
-    ProtectionUnset,
     /// An internal check failed: a bug in this crate, not a refusal of the model's path. It never depends on the
     /// input, and it stays after step 9.
     Internal,
@@ -321,10 +345,8 @@ mod tests {
             K::TooManyNewDirs,
             K::AlreadyExists,
             K::Changed,
+            K::TooLarge,
             K::NonUtf8,
-            K::NotAbsolute,
-            K::TooManyEntries,
-            K::ProtectionUnset,
             K::Internal,
             K::Io,
         ]
@@ -341,13 +363,42 @@ mod tests {
             operational,
             [
                 SandboxErrorKind::NotFound,
-                SandboxErrorKind::TooManyNewDirs,
+                SandboxErrorKind::RootChanged,
                 SandboxErrorKind::AlreadyExists,
                 SandboxErrorKind::Changed,
                 SandboxErrorKind::Internal,
                 SandboxErrorKind::Io,
             ]
         );
+    }
+
+    /// `class` for every kind: the five kinds that depend on the state of the disk are `Retryable`, `Internal` is a
+    /// `Bug`, and the rest are refusals, `TooManyNewDirs` and `TooLarge` included: the same call can never
+    /// succeed unchanged. `is_refusal` agrees with `class`.
+    #[test]
+    fn the_class_of_every_kind_agrees_with_is_refusal() {
+        assert_eq!(
+            SandboxError::path(SandboxErrorKind::TooManyNewDirs).class(),
+            ErrorClass::Refusal
+        );
+        assert_eq!(
+            SandboxError::path(SandboxErrorKind::TooLarge).class(),
+            ErrorClass::Refusal
+        );
+        for kind in every_kind() {
+            let error = SandboxError::path(kind);
+            let want = match kind {
+                SandboxErrorKind::NotFound
+                | SandboxErrorKind::Io
+                | SandboxErrorKind::Changed
+                | SandboxErrorKind::AlreadyExists
+                | SandboxErrorKind::RootChanged => ErrorClass::Retryable,
+                SandboxErrorKind::Internal => ErrorClass::Bug,
+                _ => ErrorClass::Refusal,
+            };
+            assert_eq!(error.class(), want, "{kind:?}");
+            assert_eq!(error.is_refusal(), want == ErrorClass::Refusal, "{kind:?}");
+        }
     }
 
     #[test]
@@ -363,7 +414,7 @@ mod tests {
         assert_eq!(rule.rule, Some("colon"));
         assert_eq!(rule.input.as_ref().map(Shown::as_str), Some("a:b"));
 
-        let construction = SandboxError::construction(SandboxErrorKind::ProtectionUnset);
+        let construction = SandboxError::construction(SandboxErrorKind::NonUtf8);
         assert!(construction.input.is_none() && construction.op.is_none());
 
         let io = SandboxError::io(

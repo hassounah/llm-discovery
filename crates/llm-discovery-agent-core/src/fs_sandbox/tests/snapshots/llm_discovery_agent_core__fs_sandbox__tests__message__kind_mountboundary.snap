@@ -2,4 +2,4 @@
 source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
 expression: "sample(kind, \"src/notes.txt\").to_string()"
 ---
-src/notes.txt: refused, it is on another mounted file system and listings do not cross mounts. Open it by its path instead.
+src/notes.txt: refused, it is on another mounted file system, which a listing does not enter. Tell the user.

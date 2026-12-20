@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 use super::super::canonical::{counter, probe};
 use super::super::lexical::{OutsideRefusal, Want, mint_child};
-use super::super::{eligible_components, is_root};
+use super::super::{SandboxBuildError, SandboxBuildErrorKind, eligible_components, is_root};
 use super::*;
 
 /// A base dir with a `root` (anchor and entry), an `outside` holding a `SECRET` file, and a `home`.
@@ -72,6 +72,11 @@ fn plain(path: &Path) -> PathBuf {
 }
 
 fn kind<T: std::fmt::Debug>(result: Result<T, SandboxError>) -> SandboxErrorKind {
+    result.unwrap_err().kind()
+}
+
+/// The kind of a build error.
+fn build_kind<T: std::fmt::Debug>(result: Result<T, SandboxBuildError>) -> SandboxBuildErrorKind {
     result.unwrap_err().kind()
 }
 
@@ -1120,8 +1125,8 @@ fn h77_replacing_an_entry_keeps_its_identity_or_fails_with_root_changed() {
     let error = sandbox
         .with_entry(AllowedEntry::new(fresh, Access::ReadWrite))
         .unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::RootChanged);
-    assert!(error.input.is_none());
+    assert_eq!(error.kind(), SandboxBuildErrorKind::EntryReplaced);
+    assert!(error.path().is_some());
     // The same identity is accepted, and only the access changes.
     let same = sandbox
         .with_entry(AllowedEntry::new(fx.root.clone(), Access::Read))
@@ -1151,14 +1156,22 @@ fn h41_an_entry_in_or_under_a_deny_dir_is_refused() {
         let error = sandbox
             .with_entry(AllowedEntry::new(dir.clone(), Access::Read))
             .unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::Denied(want), "{rel}");
-        assert!(error.input.is_none());
+        assert_eq!(
+            error.kind(),
+            SandboxBuildErrorKind::EntryDenied(want),
+            "{rel}"
+        );
+        assert!(error.to_string().contains(rel), "{error}");
         // `build` refuses the same entry.
         let built = Sandbox::builder(fx.root.clone())
             .entry(AllowedEntry::new(dir, Access::Read))
             .protect(fx.root.path().join("cfg"))
             .build();
-        assert_eq!(kind(built), SandboxErrorKind::Denied(want), "{rel}");
+        assert_eq!(
+            build_kind(built),
+            SandboxBuildErrorKind::EntryDenied(want),
+            "{rel}"
+        );
     }
     // An auto-run dir may be an entry (H35b): writes under it are denied by the rules, not the entry.
     let git = CanonicalDir::new(fx.root.path().join(".git/sub")).unwrap();
@@ -1177,7 +1190,7 @@ fn h41_an_entry_in_or_under_a_deny_dir_is_refused() {
                 .with_entry(AllowedEntry::new(proc, Access::Read))
                 .unwrap_err()
                 .kind(),
-            SandboxErrorKind::Denied(DenyKind::SystemDir)
+            SandboxBuildErrorKind::EntryDenied(DenyKind::SystemDir)
         );
     }
 }
@@ -1202,13 +1215,78 @@ fn too_many_entries_is_refused_past_the_limit_and_a_replacement_still_works() {
     let error = sandbox
         .with_entry(AllowedEntry::new(extra, Access::Read))
         .unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::TooManyEntries);
-    assert!(error.input.is_none());
+    assert_eq!(error.kind(), SandboxBuildErrorKind::TooManyEntries);
+    assert!(error.to_string().contains("one-more"), "{error}");
     assert!(
         sandbox
             .with_entry(AllowedEntry::new(fx.root.clone(), Access::ReadWrite))
             .is_ok()
     );
+}
+
+/// UX-H1: a build error names the app path, and a model-facing error from a built sandbox never holds an entry,
+/// home or protect path, in `Display` or in `Debug`.
+#[test]
+fn a_build_error_names_the_path_and_a_model_error_never_does() {
+    let fx = Fx::new();
+    let protect = fx.base.join("app-config-marker");
+    let error = Sandbox::builder(fx.root.clone())
+        .protect(format!(
+            "rel/{}",
+            protect.file_name().unwrap().to_str().unwrap()
+        ))
+        .build()
+        .unwrap_err();
+    assert!(error.to_string().contains("app-config-marker"), "{error}");
+
+    let sandbox = fx
+        .builder(Access::ReadWrite)
+        .protect(&protect)
+        .build()
+        .unwrap();
+    let marks = [
+        plain(fx.root.path()).to_str().unwrap().to_owned(),
+        plain(fx.home.path()).to_str().unwrap().to_owned(),
+        plain(&protect).to_str().unwrap().to_owned(),
+        "app-config-marker".to_owned(),
+    ];
+    let outside = fx.abs(&fx.outside, "f");
+    let guarded = plain(&protect.join("x")).to_str().unwrap().to_owned();
+    let inside_root = fx.abs(&fx.root, "missing");
+    let errors = [
+        (
+            guarded.clone(),
+            sandbox.check(&guarded, Access::Read).unwrap_err(),
+        ),
+        (
+            ".env".to_owned(),
+            sandbox.check(".env", Access::Read).unwrap_err(),
+        ),
+        (
+            "missing".to_owned(),
+            sandbox.open_file("missing").unwrap_err(),
+        ),
+        (outside.clone(), sandbox.open_file(&outside).unwrap_err()),
+        (
+            inside_root.clone(),
+            sandbox.open_file(&inside_root).unwrap_err(),
+        ),
+        (
+            "missing".to_owned(),
+            sandbox.open_dir("missing").unwrap_err(),
+        ),
+    ];
+    for (input, error) in errors {
+        // Take the model's own input out of the text, raw and escaped, and then look for the paths of the app: the
+        // entry, home and protect paths are not echoed by anything else, in `Display` or in `Debug`.
+        let escaped = super::super::display::escape_capped(&input);
+        for text in [error.to_string(), format!("{error:?}")] {
+            let rest = text.replace(&input, "").replace(&escaped, "");
+            for mark in &marks {
+                assert!(!rest.contains(mark.as_str()), "{mark} in {text}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1217,7 +1295,7 @@ fn h41b_build_needs_protect_or_no_protected_dirs() {
     let unset = Sandbox::builder(fx.root.clone())
         .entry(AllowedEntry::new(fx.root.clone(), Access::Read))
         .build();
-    assert_eq!(kind(unset), SandboxErrorKind::ProtectionUnset);
+    assert_eq!(build_kind(unset), SandboxBuildErrorKind::ProtectionUnset);
     assert!(
         Sandbox::builder(fx.root.clone())
             .no_protected_dirs()
@@ -1244,14 +1322,12 @@ fn h41b_build_needs_protect_or_no_protected_dirs() {
 fn protect_takes_an_absolute_path_with_no_parent_component() {
     let fx = Fx::new();
     let build = |path: PathBuf| Sandbox::builder(fx.root.clone()).protect(path).build();
-    assert_eq!(
-        kind(build(PathBuf::from("relative/dir"))),
-        SandboxErrorKind::NotAbsolute
-    );
-    assert_eq!(
-        kind(build(fx.base.join("a").join("..").join("b"))),
-        SandboxErrorKind::NotAbsolute
-    );
+    let relative = build(PathBuf::from("relative/dir")).unwrap_err();
+    assert_eq!(relative.kind(), SandboxBuildErrorKind::NotAbsolute);
+    assert!(relative.to_string().contains("relative/dir"), "{relative}");
+    let parent = build(fx.base.join("a").join("..").join("b")).unwrap_err();
+    assert_eq!(parent.kind(), SandboxBuildErrorKind::ParentComponent);
+    assert!(parent.to_string().contains(".."), "{parent}");
     assert!(build(fx.base.join("a").join(".").join("b")).is_ok());
     assert!(build(fx.base.join("not").join("there").join("yet")).is_ok());
 }
@@ -1267,7 +1343,7 @@ fn protect_refuses_a_path_that_is_not_utf8() {
         .protect(bad)
         .build()
         .unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::NonUtf8);
+    assert_eq!(error.kind(), SandboxBuildErrorKind::NonUtf8);
 }
 
 #[test]
@@ -1317,14 +1393,14 @@ fn for_dir_builds_one_entry_with_no_protected_dirs() {
         Standing::Allowed
     );
     assert_eq!(
-        kind(Sandbox::for_dir(fx.base.join("missing"), Access::Read)),
-        SandboxErrorKind::Io
+        build_kind(Sandbox::for_dir(fx.base.join("missing"), Access::Read)),
+        SandboxBuildErrorKind::Io
     );
     let file = fx.base.join("file");
     fs::write(&file, b"x").unwrap();
     assert_eq!(
-        kind(Sandbox::for_dir(&file, Access::Read)),
-        SandboxErrorKind::NotADirectory
+        build_kind(Sandbox::for_dir(&file, Access::Read)),
+        SandboxBuildErrorKind::NotADirectory
     );
 }
 
@@ -1336,8 +1412,8 @@ fn an_explicit_home_that_does_not_exist_fails_the_build() {
         .home(fx.base.join("no-home"))
         .build()
         .unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::Io);
-    assert!(error.input.is_none());
+    assert_eq!(error.kind(), SandboxBuildErrorKind::Io);
+    assert!(error.to_string().contains("no-home"), "{error}");
 }
 
 #[test]
@@ -1446,7 +1522,7 @@ fn with_no_known_home_a_shallow_dir_is_never_eligible() {
 }
 
 #[test]
-fn protect_refuses_a_root_and_an_unresolvable_path() {
+fn protect_refuses_a_root_and_a_dir_below_it_is_not_a_root() {
     let fx = Fx::new();
     let build = |path: &str| {
         Sandbox::builder(fx.root.clone())
@@ -1463,7 +1539,9 @@ fn protect_refuses_a_root_and_an_unresolvable_path() {
         .to_str()
         .unwrap()
         .to_owned();
-    assert_eq!(kind(build(&root)), SandboxErrorKind::ProtectionUnset);
+    let error = build(&root).unwrap_err();
+    assert_eq!(error.kind(), SandboxBuildErrorKind::ProtectRoot);
+    assert!(error.to_string().contains(&root), "{error}");
     let below = Path::new(&root)
         .join("nonexistent-protect-root-x")
         .join("y");

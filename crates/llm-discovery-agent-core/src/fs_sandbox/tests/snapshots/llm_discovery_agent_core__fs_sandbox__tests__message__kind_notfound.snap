@@ -2,4 +2,4 @@
 source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
 expression: "sample(kind, \"src/notes.txt\").to_string()"
 ---
-src/notes.txt: refused, it does not exist. Check the name by listing the folder.
+src/notes.txt: it does not exist. Check the name by listing the folder.

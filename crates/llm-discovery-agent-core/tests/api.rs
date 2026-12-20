@@ -366,9 +366,9 @@ fn question_mark_converts_every_error_type() {
 mod fs_sandbox_api {
     use llm_discovery_agent_core::fs_sandbox::{
         Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind,
-        Expect, FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuilder, SandboxDir,
-        SandboxError, SandboxErrorKind, SandboxFile, Standing, WriteOptions, WriteOutcome,
-        WriteReport,
+        ErrorClass, Expect, FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuildError,
+        SandboxBuildErrorKind, SandboxBuilder, SandboxDir, SandboxError, SandboxErrorKind,
+        SandboxFile, Standing, WriteOptions, WriteOutcome, WriteReport,
     };
 
     use super::{assert_error, assert_send, assert_send_sync};
@@ -404,23 +404,51 @@ mod fs_sandbox_api {
         is_clone::<Grant>();
     }
 
-    /// The `?` chain: a `SandboxError` converts into a boxed error, and its text is the model-facing one.
+    /// The `?` chain: a `SandboxBuildError` converts into a boxed error, and its text is for the developer: it
+    /// names the path the app gave, and it is not a `SandboxError`.
     #[test]
-    fn a_sandbox_error_converts_with_the_question_mark() {
+    fn a_build_error_converts_with_the_question_mark_and_names_the_path() {
         fn build() -> Result<Sandbox, Box<dyn std::error::Error + Send + Sync>> {
             let dir = tempfile::tempdir()?;
             let sandbox = Sandbox::for_dir(dir.path().join("missing"), Access::Read)?;
             Ok(sandbox)
         }
         let error = build().unwrap_err();
+        assert!(error.to_string().contains("missing"), "{error}");
+        assert!(error.downcast_ref::<SandboxBuildError>().is_some());
+        assert!(error.downcast_ref::<SandboxError>().is_none());
+    }
+
+    /// A `SandboxError` converts into a boxed error, and its text is the model-facing one.
+    #[test]
+    fn a_sandbox_error_converts_with_the_question_mark() {
+        fn open() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let dir = tempfile::tempdir()?;
+            let sandbox = Sandbox::for_dir(dir.path(), Access::Read)?;
+            sandbox.open_file("missing")?;
+            Ok(())
+        }
+        let error = open().unwrap_err();
         let text = error.to_string();
         assert!(!text.is_empty());
         // The text is the model-facing one: no host path and no operating system message.
-        assert!(
-            !text.contains("missing") && !text.contains("os error"),
-            "{text}"
-        );
+        assert!(!text.contains("os error"), "{text}");
         assert!(error.downcast_ref::<SandboxError>().is_some());
+    }
+
+    #[test]
+    fn a_build_error_is_an_error_that_clones_and_its_kind_is_non_exhaustive() {
+        assert_error::<SandboxBuildError>();
+        assert_send_sync::<SandboxBuildError>();
+        fn is_clone<T: Clone>() {}
+        is_clone::<SandboxBuildError>();
+        fn kind(k: SandboxBuildErrorKind) -> &'static str {
+            match k {
+                SandboxBuildErrorKind::ProtectionUnset => "unset",
+                _ => "other",
+            }
+        }
+        assert_eq!(kind(SandboxBuildErrorKind::Io), "other");
     }
 
     /// These enums are `#[non_exhaustive]`: an outside crate must write a wildcard arm, which maps to Ask or Deny.
@@ -438,9 +466,32 @@ mod fs_sandbox_api {
                 _ => "other",
             }
         }
+        fn class(c: ErrorClass) -> &'static str {
+            match c {
+                ErrorClass::Retryable => "retry",
+                _ => "final",
+            }
+        }
         assert_eq!(standing(Standing::Outside), "ask");
         assert_eq!(kind(SandboxErrorKind::Symlink), "other");
+        assert_eq!(class(ErrorClass::Bug), "final");
         let _ = (EntryKind::File, GrantScope::Target, WriteOutcome::Created);
         let _ = (Expect::Any, Expect::Absent);
+    }
+
+    /// `class` from outside the crate: a missing file is retryable and does not say "refused"; a secret is a refusal.
+    #[test]
+    fn the_class_of_an_error_is_visible_from_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = Sandbox::for_dir(dir.path(), Access::ReadWrite).unwrap();
+        let missing = sandbox.open_file("missing.txt").unwrap_err();
+        assert_eq!(missing.kind(), SandboxErrorKind::NotFound);
+        assert_eq!(missing.class(), ErrorClass::Retryable);
+        assert!(!missing.is_refusal());
+        assert!(!missing.to_string().contains("refused"), "{missing}");
+        let secret = sandbox.open_file(".env").unwrap_err();
+        assert_eq!(secret.class(), ErrorClass::Refusal);
+        assert!(secret.is_refusal());
+        assert!(secret.to_string().contains("refused"), "{secret}");
     }
 }

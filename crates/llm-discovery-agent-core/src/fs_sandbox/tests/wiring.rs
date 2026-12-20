@@ -182,19 +182,21 @@ fn a_write_to_an_auto_run_name_is_denied_but_a_read_of_it_is_not() {
 /// once the echoed input is taken out.
 fn assert_no_host_leak(errors: &[(&str, Option<String>, SandboxError)]) {
     for (what, input, error) in errors {
-        let text = error.to_string();
-        let rest = match input {
-            Some(input) => {
-                let echoed = super::super::display::escape_capped(input);
-                text.replacen(&echoed, "", 1)
+        // `Display` and `Debug` both: a model-facing error holds no part of the host, even in `Debug` (UX-H1).
+        for text in [error.to_string(), format!("{error:?}")] {
+            let rest = match input {
+                Some(input) => {
+                    let echoed = super::super::display::escape_capped(input);
+                    text.replace(&echoed, "").replace(input.as_str(), "")
+                }
+                None => text.clone(),
+            };
+            for marker in [ROOT_MARK, HOME_MARK, PROT_MARK] {
+                assert!(
+                    !rest.contains(marker),
+                    "{what}: {text:?} names {marker} outside the echoed input"
+                );
             }
-            None => text.clone(),
-        };
-        for marker in [ROOT_MARK, HOME_MARK, PROT_MARK] {
-            assert!(
-                !rest.contains(marker),
-                "{what}: {text:?} names {marker} outside the echoed input"
-            );
         }
     }
 }
@@ -294,48 +296,8 @@ fn h70_no_error_names_the_host_through_any_constructor_or_tool() {
         dir.open_dir("file").unwrap_err(),
     );
 
-    // Constructors: no input is echoed for the construction kinds.
-    let bare = Sandbox::builder(fx.root.clone()).build();
-    add("build: no protection", None, bare.unwrap_err());
-    let relative = Sandbox::builder(fx.root.clone())
-        .protect(format!("relative/{PROT_MARK}"))
-        .build();
-    add("protect: relative", None, relative.unwrap_err());
-    let missing_home = Sandbox::builder(fx.root.clone())
-        .protect(&fx.protected)
-        .home(fx.base.join(HOME_MARK).join("missing"))
-        .build();
-    add(
-        "home: missing",
-        Some(plain(&fx.base.join(HOME_MARK).join("missing"))),
-        missing_home.unwrap_err(),
-    );
-    let missing = fx.base.join(ROOT_MARK).join("missing");
-    add(
-        "CanonicalDir::new: missing",
-        Some(plain(&missing)),
-        CanonicalDir::new(&missing).unwrap_err(),
-    );
-    add(
-        "for_dir: missing",
-        Some(plain(&missing)),
-        Sandbox::for_dir(&missing, Access::Read).unwrap_err(),
-    );
-    let ssh = fx.home.join(".ssh");
-    fs::create_dir(&ssh).unwrap();
-    let ssh_dir = CanonicalDir::new(&ssh).unwrap();
-    add(
-        "with_entry: deny dir",
-        Some(ssh_dir.as_str().to_owned()),
-        sandbox
-            .with_entry(AllowedEntry::new(ssh_dir, Access::Read))
-            .unwrap_err(),
-    );
-    add(
-        "CanonicalDir::new: a file",
-        Some(plain(&fx.root.path().join("file"))),
-        CanonicalDir::new(fx.root.path().join("file")).unwrap_err(),
-    );
+    // The setup calls (`build`, `for_dir`, `with_entry`, `CanonicalDir::new`) return a `SandboxBuildError`,
+    // which is for the developer and names the app's path on purpose; it is covered in `tests/lexical.rs`.
     assert!(errors.len() > 40, "{} errors driven", errors.len());
     assert_no_host_leak(&errors);
 
@@ -348,8 +310,6 @@ fn h70_no_error_names_the_host_through_any_constructor_or_tool() {
         SandboxErrorKind::NotADirectory,
         SandboxErrorKind::ReadOnly,
         SandboxErrorKind::NotAllowed,
-        SandboxErrorKind::ProtectionUnset,
-        SandboxErrorKind::NotAbsolute,
     ] {
         assert!(kinds.contains(&wanted), "no row drove {wanted:?}");
     }

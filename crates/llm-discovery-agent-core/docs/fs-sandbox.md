@@ -83,7 +83,7 @@ The model reads *folder*; the API says *dir*.
 | covering dir | [`Checked::dir`]: the canonical nearest existing directory of the target |
 | canonical form | the real path, with links resolved, as UTF-8, with its identity taken from an open fd |
 | denied | hit by the fixed hard-deny set ([`SandboxErrorKind::Denied`]); never askable |
-| refused | the one verb in model-facing messages, for every error |
+| refused | the verb of a refusal in model-facing messages; an operational error (`NotFound`, `Changed`, `AlreadyExists`, `RootChanged`, `Io`) says what happened instead |
 | outside | in no entry ([`Standing::Outside`]); askable |
 
 Every link on this page is resolved when the docs are built, so a link that points nowhere fails the build.
@@ -119,8 +119,9 @@ checked and denied before anything is opened, and a child on another mounted fil
 
 Every refusal reads `<input>: refused, <reason>. <next step>.` where `<input>` is the model's own text, escaped
 and capped, or `the path` when the input is not safe to echo. The table gives the reason and next step, the text
-after `<input>: refused, `. Show it to the model unchanged: it never holds an allowed folder, the home dir, a
-protected dir or a canonical path.
+after `<input>: refused, `. Four kinds are not refusals and have no `refused,`: `NotFound`, `Changed`,
+`AlreadyExists` and `RootChanged` read `<input>: <text>`, because they say what happened on disk. Show every text to the model
+unchanged: it never holds an allowed folder, the home dir, a protected dir or a canonical path.
 Match on [`SandboxErrorKind`] to decide, never on the text.
 
 | Kind | Text |
@@ -138,39 +139,52 @@ Match on [`SandboxErrorKind`] to decide, never on the text.
 | `ReservedName` | `this is not a valid Windows file name (reserved device name). Use a plain name.` |
 | `ReservedName`, for a write | `a write cannot use a temporary file name (".<name>.<16 hex digits>.tmp"), which listings hide. Use another name.` |
 | `TrailingDotOrSpace` | `this is not a valid Windows file name (trailing dot or space). Use a plain name.` |
-| `ShortName` | `short "~1" names are not accepted. Use the full name.` |
+| `ShortName` | `short "~1" names are not accepted. Ask the user to rename it.` |
 | `NotAllowed` | `it is not in an allowed folder. Ask the user to allow it; do not try other paths to the same file.` |
 | `ReadOnly` | `the folder is read-only for you. Ask the user for write access, or tell them the change.` |
 | `Denied(Secret)` | `secret files are never readable or writable. Do not retry with another spelling; ask the user for the value you need.` |
 | `Denied(AutoRun)` | `writing build, hook or start-up files is not allowed (reading is fine). Tell the user the change; they can apply it.` |
 | `Denied(SystemDir)` | `system folders are never accessible. Tell the user what you need.` |
 | `Denied(Protected)` | `this app's own settings are never accessible. Tell the user what you need.` |
-| `Symlink` | `a part of the path is a symbolic link, and links are not followed. Use the real path inside the allowed folder.` |
+| `Symlink` | `a part of the path is a symbolic link, and links are not followed. Tell the user, or ask them to place the file inside the allowed folder.` |
 | `ReparsePoint` | `a part of the path is a link or cloud placeholder (reparse point) and is not followed. Tell the user it is a cloud or link placeholder and ask them to move it into the folder; do not try other paths.` |
 | `Alias` | `the path names a file by another spelling. Use the exact name as listed.` |
 | `NotADirectory` | `a part of the path is a file, not a folder. Check the path by listing the folder.` |
 | `NotFound` | `it does not exist. Check the name by listing the folder.` |
-| `NotRegular` | `it is not a regular file (folder, pipe, socket or device). Give a file path.` |
+| `NotRegular` | `it is not a regular file (folder, pipe, socket or device). List a folder to see what it holds; give a file path to read.` |
 | `SpecialFilesystem` | `kernel and device file systems are never readable. Tell the user what you need.` |
-| `RootChanged` | `an allowed folder changed on disk since it was allowed. Ask the user to allow it again.` |
-| `MountBoundary` | `it is on another mounted file system and listings do not cross mounts. Open it by its path instead.` |
+| `RootChanged` | `it is in an allowed folder that changed on disk since the user allowed it. Ask the user to allow it again.` |
+| `MountBoundary` | `it is on another mounted file system, which a listing does not enter. Tell the user.` |
 | `NotOwned` | `the file belongs to another user and is not replaced. Write under a new name or tell the user.` |
 | `MultipleLinks` | `the file has several hard links and is not replaced. Write under a new name or tell the user.` |
 | `TooManyNewDirs` | `it needs more than 8 new folders. Create a shallower path.` |
-| `AlreadyExists` | `it already exists. Read it first, or overwrite on purpose.` |
+| `AlreadyExists` | `it already exists. Read it, then replace it or choose another name.` |
 | `Changed` | `it changed since you read it. Read it again, then redo the edit.` |
+| `TooLarge` | `the content is over the write limit. Write a smaller file, or tell the user.` |
 | `NonUtf8` | `a folder name is not valid UTF-8 and cannot be used. Tell the user the path; it cannot be opened by this tool.` |
-| `NotAbsolute` | `the sandbox was not built correctly (a folder that must be absolute is not). Tell the user.` |
-| `TooManyEntries` | `the sandbox was not built correctly (too many allowed folders). Tell the user.` |
-| `ProtectionUnset` | `the sandbox was not built correctly (protected folders were not set). Tell the user.` |
 | `Internal` | `the sandbox was not built correctly (an internal check failed). Tell the user.` |
 | `Io` | `could not <op> it (<kind>). Tell the user if it keeps happening.` |
 
 `<op>` is `read`, `open`, `list`, `write` or `create folder`, and `<kind>` is the `std::io::ErrorKind` text, for
 example `permission denied`. The operating system's own message is dropped from `Display`.
-[`SandboxError::is_refusal`] is false only for the operational kinds `NotFound`, `Io`, `Changed`, `AlreadyExists`,
-`TooManyNewDirs` and `Internal`. It is true for every other kind, including kinds added later, so a caller that
-treats a refusal as final stays safe.
+[`SandboxError::class`] says what to do with an error: [`ErrorClass::Retryable`] for the kinds `NotFound`, `Io`,
+`Changed`, `AlreadyExists` and `RootChanged` (the model can act on the text), and [`ErrorClass::Bug`] for
+`Internal`. Every other kind, including kinds added later, is an [`ErrorClass::Refusal`], so a caller that treats
+a refusal as final stays safe. [`SandboxError::is_refusal`] is true exactly for those, and is false for the six
+kinds above.
+
+The rule is that an error is retryable only when it depends on state that can change between calls. When the same
+call can never succeed unchanged, even if a different request would, it is a refusal and its text keeps
+`refused,`: a path that needs too many new folders, or a write over the size limit.
+
+# Setup errors
+
+A mistake in how the app sets the sandbox up is not a [`SandboxError`]. [`SandboxBuilder::build`],
+[`Sandbox::for_dir`], [`Sandbox::with_entry`] and [`CanonicalDir::new`] return a [`SandboxBuildError`], whose
+[`SandboxBuildErrorKind`] says what is wrong (a `protect` path that is not absolute, has a `..` or is a root, no
+`protect` or `no_protected_dirs`, too many entries, an entry in a denied place, a folder that cannot be opened) and
+whose `Display` names the path the app gave. It is for the developer: log it, and never show it to the model. A
+[`SandboxError`] never holds a path of the app, not even in `Debug`.
 
 # Listings
 
@@ -314,13 +328,15 @@ opens one of them fails the build. The first example is the control: every name 
 
 ```
 # use llm_discovery_agent_core::fs_sandbox::{
-#     Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind, Expect,
-#     FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuilder, SandboxDir, SandboxError,
+#     Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind, ErrorClass,
+#     Expect, FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuildError, SandboxBuildErrorKind,
+#     SandboxBuilder, SandboxDir, SandboxError,
 #     SandboxErrorKind, SandboxFile, Standing, WriteOptions, WriteOutcome, WriteReport,
 # };
 # fn names(_: (Access, AllowedEntry, CanonicalDir, CappedRead, Checked, DenyKind, DirEntry, EntryKind)) {}
 # fn more(_: (Expect, FileStamp, Grant, GrantScope, Listing, Sandbox, SandboxBuilder, SandboxDir)) {}
 # fn rest(_: (SandboxError, SandboxErrorKind, SandboxFile, Standing, WriteOptions, WriteOutcome, WriteReport)) {}
+# fn class(_: (ErrorClass, SandboxBuildError, SandboxBuildErrorKind)) {}
 fn kind(standing: Standing) -> &'static str {
     match standing {
         Standing::Allowed => "allow",
@@ -466,6 +482,25 @@ match o {
 ```
 
 ```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::ErrorClass;
+# fn f(c: ErrorClass) {
+match c {
+    ErrorClass::Refusal | ErrorClass::Retryable | ErrorClass::Bug => {}
+}
+# }
+```
+
+```compile_fail,E0004
+# use llm_discovery_agent_core::fs_sandbox::SandboxBuildErrorKind as B;
+# fn f(k: B) {
+match k {
+    B::NotAbsolute | B::ParentComponent | B::ProtectRoot | B::ProtectUnresolvable | B::ProtectionUnset
+    | B::TooManyEntries | B::EntryDenied(_) | B::EntryReplaced | B::NonUtf8 | B::NotADirectory | B::Io => {}
+}
+# }
+```
+
+```compile_fail,E0004
 # use llm_discovery_agent_core::fs_sandbox::{DenyKind, SandboxErrorKind as K};
 # fn f(kind: K) {
 match kind {
@@ -475,7 +510,7 @@ match kind {
     | K::NotAllowed | K::ReadOnly | K::Denied(_) | K::Symlink | K::ReparsePoint | K::Alias
     | K::NotADirectory | K::NotFound | K::NotRegular | K::SpecialFilesystem | K::RootChanged
     | K::MountBoundary | K::NotOwned | K::MultipleLinks | K::TooManyNewDirs | K::AlreadyExists
-    | K::Changed | K::NonUtf8 | K::NotAbsolute | K::TooManyEntries | K::ProtectionUnset
+    | K::Changed | K::TooLarge | K::NonUtf8
     | K::Internal | K::Io => {}
 }
 # }

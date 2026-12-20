@@ -19,6 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::EntryKind;
+use super::build_error::SandboxBuildError;
 use super::display;
 use super::error::{Op, SandboxError, SandboxErrorKind};
 use super::fold;
@@ -72,9 +73,15 @@ impl CanonicalDir {
     ///
     /// `NonUtf8` when the canonical path is not valid UTF-8, `NotADirectory` when it is not a directory, and
     /// `Io` when it cannot be canonicalized or opened.
-    pub fn new(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
-        let real = probe::real_path(path.as_ref())
-            .map_err(|e| SandboxError::construction_io(Op::Open, e))?;
+    pub fn new(path: impl AsRef<Path>) -> Result<Self, SandboxBuildError> {
+        let path = path.as_ref();
+        Self::open(path).map_err(|error| SandboxBuildError::from_open(path, &error))
+    }
+
+    /// [`new`](Self::new) for the model path: the error is a [`SandboxError`], which never holds the path.
+    pub(super) fn open(path: &Path) -> Result<Self, SandboxError> {
+        let real =
+            probe::real_path(path).map_err(|e| SandboxError::construction_io(Op::Open, e))?;
         let Some(text) = real.to_str() else {
             return Err(SandboxError::construction(SandboxErrorKind::NonUtf8));
         };
@@ -366,6 +373,7 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::super::build_error::SandboxBuildErrorKind;
     use super::*;
 
     fn tmp() -> (TempDir, PathBuf) {
@@ -452,12 +460,22 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_dir_is_an_io_error_with_no_path_in_the_text() {
+    fn a_missing_dir_is_an_io_build_error_that_names_the_path() {
         let (_guard, real) = tmp();
-        let error = CanonicalDir::new(real.join("missing")).unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::Io);
+        let missing = real.join("missing");
+        let error = CanonicalDir::new(&missing).unwrap_err();
+        assert_eq!(error.kind(), SandboxBuildErrorKind::Io);
         assert_eq!(error.io_kind(), Some(io::ErrorKind::NotFound));
-        assert!(error.input.is_none());
+        assert_eq!(error.path(), Some(missing.as_path()));
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "the OS error stays as the source"
+        );
+        assert!(error.to_string().contains("missing"), "{error}");
+        // The model path says nothing of the path.
+        let inner = CanonicalDir::open(&missing).unwrap_err();
+        assert_eq!(inner.kind(), SandboxErrorKind::Io);
+        assert!(inner.input.is_none());
     }
 
     #[test]
@@ -465,7 +483,8 @@ mod tests {
         let (_guard, real) = tmp();
         std::fs::write(real.join("f"), b"x").unwrap();
         let error = CanonicalDir::new(real.join("f")).unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::NotADirectory);
+        assert_eq!(error.kind(), SandboxBuildErrorKind::NotADirectory);
+        assert!(error.to_string().contains("not a directory"), "{error}");
     }
 
     // APFS refuses a non-UTF-8 name at create (`EILSEQ`), so there is no such dir to canonicalize there.
@@ -478,8 +497,10 @@ mod tests {
         let bad = real.join(OsStr::from_bytes(b"caf\xe9"));
         std::fs::create_dir(&bad).unwrap();
         let error = CanonicalDir::new(&bad).unwrap_err();
-        assert_eq!(error.kind(), SandboxErrorKind::NonUtf8);
-        assert!(error.input.is_none());
+        assert_eq!(error.kind(), SandboxBuildErrorKind::NonUtf8);
+        let inner = CanonicalDir::open(&bad).unwrap_err();
+        assert_eq!(inner.kind(), SandboxErrorKind::NonUtf8);
+        assert!(inner.input.is_none());
     }
 
     #[cfg(unix)]

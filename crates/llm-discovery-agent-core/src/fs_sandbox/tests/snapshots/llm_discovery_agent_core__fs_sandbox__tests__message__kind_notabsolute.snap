@@ -1,5 +1,0 @@
----
-source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
-expression: "sample(kind, \"src/notes.txt\").to_string()"
----
-the path: refused, the sandbox was not built correctly (a folder that must be absolute is not). Tell the user.
