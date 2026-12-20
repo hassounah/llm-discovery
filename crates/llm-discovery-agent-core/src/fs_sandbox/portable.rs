@@ -801,6 +801,8 @@ pub(super) fn child(
     if let Some(kind) = deny::evaluate(&path_parts, op, &handle.protected) {
         return Err(Fail::Kind(SandboxErrorKind::Denied(kind)));
     }
+    // Counted only once the name has passed the deny: a refused name leaves the counter at zero (H39c).
+    counter::bump("open_child");
     let path = handle.path.join(name);
     let mut below = handle.below.clone();
     below.push(name.to_owned());
@@ -880,7 +882,6 @@ pub(super) fn entries(dir: &SandboxDir, limit: usize) -> Result<Listing, Sandbox
 /// Opens the child `name` of `dir`, as a directory or a file according to `how` (`Dir` or `Read`).
 #[cfg(not(unix))]
 pub(super) fn open_child(dir: &SandboxDir, name: &str, how: How) -> Result<Resolved, SandboxError> {
-    counter::bump("open_child");
     let mut parts = dir.handle.below.clone();
     parts.push(name.to_owned());
     let input = parts.join("/");

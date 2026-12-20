@@ -381,6 +381,22 @@ fn the_resolver_counts_its_entries() {
     assert!(counter::count() >= 1);
 }
 
+#[test]
+fn h39c_a_denied_child_leaves_the_resolver_counter_at_zero() {
+    let fx = Fx::new();
+    fx.write("d/.ssh/id", b"k");
+    fx.write("d/ok", b"x");
+    let handle = fx.handle(&["d"]);
+    let full = fx.full(&["d"]);
+    counter::reset();
+    for name in [".ssh", "..", "", "a/b"] {
+        portable::child(&handle, &full, &fx.base, name, How::Dir).unwrap_err();
+    }
+    assert_eq!(counter::count(), 0);
+    portable::child(&handle, &full, &fx.base, "ok", How::Read).unwrap();
+    assert_eq!(counter::sites(), ["open_child"]);
+}
+
 // ---- directories and listing ----
 
 #[test]
