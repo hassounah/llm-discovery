@@ -443,30 +443,28 @@ fn the_table_has_no_two_identical_rules() {
     let mut seen = HashSet::new();
     for (index, rule) in RULES.iter().enumerate() {
         let key = format!("{rule:?}");
-        assert!(
-            seen.insert(key),
-            "rule {index} repeats an earlier rule: {rule:?}"
-        );
+        assert!(seen.insert(key), "rule {index} repeats an earlier rule");
     }
     assert!(RULES.len() > 100);
 }
 
 #[test]
 fn every_name_in_the_table_is_already_folded() {
-    fn folded(name: &str) {
-        assert_eq!(fold(name), name, "`{name}` is not folded");
+    // The messages name the rule by its position, never by the name it holds.
+    fn folded(name: &str, index: usize) {
+        assert_eq!(fold(name), name, "a name of rule {index} is not folded");
     }
-    for rule in RULES {
+    for (index, rule) in RULES.iter().enumerate() {
         match rule.matcher {
-            Matcher::Root(name) | Matcher::Any(name) => folded(name),
-            Matcher::Seq(parts) => parts.iter().for_each(|p| folded(p)),
+            Matcher::Root(name) | Matcher::Any(name) => folded(name, index),
+            Matcher::Seq(parts) => parts.iter().for_each(|p| folded(p, index)),
             Matcher::Final { pat, except } => {
-                except.iter().for_each(|e| folded(e));
+                except.iter().for_each(|e| folded(e, index));
                 match pat {
-                    Pat::Exact(s) | Pat::Prefix(s) | Pat::Suffix(s) => folded(s),
+                    Pat::Exact(s) | Pat::Prefix(s) | Pat::Suffix(s) => folded(s, index),
                     Pat::Between(a, b) => {
-                        folded(a);
-                        folded(b);
+                        folded(a, index);
+                        folded(b, index);
                     }
                     Pat::SshKey => {}
                 }
@@ -478,9 +476,9 @@ fn every_name_in_the_table_is_already_folded() {
 #[test]
 fn every_exception_is_matched_by_its_own_pattern() {
     // A carve-out that its own rule never matches is dead data.
-    for rule in RULES {
+    for (index, rule) in RULES.iter().enumerate() {
         if let Matcher::Final { pat, except } = rule.matcher {
-            for name in except {
+            for (position, name) in except.iter().enumerate() {
                 let hit = match pat {
                     Pat::Prefix(p) => name.starts_with(p),
                     Pat::Suffix(s) => name.ends_with(s),
@@ -490,7 +488,7 @@ fn every_exception_is_matched_by_its_own_pattern() {
                 };
                 assert!(
                     hit,
-                    "`{name}` is excepted from a rule that does not match it"
+                    "except[{position}] of rule {index} is not matched by its own rule"
                 );
             }
         }
@@ -499,10 +497,10 @@ fn every_exception_is_matched_by_its_own_pattern() {
 
 #[test]
 fn scopes_follow_the_kinds() {
-    for rule in RULES {
+    for (index, rule) in RULES.iter().enumerate() {
         match rule.kind {
-            DenyKind::AutoRun => assert_eq!(rule.scope, Scope::WriteOnly, "{rule:?}"),
-            _ => assert_eq!(rule.scope, Scope::ReadAndWrite, "{rule:?}"),
+            DenyKind::AutoRun => assert_eq!(rule.scope, Scope::WriteOnly, "rule {index}"),
+            _ => assert_eq!(rule.scope, Scope::ReadAndWrite, "rule {index}"),
         }
         assert_ne!(
             rule.kind,
@@ -554,25 +552,34 @@ fn hit(path: &[String], op: Op) -> Option<DenyKind> {
 
 #[test]
 fn every_rule_hits_its_own_sample_with_its_kind_and_scope() {
-    for rule in RULES {
+    // The messages give the rule's position, never the name it holds.
+    for (index, rule) in RULES.iter().enumerate() {
         let path = sample(&rule.matcher);
-        assert_eq!(hit(&path, Op::Write), Some(rule.kind), "write {rule:?}");
+        assert_eq!(
+            hit(&path, Op::Write),
+            Some(rule.kind),
+            "write, rule {index}"
+        );
         let read = match rule.scope {
             Scope::ReadAndWrite => Some(rule.kind),
             Scope::WriteOnly => None,
         };
-        assert_eq!(hit(&path, Op::Read), read, "read {rule:?}");
-        assert_eq!(hit(&path, Op::Open), read, "open {rule:?}");
-        assert_eq!(hit(&path, Op::List), read, "list {rule:?}");
+        assert_eq!(hit(&path, Op::Read), read, "read, rule {index}");
+        assert_eq!(hit(&path, Op::Open), read, "open, rule {index}");
+        assert_eq!(hit(&path, Op::List), read, "list, rule {index}");
     }
 }
 
 #[test]
 fn every_rule_hits_its_sample_in_upper_case_and_with_trailing_dots_and_spaces() {
-    for rule in RULES {
+    for (index, rule) in RULES.iter().enumerate() {
         let path = sample(&rule.matcher);
         let upper: Vec<String> = path.iter().map(|c| c.to_uppercase()).collect();
-        assert_eq!(hit(&upper, Op::Write), Some(rule.kind), "upper {rule:?}");
+        assert_eq!(
+            hit(&upper, Op::Write),
+            Some(rule.kind),
+            "upper, rule {index}"
+        );
         for tail in [".", " ", ". .", "..."] {
             let mut padded = path.clone();
             let last = padded.last_mut().unwrap();
@@ -580,7 +587,7 @@ fn every_rule_hits_its_sample_in_upper_case_and_with_trailing_dots_and_spaces() 
             assert_eq!(
                 hit(&padded, Op::Write),
                 Some(rule.kind),
-                "{tail:?} {rule:?}"
+                "tail {tail:?}, rule {index}"
             );
         }
         if matches!(
@@ -598,7 +605,11 @@ fn every_rule_hits_its_sample_in_upper_case_and_with_trailing_dots_and_spaces() 
                         middle
                     };
                     padded[index].push('.');
-                    assert_eq!(hit(&padded, Op::Write), Some(rule.kind), "mid {rule:?}");
+                    assert_eq!(
+                        hit(&padded, Op::Write),
+                        Some(rule.kind),
+                        "mid, rule {index}"
+                    );
                 }
             }
         }
@@ -607,15 +618,16 @@ fn every_rule_hits_its_sample_in_upper_case_and_with_trailing_dots_and_spaces() 
 
 #[test]
 fn every_carve_out_is_allowed_for_reads_and_writes() {
-    for rule in RULES {
+    for (index, rule) in RULES.iter().enumerate() {
         if let Matcher::Final { except, .. } = rule.matcher {
-            for name in except {
+            for (position, name) in except.iter().enumerate() {
+                let case = format!("rule {index}, except[{position}]");
                 let path = vec!["a".to_owned(), (*name).to_owned()];
-                assert_eq!(hit(&path, Op::Write), None, "{name}");
-                assert_eq!(hit(&path, Op::Read), None, "{name}");
+                assert_eq!(hit(&path, Op::Write), None, "write, {case}");
+                assert_eq!(hit(&path, Op::Read), None, "read, {case}");
                 // And in upper case, and with a trailing dot.
                 let loud = vec!["a".to_owned(), format!("{}.", name.to_uppercase())];
-                assert_eq!(hit(&loud, Op::Write), None, "{name} loud");
+                assert_eq!(hit(&loud, Op::Write), None, "loud, {case}");
             }
         }
     }

@@ -402,7 +402,8 @@ fn h39c_a_denied_child_leaves_the_resolver_counter_at_zero() {
 #[test]
 fn a_dir_is_opened_and_its_names_are_listed_sorted_and_bounded() {
     let fx = Fx::new();
-    for name in ["b", "a", "c", "B"] {
+    // No two names differ only in case: macOS and Windows file systems would make them one file.
+    for name in ["b", "a", "c", "Z"] {
         fx.write(&format!("d/{name}"), b"xy");
     }
     fx.dir("d/sub");
@@ -410,7 +411,7 @@ fn a_dir_is_opened_and_its_names_are_listed_sorted_and_bounded() {
     assert_eq!(handle.below, ["d"]);
     let listing = portable::list(&handle, &fx.full(&["d"]), 100).unwrap();
     let names: Vec<_> = listing.entries.iter().map(|e| e.display_name()).collect();
-    assert_eq!(names, ["B", "a", "b", "c", "sub"], "bytewise order");
+    assert_eq!(names, ["Z", "a", "b", "c", "sub"], "bytewise order");
     assert!(!listing.truncated);
     let kinds: Vec<_> = listing.entries.iter().map(|e| e.kind()).collect();
     assert_eq!(kinds[0], EntryKind::File);
@@ -421,7 +422,7 @@ fn a_dir_is_opened_and_its_names_are_listed_sorted_and_bounded() {
     let cut = portable::list(&handle, &fx.full(&["d"]), 2).unwrap();
     assert_eq!(cut.entries.len(), 2);
     assert!(cut.truncated);
-    assert_eq!(cut.entries[0].name(), Some("B"));
+    assert_eq!(cut.entries[0].name(), Some("Z"));
     let exact = portable::list(&handle, &fx.full(&["d"]), 5).unwrap();
     assert!(!exact.truncated);
 }

@@ -1346,10 +1346,19 @@ fn trailing_dots_and_spaces_do_not_slip_past_the_deny_fold() {
     for path in [".git /hooks/x", ".git./hooks/x", "Makefile.", "Makefile "] {
         assert_eq!(
             kind(sandbox.check(path, Access::ReadWrite)),
-            SandboxErrorKind::Denied(DenyKind::AutoRun),
+            want(DenyKind::AutoRun),
             "{path:?}"
         );
-        assert!(sandbox.check(path, Access::Read).is_ok(), "{path:?}");
+        if cfg!(windows) {
+            // The syntax rule refuses the name for a read too.
+            assert_eq!(
+                kind(sandbox.check(path, Access::Read)),
+                SandboxErrorKind::TrailingDotOrSpace,
+                "{path:?}"
+            );
+        } else {
+            assert!(sandbox.check(path, Access::Read).is_ok(), "{path:?}");
+        }
     }
     // A protected dir too, in the lexical form and when named with a trailing dot.
     let guarded = fx
@@ -1357,16 +1366,22 @@ fn trailing_dots_and_spaces_do_not_slip_past_the_deny_fold() {
         .protect(fx.root.path().join("cfg"))
         .build()
         .unwrap();
-    assert_eq!(
-        kind(guarded.check("cfg./x", Access::Read)),
+    let want_protected = if cfg!(windows) {
+        SandboxErrorKind::TrailingDotOrSpace
+    } else {
         SandboxErrorKind::Denied(DenyKind::Protected)
-    );
-    assert_eq!(
-        kind(guarded.check("cfg /x", Access::Read)),
-        SandboxErrorKind::Denied(DenyKind::Protected)
-    );
-    // A name that only ends in a dot after a plain stem is not a rule hit.
-    assert!(sandbox.check("notes.", Access::Read).is_ok());
+    };
+    assert_eq!(kind(guarded.check("cfg./x", Access::Read)), want_protected);
+    assert_eq!(kind(guarded.check("cfg /x", Access::Read)), want_protected);
+    // A name that only ends in a dot after a plain stem is not a rule hit (and is a bad name on Windows).
+    if cfg!(windows) {
+        assert_eq!(
+            kind(sandbox.check("notes.", Access::Read)),
+            SandboxErrorKind::TrailingDotOrSpace
+        );
+    } else {
+        assert!(sandbox.check("notes.", Access::Read).is_ok());
+    }
 }
 
 #[test]
