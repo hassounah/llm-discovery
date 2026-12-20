@@ -632,7 +632,7 @@ mod unix_tools {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// An entry dir `tmp/...` for a sandbox with `access`, plus the outside dir.
     fn pair(access: Access) -> (Fixture, Sandbox, PathBuf) {
@@ -793,6 +793,9 @@ mod unix_tools {
     /// H55: a dir flips between a real dir and a link to the outside dir while files are read and written
     /// through it. An open may fail, but it never reads the outside file, and the outside dir never gains `g`.
     /// The asserts run after the flipper has stopped, so a failure is a red test and not a hung job.
+    /// The race runs at least `MIN_ROUNDS` rounds and then until an open and a write have each won once,
+    /// bounded by `RACE_BUDGET`: a write does several syscalls, so on a slow runner a fixed round count
+    /// could end before any write won.
     #[test]
     fn h55_a_flipping_dir_never_gives_the_outside_file() {
         let (fx, sandbox, outside) = pair(Access::ReadWrite);
@@ -820,7 +823,14 @@ mod unix_tools {
                     fs::rename(&real, &d).unwrap();
                 }
             });
-            for round in 0..2000 {
+            const MIN_ROUNDS: u32 = 2000;
+            const RACE_BUDGET: Duration = Duration::from_secs(30);
+            let started = Instant::now();
+            let mut round = 0_u32;
+            while round < MIN_ROUNDS
+                || ((opened == 0 || written == 0) && started.elapsed() < RACE_BUDGET)
+            {
+                round += 1;
                 if let Ok(mut file) = sandbox.open_file("d/f") {
                     opened += 1;
                     // A failed read must not unwind before `stop` is set, or the scope would never join.

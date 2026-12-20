@@ -29,8 +29,8 @@ default = ["chat"]
 chat = ["dep:llm-discovery-agent"]
 
 [dependencies]
-llm-discovery = { path = "../llm-discovery", version = "0.1.5" }
-llm-discovery-agent = { path = "../llm-discovery-agent", version = "0.1.2", default-features = false, features = ["context"], optional = true } # floor: 0.1.1 (D130)
+llm-discovery = { path = "../llm-discovery", version = "0.1.6" }
+llm-discovery-agent = { path = "../llm-discovery-agent", version = "0.1.3", default-features = false, features = ["context"], optional = true } # floor: 0.1.1 (D130)
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
