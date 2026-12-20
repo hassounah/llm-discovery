@@ -14,8 +14,11 @@
 //! fold (`Alias`), and the deny set runs on it again (`Denied`). A real path that cannot be read passes: the fd
 //! walk is the authority.
 
-use std::io;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
@@ -27,7 +30,8 @@ use super::error::{Op, SandboxError, SandboxErrorKind};
 use super::fold;
 use super::permit::Rest;
 use super::{
-    FileStamp, How, Listing, Resolved, SandboxDir, SandboxFile, WriteOptions, WriteReport,
+    Expect, FileStamp, How, Listing, MAX_COMPONENT_BYTES, MAX_NEW_DIRS, Resolved, SandboxDir,
+    SandboxFile, WriteOptions, WriteOutcome, WriteReport,
 };
 
 #[cfg(target_vendor = "apple")]
@@ -56,6 +60,9 @@ pub(super) enum Fail {
     Kind(SandboxErrorKind),
     /// An operating-system error.
     Io(io::Error),
+    /// An operating-system error of a different operation than the caller's (a folder that could not be created
+    /// inside a write).
+    IoAt(Op, io::Error),
 }
 
 impl Fail {
@@ -64,6 +71,7 @@ impl Fail {
         match self {
             Fail::Kind(kind) => SandboxError::input(kind, input),
             Fail::Io(source) => SandboxError::io(op, input, source),
+            Fail::IoAt(own, source) => SandboxError::io(own, input, source),
         }
     }
 }
@@ -165,6 +173,23 @@ fn pin(base: &CanonicalDir) -> Result<OwnedFd, Fail> {
     }
 }
 
+/// Whether an errno of opening a file for reading can mean "this is a socket or another special file": Linux
+/// says `ENXIO` for a socket, macOS says `EOPNOTSUPP` (`ENOTSUP`).
+pub(super) fn open_refused_for_type(errno: Errno) -> bool {
+    [Errno::NXIO, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&errno)
+}
+
+/// What an open that failed with a type-like errno means: the name is looked at without following a link, and
+/// a socket, pipe or device is `NotRegular`; anything else is the operating-system error as it was.
+fn classify_unopenable(dir: BorrowedFd<'_>, name: &str, errno: Errno) -> Fail {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
+            Fail::Kind(SandboxErrorKind::NotRegular)
+        }
+        _ => errno.into(),
+    }
+}
+
 /// What an `ENOTDIR` from opening `name` below `dir` means: a link (an `O_PATH` or `DIRECTORY` open of a link
 /// reports `ENOTDIR`), or a file.
 fn classify_not_a_dir(dir: BorrowedFd<'_>, name: &str) -> Fail {
@@ -244,8 +269,9 @@ pub(super) fn walk_read(start: BorrowedFd<'_>, rest: &[String]) -> Result<OwnedF
     match rustix::fs::openat(&parent, name.as_str(), OFlags::RDONLY | FILE, Mode::empty()) {
         Ok(fd) => Ok(fd),
         Err(Errno::LOOP | Errno::MLINK) => Err(Fail::Kind(SandboxErrorKind::Symlink)),
-        // A socket cannot be opened for reading.
-        Err(Errno::NXIO) => Err(Fail::Kind(SandboxErrorKind::NotRegular)),
+        Err(errno) if open_refused_for_type(errno) => {
+            Err(classify_unopenable(parent.as_fd(), name, errno))
+        }
         Err(Errno::NOTDIR) => Err(classify_not_a_dir(parent.as_fd(), name)),
         Err(Errno::NOENT) => Err(Fail::Kind(SandboxErrorKind::NotFound)),
         Err(errno) => Err(errno.into()),
@@ -418,7 +444,11 @@ fn check_real_path(
 }
 
 /// The file system check (D142): a kernel or device file system is `SpecialFilesystem`.
-fn check_filesystem(fd: &OwnedFd) -> Result<(), Fail> {
+fn check_filesystem(fd: &impl AsFd) -> Result<(), Fail> {
+    #[cfg(test)]
+    if FORCE_SPECIAL.with(std::cell::Cell::get) {
+        return Err(Fail::Kind(SandboxErrorKind::SpecialFilesystem));
+    }
     match sys::is_special_fs(fd.as_fd()) {
         Ok(false) => Ok(()),
         Ok(true) => Err(Fail::Kind(SandboxErrorKind::SpecialFilesystem)),
@@ -512,22 +542,518 @@ pub(super) fn resolve(
             };
             finish_dir(fd, base, rest, &input).map_err(fail)
         }
-        How::WriteParent { create_dirs, .. } => {
-            if create_dirs {
-                // STUB(step 5): the walk that creates the missing levels, and both bounds.
-                return Err(SandboxError::path(SandboxErrorKind::Unimplemented));
-            }
-            let (fd, name) = open_parent(pinned.as_fd(), rest.components()).map_err(fail)?;
-            let parents = &rest.components()[..rest.components().len() - 1];
-            check_filesystem(&fd).map_err(fail)?;
-            check_real_path(&fd, base, parents, Some(name), rest).map_err(fail)?;
+        How::WriteParent {
+            create_dirs,
+            grant_new_dirs,
+        } => {
+            let (fd, _name, _created) = open_write_parent(
+                pinned.as_fd(),
+                base,
+                rest,
+                create_dirs,
+                grant_new_dirs,
+                &Expect::Any,
+            )
+            .map_err(fail)?;
             Ok(Resolved::Parent(DirHandle::new(fd).map_err(fail)?))
         }
     }
 }
 
+/// A point of the write where a test can run code (H47b, H48b, H61b).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Point {
+    /// After a `mkdirat` made a level, before it is opened. The hook gets the level's name.
+    AfterMkdir,
+    /// After the data is synced, before `Expect::Unchanged` is checked again. The hook gets the target's name.
+    AfterSync,
+    /// After the data is synced and `Expect` re-checked, before the commit. The hook gets the target's name.
+    BeforeCommit,
+}
+
+#[cfg(test)]
+type Hook = Box<dyn FnMut(Point, &str)>;
+
+#[cfg(test)]
+thread_local! {
+    static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    static FORCE_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
+    static FORCE_SPECIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes every file system check on this thread say `SpecialFilesystem`, until it is dropped (M2).
+#[cfg(test)]
+pub(super) struct ForceSpecial;
+
+#[cfg(test)]
+impl ForceSpecial {
+    pub(super) fn on() -> Self {
+        FORCE_SPECIAL.with(|flag| flag.set(true));
+        ForceSpecial
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceSpecial {
+    fn drop(&mut self) {
+        FORCE_SPECIAL.with(|flag| flag.set(false));
+    }
+}
+
+/// Runs `hook` at every [`Point`] of a write on this thread, until it is dropped.
+#[cfg(test)]
+pub(super) struct RaceHook;
+
+#[cfg(test)]
+impl RaceHook {
+    pub(super) fn on(hook: impl FnMut(Point, &str) + 'static) -> Self {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        RaceHook
+    }
+}
+
+#[cfg(test)]
+impl Drop for RaceHook {
+    fn drop(&mut self) {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Runs the test hook, if there is one.
+#[cfg(test)]
+fn fire(point: Point, name: &str) {
+    HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(point, name);
+        }
+    });
+}
+
+/// How a new target is committed (PS-H4 item 2), in the order they are tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Commit {
+    /// `renameat` with `NOREPLACE`.
+    NoReplace,
+    /// `linkat` the temp file to the target, then unlink the temp file.
+    LinkUnlink,
+    /// Look for the target, then `renameat`: a race window that is documented.
+    StatRename,
+}
+
+/// Forces one commit strategy on this thread, with no fallback to the next, until it is dropped. It never
+/// touches the `openat2` latch.
+#[cfg(test)]
+pub(super) struct ForceCommit;
+
+#[cfg(test)]
+impl ForceCommit {
+    pub(super) fn on(commit: Commit) -> Self {
+        FORCE_COMMIT.with(|slot| slot.set(Some(commit)));
+        ForceCommit
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceCommit {
+    fn drop(&mut self) {
+        FORCE_COMMIT.with(|slot| slot.set(None));
+    }
+}
+
+#[cfg(test)]
+fn forced_commit() -> Option<Commit> {
+    FORCE_COMMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn forced_commit() -> Option<Commit> {
+    None
+}
+
+/// Why a new target could not be committed.
+#[derive(Debug)]
+enum CommitFail {
+    /// The target appeared while the temp file was written.
+    Exists,
+    /// An operating-system error.
+    Errno(Errno),
+}
+
+/// Which bound a count of new folders breaks: `MAX_NEW_DIRS` is `TooManyNewDirs`, a grant's `new_dirs` is
+/// `Changed` (D158, OD-5).
+pub(super) fn over_bound(total: usize, grant: Option<usize>) -> Option<SandboxErrorKind> {
+    if total > MAX_NEW_DIRS {
+        Some(SandboxErrorKind::TooManyNewDirs)
+    } else if grant.is_some_and(|allowed| total > allowed) {
+        Some(SandboxErrorKind::Changed)
+    } else {
+        None
+    }
+}
+
+/// The checks on an existing write target (H53b): it must be a regular file, owned by the effective user, with
+/// one hard link.
+pub(super) fn check_target(
+    uid: u32,
+    euid: u32,
+    nlink: u64,
+    kind: FileType,
+) -> Result<(), SandboxErrorKind> {
+    if kind != FileType::RegularFile {
+        Err(SandboxErrorKind::NotRegular)
+    } else if uid != euid {
+        Err(SandboxErrorKind::NotOwned)
+    } else if nlink != 1 {
+        Err(SandboxErrorKind::MultipleLinks)
+    } else {
+        Ok(())
+    }
+}
+
+/// Walks the parents of a write target below `start` and makes the missing ones, one `mkdirat` each (D158).
+/// The bounds are checked at each missing level against what was made so far plus what is still missing, so a
+/// folder that appears or vanishes during the walk cannot push the count past either bound. Nothing made is
+/// rolled back (S-L7). Returns the parent, the target's name and the folders made.
+fn create_parent<'r>(
+    start: BorrowedFd<'_>,
+    rest: &'r [String],
+    grant_new_dirs: Option<usize>,
+    expect: &Expect,
+) -> Result<(OwnedFd, &'r str, usize), Fail> {
+    let Some((name, parents)) = rest.split_last() else {
+        return Err(Fail::Kind(SandboxErrorKind::NotRegular));
+    };
+    check_components(rest)?;
+    let mut current: Option<OwnedFd> = None;
+    let mut created = 0;
+    for (index, component) in parents.iter().enumerate() {
+        let dir = current.as_ref().map_or(start, AsFd::as_fd);
+        let extra = if index + 1 == parents.len() {
+            OFlags::empty()
+        } else {
+            sys::INTERMEDIATE
+        };
+        let next = match open_component(dir, component, extra) {
+            Ok(fd) => fd,
+            Err(Fail::Kind(SandboxErrorKind::NotFound)) => {
+                // A file that must be unchanged cannot sit below a level that is missing: refuse before any
+                // folder is made, so a model cannot leave stray folders this way (M3).
+                if matches!(expect, Expect::Unchanged(_)) {
+                    return Err(Fail::Kind(SandboxErrorKind::Changed));
+                }
+                let missing = parents.len() - index;
+                if let Some(kind) = over_bound(created + missing, grant_new_dirs) {
+                    return Err(Fail::Kind(kind));
+                }
+                // Never make a folder on a kernel or device file system (S-H4, M2).
+                check_filesystem(&dir)?;
+                match rustix::fs::mkdirat(dir, component.as_str(), Mode::from_bits_truncate(0o777))
+                {
+                    Ok(()) => created += 1,
+                    Err(Errno::EXIST) => {}
+                    Err(errno) => return Err(Fail::IoAt(Op::CreateFolder, io::Error::from(errno))),
+                }
+                #[cfg(test)]
+                fire(Point::AfterMkdir, component);
+                open_component(dir, component, extra)?
+            }
+            Err(other) => return Err(other),
+        };
+        current = Some(next);
+    }
+    let parent = match current {
+        Some(fd) => fd,
+        None => walk_dirs(start, parents, true)?,
+    };
+    Ok((parent, name.as_str(), created))
+}
+
+/// Opens the parent of the write target `rest` below `start` (making the missing levels when `create_dirs`),
+/// then runs the file system check and the post-open real path check on it. Returns the parent, the target's
+/// name and the folders made.
+fn open_write_parent<'r>(
+    start: BorrowedFd<'_>,
+    base: &CanonicalDir,
+    rest: &'r Rest,
+    create_dirs: bool,
+    grant_new_dirs: Option<usize>,
+    expect: &Expect,
+) -> Result<(OwnedFd, &'r str, usize), Fail> {
+    let components = rest.components();
+    let (fd, name, created) = if create_dirs {
+        create_parent(start, components, grant_new_dirs, expect)?
+    } else {
+        let (fd, name) = open_parent(start, components)?;
+        (fd, name, 0)
+    };
+    let parents = &components[..components.len() - 1];
+    check_filesystem(&fd)?;
+    check_real_path(&fd, base, parents, Some(name), rest)?;
+    Ok((fd, name, created))
+}
+
+/// A temp-file name for `name`: `.<name'>.<16 hex>.tmp`, at most `MAX_COMPONENT_BYTES` (`is_temp_name` knows
+/// it). `name'` is `name`, cut at a character boundary when it is too long.
+pub(super) fn temp_name(name: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // The dot, the dot, 16 hex digits and `.tmp`.
+    const OVERHEAD: usize = 1 + 1 + 16 + 4;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(0));
+    let salt = nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(40);
+    let token = RandomState::new().hash_one(salt);
+    let mut keep = name.len().min(MAX_COMPONENT_BYTES - OVERHEAD);
+    while !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!(".{}.{token:016x}.tmp", &name[..keep])
+}
+
+/// Creates the temp file for `name` in `parent`, with `mode` (the umask applies), trying up to 8 names.
+fn create_temp(parent: &OwnedFd, name: &str, mode: Mode) -> Result<(OwnedFd, String), Fail> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for _ in 0..8 {
+        let temp = temp_name(name);
+        match rustix::fs::openat(parent, temp.as_str(), flags, mode) {
+            Ok(fd) => return Ok((fd, temp)),
+            Err(Errno::EXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    Err(Errno::EXIST.into())
+}
+
+/// Opens the existing target `name` of a write, or `None` when it is not there (D143 step 3).
+// `st_nlink` is a `u64` on Linux and narrower on Apple targets, so the conversion is needed there.
+#[allow(clippy::useless_conversion)]
+fn open_target(parent: &OwnedFd, name: &str) -> Result<Option<(OwnedFd, rustix::fs::Stat)>, Fail> {
+    let fd = match rustix::fs::openat(parent, name, OFlags::RDONLY | FILE, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP | Errno::MLINK) => return Err(Fail::Kind(SandboxErrorKind::Symlink)),
+        Err(errno) if open_refused_for_type(errno) => {
+            return Err(classify_unopenable(parent.as_fd(), name, errno));
+        }
+        Err(errno) => return Err(errno.into()),
+    };
+    let stat = rustix::fs::fstat(&fd)?;
+    check_target(
+        stat.st_uid,
+        rustix::process::geteuid().as_raw(),
+        u64::from(stat.st_nlink),
+        FileType::from_raw_mode(stat.st_mode),
+    )
+    .map_err(Fail::Kind)?;
+    Ok(Some((fd, stat)))
+}
+
+/// `Expect` against the target as opened: `Absent` refuses an existing file, `Unchanged` a missing or different
+/// one.
+fn check_expect(expect: &Expect, target: Option<&rustix::fs::Stat>) -> Result<(), Fail> {
+    match (expect, target) {
+        (Expect::Absent, Some(_)) => Err(Fail::Kind(SandboxErrorKind::AlreadyExists)),
+        (Expect::Unchanged(want), Some(stat)) if stamp(stat) == *want => Ok(()),
+        (Expect::Unchanged(_), _) => Err(Fail::Kind(SandboxErrorKind::Changed)),
+        _ => Ok(()),
+    }
+}
+
+/// `Expect::Unchanged` again, after the data is synced: the held fd and the name must both still have the
+/// stamp. A window of a few syscalls remains; this is documented.
+fn recheck_unchanged(
+    parent: &OwnedFd,
+    name: &str,
+    held: &OwnedFd,
+    want: &FileStamp,
+) -> Result<(), Fail> {
+    let changed = || Fail::Kind(SandboxErrorKind::Changed);
+    if stamp(&rustix::fs::fstat(held)?) != *want {
+        return Err(changed());
+    }
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if stamp(&stat) == *want => Ok(()),
+        Ok(_) | Err(Errno::NOENT) => Err(changed()),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+/// Commits the temp file `temp` as the new target `name` (S-M1, D158): `NOREPLACE`, then link and unlink, then
+/// a look and a rename. A strategy that is not usable here falls to the next; a test can force one.
+fn commit_new(parent: &OwnedFd, temp: &str, name: &str) -> Result<(), CommitFail> {
+    let forced = forced_commit();
+    let mut strategy = forced.unwrap_or(Commit::NoReplace);
+    loop {
+        let may_fall = forced.is_none();
+        match strategy {
+            Commit::NoReplace => match sys::rename_noreplace(parent.as_fd(), temp, name) {
+                Ok(()) => return Ok(()),
+                Err(Errno::EXIST) => return Err(CommitFail::Exists),
+                Err(errno) if may_fall && noreplace_unsupported(errno) => {
+                    strategy = Commit::LinkUnlink;
+                }
+                Err(errno) => return Err(CommitFail::Errno(errno)),
+            },
+            Commit::LinkUnlink => {
+                match rustix::fs::linkat(parent, temp, parent, name, AtFlags::empty()) {
+                    Ok(()) => {
+                        // The data is committed. Unlink the temp name, once more if that fails; a name that
+                        // stays is hidden by `is_temp_name` and leaves the target with two links, which a
+                        // later write refuses (documented).
+                        if rustix::fs::unlinkat(parent, temp, AtFlags::empty()).is_err() {
+                            let _ = rustix::fs::unlinkat(parent, temp, AtFlags::empty());
+                        }
+                        return Ok(());
+                    }
+                    Err(Errno::EXIST) => return Err(CommitFail::Exists),
+                    Err(errno) if may_fall && link_unsupported(errno) => {
+                        strategy = Commit::StatRename;
+                    }
+                    Err(errno) => return Err(CommitFail::Errno(errno)),
+                }
+            }
+            Commit::StatRename => {
+                match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => return Err(CommitFail::Exists),
+                    Err(Errno::NOENT) => {}
+                    Err(errno) => return Err(CommitFail::Errno(errno)),
+                }
+                return rustix::fs::renameat(parent, temp, parent, name).map_err(CommitFail::Errno);
+            }
+        }
+    }
+}
+
+/// Whether an `fsync` of the parent after a committed write is ignored: the volume cannot sync a directory.
+pub(super) fn fsync_is_best_effort(errno: Errno) -> bool {
+    [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::ROFS].contains(&errno)
+}
+
+/// Whether a failed `NOREPLACE` rename means "not supported here": the chain goes on to `linkat`. `ENOTSUP` is
+/// what macOS says for a volume without `RENAME_EXCL` (FAT, exFAT, SMB, some FUSE).
+pub(super) fn noreplace_unsupported(errno: Errno) -> bool {
+    [
+        Errno::INVAL,
+        Errno::NOSYS,
+        Errno::PERM,
+        Errno::NOTSUP,
+        Errno::OPNOTSUPP,
+    ]
+    .contains(&errno)
+}
+
+/// Whether a failed `linkat` means "this volume cannot link" (FAT, exFAT): the chain goes on to the rename.
+pub(super) fn link_unsupported(errno: Errno) -> bool {
+    [
+        Errno::PERM,
+        Errno::NOSYS,
+        Errno::NOTSUP,
+        Errno::OPNOTSUPP,
+        Errno::MLINK,
+    ]
+    .contains(&errno)
+}
+
+/// What one write works on.
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    parent: &'a OwnedFd,
+    name: &'a str,
+    temp: &'a str,
+    expect: &'a Expect,
+    /// The existing target, still open.
+    held: Option<&'a OwnedFd>,
+}
+
+/// Fills the temp file, re-checks `Expect`, and commits it. The caller removes the temp file on an error.
+fn fill_and_commit(
+    job: &Job<'_>,
+    temp_fd: OwnedFd,
+    contents: &[u8],
+    old_mode: Option<rustix::fs::RawMode>,
+) -> Result<(), Fail> {
+    let Job {
+        parent,
+        name,
+        temp,
+        expect,
+        held,
+    } = *job;
+    if let Some(mode) = old_mode {
+        // Before the data and the fsync, so that the mode is durable with it (B-H3).
+        rustix::fs::fchmod(&temp_fd, Mode::from_bits_truncate(mode))?;
+    }
+    let mut file = std::fs::File::from(temp_fd);
+    file.write_all(contents).map_err(Fail::Io)?;
+    file.sync_all().map_err(Fail::Io)?;
+    #[cfg(test)]
+    fire(Point::AfterSync, name);
+    if let (Expect::Unchanged(want), Some(held)) = (expect, held) {
+        recheck_unchanged(parent, name, held, want)?;
+    }
+    #[cfg(test)]
+    fire(Point::BeforeCommit, name);
+    if held.is_some() {
+        return rustix::fs::renameat(parent, temp, parent, name).map_err(Fail::from);
+    }
+    commit_new(parent, temp, name).map_err(|failed| match failed {
+        // No `Created` is ever reported for a file that was replaced (S-M1).
+        CommitFail::Exists if matches!(expect, Expect::Absent) => {
+            Fail::Kind(SandboxErrorKind::AlreadyExists)
+        }
+        CommitFail::Exists => Fail::Kind(SandboxErrorKind::Changed),
+        CommitFail::Errno(errno) => Fail::from(errno),
+    })
+}
+
+/// The write of `contents` as the file `name` of `parent` (D143 steps 3 to 8).
+fn write_target(
+    parent: &OwnedFd,
+    name: &str,
+    contents: &[u8],
+    expect: &Expect,
+) -> Result<WriteOutcome, Fail> {
+    let target = open_target(parent, name)?;
+    check_expect(expect, target.as_ref().map(|(_, stat)| stat))?;
+    let old = target.as_ref().map(|(_, stat)| {
+        (
+            stat.st_mode & 0o7777 & !0o6000,
+            u64::try_from(stat.st_size).unwrap_or(0),
+        )
+    });
+    let temp_mode = if old.is_some() { 0o600 } else { 0o666 };
+    let (temp_fd, temp) = create_temp(parent, name, Mode::from_bits_truncate(temp_mode))?;
+    let held = target.as_ref().map(|(fd, _)| fd);
+    let job = Job {
+        parent,
+        name,
+        temp: &temp,
+        expect,
+        held,
+    };
+    let done = fill_and_commit(&job, temp_fd, contents, old.map(|(mode, _)| mode));
+    if let Err(failed) = done {
+        // Best effort (D143 step 8): a crash can still leave a temp file, which `is_temp_name` hides.
+        let _ = rustix::fs::unlinkat(parent, temp.as_str(), AtFlags::empty());
+        return Err(failed);
+    }
+    // The file is in place. A parent that cannot be synced (some network and FUSE volumes, a read-only mount) is
+    // not a failed write; any other error means "written, durability unknown" and is reported as `Io`.
+    match rustix::fs::fsync(parent) {
+        Ok(()) => {}
+        Err(errno) if fsync_is_best_effort(errno) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    Ok(match old {
+        None => WriteOutcome::Created,
+        Some((_, old_size)) => WriteOutcome::Overwrote { old_size },
+    })
+}
+
 /// Writes `contents` to `rest` below `base` as an atomic create-or-replace. `grant_new_dirs` bounds the new
-/// levels a `Target` grant allows.
+/// levels a `Target` grant allows. An `Io` after the rename (the `fsync` of the parent) means the file is
+/// written and its durability is unknown.
 pub(super) fn write(
     base: &CanonicalDir,
     rest: &Rest,
@@ -536,8 +1062,26 @@ pub(super) fn write(
     grant_new_dirs: Option<usize>,
 ) -> Result<WriteReport, SandboxError> {
     counter::bump("write");
-    let _ = (base, rest, contents, options, grant_new_dirs);
-    Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 5)
+    let input = rest.components().join("/");
+    let fail = |f: Fail| f.error(rest.op(), &input);
+    let pinned = pin(base).map_err(fail)?;
+    let (parent, name, created_dirs) = open_write_parent(
+        pinned.as_fd(),
+        base,
+        rest,
+        options.create_dirs,
+        grant_new_dirs,
+        &options.expect,
+    )
+    .map_err(fail)?;
+    let outcome = write_target(&parent, name, contents, &options.expect).map_err(fail)?;
+    Ok(WriteReport {
+        outcome,
+        size: u64::try_from(contents.len()).unwrap_or(u64::MAX),
+        created_dirs,
+        entry: base.clone(),
+        relative: display::escape_capped(&input),
+    })
 }
 
 /// The listing of `dir`: names sorted bytewise, the first `limit` kept, then lstat'ed (D162).
@@ -563,6 +1107,7 @@ mod other {
     use std::path::PathBuf;
 
     use rustix::fs::OFlags;
+    use rustix::io::Errno;
 
     use super::Beneath;
 
@@ -574,6 +1119,14 @@ mod other {
 
     pub(super) fn is_special_fs(_fd: BorrowedFd<'_>) -> io::Result<bool> {
         Ok(false)
+    }
+
+    pub(super) fn rename_noreplace(
+        _dir: BorrowedFd<'_>,
+        _from: &str,
+        _to: &str,
+    ) -> Result<(), Errno> {
+        Err(Errno::NOSYS)
     }
 
     pub(super) fn real_path(_fd: &OwnedFd) -> Option<PathBuf> {

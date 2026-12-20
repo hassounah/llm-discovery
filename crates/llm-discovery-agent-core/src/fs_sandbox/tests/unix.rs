@@ -22,8 +22,15 @@ use super::super::canonical::{CanonicalDir, counter};
 use super::super::deny::ProtectedSet;
 use super::super::error::{DenyKind, Op, SandboxErrorKind as K};
 use super::super::permit::Rest;
-use super::super::unix::{self, ForceWalk, RealPathOverride, real_matches, resolve};
-use super::super::{How, MAX_DISPLAY_BYTES, Resolved};
+use super::super::unix::{
+    self, Commit, ForceCommit, ForceSpecial, ForceWalk, Point, RaceHook, RealPathOverride,
+    check_target, fsync_is_best_effort, link_unsupported, noreplace_unsupported,
+    open_refused_for_type, over_bound, real_matches, resolve, temp_name,
+};
+use super::super::{
+    Expect, How, MAX_COMPONENT_BYTES, MAX_DISPLAY_BYTES, MAX_NEW_DIRS, Resolved, SandboxError,
+    WriteOptions, WriteOutcome, WriteReport, is_temp_name,
+};
 
 /// A temp dir (canonical) with a canonical base dir `root` inside it, and `outside` next to it holding a marker.
 struct Fx {
@@ -699,6 +706,576 @@ fn h80_the_comparator_compares_component_wise() {
         true
     ));
     assert!(real_matches(&[], &[], &[], false));
+}
+
+// Step 5: the atomic write.
+
+fn wrest(parts: &[&str]) -> Rest {
+    Rest::for_test(parts.iter().map(|p| (*p).to_owned()).collect(), Op::Write)
+}
+
+fn put(
+    fx: &Fx,
+    parts: &[&str],
+    data: &[u8],
+    options: &WriteOptions,
+) -> Result<WriteReport, SandboxError> {
+    unix::write(&fx.base, &wrest(parts), data, options, None)
+}
+
+fn put_kind(fx: &Fx, parts: &[&str], options: &WriteOptions) -> K {
+    put(fx, parts, b"new", options).unwrap_err().kind()
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// Every temp-file name under `dir`, recursively.
+fn temps(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_temp_name(&name) {
+            found.push(name);
+        }
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(temps(&entry.path()));
+        }
+    }
+    found
+}
+
+fn stamp_of(fx: &Fx, parts: &[&str]) -> super::super::FileStamp {
+    let Resolved::File(file) = resolve(&fx.base, &rest(parts), How::Read).unwrap() else {
+        panic!("not a file");
+    };
+    file.stamp()
+}
+
+#[test]
+fn a_new_file_is_created_and_an_old_one_replaced_with_its_mode() {
+    let fx = Fx::new();
+    let report = put(&fx, &["new.txt"], b"hello", &WriteOptions::new()).unwrap();
+    assert_eq!(report.outcome, WriteOutcome::Created);
+    assert_eq!((report.size, report.created_dirs), (5, 0));
+    assert_eq!(report.relative, "new.txt");
+    assert!(report.entry.same_identity(&fx.base));
+    assert_eq!(fs::read(fx.root.join("new.txt")).unwrap(), b"hello");
+    // The umask applies and nothing is executable (B-H3).
+    assert_eq!(mode_of(&fx.root.join("new.txt")) & 0o7111, 0);
+    // An overwrite keeps the mode and drops setuid and setgid (D143).
+    fx.write("old.sh", b"old contents");
+    fs::set_permissions(fx.root.join("old.sh"), fs::Permissions::from_mode(0o4755)).unwrap();
+    let report = put(&fx, &["old.sh"], b"new", &WriteOptions::new()).unwrap();
+    assert_eq!(report.outcome, WriteOutcome::Overwrote { old_size: 12 });
+    assert_eq!(fs::read(fx.root.join("old.sh")).unwrap(), b"new");
+    assert_eq!(mode_of(&fx.root.join("old.sh")), 0o755);
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn a_write_below_a_folder_and_at_the_top_both_work() {
+    let fx = Fx::new();
+    fx.write("a/b/exists", b"x");
+    put(&fx, &["a", "b", "f.txt"], b"deep", &WriteOptions::new()).unwrap();
+    assert_eq!(fs::read(fx.root.join("a/b/f.txt")).unwrap(), b"deep");
+    assert!(temps(&fx.root).is_empty());
+    // A missing level without `create_dirs` is `NotFound`, and nothing is made.
+    assert_eq!(
+        put_kind(&fx, &["nope", "f.txt"], &WriteOptions::new()),
+        K::NotFound
+    );
+    assert!(!fx.root.join("nope").exists());
+}
+
+#[test]
+fn h60_an_in_place_edit_with_the_same_size_is_changed() {
+    let fx = Fx::new();
+    fx.write("f", b"aaaa");
+    let stamp = stamp_of(&fx, &["f"]);
+    let options = WriteOptions::new().with_expect(Expect::Unchanged(stamp));
+    // Untouched: the write goes ahead.
+    put(&fx, &["f"], b"bbbb", &options).unwrap();
+    // The stamp is now stale: the file was replaced.
+    assert_eq!(put_kind(&fx, &["f"], &options), K::Changed);
+    // An in-place edit with the same size changes the ctime.
+    let fresh = stamp_of(&fx, &["f"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(fx.root.join("f"), b"cccc").unwrap();
+    let options = WriteOptions::new().with_expect(Expect::Unchanged(fresh));
+    assert_eq!(put_kind(&fx, &["f"], &options), K::Changed);
+    assert_eq!(fs::read(fx.root.join("f")).unwrap(), b"cccc");
+    // A missing file is `Changed` for `Unchanged`.
+    assert_eq!(put_kind(&fx, &["gone"], &options), K::Changed);
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn h61_absent_refuses_an_existing_file_and_creates_a_missing_one() {
+    let fx = Fx::new();
+    fx.write("f", b"keep");
+    let absent = WriteOptions::new().with_expect(Expect::Absent);
+    assert_eq!(put_kind(&fx, &["f"], &absent), K::AlreadyExists);
+    assert_eq!(fs::read(fx.root.join("f")).unwrap(), b"keep");
+    let report = put(&fx, &["g"], b"made", &absent).unwrap();
+    assert_eq!(report.outcome, WriteOutcome::Created);
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn h47_a_link_target_or_a_link_on_the_way_is_a_symlink_and_nothing_outside_changes() {
+    let fx = Fx::new();
+    symlink(fx.outside.join("SECRET"), fx.root.join("link")).unwrap();
+    symlink("missing", fx.root.join("dangling")).unwrap();
+    symlink(&fx.outside, fx.root.join("dirlink")).unwrap();
+    for parts in [&["link"][..], &["dangling"], &["dirlink", "f"]] {
+        assert_eq!(
+            put_kind(&fx, parts, &WriteOptions::new()),
+            K::Symlink,
+            "{parts:?}"
+        );
+    }
+    assert_eq!(fs::read(fx.outside.join("SECRET")).unwrap(), MARKER);
+    assert!(!fx.outside.join("f").exists());
+    assert!(temps(&fx.root).is_empty() && temps(&fx.outside).is_empty());
+}
+
+#[test]
+fn h47c_a_fifo_a_socket_and_a_dir_are_not_regular_and_nothing_hangs() {
+    let fx = Fx::new();
+    fs::create_dir(fx.root.join("d")).unwrap();
+    let _listener = UnixListener::bind(fx.root.join("sock")).unwrap();
+    let made = Command::new("mkfifo").arg(fx.root.join("pipe")).status();
+    let mut targets = vec!["d", "sock"];
+    if made.is_ok_and(|status| status.success()) {
+        targets.push("pipe");
+    }
+    for target in targets {
+        assert_eq!(
+            put_kind(&fx, &[target], &WriteOptions::new()),
+            K::NotRegular,
+            "{target}"
+        );
+    }
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn h53b_the_target_predicate() {
+    use rustix::fs::FileType;
+    assert_eq!(check_target(1000, 1000, 1, FileType::RegularFile), Ok(()));
+    assert_eq!(
+        check_target(1000, 1000, 1, FileType::Directory),
+        Err(K::NotRegular)
+    );
+    assert_eq!(
+        check_target(1000, 1000, 1, FileType::Fifo),
+        Err(K::NotRegular)
+    );
+    assert_eq!(
+        check_target(0, 1000, 1, FileType::RegularFile),
+        Err(K::NotOwned)
+    );
+    assert_eq!(
+        check_target(1000, 1000, 2, FileType::RegularFile),
+        Err(K::MultipleLinks)
+    );
+    // The type is judged first, then the owner, then the links.
+    assert_eq!(
+        check_target(0, 1000, 2, FileType::Directory),
+        Err(K::NotRegular)
+    );
+    assert_eq!(
+        check_target(0, 1000, 2, FileType::RegularFile),
+        Err(K::NotOwned)
+    );
+}
+
+#[test]
+fn a_target_with_two_hard_links_is_not_replaced() {
+    let fx = Fx::new();
+    fx.write("f", b"x");
+    fs::hard_link(fx.root.join("f"), fx.root.join("g")).unwrap();
+    assert_eq!(
+        put_kind(&fx, &["f"], &WriteOptions::new()),
+        K::MultipleLinks
+    );
+    assert_eq!(fs::read(fx.root.join("g")).unwrap(), b"x");
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn h47b_a_target_swapped_for_a_link_before_the_commit_is_replaced_not_followed() {
+    let fx = Fx::new();
+    fx.write("f", b"old");
+    let (target, secret) = (fx.root.join("f"), fx.outside.join("SECRET"));
+    let _hook = RaceHook::on(move |point, _| {
+        if point == Point::BeforeCommit {
+            fs::remove_file(&target).unwrap();
+            symlink(&secret, &target).unwrap();
+        }
+    });
+    put(&fx, &["f"], b"new", &WriteOptions::new()).unwrap();
+    let meta = fs::symlink_metadata(fx.root.join("f")).unwrap();
+    assert!(meta.file_type().is_file(), "the link entry was replaced");
+    assert_eq!(fs::read(fx.root.join("f")).unwrap(), b"new");
+    assert_eq!(fs::read(fx.outside.join("SECRET")).unwrap(), MARKER);
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn h48b_a_level_swapped_for_a_link_between_mkdirat_and_openat_is_a_symlink() {
+    let fx = Fx::new();
+    let (root, outside) = (fx.root.clone(), fx.outside.clone());
+    let _hook = RaceHook::on(move |point, name| {
+        if point == Point::AfterMkdir {
+            fs::remove_dir(root.join(name)).unwrap();
+            symlink(&outside, root.join(name)).unwrap();
+        }
+    });
+    let options = WriteOptions::new().with_create_dirs(true);
+    assert_eq!(put_kind(&fx, &["a", "b", "f.txt"], &options), K::Symlink);
+    assert_eq!(fs::read_dir(&fx.outside).unwrap().count(), 1, "only SECRET");
+}
+
+#[test]
+fn h59_the_new_level_bounds_are_enforced_and_nothing_is_made_past_them() {
+    let fx = Fx::new();
+    let options = WriteOptions::new().with_create_dirs(true);
+    let deep = |levels: usize| -> Vec<String> {
+        (0..levels)
+            .map(|i| format!("l{i}"))
+            .chain(["f.txt".to_owned()])
+            .collect()
+    };
+    let nine = deep(MAX_NEW_DIRS + 1);
+    let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
+    assert_eq!(put_kind(&fx, &nine, &options), K::TooManyNewDirs);
+    assert!(
+        !fx.root.join("l0").exists(),
+        "nothing is made past the bound"
+    );
+    let eight = deep(MAX_NEW_DIRS);
+    let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+    let report = put(&fx, &eight, b"deep", &options).unwrap();
+    assert_eq!(
+        (report.created_dirs, report.outcome),
+        (8, WriteOutcome::Created)
+    );
+    // Levels that already exist are not counted.
+    let report = put(&fx, &eight, b"again", &options).unwrap();
+    assert_eq!(report.created_dirs, 0);
+}
+
+#[test]
+fn a_grant_bound_on_new_levels_is_changed_and_nothing_is_made() {
+    let fx = Fx::new();
+    let options = WriteOptions::new().with_create_dirs(true);
+    let write = |parts: &[&str], grant| unix::write(&fx.base, &wrest(parts), b"x", &options, grant);
+    assert_eq!(
+        write(&["a", "b", "f"], Some(1)).unwrap_err().kind(),
+        K::Changed
+    );
+    assert!(!fx.root.join("a").exists());
+    assert_eq!(write(&["a", "b", "f"], Some(2)).unwrap().created_dirs, 2);
+    // One level exists now: one more is within a grant of 1.
+    assert_eq!(write(&["a", "c", "f"], Some(1)).unwrap().created_dirs, 1);
+    // A grant of none refuses any level.
+    assert_eq!(write(&["z", "f"], Some(0)).unwrap_err().kind(), K::Changed);
+}
+
+#[test]
+fn the_bound_function_picks_the_kind() {
+    assert_eq!(over_bound(0, None), None);
+    assert_eq!(over_bound(MAX_NEW_DIRS, None), None);
+    assert_eq!(over_bound(MAX_NEW_DIRS + 1, None), Some(K::TooManyNewDirs));
+    assert_eq!(over_bound(2, Some(2)), None);
+    assert_eq!(over_bound(3, Some(2)), Some(K::Changed));
+    // The fixed bound wins over a larger grant.
+    assert_eq!(
+        over_bound(MAX_NEW_DIRS + 1, Some(100)),
+        Some(K::TooManyNewDirs)
+    );
+}
+
+#[test]
+fn creating_levels_gives_the_same_parent_with_both_resolvers() {
+    let fx = Fx::new();
+    assert_eq!(both(&fx.base, &["x", "y", "f"], parent(true)), Got::Parent);
+    assert!(fx.root.join("x/y").is_dir());
+    // A link on the way is refused even when levels may be created.
+    symlink(&fx.outside, fx.root.join("link")).unwrap();
+    assert_eq!(
+        both(&fx.base, &["link", "f"], parent(true)),
+        Got::Refused(K::Symlink)
+    );
+}
+
+/// Runs every commit strategy over `body`.
+fn each_strategy(body: impl Fn(Commit)) {
+    for strategy in [Commit::NoReplace, Commit::LinkUnlink, Commit::StatRename] {
+        body(strategy);
+    }
+}
+
+#[test]
+fn h62_each_commit_strategy_creates_a_file_with_a_plain_mode_and_no_temp() {
+    each_strategy(|strategy| {
+        let fx = Fx::new();
+        let _force = ForceCommit::on(strategy);
+        let report = put(&fx, &["new.txt"], b"data", &WriteOptions::new()).unwrap();
+        assert_eq!(report.outcome, WriteOutcome::Created, "{strategy:?}");
+        assert_eq!(fs::read(fx.root.join("new.txt")).unwrap(), b"data");
+        assert_eq!(
+            mode_of(&fx.root.join("new.txt")) & 0o7111,
+            0,
+            "{strategy:?}"
+        );
+        assert!(temps(&fx.root).is_empty(), "{strategy:?}");
+        // A replace does not go through the new-file commit, and works the same under each override.
+        let report = put(&fx, &["new.txt"], b"more", &WriteOptions::new()).unwrap();
+        assert_eq!(report.outcome, WriteOutcome::Overwrote { old_size: 4 });
+    });
+}
+
+#[test]
+fn h61b_a_target_created_during_the_write_is_kept_and_never_reported_as_created() {
+    each_strategy(|strategy| {
+        for (expect, want) in [
+            (Expect::Absent, K::AlreadyExists),
+            (Expect::Any, K::Changed),
+        ] {
+            let fx = Fx::new();
+            let (root, name) = (fx.root.clone(), "race.txt");
+            let _force = ForceCommit::on(strategy);
+            let _hook = RaceHook::on(move |point, _| {
+                if point == Point::BeforeCommit {
+                    fs::write(root.join(name), b"the other file").unwrap();
+                }
+            });
+            let options = WriteOptions::new().with_expect(expect);
+            let error = put(&fx, &[name], b"mine", &options).unwrap_err();
+            assert_eq!(error.kind(), want, "{strategy:?} {expect:?}");
+            assert_eq!(
+                fs::read(fx.root.join(name)).unwrap(),
+                b"the other file",
+                "{strategy:?}: the other file is kept"
+            );
+            assert!(temps(&fx.root).is_empty(), "{strategy:?}: no temp left");
+        }
+    });
+}
+
+#[test]
+fn the_temp_name_is_recognised_and_fits_a_file_name() {
+    let short = temp_name("f.txt");
+    assert!(
+        is_temp_name(&short) && short.starts_with(".f.txt."),
+        "{short}"
+    );
+    assert_ne!(temp_name("f.txt"), temp_name("f.txt"));
+    let long = temp_name(&"a".repeat(MAX_COMPONENT_BYTES));
+    assert!(
+        long.len() <= MAX_COMPONENT_BYTES && is_temp_name(&long),
+        "{}",
+        long.len()
+    );
+    // A cut never splits a character.
+    let wide = temp_name(&"\u{20ac}".repeat(MAX_COMPONENT_BYTES / 3));
+    assert!(wide.len() <= MAX_COMPONENT_BYTES && is_temp_name(&wide));
+    // A 255-byte target name is written.
+    let fx = Fx::new();
+    let name = "n".repeat(MAX_COMPONENT_BYTES);
+    put(&fx, &[&name], b"x", &WriteOptions::new()).unwrap();
+    assert!(fx.root.join(&name).is_file());
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn a_write_to_a_protected_parent_is_denied_after_the_open() {
+    // The same real-path deny as a read: the write op is carried by the permit.
+    let fx = Fx::new();
+    fx.write("cfg/keep", b"x");
+    let mut protected_dir: Vec<String> = fx
+        .base
+        .components()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    protected_dir.push("cfg".to_owned());
+    let set = Arc::new(ProtectedSet::new([protected_dir]));
+    let permit = Rest::mint(
+        &["unrelated", "cfg", "f"],
+        vec!["cfg".to_owned(), "f".to_owned()],
+        Op::Write,
+        set,
+    )
+    .unwrap();
+    let error = unix::write(&fx.base, &permit, b"x", &WriteOptions::new(), None).unwrap_err();
+    assert_eq!(error.kind(), K::Denied(DenyKind::Protected));
+    assert!(!fx.root.join("cfg/f").exists() && temps(&fx.root).is_empty());
+}
+
+#[test]
+fn the_commit_and_fsync_errno_tables() {
+    use rustix::io::Errno;
+    // macOS says `ENOTSUP` for a volume without `RENAME_EXCL`; the chain goes on to `linkat`.
+    for errno in [
+        Errno::INVAL,
+        Errno::NOSYS,
+        Errno::PERM,
+        Errno::NOTSUP,
+        Errno::OPNOTSUPP,
+    ] {
+        assert!(noreplace_unsupported(errno), "{errno:?}");
+    }
+    for errno in [
+        Errno::EXIST,
+        Errno::NOENT,
+        Errno::ACCESS,
+        Errno::IO,
+        Errno::NOSPC,
+    ] {
+        assert!(!noreplace_unsupported(errno), "{errno:?}");
+        assert!(!link_unsupported(errno), "{errno:?}");
+    }
+    for errno in [
+        Errno::PERM,
+        Errno::NOSYS,
+        Errno::NOTSUP,
+        Errno::OPNOTSUPP,
+        Errno::MLINK,
+    ] {
+        assert!(link_unsupported(errno), "{errno:?}");
+    }
+    for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::ROFS] {
+        assert!(fsync_is_best_effort(errno), "{errno:?}");
+    }
+    // Opening a socket: `ENXIO` on Linux, `EOPNOTSUPP` on macOS.
+    for errno in [Errno::NXIO, Errno::NOTSUP, Errno::OPNOTSUPP] {
+        assert!(open_refused_for_type(errno), "{errno:?}");
+    }
+    for errno in [Errno::ACCESS, Errno::NOENT, Errno::LOOP, Errno::IO] {
+        assert!(!open_refused_for_type(errno), "{errno:?}");
+    }
+    for errno in [Errno::IO, Errno::NOSPC, Errno::BADF, Errno::DQUOT] {
+        assert!(!fsync_is_best_effort(errno), "{errno:?}");
+    }
+}
+
+#[test]
+fn m2_no_folder_is_made_on_a_special_file_system() {
+    let fx = Fx::new();
+    let _special = ForceSpecial::on();
+    let options = WriteOptions::new().with_create_dirs(true);
+    assert_eq!(
+        put_kind(&fx, &["a", "b", "f.txt"], &options),
+        K::SpecialFilesystem
+    );
+    assert!(!fx.root.join("a").exists(), "nothing is made first");
+}
+
+#[test]
+fn m3_unchanged_with_a_missing_level_is_changed_before_any_folder_is_made() {
+    let fx = Fx::new();
+    fx.write("f", b"x");
+    let stamp = stamp_of(&fx, &["f"]);
+    let options = WriteOptions::new()
+        .with_create_dirs(true)
+        .with_expect(Expect::Unchanged(stamp));
+    assert_eq!(put_kind(&fx, &["a", "b", "f"], &options), K::Changed);
+    assert!(!fx.root.join("a").exists());
+    // Existing levels are fine: the same options write the existing file.
+    put(&fx, &["f"], b"y", &options).unwrap();
+}
+
+#[test]
+fn t1_unchanged_is_checked_again_after_the_data_is_synced() {
+    // The target is edited in place after the sync: the held fd's stamp differs.
+    let fx = Fx::new();
+    fx.write("f", b"aaaa");
+    let options = WriteOptions::new().with_expect(Expect::Unchanged(stamp_of(&fx, &["f"])));
+    let target = fx.root.join("f");
+    let hook_target = target.clone();
+    let hook = RaceHook::on(move |point, _| {
+        if point == Point::AfterSync {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(&hook_target, b"edited in place, longer").unwrap();
+        }
+    });
+    assert_eq!(put_kind(&fx, &["f"], &options), K::Changed);
+    drop(hook);
+    assert_eq!(fs::read(&target).unwrap(), b"edited in place, longer");
+    assert!(temps(&fx.root).is_empty());
+    // The target is replaced by another file (a new inode) after the sync: the name no longer matches.
+    let options = WriteOptions::new().with_expect(Expect::Unchanged(stamp_of(&fx, &["f"])));
+    let (root, swap) = (fx.root.clone(), fx.root.join("swap"));
+    let _hook = RaceHook::on(move |point, name| {
+        if point == Point::AfterSync {
+            fs::write(&swap, b"another file").unwrap();
+            fs::rename(&swap, root.join(name)).unwrap();
+        }
+    });
+    assert_eq!(put_kind(&fx, &["f"], &options), K::Changed);
+    assert_eq!(fs::read(&target).unwrap(), b"another file");
+    assert!(temps(&fx.root).is_empty());
+}
+
+#[test]
+fn t2_a_level_made_by_someone_else_is_not_counted_against_the_bounds() {
+    let fx = Fx::new();
+    let (root, made) = (fx.root.clone(), std::cell::Cell::new(false));
+    let _hook = RaceHook::on(move |point, name| {
+        // After `l0` is made, another process makes `l0/l1`.
+        if point == Point::AfterMkdir && name == "l0" && !made.replace(true) {
+            fs::create_dir(root.join("l0/l1")).unwrap();
+        }
+    });
+    let options = WriteOptions::new().with_create_dirs(true);
+    // Three levels are missing at the start and the grant allows three; one is made by the other process.
+    let report = unix::write(
+        &fx.base,
+        &wrest(&["l0", "l1", "l2", "f"]),
+        b"x",
+        &options,
+        Some(3),
+    )
+    .unwrap();
+    assert_eq!(report.created_dirs, 2, "l0 and l2; l1 was not made here");
+    // A write that needs four is refused before the first `mkdirat`.
+    let error = unix::write(
+        &fx.base,
+        &wrest(&["m0", "m1", "m2", "m3", "f"]),
+        b"x",
+        &options,
+        Some(3),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), K::Changed);
+    assert!(!fx.root.join("m0").exists());
+}
+
+#[test]
+fn h62b_the_umask_applies_to_a_new_file() {
+    const CHILD: &str = "FS_SANDBOX_UMASK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
+        let fx = Fx::new();
+        put(&fx, &["private.txt"], b"x", &WriteOptions::new()).unwrap();
+        assert_eq!(mode_of(&fx.root.join("private.txt")), 0o600);
+        return;
+    }
+    // The umask is process-wide, so the check runs in a child test process.
+    let test = concat!(module_path!(), "::h62b_the_umask_applies_to_a_new_file");
+    let test = test.split_once("::").unwrap().1;
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child run failed");
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

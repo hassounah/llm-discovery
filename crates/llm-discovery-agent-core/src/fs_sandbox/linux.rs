@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{Mode, OFlags, RenameFlags, ResolveFlags};
 use rustix::io::Errno;
 
 use super::error::SandboxErrorKind;
@@ -89,6 +89,11 @@ pub(super) fn open_beneath(dir: BorrowedFd<'_>, rel: &str, flags: OFlags) -> Ben
         }
     }
     Beneath::Walk
+}
+
+/// Renames `from` to `to` below `dir`, and fails with `EEXIST` when `to` exists (S-M1, D158).
+pub(super) fn rename_noreplace(dir: BorrowedFd<'_>, from: &str, to: &str) -> Result<(), Errno> {
+    rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE)
 }
 
 /// The kernel and device file systems that are never readable (S-H4), by `f_type` magic number.

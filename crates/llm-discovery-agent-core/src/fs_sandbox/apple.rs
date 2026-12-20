@@ -8,9 +8,15 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use rustix::fs::OFlags;
+use rustix::fs::{OFlags, RenameFlags};
+use rustix::io::Errno;
 
 use super::unix::Beneath;
+
+/// Renames `from` to `to` below `dir` (`RENAME_EXCL`), and fails with `EEXIST` when `to` exists (S-M1, D158).
+pub(super) fn rename_noreplace(dir: BorrowedFd<'_>, from: &str, to: &str) -> Result<(), Errno> {
+    rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE)
+}
 
 /// An intermediate directory of a walk is opened `RDONLY`: macOS has no `O_PATH`, and a `0711` directory
 /// therefore gives `Io(permission denied)` there (documented; H71 is Linux only).
