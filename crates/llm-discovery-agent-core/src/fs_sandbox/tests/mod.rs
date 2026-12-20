@@ -222,28 +222,6 @@ fn sandbox_ids_are_unique() {
     assert_ne!(a, b);
 }
 
-#[test]
-fn the_stubs_fail_closed_with_unimplemented() {
-    let (_guard, sandbox) = skeleton();
-    let kind = |e: SandboxError| e.kind();
-    assert_eq!(
-        kind(sandbox.open_file("a").unwrap_err()),
-        SandboxErrorKind::Unimplemented
-    );
-    assert_eq!(
-        kind(sandbox.open_dir("a").unwrap_err()),
-        SandboxErrorKind::Unimplemented
-    );
-    assert_eq!(
-        kind(
-            sandbox
-                .write_file("a", b"x", &WriteOptions::new())
-                .unwrap_err()
-        ),
-        SandboxErrorKind::Unimplemented
-    );
-}
-
 fn checked(sandbox: &Sandbox, always_eligible: bool) -> Checked {
     Checked {
         standing: Standing::Outside,

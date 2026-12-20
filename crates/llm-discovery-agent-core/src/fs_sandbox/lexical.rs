@@ -465,6 +465,16 @@ impl Sandbox {
         if rest.is_empty() && want != Want::Dir {
             return Err(SandboxError::input(SandboxErrorKind::NotRegular, path));
         }
+        // CR-5 N2: a write may not create a name that a listing hides (`.<name>.<16 hex>.tmp`), whether a file
+        // or a folder on the way: it would be a stash that nobody sees. The sandbox's own temp files never go
+        // through here.
+        if want == Want::Write && rest.iter().any(|c| super::is_temp_name(c)) {
+            return Err(SandboxError::rule(
+                SandboxErrorKind::ReservedName,
+                path,
+                super::message::TEMP_NAME_RULE,
+            ));
+        }
         let relative = rest.join("/");
         let rest = mint(&refs(&full), rest, op, protected, path)?;
         Ok(Front {

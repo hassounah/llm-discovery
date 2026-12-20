@@ -47,6 +47,7 @@ pub use grant::{Grant, GrantScope};
 
 use canonical::{DirId, counter};
 use error::Op;
+use lexical::Want;
 use permit::Rest;
 
 /// The longest path a model may give, in bytes.
@@ -351,8 +352,13 @@ impl Sandbox {
     ///
     /// A [`SandboxError`] when the path is refused or cannot be opened.
     pub fn open_file(&self, path: &str) -> Result<SandboxFile, SandboxError> {
-        let _ = path;
-        Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 8)
+        // The front half mints the permit (shape, syntax, deny, entry or grant), then the resolver opens it on
+        // fds below the pinned dir, and checks the real path again.
+        let front = self.front(path, Want::File)?;
+        match platform::resolve(&front.base, &front.rest, How::Read)? {
+            Resolved::File(file) => Ok(file),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
     }
 
     /// Tool side. A directory handle for listing (zero components below the entry are allowed). Needs `Read`.
@@ -361,8 +367,11 @@ impl Sandbox {
     ///
     /// A [`SandboxError`] when the path is refused or cannot be opened.
     pub fn open_dir(&self, path: &str) -> Result<SandboxDir, SandboxError> {
-        let _ = path;
-        Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 8)
+        let front = self.front(path, Want::Dir)?;
+        match platform::resolve(&front.base, &front.rest, How::Dir)? {
+            Resolved::Dir(dir) => Ok(dir),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
     }
 
     /// Tool side. An atomic create-or-replace. Needs `ReadWrite`.
@@ -376,8 +385,14 @@ impl Sandbox {
         contents: &[u8],
         options: &WriteOptions,
     ) -> Result<WriteReport, SandboxError> {
-        let _ = (path, contents, options);
-        Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 8)
+        let front = self.front(path, Want::Write)?;
+        platform::write(
+            &front.base,
+            &front.rest,
+            contents,
+            options,
+            front.grant_new_dirs,
+        )
     }
 }
 
@@ -442,7 +457,8 @@ impl SandboxBuilder {
             // A root, or a path no prefix of which can be resolved, would protect nothing; failing the build
             // is better than a silent hole (L1).
             let unset = || SandboxError::construction(SandboxErrorKind::ProtectionUnset);
-            if lexical.is_empty() {
+            // On Windows the root of a drive is `C:` and nothing more.
+            if lexical.is_empty() || (cfg!(windows) && lexical.len() == 1 && canonical::is_drive(&lexical[0])) {
                 return Err(unset());
             }
             let (canonical, complete) = canonical_form(&lexical).ok_or_else(unset)?;
@@ -802,8 +818,7 @@ impl SandboxDir {
     ///
     /// `Io` when the directory cannot be read.
     pub fn entries(&self, limit: usize) -> Result<Listing, SandboxError> {
-        let _ = limit;
-        Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 8)
+        platform::entries(self, limit)
     }
 
     /// Opens the child directory `name`.
@@ -812,8 +827,10 @@ impl SandboxDir {
     ///
     /// A [`SandboxError`] when `name` is refused or cannot be opened.
     pub fn open_dir(&self, name: &str) -> Result<SandboxDir, SandboxError> {
-        let _ = name;
-        Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 8)
+        match platform::open_child(self, name, How::Dir)? {
+            Resolved::Dir(dir) => Ok(dir),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
     }
 
     /// Opens the child file `name`.
@@ -822,8 +839,10 @@ impl SandboxDir {
     ///
     /// A [`SandboxError`] when `name` is refused or cannot be opened.
     pub fn open_file(&self, name: &str) -> Result<SandboxFile, SandboxError> {
-        let _ = name;
-        Err(SandboxError::path(SandboxErrorKind::Unimplemented)) // STUB(step 8)
+        match platform::open_child(self, name, How::Read)? {
+            Resolved::File(file) => Ok(file),
+            _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
+        }
     }
 }
 

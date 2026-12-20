@@ -13,6 +13,10 @@ use super::{MAX_COMPONENT_BYTES, MAX_COMPONENTS, MAX_NEW_DIRS, MAX_PATH_BYTES};
 /// What stands in place of the input when an error has none.
 const NO_INPUT: &str = "the path";
 
+/// The rule token of the `ReservedName` refusal of a write to a temp-style name (CR-5 N2). It is not a Windows
+/// rule, so the text of `ReservedName` with this token does not say "Windows".
+pub(super) const TEMP_NAME_RULE: &str = "temporary file name";
+
 /// The text of a kind that does not name a path: the app built the sandbox wrongly.
 const MISBUILT: &str = "the sandbox was not built correctly";
 
@@ -56,6 +60,7 @@ impl SandboxError {
             K::Backslash => "\"\\\" is not a separator here. Use \"/\".".into(),
             K::DriveRelative | K::RootRelative => "give a full path with a drive (\"C:\\…\") or a relative one.".into(),
             K::UncPath | K::DevicePath => "network and device paths are not allowed. Use a local path.".into(),
+            K::ReservedName if self.rule == Some(TEMP_NAME_RULE) => "a write cannot use a temporary file name (\".<name>.<16 hex digits>.tmp\"), which listings hide. Use another name.".into(),
             K::Colon | K::InvalidCharacter | K::ReservedName | K::TrailingDotOrSpace => format!(
                 "this is not a valid Windows file name{}. Use a plain name.",
                 self.rule_text()

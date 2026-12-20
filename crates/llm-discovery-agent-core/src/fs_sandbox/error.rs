@@ -148,8 +148,8 @@ impl SandboxError {
         self.kind
     }
 
-    /// False only for the operational kinds `NotFound`, `Io`, `Changed`, `AlreadyExists` and
-    /// `TooManyNewDirs`. True for every other kind, including kinds added later (D161): a caller that treats a
+    /// False only for the operational kinds `NotFound`, `Io`, `Changed`, `AlreadyExists`,
+    /// `TooManyNewDirs` and `Internal`. True for every other kind, including kinds added later (D161): a caller that treats a
     /// refusal as final stays safe when a new kind appears.
     pub fn is_refusal(&self) -> bool {
         !matches!(

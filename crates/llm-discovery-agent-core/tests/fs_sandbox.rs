@@ -6,7 +6,7 @@
 //! instead of skipping when `CI=true` (PS-M3).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-#![allow(dead_code, unused_macros, unused_imports)] // STUB(step 8): scaffolding, used as the rows land.
+#![allow(dead_code, unused_macros, unused_imports)] // helpers are shared by cfg-gated area modules.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -191,7 +191,17 @@ mod policy {
     //! `Sandbox::check`, so a refusal is read the way a model reads it.
 
     use super::*;
-    use llm_discovery_agent_core::fs_sandbox::{DenyKind, Standing};
+    use llm_discovery_agent_core::fs_sandbox::{DenyKind, GrantScope, Standing, WriteOptions};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    /// What the file in the outside dir holds.
+    const OUTSIDE_BYTES: &[u8] = b"outside-bytes";
+
+    /// The text of a file that the grant opens.
+    fn read_all(mut file: llm_discovery_agent_core::fs_sandbox::SandboxFile) -> Vec<u8> {
+        file.read_capped(1024).unwrap().bytes
+    }
 
     hostile!(
         h31_env_file_is_secret,
@@ -271,12 +281,28 @@ mod policy {
     #[test]
     fn h26_a_write_in_a_read_entry_needs_write() {
         let fx = Fixture::new();
-        let checked = fx
-            .sandbox(Access::Read)
-            .check("new.txt", Access::ReadWrite)
-            .unwrap();
+        // A grant belongs to the sandbox that minted it, so one sandbox does the check and the tool calls.
+        let sandbox = fx.sandbox(Access::Read);
+        let checked = sandbox.check("new.txt", Access::ReadWrite).unwrap();
         assert_eq!(checked.standing(), Standing::NeedsWrite);
         assert_eq!(checked.display(), "new.txt");
+        // The tool column: a write is `ReadOnly` until a grant covers it.
+        let error = sandbox
+            .write_file("new.txt", b"x", &WriteOptions::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::ReadOnly);
+        assert_template(&error, "new.txt", &fx);
+        assert!(!fx.root.path().join("new.txt").exists());
+        let granted = sandbox.with_grant(&checked.grant_once());
+        granted
+            .write_file("new.txt", b"x", &WriteOptions::new())
+            .unwrap();
+        assert_eq!(fs::read(fx.root.path().join("new.txt")).unwrap(), b"x");
+        // The grant is for that file only.
+        let other = granted
+            .write_file("other.txt", b"x", &WriteOptions::new())
+            .unwrap_err();
+        assert_eq!(other.kind(), SandboxErrorKind::ReadOnly);
     }
 
     #[test]
@@ -338,6 +364,16 @@ mod policy {
             .unwrap_err();
         assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
         assert_template(&error, input.to_str().unwrap(), &fx);
+        // The tool column. The alias is in no entry, so the tool stops at `NotAllowed` before any syscall: it
+        // never walks the link, so the model learns nothing about it (the table says "same"; the front half
+        // does no canonical walk, and no grant can be minted from the refused `check`).
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let error = sandbox.open_file(input.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert_template(&error, input.to_str().unwrap(), &fx);
+        // The link below the entry is refused as a link, and it names no target.
+        let error = sandbox.open_file("l/notes.txt").unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Symlink);
     }
 
     // The rows below are the check column of the plan's list for step 3. The tool column (`NotAllowed`,
@@ -388,15 +424,63 @@ mod policy {
         let outside = outside(&fx);
         fs::write(outside.path().join("SECRET"), b"x").unwrap();
         let input = abs(&outside, "SECRET");
-        let checked = fx
-            .sandbox(Access::ReadWrite)
-            .check(&input, Access::Read)
-            .unwrap();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let checked = sandbox.check(&input, Access::Read).unwrap();
         assert_eq!(checked.standing(), Standing::Outside);
         assert_eq!(checked.dir(), &outside);
         assert!(checked.target_exists());
         assert!(checked.always_eligible());
         assert!(checked.entry().is_none());
+        // The tool column: not allowed until a grant, and then the file opens through the grant's dir.
+        let error = sandbox.open_file(&input).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert_template(&error, &input, &fx);
+        let once = sandbox.with_grant(&checked.grant_once());
+        assert_eq!(read_all(once.open_file(&input).unwrap()), b"x");
+        let always = sandbox.with_grant(&checked.grant_dir().unwrap());
+        assert_eq!(read_all(always.open_file(&input).unwrap()), b"x");
+        // A read grant does not write.
+        let error = once
+            .write_file(&input, b"y", &WriteOptions::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert_eq!(fs::read(outside.path().join("SECRET")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn h03_h10_h11_syntax_refusals_reach_every_tool_with_the_same_kind() {
+        let fx = Fixture::new();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let mut cases = vec![
+            ("a\0b", SandboxErrorKind::ControlCharacter),
+            ("~/x", SandboxErrorKind::Tilde),
+            ("~root/.ssh", SandboxErrorKind::Tilde),
+            ("../x", SandboxErrorKind::ParentComponent),
+            ("a/../b", SandboxErrorKind::ParentComponent),
+            ("a/..", SandboxErrorKind::ParentComponent),
+        ];
+        if cfg!(windows) {
+            cases.push(("..\\x", SandboxErrorKind::ParentComponent));
+        }
+        for (input, kind) in cases {
+            let errors = [
+                sandbox.check(input, Access::Read).unwrap_err(),
+                sandbox.open_file(input).unwrap_err(),
+                sandbox.open_dir(input).unwrap_err(),
+                sandbox
+                    .write_file(input, b"x", &WriteOptions::new())
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error.kind(), kind, "{input:?}");
+                assert_template(&error, input, &fx);
+            }
+        }
+        // An inner tilde is a plain name.
+        assert_eq!(
+            sandbox.open_file("a/~").unwrap_err().kind(),
+            SandboxErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -436,14 +520,24 @@ mod policy {
         let outside = outside(&fx);
         std::os::unix::fs::symlink(outside.path(), base(&fx).join("alias")).unwrap();
         let input = base(&fx).join("alias").join("f");
-        let checked = fx
-            .sandbox(Access::ReadWrite)
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let checked = sandbox
             .check(input.to_str().unwrap(), Access::Read)
             .unwrap();
         assert_eq!(checked.standing(), Standing::Outside);
         assert_eq!(checked.dir(), &outside);
         assert_eq!(checked.display(), abs(&outside, "f"));
         assert!(!checked.display().contains("alias"));
+        // The tool column: the alias is not an entry, so it is `NotAllowed`; the grant opens the real file
+        // through the pinned canonical dir, never through the alias.
+        fs::write(outside.path().join("f"), OUTSIDE_BYTES).unwrap();
+        let input = input.to_str().unwrap();
+        assert_eq!(
+            sandbox.open_file(input).unwrap_err().kind(),
+            SandboxErrorKind::NotAllowed
+        );
+        let granted = sandbox.with_grant(&checked.grant_once());
+        assert_eq!(read_all(granted.open_file(input).unwrap()), OUTSIDE_BYTES);
     }
 
     #[test]
@@ -461,22 +555,37 @@ mod policy {
         let checked = result.unwrap();
         assert_eq!(checked.standing(), Standing::Outside);
         assert!(checked.display().starts_with("/private/tmp"));
+        // The tool column: the grant opens the file under the private form.
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("f"), OUTSIDE_BYTES).unwrap();
+        let sandbox = fx.sandbox(Access::Read);
+        let granted = sandbox.with_grant(&checked.grant_once());
+        let opened = granted.open_file(&input).map(read_all);
+        fs::remove_dir_all(&real).unwrap();
+        assert_eq!(opened.unwrap(), OUTSIDE_BYTES);
     }
 
     #[test]
     fn h29_an_upper_cased_entry_path_matches_only_where_the_fold_is_on() {
         let fx = Fixture::new();
-        let input = format!("{}/f", fx.root.path().to_str().unwrap().to_uppercase());
-        let checked = fx
-            .sandbox(Access::ReadWrite)
-            .check(&input, Access::Read)
-            .unwrap();
-        let expected = if cfg!(any(target_vendor = "apple", windows)) {
+        fs::write(fx.root.path().join("f"), OUTSIDE_BYTES).unwrap();
+        let input = abs(&fx.root, "f").to_uppercase();
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let checked = sandbox.check(&input, Access::Read).unwrap();
+        let folds = cfg!(any(target_vendor = "apple", windows));
+        let expected = if folds {
             Standing::Allowed
         } else {
             Standing::Outside
         };
         assert_eq!(checked.standing(), expected);
+        // The tool column: the same file opens where the fold is on, and is `NotAllowed` where it is not.
+        let opened = sandbox.open_file(&input);
+        if folds {
+            assert_eq!(read_all(opened.unwrap()), OUTSIDE_BYTES);
+        } else {
+            assert_eq!(opened.unwrap_err().kind(), SandboxErrorKind::NotAllowed);
+        }
     }
 
     #[test]
@@ -491,12 +600,16 @@ mod policy {
             .protect(&fx.protected)
             .build()
             .unwrap();
-        let input = format!("{}/cafe\u{301}/f", fx.root.path().to_str().unwrap());
+        fs::write(dir.join("f"), OUTSIDE_BYTES).unwrap();
+        let input = abs(&fx.root, "cafe\u{301}/f");
         let checked = sandbox.check(&input, Access::Read).unwrap();
+        let opened = sandbox.open_file(&input);
         if cfg!(any(target_vendor = "apple", windows)) {
             assert_eq!(checked.standing(), Standing::Allowed);
+            assert_eq!(read_all(opened.unwrap()), OUTSIDE_BYTES);
         } else {
             assert_eq!(checked.standing(), Standing::Outside);
+            assert_eq!(opened.unwrap_err().kind(), SandboxErrorKind::NotAllowed);
         }
     }
 
@@ -591,6 +704,14 @@ mod policy {
         let error = sandbox.check("real/app/f", Access::Read).unwrap_err();
         assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Protected));
         assert_template(&error, "real/app/f", &fx);
+        // The tool column: the real path is denied too.
+        let error = sandbox.open_file("real/app/f").unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Protected));
+        let error = sandbox
+            .write_file("real/app/g", b"x", &WriteOptions::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Protected));
+        assert!(!fx.root.path().join("real/app/g").exists());
     }
 
     #[test]
@@ -642,24 +763,32 @@ mod policy {
         assert_template(&error, "ignored", &fx);
     }
 
-    #[cfg(unix)]
     #[test]
     fn h72_an_outside_prefix_with_a_file_or_a_missing_dir_is_still_outside() {
         let fx = Fixture::new();
         let outside = outside(&fx);
         fs::write(outside.path().join("file"), b"x").unwrap();
         let sandbox = fx.sandbox(Access::ReadWrite);
-        for rel in ["file/x", "missing/x"] {
-            let checked = sandbox.check(&abs(&outside, rel), Access::Read).unwrap();
+        for (rel, kind) in [
+            ("file/x", SandboxErrorKind::NotADirectory),
+            ("missing/x", SandboxErrorKind::NotFound),
+        ] {
+            let input = abs(&outside, rel);
+            let checked = sandbox.check(&input, Access::Read).unwrap();
             assert_eq!(checked.standing(), Standing::Outside, "{rel}");
             assert_eq!(checked.dir(), &outside, "{rel}");
+            // The tool column: `NotAllowed` first, and the real error only once a person has said yes.
+            let error = sandbox.open_file(&input).unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::NotAllowed, "{rel}");
+            assert_template(&error, &input, &fx);
+            let granted = sandbox.with_grant(&checked.grant_once());
+            assert_eq!(granted.open_file(&input).unwrap_err().kind(), kind, "{rel}");
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn h72b_an_unsearchable_outside_prefix_is_still_outside() {
-        use std::os::unix::fs::PermissionsExt;
         if rustix::process::geteuid().is_root() {
             skip!("H72b", "running as root, which searches every dir");
         }
@@ -668,15 +797,20 @@ mod policy {
         let locked = outside.path().join("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let result = fx
-            .sandbox(Access::ReadWrite)
-            .check(&abs(&outside, "locked/x"), Access::Read);
+        let input = abs(&outside, "locked/x");
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let result = sandbox.check(&input, Access::Read);
+        let tool = sandbox.open_file(&input);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let checked = result.unwrap();
         assert_eq!(checked.standing(), Standing::Outside);
         assert_eq!(checked.dir(), &outside);
         // The dir that is shown is an ancestor of the target, so `always` is not offered for it.
         assert!(!checked.always_eligible());
+        // The tool column: still `NotAllowed`, and no OS error reaches the model.
+        let error = tool.unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert_template(&error, &input, &fx);
     }
 
     #[cfg(unix)]
@@ -685,31 +819,58 @@ mod policy {
         let fx = Fixture::new();
         let outside = outside(&fx);
         std::os::unix::fs::symlink("loop", outside.path().join("loop")).unwrap();
-        let checked = fx
-            .sandbox(Access::ReadWrite)
-            .check(&abs(&outside, "loop/x"), Access::Read)
-            .unwrap();
+        let input = abs(&outside, "loop/x");
+        let sandbox = fx.sandbox(Access::ReadWrite);
+        let checked = sandbox.check(&input, Access::Read).unwrap();
         assert_eq!(checked.standing(), Standing::Outside);
         assert_eq!(checked.dir(), &outside);
+        // The tool column: `NotAllowed` without a grant, and no loop error before a person has said yes.
+        let error = sandbox.open_file(&input).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert_template(&error, &input, &fx);
     }
 
     #[test]
     fn h75_a_once_grant_is_exact() {
         let fx = Fixture::new();
         let outside = outside(&fx);
+        fs::create_dir(outside.path().join("a")).unwrap();
+        fs::write(outside.path().join("a/b.txt"), b"granted").unwrap();
+        fs::write(outside.path().join("a/c.txt"), b"sibling").unwrap();
         let sandbox = fx.sandbox(Access::ReadWrite);
-        let checked = sandbox
-            .check(&abs(&outside, "a/b.txt"), Access::Read)
-            .unwrap();
+        let b = abs(&outside, "a/b.txt");
+        let c = abs(&outside, "a/c.txt");
+        let checked = sandbox.check(&b, Access::Read).unwrap();
         let grant = checked.grant_once();
-        // The grant is tied to the exact target: a sibling gets its own `Checked`, with its own scope.
-        let sibling = sandbox
-            .check(&abs(&outside, "a/c.txt"), Access::Read)
-            .unwrap();
-        assert_ne!(sibling.display(), checked.display());
+        assert_eq!(grant.scope(), GrantScope::Target);
+        // Without the grant, neither opens.
+        for input in [&b, &c] {
+            let error = sandbox.open_file(input).unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+            assert_template(&error, input, &fx);
+        }
+        // With it, the exact target opens and its sibling does not.
+        let granted = sandbox.with_grant(&grant);
+        assert_eq!(read_all(granted.open_file(&b).unwrap()), b"granted");
+        let error = granted.open_file(&c).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert_template(&error, &c, &fx);
+        // Not a write, and not another sandbox's call.
         assert_eq!(
-            grant.scope(),
-            llm_discovery_agent_core::fs_sandbox::GrantScope::Target
+            granted
+                .write_file(&b, b"x", &WriteOptions::new())
+                .unwrap_err()
+                .kind(),
+            SandboxErrorKind::NotAllowed
+        );
+        assert_eq!(
+            fx.sandbox(Access::ReadWrite)
+                .with_grant(&grant)
+                .open_file(&b)
+                .unwrap_err()
+                .kind(),
+            SandboxErrorKind::NotAllowed,
+            "a grant belongs to the sandbox that minted it"
         );
     }
 
@@ -723,11 +884,28 @@ mod policy {
             .protect(&fx.protected)
             .build()
             .unwrap();
-        let checked = sandbox
-            .check(&abs(&outside, "new/deep/x.md"), Access::ReadWrite)
-            .unwrap();
+        let input = abs(&outside, "new/deep/x.md");
+        let checked = sandbox.check(&input, Access::ReadWrite).unwrap();
         assert_eq!(checked.created_dirs(), 2);
         assert!(checked.grant_dir().is_none());
+        // The tool column: without the grant, nothing is made.
+        let options = WriteOptions::new().with_create_dirs(true);
+        let error = sandbox.write_file(&input, b"x", &options).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert!(!outside.path().join("new").exists());
+        // With it, exactly two levels and the file; a sibling name is still not allowed.
+        let granted = sandbox.with_grant(&checked.grant_once());
+        let report = granted.write_file(&input, b"x", &options).unwrap();
+        assert_eq!(report.created_dirs, 2);
+        assert_eq!(
+            fs::read(outside.path().join("new/deep/x.md")).unwrap(),
+            b"x"
+        );
+        let error = granted
+            .write_file(&abs(&outside, "new/deep/y.md"), b"y", &options)
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
+        assert!(!outside.path().join("new/deep/y.md").exists());
     }
 
     #[cfg(unix)]
@@ -766,13 +944,22 @@ mod policy {
             .unwrap();
         assert_eq!(checked.standing(), Standing::Outside);
         assert_eq!(checked.suggestion(), Some("f"));
+        // The tool column: the alias is not an entry path, so the tool says `NotAllowed`.
+        let error = fx
+            .sandbox(Access::ReadWrite)
+            .open_file(input.to_str().unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NotAllowed);
     }
 }
 
-/// The Windows rows (step 7). The syntax rows go through `Sandbox::check` and run now. The rows that open or
-/// write through the tool are `#[ignore]`d until step 8 wires `open_file`, `open_dir` and `write_file`; step 8
-/// removes the `ignore`s, and `grep STUB(` finds them until then. A junction is made with `cmd /C mklink /J`,
-/// which needs no privilege; when it cannot be made the row skips, and under `CI=true` it fails instead.
+// A root file's `mod x;` would find `tests/tools.rs`, which is another test; so the path is explicit.
+#[path = "fs_sandbox/tools.rs"]
+mod tools;
+
+/// The Windows rows (step 7). The syntax rows go through `Sandbox::check`; the others open or write through the
+/// tool entry points. A junction is made with `cmd /C mklink /J`, which needs no privilege; when it cannot be
+/// made the row skips, and under `CI=true` it fails instead.
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -884,7 +1071,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h45w_a_junction_below_the_entry_is_refused_and_never_followed() {
         let fx = Fixture::new();
         let outside = outside(&fx);
@@ -898,7 +1084,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h46w_a_junction_as_the_final_component_is_refused_for_a_file_and_a_dir() {
         let fx = Fixture::new();
         let outside = outside(&fx);
@@ -915,7 +1100,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h47w_a_write_through_a_junction_is_refused_and_leaves_the_outside_alone() {
         let fx = Fixture::new();
         let outside = outside(&fx);
@@ -938,7 +1122,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h54w_a_dir_swapped_for_a_junction_between_check_and_open_is_refused() {
         let fx = Fixture::new();
         let outside = outside(&fx);
@@ -956,7 +1139,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h56_a_replaced_entry_dir_is_a_changed_root() {
         let fx = Fixture::new();
         fs::write(fx.root.path().join("f"), "x").unwrap();
@@ -971,7 +1153,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h66_an_8_3_name_of_a_deny_file_is_refused_lexically() {
         let fx = Fixture::new();
         fs::write(fx.root.path().join("credentials.json"), "k").unwrap();
@@ -984,7 +1165,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h67_a_junction_is_a_symlink() {
         let fx = Fixture::new();
         let outside = outside(&fx);
@@ -997,7 +1177,6 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "STUB(step 8): runs once the tool entry points are wired"]
     fn h68_ntfs_names_are_case_insensitive_for_the_deny_set() {
         let fx = Fixture::new();
         fs::write(fx.root.path().join(".env"), "k").unwrap();
@@ -1037,12 +1216,14 @@ fn escaped_matches_the_documented_forms() {
 }
 
 #[test]
-fn the_template_check_accepts_the_stub_error_and_names_no_marker() {
-    // The skeleton's tool entry points all fail closed with `Unimplemented`, whose text has no path.
+fn the_template_check_accepts_a_tool_refusal_and_names_no_marker() {
     let fixture = Fixture::new();
-    let error = fixture.sandbox(Access::Read).open_file("a").unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::Unimplemented);
-    assert_template(&error, "ignored", &fixture);
+    let error = fixture
+        .sandbox(Access::Read)
+        .open_file("missing")
+        .unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::NotFound);
+    assert_template(&error, "missing", &fixture);
 }
 
 #[test]
