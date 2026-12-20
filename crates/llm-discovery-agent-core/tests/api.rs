@@ -479,7 +479,7 @@ mod fs_sandbox_api {
         let _ = (Expect::Any, Expect::Absent);
     }
 
-    /// `class` from outside the crate: a missing file is retryable and does not say "refused"; a secret is a refusal.
+    /// `class` from outside the crate: a missing file is retryable and does not say "refused"; a denied file is a refusal.
     #[test]
     fn the_class_of_an_error_is_visible_from_outside() {
         let dir = tempfile::tempdir().unwrap();
@@ -489,10 +489,10 @@ mod fs_sandbox_api {
         assert_eq!(missing.class(), ErrorClass::Retryable);
         assert!(!missing.is_refusal());
         assert!(!missing.to_string().contains("refused"), "{missing}");
-        let secret = sandbox.open_file(".env").unwrap_err();
-        assert_eq!(secret.class(), ErrorClass::Refusal);
-        assert!(secret.is_refusal());
-        assert!(secret.to_string().contains("refused"), "{secret}");
+        let denied = sandbox.open_file(".env").unwrap_err();
+        assert_eq!(denied.class(), ErrorClass::Refusal);
+        assert!(denied.is_refusal());
+        assert!(denied.to_string().contains("refused"), "{denied}");
     }
 
     /// The fix-round public items (W4 to W6, P4): their names and types are part of the API.
