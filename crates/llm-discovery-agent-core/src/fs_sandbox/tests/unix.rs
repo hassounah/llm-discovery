@@ -18,6 +18,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rustix::io::Errno;
 use tempfile::TempDir;
 
 use super::super::canonical::{CanonicalDir, counter};
@@ -25,13 +26,14 @@ use super::super::deny::ProtectedSet;
 use super::super::error::{DenyKind, Op, SandboxErrorKind as K};
 use super::super::permit::Rest;
 use super::super::unix::{
-    self, Commit, ForceChownPerm, ForceCommit, ForceNameMax, ForceSpecial, ForceWalk, Point,
-    RaceHook, RealPathOverride, check_target, fsync_is_best_effort, link_unsupported,
-    noreplace_unsupported, open_refused_for_type, over_bound, real_matches, resolve, temp_name,
+    self, Commit, ForceChownPerm, ForceCommit, ForceDirSync, ForceNameMax, ForceSpecial,
+    ForceStatErr, ForceWalk, Point, RaceHook, RealPathOverride, check_target, fsync_is_best_effort,
+    link_unsupported, noreplace_unsupported, open_refused_for_type, over_bound, real_matches,
+    resolve, temp_name,
 };
 use super::super::{
-    EntryKind, Expect, How, MAX_COMPONENT_BYTES, MAX_DISPLAY_BYTES, MAX_NEW_DIRS, Resolved,
-    SandboxDir, SandboxError, WriteOptions, WriteOutcome, WriteReport, is_temp_name,
+    DirEntry, EntryKind, Expect, How, MAX_COMPONENT_BYTES, MAX_DISPLAY_BYTES, MAX_NEW_DIRS,
+    Resolved, SandboxDir, SandboxError, WriteOptions, WriteOutcome, WriteReport, is_temp_name,
 };
 
 /// A temp dir (canonical) with a canonical base dir `root` inside it, and `outside` next to it holding a marker.
@@ -733,6 +735,130 @@ fn names(dir: &SandboxDir, limit: usize) -> Vec<String> {
         .collect()
 }
 
+/// W4 (B-M6): one name that cannot be looked at keeps its name in the listing, as `Other` with no size and
+/// marked unreadable; the listing does not fail, and the other names are as before. The failure of the one
+/// `lstat` is forced by a hook, for a real one needs a name that the kernel refuses and a dir that cannot be
+/// reopened.
+#[test]
+fn w4_a_name_that_cannot_be_looked_at_is_listed_as_unreadable() {
+    let fx = Fx::new();
+    fx.write("d/a.txt", b"12345");
+    fx.write("d/b.txt", b"12");
+    let dir = listing_dir(&fx, &["d"]);
+    for errno in [Errno::ACCESS, Errno::IO] {
+        let _fail = ForceStatErr::on(b"a.txt", errno);
+        let listing = unix::entries(&dir, 100).unwrap();
+        assert!(!listing.truncated);
+        assert_eq!(listing.entries.len(), 2, "{errno:?}");
+        let bad = &listing.entries[0];
+        assert_eq!(bad.name(), Some("a.txt"));
+        assert!(bad.unreadable());
+        assert_eq!(bad.kind(), EntryKind::Other);
+        assert_eq!(bad.size(), 0);
+        assert!(!bad.other_mount());
+        assert!(bad.offer_to_model());
+        // The name next to it is looked at as before.
+        let good = &listing.entries[1];
+        assert_eq!(good.name(), Some("b.txt"));
+        assert!(!good.unreadable());
+        assert_eq!((good.kind(), good.size()), (EntryKind::File, 2));
+    }
+    // A name that fails is still checked against the deny set: it is not offered.
+    fx.write("d/.env", b"K=1");
+    let _fail = ForceStatErr::on(b".env", Errno::ACCESS);
+    let listing = unix::entries(&dir, 100).unwrap();
+    let env = listing
+        .entries
+        .iter()
+        .find(|entry| entry.name() == Some(".env"))
+        .unwrap();
+    assert!(env.unreadable());
+    assert_eq!(env.denied(), Some(DenyKind::Secret));
+    assert!(!env.offer_to_model());
+}
+
+/// W4 (B-M6): an error of the dir itself still fails the listing, and a name that is gone is still left out.
+#[test]
+fn w4_a_dir_that_cannot_be_read_still_fails_and_a_vanished_name_is_left_out() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fx = Fx::new();
+    fx.write("d/a.txt", b"1");
+    let dir = listing_dir(&fx, &["d"]);
+    let path = fx.root.join("d");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o300)).unwrap();
+    let failed = unix::entries(&dir, 100);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(failed.unwrap_err().kind(), K::Io);
+    let _hook = RaceHook::on({
+        let victim = fx.root.join("d/a.txt");
+        move |point, _| {
+            if point == Point::AfterNames {
+                let _ = fs::remove_file(&victim);
+            }
+        }
+    });
+    assert!(names(&dir, 100).is_empty());
+}
+
+/// W4 (UX-M5): `offer_to_model` is false for a denied name, a temp name, a symlink and a name that is not
+/// UTF-8, and true for everything else, including a name on another mount and an unreadable one.
+#[test]
+fn w4_offer_to_model_says_no_for_each_hidden_flag_and_yes_otherwise() {
+    let plain = DirEntry {
+        name: Some("f.txt".to_owned()),
+        display_name: "f.txt".to_owned(),
+        kind: EntryKind::File,
+        size: 1,
+        denied: None,
+        other_mount: false,
+        is_temp: false,
+        unreadable: false,
+    };
+    assert!(plain.offer_to_model());
+    let no = [
+        DirEntry {
+            denied: Some(DenyKind::Secret),
+            ..plain.clone()
+        },
+        DirEntry {
+            is_temp: true,
+            ..plain.clone()
+        },
+        DirEntry {
+            kind: EntryKind::Symlink,
+            ..plain.clone()
+        },
+        DirEntry {
+            name: None,
+            ..plain.clone()
+        },
+    ];
+    for (index, entry) in no.iter().enumerate() {
+        assert!(!entry.offer_to_model(), "flag {index}");
+    }
+    let yes = [
+        DirEntry {
+            other_mount: true,
+            ..plain.clone()
+        },
+        DirEntry {
+            unreadable: true,
+            kind: EntryKind::Other,
+            size: 0,
+            ..plain.clone()
+        },
+        DirEntry {
+            kind: EntryKind::Dir,
+            ..plain.clone()
+        },
+    ];
+    for (index, entry) in yes.iter().enumerate() {
+        assert!(entry.offer_to_model(), "flag {index}");
+    }
+}
+
 #[test]
 fn h65_a_listing_has_kinds_sizes_and_flags() {
     let fx = Fx::new();
@@ -1209,6 +1335,110 @@ fn a_new_file_is_created_and_an_old_one_replaced_with_its_mode() {
     assert_eq!(report.outcome, WriteOutcome::Overwrote { old_size: 12 });
     assert_eq!(fs::read(fx.root.join("old.sh")).unwrap(), b"new");
     assert_eq!(mode_of(&fx.root.join("old.sh")), 0o755);
+    assert!(temps(&fx.root).is_empty());
+}
+
+/// W2 (B-H2): a normal write is durable, and a parent sync that fails after the commit is not an error: the
+/// report says `durable: false`, the new content is in place and no temp file is left. A volume that cannot sync
+/// a folder at all stays durable (the file's own sync is all there is).
+#[test]
+fn w2_a_failed_parent_sync_after_the_commit_gives_ok_with_durable_false() {
+    let fx = Fx::new();
+    let report = put(&fx, &["a.txt"], b"one", &WriteOptions::new()).unwrap();
+    assert!(report.durable);
+    for errno in [Errno::IO, Errno::NOSPC, Errno::BADF] {
+        for existing in [false, true] {
+            let name = format!("n-{}-{existing}.txt", errno.raw_os_error());
+            if existing {
+                fx.write(&name, b"old");
+            }
+            let _fail = ForceDirSync::on(errno);
+            let report = put(&fx, &[name.as_str()], b"new", &WriteOptions::new()).unwrap();
+            assert!(!report.durable, "{errno:?} existing={existing}");
+            assert_eq!(
+                report.outcome,
+                if existing {
+                    WriteOutcome::Overwrote { old_size: 3 }
+                } else {
+                    WriteOutcome::Created
+                }
+            );
+            assert_eq!(fs::read(fx.root.join(&name)).unwrap(), b"new");
+        }
+    }
+    assert!(temps(&fx.root).is_empty());
+    for errno in [Errno::INVAL, Errno::NOTSUP, Errno::ROFS] {
+        let _fail = ForceDirSync::on(errno);
+        let report = put(&fx, &["b.txt"], b"two", &WriteOptions::new()).unwrap();
+        assert!(report.durable, "{errno:?}");
+    }
+}
+
+/// W3 (B-M5): every folder that a write makes is synced in its parent, then the file's own parent once. A write
+/// that makes none syncs once. A volume that cannot sync a folder is no failure, and a real error is an `Err`
+/// before anything is committed.
+#[test]
+fn w3_each_new_folder_is_synced_in_its_parent() {
+    let fx = Fx::new();
+    let options = WriteOptions::new().with_create_dirs(true);
+    let _ = unix::take_dir_syncs();
+    put(&fx, &["x.txt"], b"flat", &options).unwrap();
+    assert_eq!(unix::take_dir_syncs(), 1, "no new folder: the parent only");
+    let report = put(&fx, &["a", "b", "c", "f.txt"], b"deep", &options).unwrap();
+    assert_eq!(report.created_dirs, 3);
+    assert_eq!(unix::take_dir_syncs(), 4, "three folders and the parent");
+    // The folders exist already: one sync again.
+    put(&fx, &["a", "b", "c", "g.txt"], b"again", &options).unwrap();
+    assert_eq!(unix::take_dir_syncs(), 1);
+}
+
+#[test]
+fn w3_a_folder_sync_that_the_volume_cannot_do_is_ignored_and_a_real_error_is_not() {
+    let fx = Fx::new();
+    let options = WriteOptions::new().with_create_dirs(true);
+    {
+        let _fail = ForceDirSync::on(Errno::NOTSUP);
+        let report = put(&fx, &["p", "q", "f.txt"], b"ok", &options).unwrap();
+        assert!(report.durable);
+        assert_eq!(fs::read(fx.root.join("p/q/f.txt")).unwrap(), b"ok");
+    }
+    let _fail = ForceDirSync::on(Errno::IO);
+    let error = put(&fx, &["r", "s", "f.txt"], b"no", &options).unwrap_err();
+    assert_eq!(error.kind(), K::Io);
+    assert_eq!(error.io_kind(), Some(io::Error::from(Errno::IO).kind()));
+    // Nothing was committed: no file, and no temp file. The folder that was made is not rolled back (S-L7).
+    assert!(!fx.root.join("r/s/f.txt").exists());
+    assert!(temps(&fx.root).is_empty());
+}
+
+/// W3: a folder that the user can write and search but not read (0o300) cannot be reopened for the sync; a
+/// write with new folders below it still works, as it did before folders were synced.
+#[test]
+fn w3_a_folder_that_cannot_be_read_is_not_synced_and_not_an_error() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fx = Fx::new();
+    fs::create_dir(fx.root.join("wo")).unwrap();
+    fs::set_permissions(fx.root.join("wo"), fs::Permissions::from_mode(0o300)).unwrap();
+    let options = WriteOptions::new().with_create_dirs(true);
+    let result = put(&fx, &["wo", "n1", "n2", "f.txt"], b"ok", &options);
+    fs::set_permissions(fx.root.join("wo"), fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.created_dirs, 2);
+    assert_eq!(fs::read(fx.root.join("wo/n1/n2/f.txt")).unwrap(), b"ok");
+}
+
+/// W2 (B-H2): a failure before the commit stays an error and leaves the target alone.
+#[test]
+fn w2_a_failure_before_the_commit_is_still_an_error() {
+    let fx = Fx::new();
+    fx.write("f.txt", b"keep");
+    let stale = stamp_of(&fx, &["f.txt"]);
+    fs::write(fx.root.join("f.txt"), b"other").unwrap();
+    let options = WriteOptions::new().with_expect(Expect::Unchanged(stale));
+    assert_eq!(put_kind(&fx, &["f.txt"], &options), K::Changed);
+    assert_eq!(fs::read(fx.root.join("f.txt")).unwrap(), b"other");
     assert!(temps(&fx.root).is_empty());
 }
 

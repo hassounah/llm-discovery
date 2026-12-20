@@ -126,6 +126,23 @@ struct Written {
     created_dirs: usize,
 }
 
+/// One positional read of `file` at `offset`. On Windows it is `seek_read`, which also moves the file position;
+/// where this module is built for its tests on unix it is `pread`.
+#[cfg(windows)]
+pub(super) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
+/// One positional read of `file` at `offset` (built only for the unit tests of this module on unix).
+#[cfg(not(windows))]
+pub(super) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+/// Whether a committed write is durable on Windows: the temp file's `sync_all` succeeded before the rename (a
+/// failure there is an error and nothing is committed), and there is no parent sync to confirm (B-H2).
+const WINDOWS_DURABLE: bool = true;
+
 /// The kind a pure attribute check gives (H73): a symlink or junction is `Symlink`, any other reparse point is
 /// `ReparsePoint`, and anything else is `None`. `is_symlink` is `file_type().is_symlink()`.
 pub(super) fn classify(attributes: u32, is_symlink: bool) -> Option<SandboxErrorKind> {
@@ -749,6 +766,7 @@ pub(super) fn write(
         created_dirs: written.created_dirs,
         entry: base.clone(),
         relative: display::escape_capped(&input),
+        durable: WINDOWS_DURABLE,
     })
 }
 
@@ -783,27 +801,28 @@ pub(super) fn list(handle: &DirHandle, full: &[String], limit: usize) -> Result<
     }
     let mut entries = Vec::with_capacity(names.len());
     for os_name in names {
+        // Gone since the read: not listed. Any other error of this one name keeps the name, as `Other` with no
+        // size, marked unreadable: it never fails the listing (B-M6).
         let meta = match fs::symlink_metadata(handle.path.join(&os_name)) {
-            Ok(meta) => meta,
-            // Gone since the read: not listed.
+            Ok(meta) => Some(meta),
             Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(Fail::Io(source)),
+            Err(_) => None,
         };
         let lossy = os_name.to_string_lossy();
         let mut path: Vec<&str> = full.iter().map(String::as_str).collect();
         path.push(&lossy);
         let name = os_name.to_str().map(str::to_owned);
-        let kind = entry_kind(&meta);
+        let kind = meta.as_ref().map_or(EntryKind::Other, entry_kind);
         entries.push(DirEntry {
             display_name: display::escape_capped(&lossy),
-            size: if kind == EntryKind::File {
-                meta.len()
-            } else {
-                0
+            size: match &meta {
+                Some(meta) if kind == EntryKind::File => meta.len(),
+                _ => 0,
             },
             denied: deny::evaluate(&path, Op::Read, &handle.protected),
             other_mount: false,
             is_temp: name.as_deref().is_some_and(is_temp_name),
+            unreadable: meta.is_none(),
             name,
             kind,
         });

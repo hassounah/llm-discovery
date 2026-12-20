@@ -6,7 +6,7 @@ use std::io::Write;
 
 use super::*;
 use llm_discovery_agent_core::fs_sandbox::{
-    DenyKind, EntryKind, Expect, WriteOptions, WriteOutcome,
+    DenyKind, EntryKind, ErrorClass, Expect, MAX_WRITE_BYTES, WriteOptions, WriteOutcome,
 };
 
 /// What the outside file holds. No error text may show it.
@@ -35,6 +35,56 @@ fn names_in(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// W5 (UX-M10): `read_range` reads a part of the file at an absolute offset. A range in the middle, a range that
+/// ends exactly at the end, one that crosses the end, one past the end and an empty one.
+#[test]
+fn w5_read_range_reads_a_part_at_an_offset() {
+    let fx = Fixture::new();
+    put_file(&fx, "r.txt", b"0123456789");
+    let sandbox = fx.sandbox(Access::Read);
+    let file = sandbox.open_file("r.txt").unwrap();
+    // (offset, len, bytes, truncated)
+    let rows: [(u64, usize, &[u8], bool); 8] = [
+        (3, 4, b"3456", true),
+        (6, 4, b"6789", false),
+        (8, 10, b"89", false),
+        (0, 10, b"0123456789", false),
+        (0, 9, b"012345678", true),
+        (10, 5, b"", false),
+        (20, 5, b"", false),
+        (0, 0, b"", true),
+    ];
+    for (offset, len, want, truncated) in rows {
+        let range = file.read_range(offset, len).unwrap();
+        assert_eq!(range.bytes, want, "offset {offset}, len {len}");
+        assert_eq!(range.truncated, truncated, "offset {offset}, len {len}");
+    }
+    // A huge length allocates nothing beyond the file.
+    let all = file.read_range(2, usize::MAX).unwrap();
+    assert_eq!(
+        (all.bytes.as_slice(), all.truncated),
+        (&b"23456789"[..], false)
+    );
+}
+
+/// W5 (B-L2): the range does not depend on the position of an earlier `read_capped`; on unix it does not move
+/// that position either (on Windows `seek_read` does).
+#[test]
+fn w5_read_range_is_not_affected_by_the_cursor() {
+    let fx = Fixture::new();
+    put_file(&fx, "r.txt", b"0123456789");
+    let sandbox = fx.sandbox(Access::Read);
+    let mut file = sandbox.open_file("r.txt").unwrap();
+    assert_eq!(file.read_capped(3).unwrap().bytes, b"012");
+    assert_eq!(file.read_range(0, 2).unwrap().bytes, b"01");
+    assert_eq!(file.read_range(5, 2).unwrap().bytes, b"56");
+    if cfg!(unix) {
+        // The positional reads left the cursor where `read_capped` put it: it reads one byte past its cap to
+        // know whether the file goes on, so the cursor is at 4 and not at 3.
+        assert_eq!(file.read_capped(3).unwrap().bytes, b"456");
+    }
 }
 
 #[test]
@@ -126,6 +176,53 @@ fn h59_new_levels_are_bounded_and_nothing_is_made_past_the_bound() {
     assert_eq!(report.outcome, WriteOutcome::Created);
     assert_eq!(report.relative, "a/b/c/d/e/f/g/h/f.txt");
     assert_eq!(report.size, 1);
+}
+
+/// W6 (B-M4): a write over the cap is `TooLarge` before any folder or temp file is made, with the default cap
+/// and with `with_max_bytes`; at the cap it goes through, and an override can raise the default.
+#[test]
+fn w6_a_write_over_the_cap_leaves_nothing_on_disk() {
+    let fx = Fixture::new();
+    put_file(&fx, "old.txt", b"old");
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let options = WriteOptions::new().with_create_dirs(true).with_max_bytes(4);
+    let error = sandbox
+        .write_file("new/dir/f.txt", b"12345", &options)
+        .unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::TooLarge);
+    assert_eq!(error.class(), ErrorClass::Refusal);
+    // No folder was made, no temp file, and an existing file is as it was.
+    assert_eq!(names_in(fx.root.path()), ["old.txt"]);
+    let error = sandbox
+        .write_file("old.txt", b"12345", &options)
+        .unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::TooLarge);
+    assert_eq!(fs::read(fx.root.path().join("old.txt")).unwrap(), b"old");
+    assert_eq!(names_in(fx.root.path()), ["old.txt"]);
+    // At the cap it goes through.
+    let report = sandbox.write_file("new/f.txt", b"1234", &options).unwrap();
+    assert_eq!(report.size, 4);
+}
+
+#[test]
+fn w6_the_default_cap_is_max_write_bytes_and_an_override_raises_it() {
+    let fx = Fixture::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let size = usize::try_from(MAX_WRITE_BYTES).unwrap();
+    let big = vec![b'x'; size + 1];
+    let error = sandbox
+        .write_file("big.bin", &big, &WriteOptions::new())
+        .unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::TooLarge);
+    assert!(names_in(fx.root.path()).is_empty());
+    let raised = WriteOptions::new().with_max_bytes(MAX_WRITE_BYTES + 1);
+    let report = sandbox.write_file("big.bin", &big, &raised).unwrap();
+    assert_eq!(report.size, MAX_WRITE_BYTES + 1);
+    // Exactly the default cap is fine.
+    let report = sandbox
+        .write_file("at.bin", &big[..size], &WriteOptions::new())
+        .unwrap();
+    assert_eq!(report.size, MAX_WRITE_BYTES);
 }
 
 #[test]

@@ -617,6 +617,10 @@ thread_local! {
     static FORCE_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
     static FORCE_SPECIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_CHOWN_PERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_DIR_SYNC: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
+    static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FORCE_STAT_ERR: std::cell::RefCell<Option<(Vec<u8>, Errno)>> =
+        const { std::cell::RefCell::new(None) };
     static LAST_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
 }
 
@@ -795,7 +799,17 @@ fn create_parent<'r>(
                 check_filesystem(&dir)?;
                 match rustix::fs::mkdirat(dir, component.as_str(), Mode::from_bits_truncate(0o777))
                 {
-                    Ok(()) => created += 1,
+                    Ok(()) => {
+                        created += 1;
+                        // The new folder's entry is in `dir`: sync it, so that a crash after the file is
+                        // committed cannot lose the folder that holds it (B-M5). A volume that cannot sync a
+                        // folder is no failure; a real error here is before the commit, so it is an `Err`.
+                        match reopen_and_sync(dir) {
+                            Ok(()) => {}
+                            Err(errno) if fsync_is_best_effort(errno) => {}
+                            Err(errno) => return Err(Fail::IoAt(Op::CreateFolder, errno.into())),
+                        }
+                    }
                     Err(Errno::EXIST) => {}
                     Err(errno) => return Err(Fail::IoAt(Op::CreateFolder, io::Error::from(errno))),
                 }
@@ -1158,7 +1172,7 @@ fn write_target(
     name: &str,
     contents: &[u8],
     expect: &Expect,
-) -> Result<WriteOutcome, Fail> {
+) -> Result<(WriteOutcome, bool), Fail> {
     let target = open_target(parent, name)?;
     check_expect(expect, target.as_ref().map(|(_, stat)| stat))?;
     // A file that its owner cannot write is not replaced: the rename would not care, but the owner asked for it
@@ -1197,22 +1211,74 @@ fn write_target(
         let _ = rustix::fs::unlinkat(parent, temp.as_str(), AtFlags::empty());
         return Err(failed);
     }
-    // The file is in place. A parent that cannot be synced (some network and FUSE volumes, a read-only mount) is
-    // not a failed write; any other error means "written, durability unknown" and is reported as `Io`.
-    match rustix::fs::fsync(parent) {
-        Ok(()) => {}
-        Err(errno) if fsync_is_best_effort(errno) => {}
-        Err(errno) => return Err(errno.into()),
-    }
-    Ok(match old {
+    // The file is in place, so nothing from here on is an error (B-H2). A parent that cannot be synced because
+    // the volume has no folder sync (some network and FUSE volumes, a read-only mount) leaves the write as
+    // durable as the platform can confirm; any other error means "written, durability unknown": the report says
+    // `durable: false` and the caller decides.
+    let durable = match sync_dir(parent) {
+        Ok(()) => true,
+        Err(errno) => fsync_is_best_effort(errno),
+    };
+    let outcome = match old {
         None => WriteOutcome::Created,
         Some((_, old_size, _)) => WriteOutcome::Overwrote { old_size },
-    })
+    };
+    Ok((outcome, durable))
+}
+
+/// `fsync` of a folder; a test can make it fail with a chosen errno (B-H2).
+fn sync_dir(dir: impl AsFd) -> Result<(), Errno> {
+    #[cfg(test)]
+    {
+        DIR_SYNCS.with(|count| count.set(count.get() + 1));
+        if let Some(errno) = FORCE_DIR_SYNC.with(std::cell::Cell::get) {
+            return Err(errno);
+        }
+    }
+    rustix::fs::fsync(dir)
+}
+
+/// Syncs the folder `dir`, which may be an `O_PATH` fd that `fsync` refuses: it is opened again for reading
+/// first. A folder that the user may write and search but not read (mode `0o300`) cannot be opened for that:
+/// there is nothing to sync through, which is not an error (it was not one before folders were synced); only
+/// the `fsync` itself can fail.
+fn reopen_and_sync(dir: BorrowedFd<'_>) -> Result<(), Errno> {
+    let fresh = match rustix::fs::openat(dir, ".", OFlags::RDONLY | DIR, Mode::empty()) {
+        Ok(fresh) => fresh,
+        Err(Errno::ACCESS | Errno::PERM) => return Ok(()),
+        Err(errno) => return Err(errno),
+    };
+    sync_dir(&fresh)
+}
+
+/// How many folder syncs this thread has asked for since the last call (B-M5 counts them).
+#[cfg(test)]
+pub(super) fn take_dir_syncs() -> usize {
+    DIR_SYNCS.with(|count| count.replace(0))
+}
+
+/// Makes every folder sync on this thread fail with `errno`, until it is dropped (B-H2).
+#[cfg(test)]
+pub(super) struct ForceDirSync;
+
+#[cfg(test)]
+impl ForceDirSync {
+    pub(super) fn on(errno: Errno) -> Self {
+        FORCE_DIR_SYNC.with(|slot| slot.set(Some(errno)));
+        ForceDirSync
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceDirSync {
+    fn drop(&mut self) {
+        FORCE_DIR_SYNC.with(|slot| slot.set(None));
+    }
 }
 
 /// Writes `contents` to `rest` below `base` as an atomic create-or-replace. `grant_new_dirs` bounds the new
-/// levels a `Target` grant allows. An `Io` after the rename (the `fsync` of the parent) means the file is
-/// written and its durability is unknown.
+/// levels a `Target` grant allows. A failed `fsync` of the parent after the rename is not an error: the report
+/// says `durable: false` (B-H2).
 pub(super) fn write(
     base: &CanonicalDir,
     rest: &Rest,
@@ -1233,13 +1299,15 @@ pub(super) fn write(
         &options.expect,
     )
     .map_err(fail)?;
-    let outcome = write_target(&parent, name, contents, &options.expect).map_err(fail)?;
+    let (outcome, durable) =
+        write_target(&parent, name, contents, &options.expect).map_err(fail)?;
     Ok(WriteReport {
         outcome,
         size: u64::try_from(contents.len()).unwrap_or(u64::MAX),
         created_dirs,
         entry: base.clone(),
         relative: display::escape_capped(&input),
+        durable,
     })
 }
 
@@ -1280,10 +1348,46 @@ fn read_names(dir: &SandboxDir) -> Result<(Vec<Vec<u8>>, bool), Fail> {
     Ok((names, truncated))
 }
 
+/// One positional read of `file` at `offset`: no cursor is read or moved (`pread`).
+pub(super) fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+/// The `lstat` of one listed name; a test can make it fail for a chosen name (B-M6).
+fn stat_name(dir: BorrowedFd<'_>, name: &[u8]) -> Result<rustix::fs::Stat, Errno> {
+    #[cfg(test)]
+    if let Some((victim, errno)) = FORCE_STAT_ERR.with(|slot| slot.borrow().clone())
+        && victim == name
+    {
+        return Err(errno);
+    }
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+}
+
+/// Makes the `lstat` of the listed name `name` fail with `errno` on this thread, until it is dropped (B-M6).
+#[cfg(test)]
+pub(super) struct ForceStatErr;
+
+#[cfg(test)]
+impl ForceStatErr {
+    pub(super) fn on(name: &[u8], errno: Errno) -> Self {
+        FORCE_STAT_ERR.with(|slot| *slot.borrow_mut() = Some((name.to_vec(), errno)));
+        ForceStatErr
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceStatErr {
+    fn drop(&mut self) {
+        FORCE_STAT_ERR.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 /// The listing of `dir`: names sorted bytewise, the first `limit` kept, then lstat'ed (D162). The `lstat` cost
 /// is bounded by `limit`, and a name that is gone by then is left out. The order is deterministic only when the
 /// read cap (`MAX_DIR_NAMES`) did not cut the names: above it the kept names are an arbitrary subset (readdir
-/// order). A failing `statat` other than `ENOENT` (for example `EACCES`) fails the whole listing as `Io`, and when
+/// order). A failing `statat` other than `ENOENT` (for example `EACCES`) keeps the name, as `Other` with size 0
+/// and marked unreadable (B-M6): only an error of the dir itself, when its names are read, fails the listing. When
 /// the real path is unavailable the real-path deny is skipped (CR-4).
 fn list(dir: &SandboxDir, limit: usize) -> Result<Listing, Fail> {
     let (mut names, mut truncated) = read_names(dir)?;
@@ -1296,31 +1400,34 @@ fn list(dir: &SandboxDir, limit: usize) -> Result<Listing, Fail> {
     fire(Point::AfterNames, "");
     let mut entries = Vec::with_capacity(names.len());
     for bytes in names {
-        let stat = match rustix::fs::statat(
-            dir.handle.fd(),
-            bytes.as_slice(),
-            AtFlags::SYMLINK_NOFOLLOW,
-        ) {
-            Ok(stat) => stat,
+        // A name that is gone is left out. Any other error of this one name keeps the name, as `Other` with no
+        // size, and marks it unreadable: it never fails the listing (B-M6). The error of the dir itself did
+        // fail earlier, when its names were read.
+        let stat = match stat_name(dir.handle.fd(), bytes.as_slice()) {
+            Ok(stat) => Some(stat),
             Err(Errno::NOENT) => continue,
-            Err(errno) => return Err(errno.into()),
+            Err(_) => None,
         };
         let lossy = String::from_utf8_lossy(&bytes).into_owned();
         let name = String::from_utf8(bytes).ok();
         let mut path: Vec<&str> = dir.full.iter().map(String::as_str).collect();
         path.push(&lossy);
-        let kind = entry_kind(stat.st_mode);
+        let kind = stat
+            .as_ref()
+            .map_or(EntryKind::Other, |stat| entry_kind(stat.st_mode));
         entries.push(DirEntry {
             display_name: display::escape_capped(&lossy),
-            size: if kind == EntryKind::File {
-                u64::try_from(stat.st_size).unwrap_or(0)
-            } else {
-                0
+            size: match &stat {
+                Some(stat) if kind == EntryKind::File => u64::try_from(stat.st_size).unwrap_or(0),
+                _ => 0,
             },
             // The rule a read would hit, on the full path (S-H1).
             denied: deny::evaluate(&path, Op::Read, &dir.handle.protected),
-            other_mount: is_other_mount(dir.handle.dev(), i128::from(stat.st_dev)),
+            other_mount: stat
+                .as_ref()
+                .is_some_and(|stat| is_other_mount(dir.handle.dev(), i128::from(stat.st_dev))),
             is_temp: name.as_deref().is_some_and(is_temp_name),
+            unreadable: stat.is_none(),
             name,
             kind,
         });

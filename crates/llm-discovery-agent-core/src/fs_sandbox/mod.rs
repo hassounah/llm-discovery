@@ -62,14 +62,17 @@ pub const MAX_COMPONENT_BYTES: usize = 255;
 pub const MAX_COMPONENTS: usize = 64;
 /// The most new folders a single write may create.
 pub const MAX_NEW_DIRS: usize = 8;
+/// The most bytes one [`Sandbox::write_file`] takes unless [`WriteOptions::with_max_bytes`] says otherwise:
+/// 16 MiB. A larger write is refused as `TooLarge` before any folder or temp file is made (B-M4).
+pub const MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
 /// The most entries a [`Sandbox`] holds.
 pub const MAX_ENTRIES: usize = 256;
-/// Names [`SandboxDir::entries`] reads before sorting; past it the listing is truncated (D162).
-pub const MAX_DIR_NAMES: usize = 100_000;
-/// Display strings are capped at this many bytes, middle-elided (D153).
 /// The most grants a [`Sandbox`] holds at once. A long session that grants "once" many times reaches it unless the
 /// app calls [`Sandbox::without_grants`] at the end of each turn.
 pub const MAX_GRANTS: usize = 256;
+/// Names [`SandboxDir::entries`] reads before sorting; past it the listing is truncated (D162).
+pub const MAX_DIR_NAMES: usize = 100_000;
+/// Display strings are capped at this many bytes, middle-elided (D153).
 pub const MAX_DISPLAY_BYTES: usize = 256;
 
 /// What a caller may do in a folder.
@@ -160,9 +163,6 @@ fn is_root(comps: &[&str], windows: bool) -> bool {
     comps.len() <= usize::from(windows)
 }
 
-/// Whether a dir may be offered as "always" (the pure part of `always_eligible`): not a root, not home or an
-/// ancestor of home, not in or under a system, secret or auto-run dir rule. Protected dirs and unusual names
-/// are the caller's check. `windows` selects the root rule of the Windows flavour.
 /// The `bin` dir under home as a list of forms for the deny set: a write there puts a program on the user's PATH,
 /// so it is an auto-run dir (S-M2). No home gives no form.
 fn home_bin(home: Option<&CanonicalDir>) -> Vec<Vec<String>> {
@@ -175,6 +175,9 @@ fn home_bin(home: Option<&CanonicalDir>) -> Vec<Vec<String>> {
     .collect()
 }
 
+/// Whether a dir may be offered as "always" (the pure part of `always_eligible`): not a root, not home or an
+/// ancestor of home, not in or under a system, secret or auto-run dir rule. Protected dirs and unusual names
+/// are the caller's check. `windows` selects the root rule of the Windows flavour.
 fn eligible_components(comps: &[&str], home: Option<&[&str]>, windows: bool) -> bool {
     if is_root(comps, windows) || deny::is_dir_never_eligible(comps) {
         return false;
@@ -390,9 +393,6 @@ impl Sandbox {
                 None,
             ));
         }
-    }
-
-    /// False for `/` and drive roots, home and its ancestors, any dir in or under a system, protected, secret
         if self.inner.grants.iter().any(|held| held.same_as(grant)) {
             return Ok(self.clone());
         }
@@ -411,6 +411,9 @@ impl Sandbox {
     #[must_use]
     pub fn without_grants(&self) -> Sandbox {
         self.derived(|inner| inner.grants = Arc::from(Vec::new()))
+    }
+
+    /// False for `/` and drive roots, home and its ancestors, any dir in or under a system, protected, secret
     /// or auto-run rule, any dir with unusual characters, and any dir whose shown form is cut because the path
     /// is long (a person could not tell which dir it is, UX-M2).
     pub fn always_eligible(&self, dir: &CanonicalDir) -> bool {
@@ -422,9 +425,6 @@ impl Sandbox {
         if !eligible_components(&comps, home.as_deref(), cfg!(windows)) {
             return false;
         }
-        // With no known home (the default one could not be found), fail closed: a dir that shallow could be
-        // home or one of its ancestors (`/home`, `/Users`, `C:\Users\name`).
-        if home.is_none() && comps.len() <= 2 + usize::from(cfg!(windows)) {
         // `~/bin` is on the user's PATH: a file written there runs the next time the user types its name, so it
         // is never offered as "always" (S-M2). `.local/bin` is an auto-run dir rule, checked below.
         if let Some(home) = &home {
@@ -438,6 +438,9 @@ impl Sandbox {
                 return false;
             }
         }
+        // With no known home (the default one could not be found), fail closed: a dir that shallow could be
+        // home or one of its ancestors (`/home`, `/Users`, `C:\Users\name`).
+        if home.is_none() && comps.len() <= 2 + usize::from(cfg!(windows)) {
             return false;
         }
         // In or under a protected dir is never eligible; the dir rules above are the static ones.
@@ -476,7 +479,9 @@ impl Sandbox {
     ///
     /// # Errors
     ///
-    /// A [`SandboxError`] when the path is refused, `Expect` fails, or the write fails.
+    /// A [`SandboxError`] when the path is refused, `contents` is over the write limit (`TooLarge`, checked
+    /// before anything is created; [`MAX_WRITE_BYTES`] unless [`WriteOptions::with_max_bytes`] says otherwise),
+    /// `Expect` fails, or the write fails.
     pub fn write_file(
         &self,
         path: &str,
@@ -484,6 +489,10 @@ impl Sandbox {
         options: &WriteOptions,
     ) -> Result<WriteReport, SandboxError> {
         let front = self.front(path, Want::Write)?;
+        let cap = options.max_bytes.unwrap_or(MAX_WRITE_BYTES);
+        if u64::try_from(contents.len()).unwrap_or(u64::MAX) > cap {
+            return Err(SandboxError::input(SandboxErrorKind::TooLarge, path));
+        }
         platform::write(
             &front.base,
             &front.rest,
@@ -863,6 +872,9 @@ impl SandboxFile {
 
     /// Reads at most `cap.saturating_add(1)` bytes; `truncated` when the file holds more than `cap` (B-L2).
     ///
+    /// This reads from, and moves, the position of the file: a second call goes on where the first stopped. To
+    /// read a part of the file at an offset, whatever was read before, use [`read_range`](Self::read_range).
+    ///
     /// # Errors
     ///
     /// `Io` when the read fails.
@@ -877,7 +889,45 @@ impl SandboxFile {
         bytes.truncate(cap);
         Ok(CappedRead { bytes, truncated })
     }
+
+    /// Reads at most `len` bytes starting at byte `offset` of the file (UX-M10). `truncated` is true when the
+    /// file holds more after the range. A range that starts past the end gives no bytes, and one that crosses
+    /// the end gives what is there; neither is an error.
+    ///
+    /// The offset is absolute: the result does not depend on an earlier [`read_capped`](Self::read_capped) or
+    /// `read_range`. On unix a read of a range does not move the position that `read_capped` uses; on Windows it
+    /// does (`seek_read`), so do not mix the two on one file there without an offset of your own.
+    ///
+    /// # Errors
+    ///
+    /// `Io` when the read fails.
+    pub fn read_range(&self, offset: u64, len: usize) -> Result<CappedRead, SandboxError> {
+        // One byte more than asked tells whether the file goes on.
+        let want = len.saturating_add(1);
+        let mut bytes = Vec::new();
+        let mut at = offset;
+        while bytes.len() < want {
+            let mut chunk = vec![0; (want - bytes.len()).min(READ_RANGE_CHUNK)];
+            match platform::read_at(&self.file, &mut chunk, at) {
+                Ok(0) => break,
+                Ok(read) => {
+                    bytes.extend_from_slice(&chunk[..read]);
+                    at = at.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return Err(SandboxError::io(Op::Read, &self.raw_relative, error));
+                }
+            }
+        }
+        let truncated = bytes.len() > len;
+        bytes.truncate(len);
+        Ok(CappedRead { bytes, truncated })
+    }
 }
+
+/// The most that one positional read asks for, so that a huge `len` does not allocate at once.
+const READ_RANGE_CHUNK: usize = 64 * 1024;
 
 /// The result of [`SandboxFile::read_capped`].
 #[non_exhaustive]
@@ -986,6 +1036,7 @@ pub struct DirEntry {
     denied: Option<DenyKind>,
     other_mount: bool,
     is_temp: bool,
+    unreadable: bool,
 }
 
 impl DirEntry {
@@ -1023,6 +1074,24 @@ impl DirEntry {
     pub fn is_temp(&self) -> bool {
         self.is_temp
     }
+
+    /// Whether the name could not be looked at (the `lstat` of this one name failed for a reason other than
+    /// "gone": permission, an I/O error). The name is kept, with [`EntryKind::Other`] and size 0, so one bad
+    /// name never fails the whole listing (B-M6).
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Whether a model-facing tool should show this name. It is `false` for a name that a read would deny, a
+    /// temp name of this sandbox, a symlink and a non-UTF-8 name (which cannot be addressed), and `true` for
+    /// the rest, including a name on [`other_mount`](Self::other_mount) and an [`unreadable`](Self::unreadable)
+    /// one, which the tool marks (UX-M5).
+    pub fn offer_to_model(&self) -> bool {
+        self.denied.is_none()
+            && !self.is_temp
+            && self.kind != EntryKind::Symlink
+            && self.name.is_some()
+    }
 }
 
 /// What a listed name is, from lstat.
@@ -1045,10 +1114,11 @@ pub enum EntryKind {
 pub struct WriteOptions {
     create_dirs: bool,
     expect: Expect,
+    max_bytes: Option<u64>,
 }
 
 impl WriteOptions {
-    /// The defaults: no new folders, `Expect::Any`.
+    /// The defaults: no new folders, `Expect::Any`, at most [`MAX_WRITE_BYTES`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -1064,6 +1134,14 @@ impl WriteOptions {
     #[must_use]
     pub fn with_expect(mut self, expect: Expect) -> Self {
         self.expect = expect;
+        self
+    }
+
+    /// The most bytes the write may hold, instead of [`MAX_WRITE_BYTES`]. A larger `contents` is refused as
+    /// `TooLarge` before any folder or temp file is made.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max: u64) -> Self {
+        self.max_bytes = Some(max);
         self
     }
 }
@@ -1095,6 +1173,13 @@ pub struct WriteReport {
     pub entry: CanonicalDir,
     /// Relative to `entry`, `/` separators, escaped.
     pub relative: String,
+    /// Whether the write reached stable storage as far as the platform can confirm. The file is in place
+    /// either way. `false` means a flush failed after the file was committed (the parent folder could not be
+    /// synced on unix), so the new content may not survive a crash. It is not an error and nothing was rolled
+    /// back. On a volume that cannot sync a folder at all (some network and FUSE file systems) the file's own
+    /// sync is all there is to confirm, and `durable` is `true`. On Windows it means the file's `sync_all`
+    /// succeeded; there is no parent sync.
+    pub durable: bool,
 }
 
 /// Whether a write created the file or replaced it.

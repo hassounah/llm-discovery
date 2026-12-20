@@ -494,4 +494,22 @@ mod fs_sandbox_api {
         assert!(secret.is_refusal());
         assert!(secret.to_string().contains("refused"), "{secret}");
     }
+
+    /// The fix-round public items (W4 to W6, P4): their names and types are part of the API.
+    #[test]
+    fn the_write_and_read_limits_and_listing_flags_are_public() {
+        use llm_discovery_agent_core::fs_sandbox::{MAX_GRANTS, MAX_WRITE_BYTES};
+
+        let cap: u64 = MAX_WRITE_BYTES;
+        assert_eq!(cap, 16 * 1024 * 1024);
+        let grants: usize = MAX_GRANTS;
+        assert_eq!(grants, 256);
+        let _with_max: fn(WriteOptions, u64) -> WriteOptions = WriteOptions::with_max_bytes;
+        let _range: fn(&SandboxFile, u64, usize) -> Result<CappedRead, SandboxError> =
+            SandboxFile::read_range;
+        let _unreadable: fn(&DirEntry) -> bool = DirEntry::unreadable;
+        let _offer: fn(&DirEntry) -> bool = DirEntry::offer_to_model;
+        let _without: fn(&Sandbox) -> Sandbox = Sandbox::without_grants;
+        let _durable = |report: &WriteReport| -> bool { report.durable };
+    }
 }
