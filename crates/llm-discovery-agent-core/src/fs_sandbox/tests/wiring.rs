@@ -2,7 +2,7 @@
 //! and the full H70 constructor-and-tool test (no error text names a part of the host that the input did not).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -60,8 +60,15 @@ impl Fx {
     }
 
     /// An absolute input below the root, in the plain form that a model gives.
+    ///
+    /// `rel` is joined as text: onto a verbatim `\\?\` path, `Path::join` resolves `..` and `.`.
     fn abs(&self, rel: &str) -> String {
-        plain(&self.root.path().join(rel))
+        let base = plain(self.root.path());
+        if rel.is_empty() {
+            base
+        } else {
+            format!("{base}{MAIN_SEPARATOR}{rel}")
+        }
     }
 }
 

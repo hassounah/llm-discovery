@@ -99,8 +99,16 @@ impl Fixture {
 }
 
 /// An absolute input built only from the canonical form of `dir`, with `\\?\` stripped on Windows.
+///
+/// `rel` is joined as text, not with `Path::join`: onto a verbatim `\\?\` path, `join` resolves `..` and `.`,
+/// so a test of a parent component would be handed an input that has none.
 fn abs(dir: &CanonicalDir, rel: &str) -> String {
-    plain(&dir.path().join(rel))
+    let base = plain(dir.path());
+    if rel.is_empty() {
+        base
+    } else {
+        format!("{base}{}{rel}", std::path::MAIN_SEPARATOR)
+    }
 }
 
 /// `path` as text, without the Windows `\\?\` prefix: the form a model gives. A verbatim input is a device

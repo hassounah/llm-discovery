@@ -4,7 +4,7 @@
 //! (H38, H38c).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -51,8 +51,14 @@ impl Fx {
         self.builder(access).no_protected_dirs().build().unwrap()
     }
 
+    /// `rel` is joined as text: onto a verbatim `\\?\` path, `Path::join` resolves `..` and `.`.
     fn abs(&self, dir: &CanonicalDir, rel: &str) -> String {
-        plain(&dir.path().join(rel)).to_str().unwrap().to_owned()
+        let base = plain(dir.path()).to_str().unwrap().to_owned();
+        if rel.is_empty() {
+            base
+        } else {
+            format!("{base}{MAIN_SEPARATOR}{rel}")
+        }
     }
 }
 
