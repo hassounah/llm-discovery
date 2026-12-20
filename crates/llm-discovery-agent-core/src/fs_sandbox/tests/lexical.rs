@@ -4,7 +4,7 @@
 //! (H38, H38c).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -25,7 +25,9 @@ struct Fx {
 impl Fx {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(tmp.path()).unwrap();
+        // Without the verbatim `\\?\` that Windows' `canonicalize` adds: the tests build model inputs from
+        // this path, and `\\?\` is a `DevicePath` refusal. `CanonicalDir::new` canonicalizes again.
+        let base = plain(&fs::canonicalize(tmp.path()).unwrap());
         for name in ["root", "outside", "home"] {
             fs::create_dir(base.join(name)).unwrap();
         }
@@ -50,8 +52,14 @@ impl Fx {
     }
 
     fn abs(&self, dir: &CanonicalDir, rel: &str) -> String {
-        dir.path().join(rel).to_str().unwrap().to_owned()
+        plain(&dir.path().join(rel)).to_str().unwrap().to_owned()
     }
+}
+
+/// `path` without the `\\?\` prefix (a no-op where there is none).
+fn plain(path: &Path) -> PathBuf {
+    let text = path.to_str().unwrap();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
 }
 
 fn kind<T: std::fmt::Debug>(result: Result<T, SandboxError>) -> SandboxErrorKind {
@@ -410,6 +418,8 @@ mod links {
         assert_eq!(checked.suggestion(), Some("."));
     }
 
+    // APFS refuses a non-UTF-8 name at create (`EILSEQ`), so there is no such dir to link to there.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn a_non_utf8_canonical_form_of_an_outside_path_is_refused() {
         use std::ffi::OsStr;
@@ -498,7 +508,7 @@ mod links {
 fn h29_the_entry_match_folds_the_case_on_macos_and_windows_only() {
     let fx = Fx::new();
     let sandbox = fx.sandbox(Access::ReadWrite);
-    let upper = fx.root.path().to_str().unwrap().to_uppercase();
+    let upper = plain(fx.root.path()).to_str().unwrap().to_uppercase();
     let checked = sandbox.check(&format!("{upper}/f"), Access::Read).unwrap();
     if cfg!(any(target_vendor = "apple", windows)) {
         assert_eq!(checked.standing(), Standing::Allowed);
@@ -526,7 +536,7 @@ fn h30_an_nfd_entry_path_matches_only_where_the_allow_side_folds() {
         .no_protected_dirs()
         .build()
         .unwrap();
-    let input = format!("{}/{nfd}/f", fx.root.path().to_str().unwrap());
+    let input = format!("{}/{nfd}/f", plain(fx.root.path()).to_str().unwrap());
     let checked = sandbox.check(&input, Access::Read).unwrap();
     // The name `nfd` is a different file name on a file system that does not normalise, so the walk below
     // the entry sees a missing dir, not a link, and the answer is `Allowed` or `Outside`.
@@ -1308,6 +1318,15 @@ fn the_outside_refusal_converts_to_the_documented_kinds_and_never_to_io() {
 fn trailing_dots_and_spaces_do_not_slip_past_the_deny_fold() {
     let fx = Fx::new();
     let sandbox = fx.sandbox(Access::ReadWrite);
+    // On Windows the syntax rule refuses a trailing dot or space first (the deny fold is the second line there);
+    // everywhere else the deny fold is what catches it.
+    let want = |deny: DenyKind| {
+        if cfg!(windows) {
+            SandboxErrorKind::TrailingDotOrSpace
+        } else {
+            SandboxErrorKind::Denied(deny)
+        }
+    };
     for path in [
         ".env.",
         ".env ",
@@ -1320,7 +1339,7 @@ fn trailing_dots_and_spaces_do_not_slip_past_the_deny_fold() {
     ] {
         assert_eq!(
             kind(sandbox.check(path, Access::Read)),
-            SandboxErrorKind::Denied(DenyKind::Secret),
+            want(DenyKind::Secret),
             "{path:?}"
         );
     }
@@ -1378,9 +1397,21 @@ fn protect_refuses_a_root_and_an_unresolvable_path() {
             .build()
             .map(drop)
     };
-    assert_eq!(kind(build("/")), SandboxErrorKind::ProtectionUnset);
+    // The root of the platform: `/`, or the drive root on Windows.
+    let root = fx
+        .base
+        .ancestors()
+        .last()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(kind(build(&root)), SandboxErrorKind::ProtectionUnset);
+    let below = Path::new(&root)
+        .join("nonexistent-protect-root-x")
+        .join("y");
     assert!(
-        build("/nonexistent-protect-root-x/y").is_ok(),
+        build(below.to_str().unwrap()).is_ok(),
         "the root itself resolves"
     );
 }

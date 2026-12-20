@@ -32,6 +32,11 @@ pub(super) struct DirId {
     ino: i128,
     #[cfg(not(unix))]
     created: u64,
+    /// A hash of the verbatim path the identity was read at. `creation_time` alone is not an identity: two
+    /// dirs made within the clock's tick (about 15 ms) share it, so the path tells them apart. A dir replaced
+    /// at the same path still has a new creation time (S-L3 documents the residual case).
+    #[cfg(not(unix))]
+    path_hash: u64,
 }
 
 impl DirId {
@@ -309,8 +314,11 @@ pub(super) mod probe {
             if !meta.is_dir() {
                 return Err(io::Error::from(io::ErrorKind::NotADirectory));
             }
+            let mut hasher = std::hash::DefaultHasher::new();
+            path.hash(&mut hasher);
             Ok(DirId {
                 created: meta.creation_time(),
+                path_hash: hasher.finish(),
             })
         }
     }
@@ -376,7 +384,8 @@ mod tests {
         let (_guard, real) = tmp();
         let dir = CanonicalDir::new(&real).unwrap();
         assert_eq!(dir.path(), real);
-        assert_eq!(dir.as_str(), real.to_str().unwrap());
+        // The display form has no `\\?\` prefix; `path()` keeps it.
+        assert_eq!(dir.as_str(), strip_verbatim(real.to_str().unwrap()));
         assert_eq!(dir.to_string(), dir.as_str());
         assert!(!dir.has_unusual_chars());
         assert!(dir.same_identity(&dir.clone()));
@@ -464,7 +473,8 @@ mod tests {
         assert_eq!(error.kind(), SandboxErrorKind::NotADirectory);
     }
 
-    #[cfg(unix)]
+    // APFS refuses a non-UTF-8 name at create (`EILSEQ`), so there is no such dir to canonicalize there.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn a_non_utf8_canonical_path_is_refused() {
         use std::ffi::OsStr;
