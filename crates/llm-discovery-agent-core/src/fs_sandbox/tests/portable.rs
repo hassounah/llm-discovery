@@ -10,6 +10,7 @@
 use std::fmt::Debug;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
 
@@ -647,6 +648,56 @@ fn expect_unchanged_needs_the_same_stamp() {
     assert_eq!(fx.put(&["missing"], b"x", &options), Err(K::Changed));
     assert!(!fx.root.join("missing").exists());
     assert_eq!(fx.names(""), ["f"]);
+}
+
+/// A replace of the same size always changes the stamp, with no help from the clock: the replaced file's
+/// last-write time is an hour ahead, so a fresh temp file's own time is earlier, and on NTFS the creation time
+/// can be the old one (tunneling) and the time the same tick. The stamp from before the write must be stale
+/// after it (CI a218dfb: the Windows test failed on a tick).
+#[test]
+fn a_same_size_replace_always_changes_the_stamp() {
+    let fx = Fx::new();
+    fx.write("f", b"one");
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(fx.root.join("f"))
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    let Opened::File { stamp: before, .. } = fx.read(&["f"]).unwrap() else {
+        panic!("not a file");
+    };
+    let options = WriteOptions::new().with_expect(Expect::Unchanged(before));
+    assert!(fx.put(&["f"], b"two", &options).is_ok());
+    let Opened::File {
+        stamp: after, size, ..
+    } = fx.read(&["f"]).unwrap()
+    else {
+        panic!("not a file");
+    };
+    assert_eq!(size, 3);
+    assert_ne!(after, before);
+    assert!(fs::metadata(fx.root.join("f")).unwrap().modified().unwrap() > future);
+    assert_eq!(fx.put(&["f"], b"six", &options), Err(K::Changed));
+    assert_eq!(fs::read(fx.root.join("f")).unwrap(), b"two");
+}
+
+/// Without the future time: two same-size replaces in a row never give the same stamp twice.
+#[test]
+fn consecutive_same_size_replaces_give_distinct_stamps() {
+    let fx = Fx::new();
+    fx.write("f", b"aaa");
+    let mut seen = Vec::new();
+    for data in [b"bbb", b"ccc", b"ddd", b"eee"] {
+        let Opened::File { stamp, .. } = fx.read(&["f"]).unwrap() else {
+            panic!("not a file");
+        };
+        assert!(!seen.contains(&stamp), "a stamp came back after a replace");
+        seen.push(stamp);
+        let options = WriteOptions::new().with_expect(Expect::Unchanged(stamp));
+        assert!(fx.put(&["f"], data, &options).is_ok());
+    }
 }
 
 #[test]

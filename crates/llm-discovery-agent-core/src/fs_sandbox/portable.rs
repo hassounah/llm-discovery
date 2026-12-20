@@ -42,7 +42,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::canonical::{CanonicalDir, counter, probe, split_components};
 use super::deny::{self, ProtectedSet};
@@ -598,6 +598,29 @@ fn link(tmp: &Path, target: &Path) -> io::Result<()> {
     fs::hard_link(tmp, target)
 }
 
+/// How far past the replaced file's last-write time the new file's is put at least.
+const LAST_WRITE_STEP: Duration = Duration::from_millis(1);
+
+/// Makes the last-write time of `file` (the temp file, about to replace `old`) later than that of `old`, by at
+/// least [`LAST_WRITE_STEP`]. The stamp is `(creation, last-write, size)`. On NTFS a replacement of the same
+/// size can keep the creation time (file-name tunneling) and fall in the same clock tick as the file it replaces,
+/// so without this an `Expect::Unchanged` taken before the write would match the file after it. A write of this
+/// sandbox now always changes the stamp, whatever the clock does. An outside writer that keeps the size and
+/// lands in the same tick still can not be told apart (documented residual). Best effort: a file system that
+/// refuses the call or rounds the time (FAT) keeps the plain stamp.
+fn advance_last_write(file: &File, old: &Metadata) {
+    let Ok(old_time) = old.modified() else {
+        return;
+    };
+    let floor = old_time + LAST_WRITE_STEP;
+    let Ok(new_time) = file.metadata().and_then(|meta| meta.modified()) else {
+        return;
+    };
+    if new_time < floor {
+        let _ = file.set_modified(floor);
+    }
+}
+
 /// The part of a write after the temp file exists: data, the `Unchanged` re-check, then the commit.
 fn fill_and_commit(
     mut file: File,
@@ -609,6 +632,9 @@ fn fill_and_commit(
 ) -> Result<WriteOutcome, Fail> {
     file.write_all(contents)?;
     file.sync_all()?;
+    if let Some(old) = existing {
+        advance_last_write(&file, old);
+    }
     drop(file);
     #[cfg(test)]
     hooks::before_recheck(target);

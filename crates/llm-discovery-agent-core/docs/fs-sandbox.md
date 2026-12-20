@@ -261,7 +261,12 @@ What the sandbox does not close:
 - The Windows windows above, and a Windows identity that is a creation time, which any writer can set.
 - The identity of an entry can repeat after it is deleted and recreated (inode reuse).
 - `Expect::Unchanged` compares times and size. On a file system with coarse or no change time, a change inside
-  one tick can be missed.
+  one tick can be missed. On Windows, an overwrite that this sandbox makes moves the last-write time at least
+  1 ms past the file it replaces, so two writes through the sandbox are told apart even in one tick. That is best
+  effort: the step is taken on the temp file before the rename and a refusal is ignored, so it never fails a
+  write, and a file system that rounds the time, such as FAT, can still miss it. A file that is dated in the
+  future passes that date on: its replacement is dated 1 ms later, not at the clock. An outside writer that keeps the
+  size, lands in the same tick as the read and keeps the creation time (NTFS file-name tunneling) is not seen.
 - A bind mount of a protected folder, and any alias of one that the sandbox does not resolve (macOS
   `/System/Volumes/Data/...`), are not matched. Using such a path still needs a person's approval.
 - `check` can trigger an automount outside the fixed roots, for example a site autofs or `x-systemd.automount`
