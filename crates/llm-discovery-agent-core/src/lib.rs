@@ -24,6 +24,9 @@ pub mod context;
 pub mod error;
 pub mod event;
 pub mod fence;
+#[cfg(feature = "fs-sandbox")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fs-sandbox")))]
+pub mod fs_sandbox;
 pub mod ids;
 pub mod outcome;
 pub mod policy;

@@ -14,13 +14,14 @@ categories = ["asynchronous", "api-bindings"]
 include = ["src/**", "examples/**", "/README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [package.metadata.docs.rs]
-features = ["blocking", "schemars", "context", "file-store"]
+features = ["blocking", "schemars", "context", "file-store", "fs-sandbox"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["context", "file-store"]
 context = ["llm-discovery-agent-core/context"]
 file-store = ["llm-discovery-agent-core/file-store"]
+fs-sandbox = ["llm-discovery-agent-core/fs-sandbox"]
 blocking = ["llm-discovery-agent-core/blocking"]
 schemars = ["llm-discovery-agent-core/schemars"]
 
