@@ -9,7 +9,7 @@
 #![allow(dead_code, unused_macros, unused_imports)] // helpers are shared by cfg-gated area modules.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 
 use llm_discovery_agent_core::fs_sandbox::{
     Access, AllowedEntry, CanonicalDir, MAX_DISPLAY_BYTES, Sandbox, SandboxError, SandboxErrorKind,
@@ -101,13 +101,17 @@ impl Fixture {
 /// An absolute input built only from the canonical form of `dir`, with `\\?\` stripped on Windows.
 ///
 /// `rel` is joined as text, not with `Path::join`: onto a verbatim `\\?\` path, `join` resolves `..` and `.`,
-/// so a test of a parent component would be handed an input that has none.
+/// so a test of a parent component would be handed an input that has none. A `/` in `rel` becomes the native
+/// separator, as `join` made it, so a display that the test compares with is in the platform form.
 fn abs(dir: &CanonicalDir, rel: &str) -> String {
     let base = plain(dir.path());
     if rel.is_empty() {
         base
     } else {
-        format!("{base}{}{rel}", std::path::MAIN_SEPARATOR)
+        format!(
+            "{base}{MAIN_SEPARATOR_STR}{}",
+            rel.replace('/', MAIN_SEPARATOR_STR)
+        )
     }
 }
 

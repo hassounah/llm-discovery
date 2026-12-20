@@ -4,7 +4,7 @@
 //! (H38, H38c).
 
 use std::fs;
-use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -57,7 +57,10 @@ impl Fx {
         if rel.is_empty() {
             base
         } else {
-            format!("{base}{MAIN_SEPARATOR}{rel}")
+            format!(
+                "{base}{MAIN_SEPARATOR_STR}{}",
+                rel.replace('/', MAIN_SEPARATOR_STR)
+            )
         }
     }
 }
