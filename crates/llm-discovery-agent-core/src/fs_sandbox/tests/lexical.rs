@@ -1267,7 +1267,9 @@ fn h41_an_entry_in_or_under_a_deny_dir_is_refused() {
             SandboxBuildErrorKind::EntryDenied(want),
             "{rel}"
         );
-        assert!(error.to_string().contains(rel), "{error}");
+        let native = rel.replace('/', MAIN_SEPARATOR_STR);
+        assert!(error.to_string().contains(&native), "{error}");
+        assert!(!error.to_string().contains(r"\\?\"), "{error}");
         // `build` refuses the same entry.
         let built = Sandbox::builder(fx.root.clone())
             .entry(AllowedEntry::new(dir, Access::Read))
@@ -1499,9 +1501,18 @@ fn a_build_error_names_the_path_and_a_model_error_never_does() {
     for (input, error) in errors {
         // Take the model's own input out of the text, raw and escaped, and then look for the paths of the app: the
         // entry, home and protect paths are not echoed by anything else, in `Display` or in `Debug`.
+        // `Debug` escapes the echoed text once more (a backslash doubles again on Windows), so that form goes too.
         let escaped = super::super::display::escape_capped(&input);
+        let debug_of = |text: &str| {
+            let quoted = format!("{text:?}");
+            quoted[1..quoted.len() - 1].to_owned()
+        };
         for text in [error.to_string(), format!("{error:?}")] {
-            let rest = text.replace(&input, "").replace(&escaped, "");
+            let rest = text
+                .replace(&debug_of(&escaped), "")
+                .replace(&debug_of(&input), "")
+                .replace(&input, "")
+                .replace(&escaped, "");
             for mark in &marks {
                 assert!(!rest.contains(mark.as_str()), "{mark} in {text}");
             }

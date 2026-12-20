@@ -99,10 +99,7 @@ impl SandboxBuildError {
 
     /// The text `Display` shows.
     fn message(&self) -> String {
-        let path = self
-            .path
-            .as_ref()
-            .map_or_else(String::new, |path| path.display().to_string());
+        let path = self.path.as_deref().map_or_else(String::new, shown_path);
         match self.kind {
             SandboxBuildErrorKind::NotAbsolute => {
                 format!("protect path `{path}` is not absolute. Give a full path")
@@ -146,11 +143,41 @@ impl SandboxBuildError {
     }
 }
 
+/// `path` as the developer reads it: without the Windows verbatim prefix `\\?\` (and `\\?\UNC\` is `\\`), the way
+/// `CanonicalDir::display` shows it. Other paths are unchanged.
+fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
 
     use super::*;
+
+    /// A verbatim prefix is not shown to the developer; the path itself (`path()`) is unchanged.
+    #[test]
+    fn display_drops_the_verbatim_prefix() {
+        assert_eq!(shown_path(Path::new(r"\\?\C:\a\b")), r"C:\a\b");
+        assert_eq!(
+            shown_path(Path::new(r"\\?\UNC\srv\share\d")),
+            r"\\srv\share\d"
+        );
+        assert_eq!(shown_path(Path::new("/srv/app")), "/srv/app");
+        let error = SandboxBuildError::new(
+            SandboxBuildErrorKind::NotADirectory,
+            Some(Path::new(r"\\?\C:\a")),
+        );
+        assert!(!error.to_string().contains(r"\\?\"), "{error}");
+        assert_eq!(error.path(), Some(Path::new(r"\\?\C:\a")));
+    }
 
     const KINDS: [SandboxBuildErrorKind; 13] = [
         SandboxBuildErrorKind::NotAbsolute,

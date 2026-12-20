@@ -186,8 +186,16 @@ fn assert_no_host_leak(errors: &[(&str, Option<String>, SandboxError)]) {
         for text in [error.to_string(), format!("{error:?}")] {
             let rest = match input {
                 Some(input) => {
+                    // `Debug` escapes the echoed text once more (a backslash doubles again on Windows).
                     let echoed = super::super::display::escape_capped(input);
-                    text.replace(&echoed, "").replace(input.as_str(), "")
+                    let debug_of = |text: &str| {
+                        let quoted = format!("{text:?}");
+                        quoted[1..quoted.len() - 1].to_owned()
+                    };
+                    text.replace(&debug_of(&echoed), "")
+                        .replace(&debug_of(input), "")
+                        .replace(&echoed, "")
+                        .replace(input.as_str(), "")
                 }
                 None => text.clone(),
             };
