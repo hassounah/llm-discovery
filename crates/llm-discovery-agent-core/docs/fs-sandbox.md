@@ -226,6 +226,10 @@ A new file is committed with a rename that cannot replace a file it did not see.
   opened, then its real path is compared with what was asked. A window remains between the check and the open,
   and the final rename resolves its paths again: a junction swapped in after the check can send the committed
   file outside the entry. That needs a second, hostile local process; the model has no tool that makes links.
+- **Windows has no system-folder rule.** The fixed `SystemDir` deny covers the kernel and device folders of Linux
+  and macOS (`/proc`, `/sys`, `/dev`, `/net` and the like). On Windows only the device names are refused (by
+  shape), so `C:\Windows` is as open as any other folder that an entry covers. Do not make it an entry, and
+  `protect` it if an entry could reach it.
 - **OneDrive and other cloud placeholders are refused on purpose.** Any reparse point that is not a symlink or a
   junction (a cloud placeholder, a deduplicated file) gives `ReparsePoint`. Documents and Desktop often sit under
   OneDrive. The message tells the model to ask the user to move the file into the folder.

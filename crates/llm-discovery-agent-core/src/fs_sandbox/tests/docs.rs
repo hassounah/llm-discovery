@@ -222,6 +222,7 @@ fn the_page_keeps_its_limits_and_handoff_notes() {
         "`0711`",
         "A grant belongs to the sandbox that minted it",
         "What an app cannot do",
+        "Windows has no system-folder rule",
         "wildcard arm",
     ] {
         assert!(PAGE.contains(needle), "the page lost: {needle}");
