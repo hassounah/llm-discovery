@@ -1429,6 +1429,10 @@ fn protect_refuses_a_root_and_an_unresolvable_path() {
         build(below.to_str().unwrap()).is_ok(),
         "the root itself resolves"
     );
+    // On unix `/C:` is an ordinary dir name, not a drive root.
+    if cfg!(unix) {
+        assert!(build("/C:").is_ok());
+    }
 }
 
 #[test]
