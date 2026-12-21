@@ -72,8 +72,6 @@ pub(super) struct Item<'a> {
     pub(super) rel: &'a str,
     /// The same, with every name escaped for output.
     pub(super) shown: &'a str,
-    /// The number of components of `rel`: 1 for a name directly in the root.
-    pub(super) depth: usize,
 }
 
 impl Item<'_> {
@@ -210,14 +208,7 @@ impl<'a> Walker<'a> {
     }
 
     /// One name: cancel, the cap, the count, the hidden names, the callback.
-    fn visit(
-        &mut self,
-        parent: &SandboxDir,
-        entry: &DirEntry,
-        rel: &str,
-        shown: &str,
-        depth: usize,
-    ) -> Step {
+    fn visit(&mut self, parent: &SandboxDir, entry: &DirEntry, rel: &str, shown: &str) -> Step {
         if (self.cancel)() {
             self.sum.end = End::Cancelled;
             return Step::Stop;
@@ -245,7 +236,6 @@ impl<'a> Walker<'a> {
             entry,
             rel: &child_rel,
             shown: &child_shown,
-            depth,
         };
         if (self.on_item)(&item) == Flow::Stop {
             self.sum.end = End::Stopped;
@@ -288,7 +278,7 @@ impl<'a> Walker<'a> {
             return true;
         };
         for entry in &listing.entries {
-            match self.visit(dir, entry, rel, shown, depth + 1) {
+            match self.visit(dir, entry, rel, shown) {
                 Step::Stop => return false,
                 Step::Next => {}
                 Step::Descend(child_rel, child_shown) => {
@@ -341,7 +331,7 @@ impl<'a> Walker<'a> {
             return true;
         };
         for entry in &listing.entries {
-            match self.visit(dir, entry, rel, shown, depth + 1) {
+            match self.visit(dir, entry, rel, shown) {
                 Step::Stop => return false,
                 Step::Next => {}
                 Step::Descend(child_rel, child_shown) => {

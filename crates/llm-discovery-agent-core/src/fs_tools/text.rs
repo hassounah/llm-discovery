@@ -267,6 +267,7 @@ pub(super) enum RegexRefusal {
 
 impl RegexRefusal {
     /// The classes, in the order of the table of §4.6.
+    #[cfg(test)]
     pub(super) const ALL: [RegexRefusal; 8] = [
         RegexRefusal::LookAround,
         RegexRefusal::Nested,
@@ -344,6 +345,7 @@ impl RegexRefusal {
     }
 
     /// The name of the class, for the snapshot of the fixed texts.
+    #[cfg(test)]
     pub(super) fn name(self) -> &'static str {
         match self {
             RegexRefusal::LookAround => "look_around",
@@ -401,13 +403,9 @@ impl Capped {
     }
 
     /// The lines added with [`push_line`](Self::push_line).
+    #[cfg(test)]
     pub(super) fn lines(&self) -> usize {
         self.lines
-    }
-
-    /// The bytes so far.
-    pub(super) fn len(&self) -> usize {
-        self.text.len()
     }
 
     /// The text, without the last newline.

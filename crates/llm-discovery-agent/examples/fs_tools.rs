@@ -62,7 +62,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .grant_sink(PrintingSink)
         .approver(ApproverFn::blocking(|request, _app: &()| {
             // The detail is built by the library: its texts are cleaned, so they are safe to print.
-            eprintln!("{}: {}", request.call.name, request.reason);
+            eprintln!("{}: {}", clean(&request.call.name), clean(&request.reason));
             let Some(detail) = &request.detail else {
                 eprintln!("allow this call? [y/N]");
                 return match read_answer().as_str() {
@@ -72,17 +72,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             eprintln!("  {}", detail.summary());
             for subject in detail.subjects() {
-                eprintln!("  - {}", subject.label());
+                // the library sets the marker when the tool comes from a source the app does not trust
+                let marker = if subject.untrusted() {
+                    " [untrusted source]"
+                } else {
+                    ""
+                };
+                eprintln!("  - {}{marker}", subject.label());
             }
-            // One letter per scope on offer, then n for no.
-            let scopes = detail.scopes();
+            // One letter per scope on offer, then n for no. A scope without a letter is not offered.
+            let scopes: Vec<GrantScope> = detail
+                .scopes()
+                .iter()
+                .copied()
+                .filter(|scope| letter(*scope).is_some())
+                .collect();
             let offered: Vec<String> = scopes
                 .iter()
-                .map(|scope| format!("{} = {}", letter(*scope), scope.label()))
+                .filter_map(|scope| Some(format!("{} = {}", letter(*scope)?, scope.label())))
                 .collect();
             eprintln!("  allow: {}, n = no", offered.join(", "));
             let answer = read_answer();
-            match scopes.iter().find(|scope| letter(**scope) == answer) {
+            match scopes
+                .iter()
+                .find(|scope| letter(**scope).as_deref() == Some(answer.as_str()))
+            {
                 Some(GrantScope::Once) => ApprovalDecision::approve(),
                 Some(scope) => ApprovalDecision::approve_for(*scope),
                 None => ApprovalDecision::deny("declined at the terminal"),
@@ -95,12 +109,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     while let Some(event) = run.next().await {
         match &event {
-            AgentEvent::ToolFinished(exchange) => eprintln!("[tool {}]", exchange.call.name),
+            AgentEvent::ToolFinished(exchange) => {
+                eprintln!("[tool {}]", clean(&exchange.call.name))
+            }
             AgentEvent::Finished(outcome) => println!("{}", outcome.stop),
             AgentEvent::Failed(error) => eprintln!("[failed: {error}]"),
             other => {
                 if let Some(text) = other.text_delta() {
-                    print!("{text}");
+                    print!("{}", clean(text));
                 }
             }
         }
@@ -108,15 +124,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The letter that stands for a scope in the question.
-fn letter(scope: GrantScope) -> String {
+/// The letter that stands for a scope in the question. A scope this example does not know has no letter, so it
+/// cannot be chosen and the call can only be declined.
+fn letter(scope: GrantScope) -> Option<String> {
     match scope {
-        GrantScope::Once => "o",
-        GrantScope::Turn => "t",
-        GrantScope::Session => "s",
-        _ => "a",
+        GrantScope::Once => Some("o"),
+        GrantScope::Turn => Some("t"),
+        GrantScope::Session => Some("s"),
+        GrantScope::Always => Some("a"),
+        _ => None,
     }
-    .to_owned()
+    .map(str::to_owned)
+}
+
+/// Text from the model or a file with its control characters removed (a newline is kept), so an escape sequence in
+/// a file cannot move the cursor or fake a prompt on the terminal.
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
 }
 
 /// One trimmed line from the terminal; an empty or unreadable line is an empty answer.

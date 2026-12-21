@@ -43,6 +43,7 @@ pub(super) enum GlobError {
 
 impl GlobError {
     /// The classes, in the order the checks report them.
+    #[cfg(test)]
     pub(super) const ALL: [GlobError; 6] = [
         GlobError::Braces,
         GlobError::Backslash,
@@ -77,6 +78,7 @@ impl GlobError {
     }
 
     /// The name of the class, for the snapshot of the fixed texts.
+    #[cfg(test)]
     pub(super) fn name(self) -> &'static str {
         match self {
             GlobError::Braces => "braces",
@@ -314,6 +316,7 @@ impl Glob {
     }
 
     /// The leading parts that are plain text: `vendor` for `vendor/**/x` (F53). Empty for a glob without `/`.
+    #[cfg(test)]
     pub(super) fn literal_prefix(&self) -> &[String] {
         &self.prefix
     }

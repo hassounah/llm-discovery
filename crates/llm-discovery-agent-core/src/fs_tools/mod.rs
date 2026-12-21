@@ -5,9 +5,7 @@
 //! tools re-check their path against the grants that admitted the call; `AgentBuilder::fs_tools` installs both and
 //! protects the session store.
 
-// Items that only the tests use (`specs`, `GlobError::ALL`, `Text::lines`, ...) stay; dev-2 may prune them.
-#![allow(dead_code)]
-
+#[cfg(test)]
 use crate::ToolSpec;
 
 mod access;
@@ -42,6 +40,7 @@ pub(crate) fn guide(anchor: &str) -> String {
 }
 
 /// The six tool specs, in the order the toolkit lists them.
+#[cfg(test)]
 pub(crate) fn specs() -> Vec<ToolSpec> {
     vec![
         list::spec(),

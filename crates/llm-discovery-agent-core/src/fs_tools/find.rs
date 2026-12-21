@@ -248,6 +248,7 @@ pub(super) fn run(
 }
 
 /// The summary line as `[matched 37; visited 4812; complete]`.
+#[cfg(test)]
 pub(super) fn summary(matched: usize, visited: usize, state: &str) -> String {
     format!("{}]", summary_head(matched, visited, state))
 }

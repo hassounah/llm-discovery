@@ -308,6 +308,7 @@ fn within(ancestor: &[String], dir: &[String]) -> bool {
 }
 
 /// Whether `comps` (any case) is, or is under, a dir on the never-always list.
+#[cfg(test)]
 fn never_always(comps: &[String]) -> bool {
     never_entry(comps).is_some()
 }

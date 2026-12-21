@@ -51,11 +51,6 @@ impl Tree {
         self.put(rel, b"x");
     }
 
-    /// A folder.
-    pub(super) fn dir(&self, rel: &str) {
-        fs::create_dir_all(self.root.join(rel)).unwrap();
-    }
-
     /// What a file holds now.
     pub(super) fn read(&self, rel: &str) -> Vec<u8> {
         fs::read(self.root.join(rel)).unwrap()
