@@ -1385,6 +1385,8 @@ mod rows {
         let mut b = b
             .fs_tools(real.access.clone())
             .approver(answering(Vec::new(), &Arc::new(AtomicUsize::new(0))));
+        // 15 filler toolkits with 8-byte names, and `fs`: 16 names in the `load_toolkit` enum (the filler tools
+        // add a little to the catalogue, so the count errs on the high side)
         for i in 0..15 {
             let name = format!("kit{i:05}");
             assert_eq!(name.len(), 8);
@@ -1473,7 +1475,7 @@ mod rows {
             vec![read("r1", &real.other("zq9secret/f.txt"))],
             vec![write],
         ]]);
-        let (model, b) = builder(scripted(replies));
+        let (_model, b) = builder(scripted(replies));
         let agent = b
             .fs_tools(real.access.clone())
             .approver(approver)
@@ -1486,7 +1488,6 @@ mod rows {
             .build()
             .unwrap();
         let events = drain(agent.ask("go")).await;
-        let _ = model;
         let raw = raw.lock().unwrap().clone();
         assert_eq!(raw.len(), 2, "one read ask and one write ask");
         let shown: Vec<String> = raw.iter().map(render_ask).collect();
