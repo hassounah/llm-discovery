@@ -1418,8 +1418,9 @@ mod rows {
     async fn f41b_the_guides_section_stays_within_608_bytes_for_a_long_anchor() {
         let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let mut deep = fs::canonicalize(tmp.path()).unwrap();
-        for _ in 0..6 {
-            deep = deep.join("d".repeat(60));
+        // long components, so the sandbox's own shortened display is still over the guide's 256-byte cap
+        for _ in 0..3 {
+            deep = deep.join("d".repeat(200));
         }
         fs::create_dir_all(&deep).unwrap();
         let access = FsAccess::new(Sandbox::for_dir(&deep, Access::ReadWrite).unwrap());
@@ -1446,7 +1447,8 @@ mod rows {
         let end = system.find(end_text).expect("the guide ends as written") + end_text.len();
         let section = &system[start..end];
         assert!(section.len() <= 608, "{} bytes", section.len());
-        assert!(section.len() > 352, "the anchor is in it");
+        // the fixed text is 352 bytes, and the anchor is cut at exactly 256 (D268)
+        assert_eq!(section.len(), 352 + 256);
     }
 
     /// Y27b: an fs read ask and an fs write ask, rendered the way the one generic prompt renders them; and with
