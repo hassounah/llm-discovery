@@ -58,7 +58,7 @@ const NEVER_ALWAYS_UNIX: [&[&str]; 27] = [
     &["tmp"],
     &["mnt"],
     &["media"],
-    &["run", "media"],
+    &["run"],
     &["nix"],
     &["snap"],
     &["root"],
@@ -344,7 +344,24 @@ fn never_always(comps: &[String]) -> bool {
 /// ```
 #[must_use]
 pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
-    sandbox.path_always_eligible(dir) && components_of(dir).is_some_and(|c| !never_always(&c))
+    let Some(comps) = components_of(dir) else {
+        return false;
+    };
+    // A dir below the canonical home is judged by the sandbox alone, so `/home` linked to `/var/home` still works.
+    let below_home = sandbox
+        .home_path()
+        .and_then(|home| components_of(&home))
+        .is_some_and(|home| comps.len() > home.len() && comps.starts_with(&home));
+    sandbox.path_always_eligible(dir)
+        && (below_home || !never_always(&comps))
+        && key_round_trips(dir)
+}
+
+/// Whether the key of the dir `dir` decodes back to it: a path too long for a key, or one a key cannot spell (a
+/// Windows UNC path), never carries a wide grant.
+fn key_round_trips(dir: &Path) -> bool {
+    let key = key_of_bytes(&path_bytes(dir));
+    decode_value(key.value()).is_some_and(|back| back == dir)
 }
 
 /// Whether a grant on the dir `at` is one the policy may take: an `fs/dir` grant that decodes to a canonical
@@ -563,12 +580,13 @@ mod tests {
                 "/Library/x",
                 "/Applications/X.app",
                 "/ETC/x",
+                "/run/user/1000",
             ] {
                 assert!(never_always(&comps(text)), "{text}");
             }
             for text in [
                 "/home/u/p",
-                "/run/user/1000",
+                "/running/x",
                 "/srv2/x",
                 "/opt2",
                 "/data/tmp",
@@ -658,6 +676,33 @@ mod tests {
             assert!(find_cover(&sandbox, [&wide], &sibling, need, true).is_none());
         }
 
+        /// L6: a home that sits under a never-always name (`/home` linked to `/var/home`) still gets wide grants
+        /// below it; the same dir is refused when it is not below home.
+        #[cfg(unix)]
+        #[test]
+        fn k24_a_dir_below_a_home_under_a_system_name_is_eligible() {
+            let tmp = crate::fs_tools::fixture::eligible_tmp();
+            let top = std::fs::canonicalize(tmp.path()).unwrap();
+            let sandbox = Sandbox::builder(CanonicalDir::new(&top).unwrap())
+                .no_protected_dirs()
+                .home("/var")
+                .build();
+            let Ok(sandbox) = sandbox else {
+                return; // no usable /var on this host
+            };
+            let below = Path::new("/var/lib/p");
+            let eligible = wide_grant_eligible(&sandbox, below);
+            let plain = Sandbox::builder(CanonicalDir::new(&top).unwrap())
+                .no_protected_dirs()
+                .build()
+                .unwrap();
+            assert!(!wide_grant_eligible(&plain, below));
+            assert!(
+                eligible,
+                "a dir below the canonical home is judged by the sandbox alone"
+            );
+        }
+
         #[test]
         fn k23_wide_grant_eligible_refuses_the_dirs_of_a10() {
             let (_tmp, sandbox, home) = homed();
@@ -679,12 +724,17 @@ mod tests {
                 "/proc/self",
                 "/sys/kernel",
                 "/dev/shm",
+                "/run/user/1000",
+                "/run/media/u",
                 "/tmp",
                 "relative/dir",
                 "/a/../b",
             ] {
                 assert!(!wide_grant_eligible(&sandbox, Path::new(text)), "{text}");
             }
+            // a path too long for a key never carries a wide grant, even where the sandbox would allow it
+            let long = format!("{home}/p/{}", "d".repeat(1100));
+            assert!(!wide_grant_eligible(&sandbox, Path::new(&long)));
             assert!(wide_grant_eligible(
                 &sandbox,
                 Path::new(&format!("{home}/projects/p"))

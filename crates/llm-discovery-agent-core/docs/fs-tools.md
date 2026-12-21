@@ -146,7 +146,9 @@ show whole, and anything under `/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/lib`, 
 `/tmp`, `/mnt`, `/media`, `/run/media`, `/nix`, `/snap`, `/root`, `/cores`, `/private/{etc,var,tmp}`, `/System`,
 `/Library`, `/Applications`, or `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`. One
 function decides the offer, the check, the tool's own search and the seeds, so a wider grant on such a folder never
-covers a call, however it arrived, and a seed of one is refused with `GrantRefusal::NotEligible`.
+covers a call, however it arrived, and a seed of one is refused with `GrantRefusal::NotEligible`. A `Once` seed given
+to a run (`TurnInput::with_grants`) covers its folder for the whole run, not one call: seeds come from the app, never
+from the model, and the app chose to give it.
 
 A grant is an `fs/dir` key: the folder's canonical path, with `%`, control characters and bytes that are not UTF-8
 written as `%XX`. `dir_key` builds one and `entry_of` reads one back, as the folder and `Access::Read` (or

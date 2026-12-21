@@ -577,6 +577,15 @@ impl Sandbox {
         self.derived(|inner| inner.grants = Arc::from(Vec::new()))
     }
 
+    /// The canonical home dir the eligibility rules use, if one is known (for the fs policy's never-always list).
+    #[cfg(feature = "fs-tools")]
+    pub(crate) fn home_path(&self) -> Option<std::path::PathBuf> {
+        self.inner
+            .home
+            .as_ref()
+            .map(|home| home.path().to_path_buf())
+    }
+
     /// False for `/` and drive roots, home and its ancestors, any dir in or under a system, protected, secret
     /// or auto-run rule, any dir with unusual characters, and any dir whose shown form is cut because the path
     /// is long (a person could not tell which dir it is, UX-M2).
