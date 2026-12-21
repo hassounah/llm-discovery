@@ -104,6 +104,23 @@ Each turn can load `max_loads_per_turn` toolkits (default 4), and the loaded too
 schema budget. The loads of one step are checked in the order of the calls: the first that does not fit is refused
 with its own text, and later calls that still fit are loaded.
 
+## Sessions and stickiness
+
+A toolkit the model loaded stays loaded for the session. When a turn ends, the loaded set is written on the
+`turn_end` record (and carried by a `compaction` record), and the next turn of the session restores it before the
+first step, with `ToolkitLoaded { via: Restored }`. Nothing is read from the record but names and idle counts: a
+name that is no longer registered or is hidden is dropped (`ToolkitDropped`), and a toolkit that needs approval
+to load (`with_load_approval`) is restored only while a live grant for it exists, so a session file can never
+load a gated toolkit by itself. The model's next `load_toolkit` for a dropped gated toolkit asks again.
+
+At most `max_loaded` toolkits stay loaded (preloaded ones are outside the count and never leave). When a turn ends
+with more, the ones idle longest are evicted, the earliest loaded first on a tie (`ToolkitsUnloaded`). A toolkit
+is idle in a turn when it was neither loaded nor called in it. A toolkit that does not fit the schema budget of a
+smaller model, or that `RunOverrides::with_toolkits` narrowed away, is set dormant (`ToolkitDormant`): it is not
+offered, and it is written back unchanged, so a later turn with room brings it back. `RunOutcome::toolkits`
+returns the set after eviction, and a run with no session takes it back as a seed with
+`TurnInput::with_toolkits`.
+
 ## The schema budget
 
 The budget is the smaller of `schema_budget` and `schema_window_percent` of the model's window. What the base

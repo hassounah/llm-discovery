@@ -398,6 +398,15 @@ mod tests {
                         },
                     ),
                 ),
+                (
+                    // A3: a gated toolkit saved in the session is not restored without a live grant
+                    "toolkit_dropped_needs_approval",
+                    serde_json::to_string(&crate::event::Warning::toolkit_dropped(
+                        kit("shell"),
+                        crate::toolkit::ToolkitDropReason::NeedsApproval,
+                    ))
+                    .unwrap(),
+                ),
             ];
             insta::assert_json_snapshot!("n05b_the_loader_texts", texts);
         }

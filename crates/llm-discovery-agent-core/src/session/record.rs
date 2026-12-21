@@ -196,6 +196,7 @@ where
         return Ok(None);
     };
     let mut kept: Vec<LoadedToolkit> = Vec::new();
+    let any_entry = !items.is_empty();
     for item in items {
         if kept.len() >= MAX_RECORD_TOOLKITS {
             break;
@@ -206,6 +207,11 @@ where
         if kept.iter().all(|seen| seen.name != entry.name) {
             kept.push(entry);
         }
+    }
+    // a list with entries of which none could be read is damaged data, not "recorded as empty": it reads as
+    // absent, so the restore falls back to the snapshot before it instead of unloading everything
+    if any_entry && kept.is_empty() {
+        return Ok(None);
     }
     Ok(Some(kept))
 }
@@ -705,7 +711,16 @@ mod tests {
                 read(serde_json::json!([{"name": "fs"}, {"name": "fs"}, {"name": "git"}])),
                 Some(vec!["fs".to_owned(), "git".to_owned()])
             );
-            // not a list: absent
+            // a count too big for `u32` is clamped, not a reason to drop the entry
+            let Record::TurnEnd { toolkits, .. } = serde_json::from_value(turn_end_json(
+                serde_json::json!([{"name": "fs", "idle_turns": 99_999_999_999_u64}]),
+            ))
+            .unwrap() else {
+                unreachable!("a turn end")
+            };
+            assert_eq!(toolkits.unwrap()[0].idle_turns, u32::MAX);
+            // not a list, or a list of which nothing could be read: absent (the snapshot before it is used)
+            assert_eq!(read(serde_json::json!([{"name": "BAD"}, 7])), None);
             assert_eq!(read(serde_json::json!("fs")), None);
             assert_eq!(read(serde_json::Value::Null), None);
             // an empty list is kept: the agent has toolkits and none is loaded

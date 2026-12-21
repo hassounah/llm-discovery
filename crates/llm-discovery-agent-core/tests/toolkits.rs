@@ -1207,4 +1207,769 @@ mod rows {
             ));
         }
     }
+
+    // A3: session stickiness, eviction, snapshot, restore (S, X) -------------------------------------------
+
+    use llm_discovery_agent_core::{
+        Grant, GrantKey, LoadedToolkit, MemoryStore, NewRecord, RunContext, RunOverrides,
+        StopReason, SubjectAction, SubjectKind, ToolkitName, TurnId, TurnInput, UsageTotals,
+    };
+
+    fn tk(name: &str) -> ToolkitName {
+        ToolkitName::new(name).unwrap()
+    }
+
+    fn shell_grant() -> Grant {
+        Grant::seed(
+            GrantKey::toolkit(&tk("shell")),
+            SubjectAction::Other,
+            GrantScope::Session,
+            "shell toolkit",
+            SubjectKind::Toolkit,
+        )
+    }
+
+    fn entry(name: &str, idle: u32) -> LoadedToolkit {
+        let mut one = LoadedToolkit::new(tk(name));
+        one.idle_turns = idle;
+        one
+    }
+
+    fn snapshot_of(outcome: &llm_discovery_agent_core::RunOutcome) -> Vec<(String, u32)> {
+        outcome
+            .toolkits
+            .iter()
+            .map(|t| (t.name.to_string(), t.idle_turns))
+            .collect()
+    }
+
+    /// What the `turn_end` records of a session list, oldest first: `None` for a record without the field.
+    async fn recorded(session: &Session) -> Vec<Option<Vec<(String, u64)>>> {
+        session
+            .state()
+            .await
+            .records
+            .iter()
+            .map(|record| serde_json::to_value(record).unwrap())
+            .filter(|json| json["type"] == "turn_end")
+            .map(|json| {
+                json["toolkits"].as_array().map(|list| {
+                    list.iter()
+                        .map(|e| {
+                            (
+                                e["name"].as_str().unwrap().to_owned(),
+                                e["idle_turns"].as_u64().unwrap_or(0),
+                            )
+                        })
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    fn warnings(events: &[AgentEvent]) -> Vec<Warning> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning(w) if !matches!(w, Warning::WindowAssumed { .. }) => {
+                    Some(w.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn unloaded(events: &[AgentEvent]) -> Vec<Vec<String>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolkitsUnloaded { names, .. } => {
+                    Some(names.iter().map(ToString::to_string).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn kit_agent(
+        model: MockChatModel,
+        names: &[&str],
+        config: ToolkitConfig,
+    ) -> (Arc<MockChatModel>, Agent<()>, Arc<AtomicUsize>) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (model, b) = with_kits(model, names, &runs, config);
+        (model, b.build().unwrap(), runs)
+    }
+
+    async fn run_with(agent: &Agent<()>, session: &Session, input: TurnInput) -> Vec<AgentEvent> {
+        let events = drain(agent.run_in(session, input, RunContext::default())).await;
+        invariants::check(&events);
+        events
+    }
+
+    fn mem_session(
+        store: &Arc<dyn HistoryStore>,
+        id: &str,
+    ) -> impl std::future::Future<Output = Session> {
+        let store = Arc::clone(store);
+        let id = SessionId::new(id).unwrap();
+        async move { Session::open_or_create(store, id).await.unwrap().session }
+    }
+
+    /// S01 and S04: an agent with no snapshot loads nothing; fs loaded in turn 1 is offered at step 0 of turn 2
+    /// by a new agent over a reopened `FileStore`, with `via: Restored`.
+    #[tokio::test]
+    async fn s04_a_loaded_toolkit_is_restored_from_the_file_in_the_next_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let sid = SessionId::new("s04").unwrap();
+        {
+            let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(&root).build().unwrap());
+            let session = Session::open_or_create(store, sid.clone())
+                .await
+                .unwrap()
+                .session;
+            let model = MockChatModel::new("m")
+                .reply(asks(vec![load("l1", "alpha")]))
+                .reply(said("done"));
+            let (_m, agent, _runs) = kit_agent(model, &["alpha"], roomy());
+            let events = drain(agent.chat(&session, "go")).await;
+            invariants::check(&events);
+            assert_eq!(snapshot_of(outcome(&events)), vec![("alpha".to_owned(), 0)]);
+            assert_eq!(
+                recorded(&session).await,
+                vec![Some(vec![("alpha".into(), 0)])]
+            );
+        }
+        let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(&root).build().unwrap());
+        let session = Session::open(store, sid).await.unwrap().session;
+        let model = MockChatModel::new("m").reply(said("hi"));
+        let (model, agent, _runs) = kit_agent(model, &["alpha"], roomy());
+        let events = drain(agent.chat(&session, "again")).await;
+        invariants::check(&events);
+        assert!(tool_names(&model.requests()[0]).contains(&"alpha_tool".to_owned()));
+        let loaded = loaded_events(&events);
+        assert_eq!(loaded.len(), 1);
+        assert!(matches!(loaded[0].2, LoadVia::Restored));
+        // idle: not used in turn 2, so it ages by one
+        assert_eq!(snapshot_of(outcome(&events)), vec![("alpha".to_owned(), 1)]);
+    }
+
+    /// S01: a session with no snapshot at all loads nothing, and an agent without toolkits never writes the field.
+    #[tokio::test]
+    async fn s01_a_session_without_a_snapshot_restores_nothing() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "s01").await;
+        let (model, agent, _runs) = kit_agent(
+            MockChatModel::new("m").reply(said("hi")),
+            &["alpha"],
+            roomy(),
+        );
+        let events = drain(agent.chat(&session, "go")).await;
+        assert!(loaded_events(&events).is_empty());
+        assert!(!tool_names(&model.requests()[0]).contains(&"alpha_tool".to_owned()));
+        assert_eq!(recorded(&session).await, vec![Some(vec![])]);
+    }
+
+    /// S06: a reset clears the snapshot.
+    #[tokio::test]
+    async fn s06_a_reset_session_restores_nothing() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "s06").await;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l", "alpha")]))
+            .reply(said("one"))
+            .reply(said("two"));
+        let (_m, agent, _runs) = kit_agent(model, &["alpha"], roomy());
+        drain(agent.chat(&session, "go")).await;
+        session.reset().await.unwrap();
+        let events = drain(agent.chat(&session, "again")).await;
+        assert!(loaded_events(&events).is_empty());
+        assert!(snapshot_of(outcome(&events)).is_empty());
+    }
+
+    /// S05: a recovered `turn_end` carries no snapshot, so the one before it is used.
+    #[tokio::test]
+    async fn s05_a_turn_end_without_a_snapshot_falls_back_to_the_one_before() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("s05").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![entry("alpha", 0)]),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                ),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let (model, agent, _runs) = kit_agent(
+            MockChatModel::new("m").reply(said("hi")),
+            &["alpha"],
+            roomy(),
+        );
+        let events = drain(agent.chat(&session, "go")).await;
+        assert!(tool_names(&model.requests()[0]).contains(&"alpha_tool".to_owned()));
+        assert!(matches!(loaded_events(&events)[0].2, LoadVia::Restored));
+    }
+
+    /// S08: cap 2 with a, b, c; a and c used in turn 3: b is evicted at the end of turn 3.
+    #[tokio::test]
+    async fn s08_the_idlest_toolkit_is_evicted_at_the_end_of_the_turn() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "s08").await;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "a")]))
+            .reply(said("1"))
+            .reply(asks(vec![load("l2", "b")]))
+            .reply(said("2"))
+            .reply(asks(vec![load("l3", "c"), use_tool("u", "a_tool")]))
+            .reply(asks(vec![use_tool("u2", "c_tool")]))
+            .reply(said("3"));
+        let config = roomy().with_max_loaded(2).with_max_loads_per_turn(3);
+        let (_m, agent, _runs) = kit_agent(model, &["a", "b", "c"], config);
+        for text in ["one", "two"] {
+            let events = drain(agent.chat(&session, text)).await;
+            assert!(unloaded(&events).is_empty());
+        }
+        let events = drain(agent.chat(&session, "three")).await;
+        invariants::check(&events);
+        assert_eq!(unloaded(&events), vec![vec!["b".to_owned()]]);
+        assert_eq!(
+            snapshot_of(outcome(&events)),
+            vec![("a".to_owned(), 0), ("c".to_owned(), 0)]
+        );
+    }
+
+    /// S11: a restore of a name no longer registered is dropped with a warning and leaves the snapshot.
+    #[tokio::test]
+    async fn s11_a_name_no_longer_registered_is_dropped_and_forgotten() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("s11").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![entry("gone", 3), entry("alpha", 1)]),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let (_m, agent, _runs) = kit_agent(
+            MockChatModel::new("m")
+                .reply(said("hi"))
+                .reply(said("again")),
+            &["alpha"],
+            roomy(),
+        );
+        let events = drain(agent.chat(&session, "go")).await;
+        assert!(warnings(&events).iter().any(|w| matches!(
+            w,
+            Warning::ToolkitDropped { name, reason, .. }
+                if name.as_str() == "gone" && format!("{reason:?}") == "Unregistered"
+        )));
+        assert_eq!(snapshot_of(outcome(&events)), vec![("alpha".to_owned(), 2)]);
+        let events = drain(agent.chat(&session, "next")).await;
+        assert!(warnings(&events).is_empty(), "{:?}", warnings(&events));
+    }
+
+    /// S12: `RunOverrides.toolkits` narrows; the narrowed one is dormant, written back after the live ones with
+    /// its idle count unchanged, and restored by the next turn without an override.
+    #[tokio::test]
+    async fn s12_a_narrowed_toolkit_stays_dormant_and_comes_back() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("s12").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![entry("a", 2), entry("b", 5)]),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let model = MockChatModel::new("m").reply(said("1")).reply(said("2"));
+        let (model, agent, _runs) = kit_agent(model, &["a", "b"], roomy().with_max_loaded(1));
+        let narrowed =
+            TurnInput::text("go").with_overrides(RunOverrides::new().with_toolkits(vec![tk("a")]));
+        let events = run_with(&agent, &session, narrowed).await;
+        let names = tool_names(&model.requests()[0]);
+        assert!(names.contains(&"a_tool".to_owned()) && !names.contains(&"b_tool".to_owned()));
+        assert!(warnings(&events).iter().any(|w| matches!(
+            w,
+            Warning::ToolkitDormant { name, .. } if name.as_str() == "b"
+        )));
+        assert!(
+            unloaded(&events).is_empty(),
+            "a dormant entry is never evicted"
+        );
+        assert_eq!(
+            snapshot_of(outcome(&events)),
+            vec![("a".to_owned(), 3), ("b".to_owned(), 5)]
+        );
+        let events = run_with(&agent, &session, TurnInput::text("next")).await;
+        // the cap is 1: the restore evicts the idlest live entry, so only a comes back
+        let names = tool_names(&model.requests()[1]);
+        assert!(names.contains(&"a_tool".to_owned()) && !names.contains(&"b_tool".to_owned()));
+        assert_eq!(unloaded(&events), vec![vec!["b".to_owned()]]);
+        assert_eq!(snapshot_of(outcome(&events)), vec![("a".to_owned(), 4)]);
+    }
+
+    /// S13: a sessionless run: the seed goes in with `with_toolkits`, and `RunOutcome.toolkits` comes out.
+    #[tokio::test]
+    async fn s13_a_sessionless_seed_round_trips_through_the_outcome() {
+        let model = MockChatModel::new("m").reply(said("1")).reply(said("2"));
+        let (model, agent, _runs) = kit_agent(model, &["alpha", "beta"], roomy());
+        let input = TurnInput::text("go").with_toolkits(vec![entry("alpha", 0)]);
+        let events = drain(agent.run(Vec::new(), input, RunContext::default())).await;
+        assert!(tool_names(&model.requests()[0]).contains(&"alpha_tool".to_owned()));
+        let first = snapshot_of(outcome(&events));
+        assert_eq!(first, vec![("alpha".to_owned(), 1)]);
+        let again = TurnInput::text("go").with_toolkits(outcome(&events).toolkits.clone());
+        let events = drain(agent.run(Vec::new(), again, RunContext::default())).await;
+        assert_eq!(snapshot_of(outcome(&events)), vec![("alpha".to_owned(), 2)]);
+    }
+
+    /// S15: the new field is not corrupt under `Recovery::Strict`.
+    #[tokio::test]
+    async fn s15_strict_recovery_reads_the_snapshot_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(&root).build().unwrap());
+        let sid = SessionId::new("s15").unwrap();
+        let session = Session::open_or_create(store, sid.clone())
+            .await
+            .unwrap()
+            .session;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l", "alpha")]))
+            .reply(said("done"));
+        let (_m, agent, _runs) = kit_agent(model, &["alpha"], roomy());
+        drain(agent.chat(&session, "go")).await;
+        let strict = FileStore::builder(&root)
+            .recovery(Recovery::Strict)
+            .build()
+            .unwrap();
+        let (state, report) = strict.load(&sid).await.unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(state.records.iter().any(|r| {
+            serde_json::to_string(r)
+                .unwrap()
+                .contains(r#""toolkits":[{"name":"alpha""#)
+        }));
+    }
+
+    /// S17: a smaller schema budget makes the toolkits that do not fit dormant (written back), and a roomy one
+    /// brings them back.
+    #[tokio::test]
+    async fn s17_a_smaller_budget_sets_toolkits_dormant_and_a_roomy_one_restores_them() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("s17").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![entry("a", 0), entry("b", 0), entry("c", 0)]),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let tight = ToolkitConfig::new().with_schema_budget(2_200);
+        let (model, small, _r) = kit_agent(
+            MockChatModel::new("m").reply(said("1")),
+            &["a", "b", "c"],
+            tight,
+        );
+        let events = drain(small.chat(&session, "go")).await;
+        invariants::check(&events);
+        assert!(
+            model.requests().len() == 1,
+            "{:?}",
+            crate::common::labels(&events)
+        );
+        let offered = tool_names(&model.requests()[0]);
+        let live = ["a_tool", "b_tool", "c_tool"]
+            .iter()
+            .filter(|n| offered.contains(&(**n).to_owned()))
+            .count();
+        assert!(live < 3, "{offered:?}");
+        let dormant = warnings(&events)
+            .iter()
+            .filter(|w| matches!(w, Warning::ToolkitDormant { .. }))
+            .count();
+        assert_eq!(dormant + live, 3);
+        assert_eq!(
+            outcome(&events).toolkits.len(),
+            3,
+            "dormant ones are written back"
+        );
+        // a roomier budget takes back what was dormant (the window, not the budget, limits the third one here)
+        let (model, big, _r) = kit_agent(
+            MockChatModel::new("m").reply(said("2")),
+            &["a", "b", "c"],
+            ToolkitConfig::new().with_schema_budget(3_300),
+        );
+        let events = drain(big.chat(&session, "again")).await;
+        invariants::check(&events);
+        let offered = tool_names(&model.requests()[0]);
+        let live_now = ["a_tool", "b_tool", "c_tool"]
+            .iter()
+            .filter(|n| offered.contains(&(**n).to_owned()))
+            .count();
+        assert!(live_now > live, "{offered:?}");
+        assert_eq!(outcome(&events).toolkits.len(), 3);
+    }
+
+    /// S14: the store's redactor scrubs a toolkit name that is a registered secret; the entry cannot be read
+    /// back as a name, so it is dropped at restore, quietly, and the turn does not fail.
+    #[tokio::test]
+    async fn s14_a_scrubbed_toolkit_name_is_dropped_at_restore_without_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let redactor = Arc::new(
+            llm_discovery_agent_core::Redactor::new()
+                .with_secret("secretkitname9")
+                .unwrap(),
+        );
+        let store: Arc<dyn HistoryStore> = Arc::new(
+            FileStore::builder(&root)
+                .redactor(Arc::clone(&redactor))
+                .build()
+                .unwrap(),
+        );
+        let sid = SessionId::new("s14").unwrap();
+        let session = Session::open_or_create(Arc::clone(&store), sid.clone())
+            .await
+            .unwrap()
+            .session;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l", "secretkitname9")]))
+            .reply(said("one"))
+            .reply(said("two"));
+        let (_m, agent, _runs) = kit_agent(model, &["secretkitname9"], roomy());
+        drain(agent.chat(&session, "go")).await;
+        let text = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap_or_default())
+            .collect::<String>();
+        assert!(
+            !text.contains("secretkitname9"),
+            "the name is scrubbed in the file"
+        );
+        drop(session);
+        let session = Session::open(store, sid).await.unwrap().session;
+        let events = drain(agent.chat(&session, "again")).await;
+        invariants::check(&events);
+        assert!(loaded_events(&events).is_empty());
+        assert!(warnings(&events).is_empty(), "{:?}", warnings(&events));
+        assert!(matches!(outcome(&events).stop, StopReason::Completed));
+    }
+
+    /// N07: a sessionless seed `[shell (gated), fs, ghost, fs]`: shell is dropped (`NeedsApproval`), fs loads
+    /// once, ghost (not registered) is dropped; with a seeded grant for `agent/toolkit/shell` of any scope,
+    /// shell is restored; a wire override naming a toolkit only narrows, so it never loads one.
+    #[tokio::test]
+    async fn n07_a_sessionless_seed_is_checked_like_a_restore() {
+        let build = |replies: usize| {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let mut model = MockChatModel::new("m");
+            for _ in 0..replies {
+                model = model.reply(said("ok"));
+            }
+            let (model, b) = builder(model);
+            let agent = b
+                .toolkit(kit("shell", &runs).with_load_approval(true))
+                .toolkit(kit("fs", &runs))
+                .config(AgentConfig::new().with_toolkits(roomy()))
+                .build()
+                .unwrap();
+            (model, agent)
+        };
+        let seed = || {
+            vec![
+                entry("shell", 0),
+                entry("fs", 0),
+                entry("ghost", 0),
+                entry("fs", 4),
+            ]
+        };
+        let (model, agent) = build(1);
+        let input = TurnInput::text("go").with_toolkits(seed());
+        let events = drain(agent.run(Vec::new(), input, RunContext::default())).await;
+        invariants::check(&events);
+        let names = tool_names(&model.requests()[0]);
+        assert!(names.contains(&"fs_tool".to_owned()) && !names.contains(&"shell_tool".to_owned()));
+        assert_eq!(loaded_events(&events).len(), 1, "fs once");
+        let dropped: Vec<(String, String)> = warnings(&events)
+            .iter()
+            .filter_map(|w| match w {
+                Warning::ToolkitDropped { name, reason, .. } => {
+                    Some((name.to_string(), format!("{reason:?}")))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dropped,
+            vec![
+                ("shell".to_owned(), "NeedsApproval".to_owned()),
+                ("ghost".to_owned(), "Unregistered".to_owned())
+            ]
+        );
+
+        for scope in [GrantScope::Session, GrantScope::Always] {
+            let (model, agent) = build(1);
+            let grant = Grant::seed(
+                GrantKey::toolkit(&tk("shell")),
+                SubjectAction::Other,
+                scope,
+                "shell toolkit",
+                SubjectKind::Toolkit,
+            );
+            let input = TurnInput::text("go")
+                .with_toolkits(seed())
+                .with_grants(vec![grant]);
+            let events = drain(agent.run(Vec::new(), input, RunContext::default())).await;
+            let names = tool_names(&model.requests()[0]);
+            assert!(
+                names.contains(&"shell_tool".to_owned()),
+                "{scope:?}: {names:?}"
+            );
+            assert!(
+                loaded_events(&events)
+                    .iter()
+                    .any(|(n, _, via)| n == "shell" && matches!(via, LoadVia::Restored)),
+                "{scope:?}"
+            );
+        }
+
+        // a wire override only narrows: it never loads what the seed did not
+        let (model, agent) = build(1);
+        let input = TurnInput::text("go").with_overrides(RunOverrides::new().with_toolkits(vec![
+            tk("shell"),
+            tk("fs"),
+            tk("ghost"),
+        ]));
+        let events = drain(agent.run(Vec::new(), input, RunContext::default())).await;
+        let names = tool_names(&model.requests()[0]);
+        assert!(
+            !names.contains(&"shell_tool".to_owned()) && !names.contains(&"fs_tool".to_owned())
+        );
+        assert!(loaded_events(&events).is_empty());
+    }
+
+    /// X12: a gated toolkit approved Once in turn 1 is not restored in turn 2 and is dropped with
+    /// `NeedsApproval`; it stays in the catalogue, so the model's next load asks again.
+    #[tokio::test]
+    async fn x12_a_gated_restore_without_a_grant_is_dropped_and_the_next_load_asks() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "x12").await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "shell")]))
+            .reply(said("one"))
+            .reply(asks(vec![load("l2", "shell")]))
+            .reply(said("two"));
+        let (model, b) = builder(model);
+        let agent = b
+            .toolkit(kit("shell", &runs).with_load_approval(true))
+            .config(AgentConfig::new().with_toolkits(roomy()))
+            .approver(ApproverFn::<()>::new(move |_request, _cx| {
+                let count = Arc::clone(&count);
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    ApprovalDecision::approve()
+                }
+            }))
+            .build()
+            .unwrap();
+        drain(agent.chat(&session, "one")).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let events = drain(agent.chat(&session, "two")).await;
+        invariants::check(&events);
+        assert!(!tool_names(&model.requests()[2]).contains(&"shell_tool".to_owned()));
+        assert!(warnings(&events).iter().any(|w| matches!(
+            w,
+            Warning::ToolkitDropped { name, reason, .. }
+                if name.as_str() == "shell" && format!("{reason:?}") == "NeedsApproval"
+        )));
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the next load asks");
+    }
+
+    /// X13: a gated restore with a seeded session grant is restored at step 0, with no ask.
+    #[tokio::test]
+    async fn x13_a_gated_restore_with_a_seeded_grant_needs_no_ask() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("x13").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![entry("shell", 0)]),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (model, b) = builder(MockChatModel::new("m").reply(said("hi")));
+        let agent = b
+            .toolkit(kit("shell", &runs).with_load_approval(true))
+            .config(AgentConfig::new().with_toolkits(roomy()))
+            .build()
+            .unwrap();
+        let _ = agent.seed_session_grants(&session, vec![shell_grant()]);
+        let events = drain(agent.chat(&session, "go")).await;
+        invariants::check(&events);
+        assert!(tool_names(&model.requests()[0]).contains(&"shell_tool".to_owned()));
+        assert!(matches!(loaded_events(&events)[0].2, LoadVia::Restored));
+    }
+
+    /// X07: a forged `turn_end` naming a gated and an ungated toolkit: only the ungated one is restored.
+    #[tokio::test]
+    async fn x07_a_forged_snapshot_never_restores_a_gated_toolkit() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("x07").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![
+                    entry("shell", 0),
+                    entry("free", 0),
+                    entry("free", 1),
+                ]),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (model, b) = builder(MockChatModel::new("m").reply(said("hi")));
+        let agent = b
+            .toolkit(kit("shell", &runs).with_load_approval(true))
+            .toolkit(kit("free", &runs))
+            .config(AgentConfig::new().with_toolkits(roomy()))
+            .build()
+            .unwrap();
+        let events = drain(agent.chat(&session, "go")).await;
+        let names = tool_names(&model.requests()[0]);
+        assert!(names.contains(&"free_tool".to_owned()));
+        assert!(!names.contains(&"shell_tool".to_owned()));
+        assert_eq!(
+            loaded_events(&events).len(),
+            1,
+            "the duplicate entry loads once"
+        );
+        assert!(warnings(&events).iter().any(|w| matches!(
+            w,
+            Warning::ToolkitDropped { name, .. } if name.as_str() == "shell"
+        )));
+    }
+
+    /// X14: a revoke of the toolkit grant during turn 2 leaves turn 2's offer alone (append-only); turn 3's
+    /// restore drops the toolkit.
+    #[tokio::test]
+    async fn x14_a_revoked_toolkit_grant_drops_the_restore_one_turn_later() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("x14").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![entry("shell", 0)]),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (model, b) = builder(MockChatModel::new("m").reply(said("1")).reply(said("2")));
+        let agent = b
+            .toolkit(kit("shell", &runs).with_load_approval(true))
+            .config(AgentConfig::new().with_toolkits(roomy()))
+            .build()
+            .unwrap();
+        let _ = agent.seed_session_grants(&session, vec![shell_grant()]);
+        let events = drain(agent.chat(&session, "two")).await;
+        assert!(tool_names(&model.requests()[0]).contains(&"shell_tool".to_owned()));
+        assert!(warnings(&events).is_empty());
+        for held in session.grants() {
+            agent
+                .revoke_session_grant(&session, held.id())
+                .await
+                .unwrap();
+        }
+        let events = drain(agent.chat(&session, "three")).await;
+        assert!(!tool_names(&model.requests()[1]).contains(&"shell_tool".to_owned()));
+        assert!(warnings(&events).iter().any(|w| matches!(
+            w,
+            Warning::ToolkitDropped { name, .. } if name.as_str() == "shell"
+        )));
+    }
+
+    /// X02: eviction churn over 20 turns: every `turn_end` stays within the cap and the record does not grow.
+    #[tokio::test]
+    async fn x02_eviction_churn_stays_bounded() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "x02").await;
+        let names = ["a", "b", "c", "d"];
+        let mut model = MockChatModel::new("m");
+        for turn in 0..20 {
+            let name = names[turn % 4];
+            model = model
+                .reply(asks(vec![load(&format!("l{turn}"), name)]))
+                .reply(said("ok"));
+        }
+        let config = roomy().with_max_loaded(2).with_max_loads_per_turn(2);
+        let (_m, agent, _runs) = kit_agent(model, &names, config);
+        for turn in 0..20 {
+            let events = drain(agent.chat(&session, format!("t{turn}"))).await;
+            invariants::check(&events);
+            assert!(outcome(&events).toolkits.len() <= 2, "turn {turn}");
+        }
+        let ends = recorded(&session).await;
+        assert_eq!(ends.len(), 20);
+        assert!(
+            ends.iter()
+                .all(|e| e.as_ref().is_some_and(|l| l.len() <= 2))
+        );
+    }
 }

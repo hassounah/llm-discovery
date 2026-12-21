@@ -24,7 +24,7 @@ use portable::Root;
 #[cfg(unix)]
 use unix::Root;
 
-use self::envelope::encode;
+use self::envelope::{MAX_RECORD_BYTES, encode_within};
 use self::generation::{
     Cause, GenerationHeader, Head, create_generation, gen_name, list_generations, lock_name,
     new_incarnation, parse_head_name, read_head, write_head,
@@ -152,11 +152,19 @@ pub struct FileStoreBuilder {
     recovery: Recovery,
     retention: Retention,
     redactor: Option<Arc<Redactor>>,
+    record_cap: usize,
     #[cfg(feature = "__test-support")]
     hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl FileStoreBuilder {
+    /// A smaller cap on one serialized record, for rows that need a record over it.
+    #[cfg(test)]
+    pub(crate) fn record_cap(mut self, bytes: usize) -> Self {
+        self.record_cap = bytes;
+        self
+    }
+
     /// Whether appends are `fsync`ed. Default `Fsync`.
     pub fn durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
@@ -205,6 +213,7 @@ impl FileStoreBuilder {
                 recovery: self.recovery,
                 retention: self.retention,
                 redactor: self.redactor,
+                record_cap: self.record_cap,
                 slots: Mutex::new(HashMap::new()),
                 open: Mutex::new(VecDeque::new()),
                 locked: Arc::new(Mutex::new(HashSet::new())),
@@ -278,6 +287,8 @@ struct Inner {
     recovery: Recovery,
     retention: Retention,
     redactor: Option<Arc<Redactor>>,
+    /// The most bytes one serialized record may take (`MAX_RECORD_BYTES`; a row may lower it).
+    record_cap: usize,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     /// The sessions that have an open writer, least recently used first. At most `MAX_OPEN_WRITERS`: the one that
     /// has gone longest unused has its file closed (its slot goes back to `Unopened`) when another opens.
@@ -370,6 +381,7 @@ impl FileStore {
             recovery: Recovery::default(),
             retention: Retention::default(),
             redactor: None,
+            record_cap: MAX_RECORD_BYTES,
             #[cfg(feature = "__test-support")]
             hook: None,
         }
@@ -822,7 +834,7 @@ impl Inner {
                 self.switch(id, state, record.clone(), kept_from)?;
             }
             (_, State::Open(writer)) => {
-                let line = encode(&record)?;
+                let line = encode_within(&record, self.record_cap)?;
                 let path = self.root.file_path(&gen_name(id, writer.generation));
                 writer
                     .file
@@ -920,7 +932,7 @@ impl Inner {
         let mut lines = Vec::with_capacity(records.len());
         let mut last_seq = prev_last_seq;
         for record in &records {
-            lines.push(encode(record)?);
+            lines.push(encode_within(record, self.record_cap)?);
             last_seq = last_seq.max(record.seq().0);
         }
         let header =
@@ -1031,6 +1043,57 @@ mod tests {
             let erased: Arc<dyn HistoryStore> = shared;
             assert_eq!(erased.location(), Some(dir.as_path()));
             assert_eq!(crate::session::MemoryStore::new().location(), None);
+        }
+
+        /// X07u: a forged `turn_end` line with a valid checksum, naming a gated toolkit, an ungated one, a bad
+        /// name, a duplicate and a number, loads as a record whose snapshot keeps the readable entries once each.
+        /// Whether a name is restored is decided later, against the registered toolkits and the live grants.
+        #[tokio::test]
+        async fn x07u_a_forged_turn_end_loads_with_only_its_readable_entries() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileStore::builder(dir.path().join("sessions"))
+                .build()
+                .unwrap();
+            let id = SessionId::new("forged").unwrap();
+            store
+                .append(
+                    &id,
+                    NewRecord::message(TurnId::generate(), Message::human("one")),
+                )
+                .await
+                .unwrap();
+            let file = store.dir().join(generation::gen_name(&id, 1));
+            let forged = envelope::forged_line(&serde_json::json!({
+                "type": "turn_end", "seq": 2, "at_ms": 1, "turn": "t_1_1",
+                "stop": {"type": "completed"},
+                "usage": {"input_tokens": 1, "output_tokens": 1, "reasoning_tokens": 0, "model_calls": 1,
+                          "tool_calls": 0, "complete": true},
+                "toolkits": [{"name": "shell"}, {"name": "BAD"}, 7, {"name": "free", "idle_turns": 3},
+                             {"name": "free"}]
+            }));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(&forged)
+                .unwrap();
+            // a store that has not cached the file reads it fresh
+            let fresh = FileStore::builder(dir.path().join("sessions"))
+                .build()
+                .unwrap();
+            let (state, report) = fresh.load(&id).await.unwrap();
+            assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+            let names: Vec<String> = match state.records.last().unwrap() {
+                Record::TurnEnd {
+                    toolkits: Some(list),
+                    ..
+                } => list
+                    .iter()
+                    .map(|t| format!("{}:{}", t.name, t.idle_turns))
+                    .collect(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(names, ["shell:0", "free:3"]);
         }
     }
 

@@ -5,6 +5,7 @@ mod grants;
 mod memory;
 pub(crate) mod project;
 mod record;
+pub(crate) use record::MAX_RECORD_TOOLKITS;
 mod store;
 
 #[cfg(feature = "file-store")]

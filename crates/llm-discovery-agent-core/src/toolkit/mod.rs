@@ -356,8 +356,18 @@ pub struct LoadedToolkit {
     /// The toolkit.
     pub name: ToolkitName,
     /// Turns since the toolkit was last loaded or called; 0 means this turn.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "clamped_idle_turns")]
     pub idle_turns: u32,
+}
+
+/// Reads `idle_turns` as a number of any size and clamps it to `u32::MAX`: a huge count is data from a file, and it
+/// must not drop the entry.
+fn clamped_idle_turns<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wide = u64::deserialize(deserializer)?;
+    Ok(u32::try_from(wide).unwrap_or(u32::MAX))
 }
 
 impl LoadedToolkit {

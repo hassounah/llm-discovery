@@ -46,5 +46,9 @@ expression: texts
   [
     "not_loaded_same_step",
     "tool 'read_file' became available just now; call it again in your next step"
+  ],
+  [
+    "toolkit_dropped_needs_approval",
+    "{\"type\":\"toolkit_dropped\",\"name\":\"shell\",\"reason\":\"needs_approval\"}"
   ]
 ]

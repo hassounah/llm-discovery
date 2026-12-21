@@ -11,12 +11,14 @@ use crate::dispatch::Offered;
 use crate::event::{AgentEvent, Warning};
 use crate::ids::ToolkitName;
 use crate::obs;
-use crate::policy::{Grant, GrantImport};
+use crate::policy::{Grant, GrantImport, GrantKey, SubjectAction};
+use crate::session::MAX_RECORD_TOOLKITS;
 use crate::skill::LoadSkillTool;
 use crate::tool::{Tool, ToolExchange, ToolResult};
 use crate::toolkit::budget::{self, SpecCounter};
 use crate::toolkit::load::{LoadToolkitTool, load_toolkit_spec};
 use crate::toolkit::store::{CatalogueEntry, Limits, LoadStore};
+use crate::toolkit::{DormantReason, ToolkitDropReason, UnloadReason};
 use crate::toolkit::{LoadVia, LoadedToolkit};
 
 impl<C: Send + Sync + 'static> Turn<C> {
@@ -24,9 +26,19 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// turn's counter, decides what is catalogued, loads the preloaded and restored ones, and adds `load_toolkit`
     /// when there is something to load or already loaded. An agent with no toolkit does nothing here (R01).
     pub(super) async fn setup_toolkits(&mut self) {
+        let saved = std::mem::take(&mut self.saved_toolkits);
         if self.prepared.toolkits.is_empty() {
+            // nothing is registered, so whatever was saved is gone; only then is a snapshot written (R04)
+            for entry in &saved {
+                self.drop_saved(&entry.name, ToolkitDropReason::Unregistered)
+                    .await;
+            }
+            self.carry.recorded = !saved.is_empty();
             return;
         }
+        self.carry.recorded = true;
+        let only = self.toolkit_override.clone();
+        let allowed = |name: &ToolkitName| only.as_ref().is_none_or(|list| list.contains(name));
         let agent = Arc::clone(&self.agent);
         let config = &agent.config.toolkits;
         let budget = self
@@ -84,7 +96,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let mut costs: HashMap<ToolkitName, u64> = HashMap::new();
         let mut catalogue = Vec::new();
         for kit in &kits {
-            if !kit.catalogued {
+            // a toolkit the run is narrowed away from is neither catalogued nor loadable (it can only narrow)
+            if !kit.catalogued || !allowed(&kit.info.name) {
                 continue;
             }
             let name = kit.info.name.clone();
@@ -126,10 +139,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
         // loaded at turn start: the restored ones, then the preloaded ones that are missing. A preload stays
         // when it does not fit, with the warning above (D180); a hidden or unregistered one never loads.
-        let mut start: Vec<(ToolkitName, LoadVia)> = self
-            .restored_toolkits
+        let live = self
+            .restore_saved(saved, &costs, fixed, budget, over, only.as_deref())
+            .await;
+        let mut start: Vec<(ToolkitName, LoadVia)> = live
             .iter()
-            .map(|name| (name.clone(), LoadVia::Restored))
+            .map(|entry| (entry.name.clone(), LoadVia::Restored))
             .collect();
         for name in &config.preload {
             if !start.iter().any(|(have, _)| have == name) {
@@ -286,15 +301,393 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 }
 
-/// Restores the toolkits that were loaded when the session last ended a turn, and those the input names (§3.8,
-/// OD-19). Returns the names that are loaded for this turn, in load order.
-pub(super) fn restore_toolkits<C>(
-    agent: &AgentInner<C>,
-    snapshot: Vec<LoadedToolkit>,
-    input: Vec<LoadedToolkit>,
+/// What the restore leaves for the turn-end snapshot (§3.8).
+#[derive(Debug, Default)]
+pub(super) struct Carry {
+    /// The idle counters of the entries that were restored live: they age at the end of the turn unless used.
+    idle: HashMap<ToolkitName, u32>,
+    /// Entries kept but not offered this turn (narrowed, or over the budget), in their saved order. Written back
+    /// unchanged, after the live ones.
+    dormant: Vec<LoadedToolkit>,
+    /// The preloaded names: never evicted and not counted against the cap.
+    preload: Vec<ToolkitName>,
+    /// Whether a snapshot is written: the agent has toolkits, or something saved had to be dropped.
+    pub(super) recorded: bool,
+}
+
+/// The snapshot or the seed as the turn keeps it: the first entry of each name, at most the record's cap.
+pub(super) fn saved_set(list: Vec<LoadedToolkit>) -> Vec<LoadedToolkit> {
+    let mut kept: Vec<LoadedToolkit> = Vec::new();
+    for entry in list {
+        if kept.len() >= MAX_RECORD_TOOLKITS {
+            break;
+        }
+        if kept.iter().all(|seen| seen.name != entry.name) {
+            kept.push(entry);
+        }
+    }
+    kept
+}
+
+/// Evicts to the cap (D178): while more than `max` live entries that are not preloaded remain, the one with the
+/// largest `idle_turns` goes, and a tie takes the earliest loaded. Survivors keep their order. Returns the names
+/// evicted.
+pub(super) fn evict_to_cap(
+    entries: &mut Vec<LoadedToolkit>,
+    preload: &[ToolkitName],
+    max: usize,
 ) -> Vec<ToolkitName> {
-    // STUB(0008): A3 restores from the snapshot, behind the live-grant rule of a gated toolkit. Fail closed:
-    // nothing is restored.
-    let _ = (agent, snapshot, input);
-    Vec::new()
+    let mut evicted = Vec::new();
+    loop {
+        let counted = entries
+            .iter()
+            .filter(|entry| !preload.contains(&entry.name))
+            .count();
+        if counted <= max {
+            return evicted;
+        }
+        let mut victim: Option<usize> = None;
+        for (at, entry) in entries.iter().enumerate() {
+            if preload.contains(&entry.name) {
+                continue;
+            }
+            if victim.is_none_or(|best| entry.idle_turns > entries[best].idle_turns) {
+                victim = Some(at);
+            }
+        }
+        match victim {
+            Some(at) => evicted.push(entries.remove(at).name),
+            None => return evicted,
+        }
+    }
+}
+
+/// What the restore decides about one saved entry.
+enum Verdict {
+    Live,
+    Drop(ToolkitDropReason),
+    Dormant,
+}
+
+impl<C: Send + Sync + 'static> Turn<C> {
+    async fn drop_saved(&self, name: &ToolkitName, reason: ToolkitDropReason) {
+        obs::toolkit_dropped(name, reason);
+        self.warn(Warning::toolkit_dropped(name.clone(), reason))
+            .await;
+    }
+
+    /// Restores what was saved (§3.8, §3.8a): drops what is no longer registered, hidden, or gated with no live
+    /// grant; sets the narrowed ones dormant; evicts to the cap; sets what does not fit the budget dormant.
+    /// Returns the live entries in load order; the dormant ones and the idle counters go into `carry`.
+    async fn restore_saved(
+        &mut self,
+        saved: Vec<LoadedToolkit>,
+        costs: &HashMap<ToolkitName, u64>,
+        fixed: u64,
+        budget: u64,
+        over: bool,
+        only: Option<&[ToolkitName]>,
+    ) -> Vec<LoadedToolkit> {
+        let agent = Arc::clone(&self.agent);
+        let config = &agent.config.toolkits;
+        self.carry.preload.clone_from(&config.preload);
+        if saved.is_empty() {
+            return Vec::new();
+        }
+        let view = agent.grants.live_view(
+            self.tool_state.session.get(),
+            Some(&self.tool_state.turn_grants),
+        );
+        let decided: Vec<(LoadedToolkit, Verdict)> = saved
+            .into_iter()
+            .map(|entry| {
+                let verdict = match self
+                    .prepared
+                    .toolkits
+                    .iter()
+                    .find(|kit| kit.info.name == entry.name)
+                {
+                    None => Verdict::Drop(ToolkitDropReason::Unregistered),
+                    Some(kit) if !kit.catalogued || kit.specs.is_empty() => {
+                        Verdict::Drop(ToolkitDropReason::Hidden)
+                    }
+                    Some(kit)
+                        if kit.info.load_approval
+                            && view
+                                .find(&GrantKey::toolkit(&entry.name), SubjectAction::Other)
+                                .is_none() =>
+                    {
+                        Verdict::Drop(ToolkitDropReason::NeedsApproval)
+                    }
+                    Some(_) if only.is_some_and(|list| !list.contains(&entry.name)) => {
+                        Verdict::Dormant
+                    }
+                    Some(_) => Verdict::Live,
+                };
+                (entry, verdict)
+            })
+            .collect();
+        let mut live: Vec<LoadedToolkit> = Vec::new();
+        for (entry, verdict) in decided {
+            match verdict {
+                Verdict::Drop(reason) => self.drop_saved(&entry.name, reason).await,
+                Verdict::Dormant => {
+                    self.warn(Warning::toolkit_dormant(
+                        entry.name.clone(),
+                        DormantReason::Narrowed,
+                    ))
+                    .await;
+                    self.carry.dormant.push(entry);
+                }
+                Verdict::Live => live.push(entry),
+            }
+        }
+        // the cap, counting live entries only
+        let evicted = evict_to_cap(&mut live, &config.preload, config.max_loaded as usize);
+        self.report_evicted(evicted).await;
+        // the budget: what does not fit goes dormant, the most idle first; preloads stay (with the warning)
+        let cost_of = |name: &ToolkitName| costs.get(name).copied().unwrap_or(0);
+        let mut total = live
+            .iter()
+            .fold(fixed, |sum, entry| sum.saturating_add(cost_of(&entry.name)));
+        while over || total > budget {
+            let mut victim: Option<usize> = None;
+            for (at, entry) in live.iter().enumerate() {
+                if config.preload.contains(&entry.name) {
+                    continue;
+                }
+                // a tie takes the latest loaded
+                if victim.is_none_or(|best| entry.idle_turns >= live[best].idle_turns) {
+                    victim = Some(at);
+                }
+            }
+            let Some(at) = victim else { break };
+            let entry = live.remove(at);
+            total = total.saturating_sub(cost_of(&entry.name));
+            self.warn(Warning::toolkit_dormant(
+                entry.name.clone(),
+                DormantReason::OverBudget,
+            ))
+            .await;
+            // dormant entries keep their saved order
+            self.carry.dormant.push(entry);
+        }
+        for entry in &live {
+            self.carry.idle.insert(entry.name.clone(), entry.idle_turns);
+        }
+        live
+    }
+
+    async fn report_evicted(&self, evicted: Vec<ToolkitName>) {
+        if evicted.is_empty() {
+            return;
+        }
+        for name in &evicted {
+            obs::toolkit_evicted(name, UnloadReason::Evicted);
+        }
+        self.emitter
+            .emit(AgentEvent::ToolkitsUnloaded {
+                names: evicted,
+                reason: UnloadReason::Evicted,
+            })
+            .await;
+    }
+
+    /// Ages the loaded set and evicts to the cap, once the turn is over and before `turn_end` is written (D178).
+    /// A toolkit loaded in this turn, or one of whose tools had an admitted call, is idle 0; every other live
+    /// one gets one more. The dormant entries are written after the live ones, unchanged (BE-M5).
+    pub(super) async fn close_toolkits(&mut self) {
+        if !self.carry.recorded {
+            return;
+        }
+        let mut entries: Vec<LoadedToolkit> = Vec::new();
+        if let Some(store) = self.toolkit_store.clone() {
+            let used = store.used();
+            entries = store
+                .loaded()
+                .into_iter()
+                .map(|name| {
+                    let idle_turns = match self.carry.idle.get(&name) {
+                        Some(before) if !used.contains(&name) => before.saturating_add(1),
+                        _ => 0,
+                    };
+                    LoadedToolkit { name, idle_turns }
+                })
+                .collect();
+            let max = self.agent.config.toolkits.max_loaded as usize;
+            let evicted = evict_to_cap(&mut entries, &self.carry.preload, max);
+            self.report_evicted(evicted).await;
+        }
+        for dormant in &self.carry.dormant {
+            // a dormant name the model loaded anyway is live now
+            if entries.iter().all(|live| live.name != dormant.name) {
+                entries.push(dormant.clone());
+            }
+        }
+        self.final_toolkits = Some(entries);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(text: &str) -> ToolkitName {
+        ToolkitName::new(text).unwrap()
+    }
+
+    fn entry(text: &str, idle: u32) -> LoadedToolkit {
+        let mut one = LoadedToolkit::new(name(text));
+        one.idle_turns = idle;
+        one
+    }
+
+    fn names(list: &[LoadedToolkit]) -> Vec<String> {
+        list.iter().map(|e| e.name.to_string()).collect()
+    }
+
+    async fn drain_events(mut run: crate::run::AgentRun) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = run.next().await {
+            events.push(event);
+        }
+        events
+    }
+
+    mod rows {
+        use super::*;
+
+        /// S09: equal `idle_turns`: the earliest loaded is evicted.
+        #[test]
+        fn s09_a_tie_evicts_the_earliest_loaded() {
+            let mut live = vec![entry("a", 2), entry("b", 2), entry("c", 1)];
+            let gone = evict_to_cap(&mut live, &[], 2);
+            assert_eq!(gone, vec![name("a")]);
+            assert_eq!(names(&live), ["b", "c"]);
+            // the largest count goes first, whatever the order
+            let mut live = vec![entry("a", 1), entry("b", 5), entry("c", 5)];
+            assert_eq!(evict_to_cap(&mut live, &[], 1), vec![name("b"), name("c")]);
+            assert_eq!(names(&live), ["a"]);
+        }
+
+        /// S10: a preload is never evicted and is not counted in the cap.
+        #[test]
+        fn s10_a_preload_is_never_evicted_and_not_counted() {
+            let preload = [name("p")];
+            let mut live = vec![entry("p", 99), entry("a", 0), entry("b", 1)];
+            let gone = evict_to_cap(&mut live, &preload, 2);
+            assert!(gone.is_empty(), "p is outside the count: {gone:?}");
+            let gone = evict_to_cap(&mut live, &preload, 1);
+            assert_eq!(gone, vec![name("b")]);
+            assert_eq!(names(&live), ["p", "a"]);
+            let gone = evict_to_cap(&mut live, &preload, 0);
+            assert_eq!(gone, vec![name("a")]);
+            assert_eq!(names(&live), ["p"]);
+        }
+
+        /// S18 (turn end): a `turn_end` whose snapshot would pass the record cap is written without it, with
+        /// `SnapshotDropped`; the turn does not fail, and the next restore uses the snapshot before it.
+        #[tokio::test]
+        async fn s18_a_snapshot_over_the_cap_is_dropped_and_the_turn_goes_on() {
+            use llm_discovery_client::mock::MockChatModel;
+            use llm_discovery_client::{AiMessage, ChatResponse, FinishReason};
+
+            use crate::outcome::UsageTotals;
+            use crate::session::{HistoryStore, NewRecord, Session};
+            use crate::testing::tool_named;
+            use crate::toolkit::{Toolkit, ToolkitConfig};
+            use crate::{Agent, AgentConfig, AgentEvent, FileStore, ModelPool};
+
+            let long = |n: usize| format!("toolkit_with_a_long_name_{n:02}");
+            let dir = tempfile::tempdir().unwrap();
+            let id = crate::ids::SessionId::new("s18").unwrap();
+            let big = FileStore::builder(dir.path().join("sessions"))
+                .build()
+                .unwrap();
+            let saved: Vec<LoadedToolkit> = (0..12).map(|n| entry(&long(n), 0)).collect();
+            big.append(
+                &id,
+                NewRecord::turn_end(
+                    crate::ids::TurnId::generate(),
+                    crate::StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(saved),
+            )
+            .await
+            .unwrap();
+            let small: Arc<dyn HistoryStore> = Arc::new(
+                FileStore::builder(dir.path().join("sessions"))
+                    .record_cap(700)
+                    .build()
+                    .unwrap(),
+            );
+            let session = Session::open(small, id.clone()).await.unwrap().session;
+            let pool = ModelPool::builder()
+                .model_with(
+                    Arc::new(
+                        MockChatModel::new("m")
+                            .reply(ChatResponse::new(AiMessage::new("one"), FinishReason::Stop))
+                            .reply(ChatResponse::new(AiMessage::new("two"), FinishReason::Stop)),
+                    ),
+                    None,
+                    crate::SlotOptions::new().with_window(100_000),
+                )
+                .build()
+                .unwrap();
+            let mut builder = Agent::builder(pool).config(
+                AgentConfig::new().with_toolkits(
+                    ToolkitConfig::new()
+                        .with_schema_budget(1_000_000)
+                        .with_max_loaded(20),
+                ),
+            );
+            for n in 0..12 {
+                builder = builder.toolkit(
+                    Toolkit::<()>::named(&long(n), "A toolkit")
+                        .unwrap()
+                        .tool(tool_named(&format!("tool_{n}"))),
+                );
+            }
+            let agent = builder.build().unwrap();
+            let events = drain_events(agent.chat(&session, "go")).await;
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Warning(Warning::SnapshotDropped { .. }))),
+                "{events:?}"
+            );
+            assert!(
+                events.iter().any(|e| matches!(e, AgentEvent::Finished(_))),
+                "the turn does not fail"
+            );
+            // the written turn_end has no snapshot, so the next restore uses the one before it
+            let events = drain_events(agent.chat(&session, "again")).await;
+            let restored = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::ToolkitLoaded {
+                            via: LoadVia::Restored,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(restored, 12);
+        }
+
+        /// The saved set keeps the first entry of each name and at most the record's cap.
+        #[test]
+        fn saved_set_dedupes_and_caps() {
+            let many: Vec<LoadedToolkit> = (0..80).map(|n| entry(&format!("k{n}"), 0)).collect();
+            assert_eq!(saved_set(many).len(), MAX_RECORD_TOOLKITS);
+            let kept = saved_set(vec![entry("a", 1), entry("a", 9), entry("b", 0)]);
+            assert_eq!(
+                kept.iter().map(|e| e.idle_turns).collect::<Vec<_>>(),
+                [1, 0]
+            );
+        }
+    }
 }
