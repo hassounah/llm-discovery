@@ -3,18 +3,22 @@
 //! agent-core holds grants in memory and nowhere else (OD-18). This file holds the data types; the sets, the
 //! seeding rules and the sink driver are written in AP1.
 
-#![allow(dead_code)] // STUB(0008): AP1 reads the state that the stubs hold.
+#![allow(dead_code)] // AP2 uses the crate-private calls that AP1 writes and tests here.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use futures_util::FutureExt;
+use llm_discovery::CancelToken;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use super::ToolPolicy;
 use super::detail::{DetailError, SubjectAction, SubjectKind, check_text, tidy};
-use crate::error::echo;
-use crate::ids::{BoxFuture, SessionId, ToolkitName, TurnId};
+use super::{ApprovalConfig, ToolPolicy};
+use crate::ids::{BoxFuture, SessionId, Timestamp, ToolkitName, TurnId};
 use crate::session::Session;
 
 /// The longest sink failure reason, in bytes.
@@ -357,11 +361,18 @@ impl Grant {
         }
     }
 
-    /// The same grant with a fresh id, set by the library at import (D247).
-    #[allow(dead_code)]
-    pub(crate) fn with_id(mut self, id: GrantId, at_ms: u64) -> Self {
+    /// The same grant as the library holds it after an import: a fresh id and time (D247), whatever the app sent,
+    /// and an empty `tool`, so a seeded grant never satisfies the D219 floor for a policy's `Granted`.
+    pub(crate) fn into_held(mut self, id: GrantId, at_ms: u64) -> Self {
         self.id = id;
         self.at_ms = at_ms;
+        self.tool = String::new();
+        self
+    }
+
+    /// The same grant under another scope (the Always to Session fallback of D216).
+    pub(crate) fn with_scope(mut self, scope: GrantScope) -> Self {
+        self.scope = scope;
         self
     }
 
@@ -423,9 +434,35 @@ pub struct GrantsView {
 
 impl GrantsView {
     /// A view over `grants`, oldest first.
-    #[allow(dead_code)]
     pub(crate) fn from_grants(grants: Arc<[Grant]>) -> Self {
         Self { grants }
+    }
+
+    /// A view over several sets, in order: the standing set, then the session's, then the turn's. A grant is
+    /// listed once even when two sets hold it.
+    pub(crate) fn from_parts(parts: &[Arc<[Grant]>]) -> Self {
+        let mut all: Vec<Grant> = Vec::new();
+        for part in parts {
+            for grant in part.iter() {
+                if all.iter().all(|g| g.id != grant.id) {
+                    all.push(grant.clone());
+                }
+            }
+        }
+        Self {
+            grants: Arc::from(all),
+        }
+    }
+
+    /// The grant with this id, when it is in the view.
+    pub(crate) fn get(&self, id: GrantId) -> Option<&Grant> {
+        self.grants.iter().find(|g| g.id == id)
+    }
+
+    /// Whether a grant with this id **and** this key is live in the view: the check that a policy's
+    /// `Verdict::granted` must pass at admission (D222, D247). A Once grant is never in a view.
+    pub(crate) fn is_live(&self, id: GrantId, key: &GrantKey) -> bool {
+        self.get(id).is_some_and(|g| g.key == *key)
     }
 
     /// Every grant in the view, oldest first.
@@ -444,9 +481,11 @@ impl GrantsView {
     /// An exact key whose action covers `action`, the widest scope first.
     #[must_use]
     pub fn find(&self, key: &GrantKey, action: SubjectAction) -> Option<&Grant> {
-        // STUB(0008): AP1 writes the lookup. Fail closed: nothing is found.
-        let _ = (key, action);
-        None
+        // The widest scope wins; among equals the newest does (the view is oldest first).
+        self.grants
+            .iter()
+            .filter(|g| g.key == *key && g.action.covers(action) && g.scope != GrantScope::Once)
+            .max_by_key(|g| g.scope)
     }
 }
 
@@ -461,19 +500,11 @@ impl GrantSinkError {
     /// A failure with `reason`, sanitized and capped at 256 bytes.
     #[must_use]
     pub fn new(reason: &str) -> Self {
-        let mut clean = echo(reason);
-        if clean.len() > MAX_SINK_REASON_BYTES {
-            let mut end = MAX_SINK_REASON_BYTES;
-            while !clean.is_char_boundary(end) {
-                end -= 1;
-            }
-            clean.truncate(end);
-        }
+        let (clean, _) = tidy(reason, MAX_SINK_REASON_BYTES);
         Self { reason: clean }
     }
 
     /// The sanitized reason, for a warning.
-    #[allow(dead_code)]
     pub(crate) fn reason(&self) -> &str {
         &self.reason
     }
@@ -581,6 +612,19 @@ pub enum GrantRefusal {
     OverCap,
 }
 
+impl fmt::Display for GrantRefusal {
+    /// A fixed text that names the field (UX-L6). It never quotes a key or a label.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Scope => "scope: this call takes only Session or Always grants",
+            Self::NotEligible => "eligibility: the policy for this key owner refused the grant",
+            Self::UnknownSubject => "subject: it names a toolkit or tool this agent does not have",
+            Self::Duplicate => "key: a grant with this key and action is already held",
+            Self::OverCap => "cap: the set already holds the most grants of this scope",
+        })
+    }
+}
+
 /// Where Always grants are held (S-M6, D269).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -597,12 +641,109 @@ pub enum StandingGrants {
 /// keys are checked against, and the id counter. One per `Agent`; every grant method on `Agent` and
 /// `AgentBuilder` delegates here (P-SEC-H1). `Debug` shows counts only, never a key, a label or an id.
 pub(crate) struct GrantState {
-    standing: Mutex<Arc<[Grant]>>,
+    standing: GrantCell,
     import: GrantImport,
     sink: Option<Arc<dyn GrantSink>>,
     mode: StandingGrants,
     registered: Vec<ToolkitName>,
-    next_id: AtomicU64,
+    limits: GrantLimits,
+}
+
+/// One live set of grants: an `Arc<[Grant]>` swap cell (D246, P-BE-H5). A mutation happens under the mutex and
+/// swaps in a new slice; a reader clones the `Arc` and reads without the lock. **No guard is ever held across an
+/// `.await` or a sink call**: every function below takes the guard, finishes and returns owned copies.
+pub(crate) type GrantCell = Mutex<Arc<[Grant]>>;
+
+/// The caps of the three sets and the total time of one admission's sink calls (D211, D220).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GrantLimits {
+    pub(crate) turn: usize,
+    pub(crate) session: usize,
+    pub(crate) standing: usize,
+    pub(crate) sink_timeout: Duration,
+}
+
+impl Default for GrantLimits {
+    /// The `ApprovalConfig` defaults.
+    fn default() -> Self {
+        let config = ApprovalConfig::default();
+        Self::from_config(&config)
+    }
+}
+
+impl GrantLimits {
+    /// The limits an `ApprovalConfig` sets.
+    pub(crate) fn from_config(config: &ApprovalConfig) -> Self {
+        Self {
+            turn: config.max_turn_grants as usize,
+            session: config.max_session_grants as usize,
+            standing: config.max_standing_grants as usize,
+            sink_timeout: config.sink_timeout,
+        }
+    }
+
+    /// The cap of the set that holds grants of `scope`.
+    fn cap(&self, scope: GrantScope) -> usize {
+        match scope {
+            GrantScope::Once | GrantScope::Turn => self.turn,
+            GrantScope::Session => self.session,
+            GrantScope::Always => self.standing,
+        }
+    }
+}
+
+/// A snapshot of a cell.
+pub(crate) fn cell_snapshot(cell: &GrantCell) -> Arc<[Grant]> {
+    Arc::clone(&cell.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Adds `grant`. When the cell already holds `cap` grants of the same scope, the oldest of that scope goes first
+/// (D211); the dropped grants are returned, so the caller can tell the sink and the event stream.
+pub(crate) fn cell_add(cell: &GrantCell, grant: Grant, cap: usize) -> Vec<Grant> {
+    let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut all: Vec<Grant> = guard.to_vec();
+    let mut dropped = Vec::new();
+    while all.iter().filter(|g| g.scope == grant.scope).count() >= cap.max(1) {
+        match all.iter().position(|g| g.scope == grant.scope) {
+            Some(oldest) => dropped.push(all.remove(oldest)),
+            None => break,
+        }
+    }
+    all.push(grant);
+    *guard = Arc::from(all);
+    dropped
+}
+
+/// Removes the grant with `id`, and returns it.
+pub(crate) fn cell_remove(cell: &GrantCell, id: GrantId) -> Option<Grant> {
+    let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut all: Vec<Grant> = guard.to_vec();
+    let at = all.iter().position(|g| g.id == id)?;
+    let removed = all.remove(at);
+    *guard = Arc::from(all);
+    Some(removed)
+}
+
+/// Removes every grant of `scope`, and returns them oldest first.
+pub(crate) fn cell_take_scope(cell: &GrantCell, scope: GrantScope) -> Vec<Grant> {
+    let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let (taken, kept): (Vec<Grant>, Vec<Grant>) =
+        guard.iter().cloned().partition(|g| g.scope == scope);
+    *guard = Arc::from(kept);
+    taken
+}
+
+/// Ids are process-wide and never reused, so a grant from one agent can never be mistaken for another's (D247).
+static NEXT_GRANT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh grant id.
+pub(crate) fn fresh_id() -> GrantId {
+    GrantId::new(NEXT_GRANT_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The time to stamp on a held grant.
+fn now_ms() -> u64 {
+    Timestamp::now().as_millis()
 }
 
 impl fmt::Debug for GrantState {
@@ -630,21 +771,72 @@ impl GrantState {
             sink,
             mode,
             registered,
-            next_id: AtomicU64::new(1),
+            limits: GrantLimits::default(),
         }
     }
 
-    /// A fresh id. Ids are never reused within the process (D247).
-    pub(crate) fn next_id(&self) -> GrantId {
-        GrantId::new(self.next_id.fetch_add(1, Ordering::Relaxed))
+    /// The caps and the sink budget from the agent's `ApprovalConfig`. `AgentBuilder::build` calls it (AP2).
+    #[must_use]
+    pub(crate) fn with_limits(mut self, limits: GrantLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The caps and the sink budget.
+    pub(crate) fn limits(&self) -> GrantLimits {
+        self.limits
     }
 
     /// The live standing grants, oldest first.
     pub(crate) fn standing_grants(&self) -> Vec<Grant> {
-        self.standing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .to_vec()
+        cell_snapshot(&self.standing).to_vec()
+    }
+
+    /// A snapshot of the standing set.
+    pub(crate) fn standing_snapshot(&self) -> Arc<[Grant]> {
+        cell_snapshot(&self.standing)
+    }
+
+    /// The grants a policy sees right now: the standing set, the session's set and the turn's set, read live
+    /// (D246). `session` and `turn` are `None` for a sessionless run or a turn without a cell.
+    pub(crate) fn live_view(
+        &self,
+        session: Option<&Session>,
+        turn: Option<&GrantCell>,
+    ) -> GrantsView {
+        let mut parts = vec![cell_snapshot(&self.standing)];
+        if let Some(session) = session {
+            parts.push(cell_snapshot(session.grants_cell()));
+        }
+        if let Some(turn) = turn {
+            parts.push(cell_snapshot(turn));
+        }
+        GrantsView::from_parts(&parts)
+    }
+
+    /// Holds `grant` in the standing set, and returns the grants the cap dropped.
+    pub(crate) fn hold_standing(&self, grant: Grant) -> Vec<Grant> {
+        cell_add(&self.standing, grant, self.limits.standing)
+    }
+
+    /// Holds `grant` in `session`'s set, and returns the grants the cap dropped.
+    pub(crate) fn hold_session(&self, session: &Session, grant: Grant) -> Vec<Grant> {
+        cell_add(session.grants_cell(), grant, self.limits.session)
+    }
+
+    /// Holds `grant` in a turn's cell, and returns the grants the cap dropped.
+    pub(crate) fn hold_turn(&self, turn: &GrantCell, grant: Grant) -> Vec<Grant> {
+        cell_add(turn, grant, self.limits.turn)
+    }
+
+    /// The set an Always grant is held in: the standing set, or the session's under `PerSession` (D269).
+    pub(crate) fn hold_always(&self, session: Option<&Session>, grant: Grant) -> Vec<Grant> {
+        match (self.mode, session) {
+            (StandingGrants::PerSession, Some(session)) => {
+                cell_add(session.grants_cell(), grant, self.limits.standing)
+            }
+            _ => self.hold_standing(grant),
+        }
     }
 
     /// What `AgentBuilder::grants` imported at build.
@@ -674,75 +866,498 @@ impl GrantState {
         session: &Session,
         grants: Vec<Grant>,
     ) -> GrantImport {
-        // STUB(0008): AP1 writes the validation and the set. Fail closed: every seed is refused.
-        let _ = (policy, session);
-        refuse_all(grants)
+        let scopes: &[GrantScope] = match self.mode {
+            StandingGrants::PerSession => &[GrantScope::Session, GrantScope::Always],
+            StandingGrants::Shared => &[GrantScope::Session],
+        };
+        let existing = cell_snapshot(session.grants_cell());
+        let import = import_grants(
+            policy,
+            &self.registered,
+            scopes,
+            &self.limits,
+            &existing,
+            grants,
+        );
+        for grant in &import.accepted {
+            // the cap was checked above, so nothing is dropped here
+            cell_add(
+                session.grants_cell(),
+                grant.clone(),
+                self.limits.cap(grant.scope),
+            );
+        }
+        import
     }
 
-    /// Removes one standing grant at once, then awaits the sink's `revoke` under `sink_timeout`.
-    pub(crate) async fn revoke_standing(&self, id: GrantId) -> Result<bool, GrantSinkError> {
-        // STUB(0008): AP1 writes the removal and the sink call. Fail closed: no such live grant.
-        let _ = id;
-        Ok(false)
-    }
-
-    /// Removes one Session grant of `session` at once, then awaits the sink's `revoke`.
-    pub(crate) async fn revoke_session_grant(
-        &self,
-        session: &Session,
-        id: GrantId,
-    ) -> Result<bool, GrantSinkError> {
-        // STUB(0008): AP1 writes the removal and the sink call. Fail closed: no such live grant.
-        let _ = (session, id);
-        Ok(false)
-    }
-
-    /// Removes every Session grant of `session` and returns how many there were.
-    pub(crate) async fn clear_session_grants(
-        &self,
-        session: &Session,
-    ) -> Result<usize, GrantSinkError> {
-        // STUB(0008): AP1 writes the removal and the sink calls. Fail closed: nothing was held.
-        let _ = session;
-        Ok(0)
-    }
-
-    /// A sessionless run's seeds (`TurnInput::with_grants`), held for this run only.
+    /// A sessionless run's seeds (`TurnInput::with_grants`), validated like the others. Any scope is accepted,
+    /// and the caller holds the accepted grants for this run only (Owner answer 2): they are never handed to
+    /// the sink and never outlive the run.
     pub(crate) fn import_turn<C>(
         &self,
         policy: &Arc<dyn ToolPolicy<C>>,
         grants: Vec<Grant>,
     ) -> GrantImport {
-        // STUB(0008): AP1 writes the validation and the set. Fail closed: every seed is refused.
-        let _ = policy;
-        refuse_all(grants)
+        const ANY: [GrantScope; 4] = [
+            GrantScope::Once,
+            GrantScope::Turn,
+            GrantScope::Session,
+            GrantScope::Always,
+        ];
+        import_grants(policy, &self.registered, &ANY, &self.limits, &[], grants)
+    }
+
+    /// Saves a Session or Always `grant` with the app's sink, and says how it must be held (D216, research 5).
+    ///
+    /// - A grant of another scope (Once, Turn) has no sink call and is held as it is.
+    /// - On success the grant is held as it is, `saved`.
+    /// - On a failure (an `Err`, a timeout, a panic or a cancel), an Always grant is held as **Session** (or as
+    ///   Turn when `has_session` is false) and a Session grant stays Session; either way `saved` is false and the
+    ///   error comes back for `Warning::GrantNotSaved`. The call is never denied for it.
+    /// - Without a sink nothing goes out: a Session grant is held, `saved` true (nothing failed); an Always
+    ///   grant (which is not offered without a sink) is narrowed like a failure.
+    ///
+    /// The sink runs with no guard held, from this copy of the grant.
+    pub(crate) async fn save_grant(
+        &self,
+        grant: Grant,
+        has_session: bool,
+        cx: &SinkContext,
+        budget: &SinkBudget,
+        cancel: Option<&CancelToken>,
+    ) -> SaveOutcome {
+        if !matches!(grant.scope, GrantScope::Session | GrantScope::Always) {
+            return SaveOutcome {
+                grant,
+                saved: true,
+                error: None,
+            };
+        }
+        let result = match &self.sink {
+            Some(sink) => drive(sink.as_ref(), SinkCall::Save, &grant, cx, budget, cancel).await,
+            None if grant.scope == GrantScope::Always => {
+                Err(GrantSinkError::new("no sink is set for an Always grant"))
+            }
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => SaveOutcome {
+                grant,
+                saved: true,
+                error: None,
+            },
+            Err(error) => {
+                let narrowed = match (grant.scope, has_session) {
+                    (GrantScope::Always, false) => GrantScope::Turn,
+                    (GrantScope::Always, true) => GrantScope::Session,
+                    (scope, _) => scope,
+                };
+                SaveOutcome {
+                    grant: grant.with_scope(narrowed),
+                    saved: false,
+                    error: Some(error),
+                }
+            }
+        }
+    }
+
+    /// Tells the sink that a Session or Always `grant` was removed (a revoke, a cap, a re-key). No sink, or a
+    /// grant of another scope, is `Ok`. The grant is already gone from memory when this runs.
+    pub(crate) async fn unsave_grant(
+        &self,
+        grant: &Grant,
+        cx: &SinkContext,
+        budget: &SinkBudget,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), GrantSinkError> {
+        let Some(sink) = &self.sink else {
+            return Ok(());
+        };
+        if !matches!(grant.scope, GrantScope::Session | GrantScope::Always) {
+            return Ok(());
+        }
+        drive(sink.as_ref(), SinkCall::Revoke, grant, cx, budget, cancel).await
+    }
+
+    /// Removes one standing grant at once, then awaits the sink's `revoke` under `sink_timeout`. `Ok(false)`:
+    /// no such live grant. The grant is gone from memory whatever the sink answers.
+    pub(crate) async fn revoke_standing(&self, id: GrantId) -> Result<bool, GrantSinkError> {
+        let Some(grant) = cell_remove(&self.standing, id) else {
+            return Ok(false);
+        };
+        let cx = SinkContext::new(None, None);
+        let budget = SinkBudget::new(self.limits.sink_timeout);
+        self.unsave_grant(&grant, &cx, &budget, None)
+            .await
+            .map(|()| true)
+    }
+
+    /// Removes one grant of `session`'s set at once (a Session grant, or an Always one under `PerSession`), then
+    /// awaits the sink's `revoke`. `Ok(false)`: no such live grant.
+    pub(crate) async fn revoke_session_grant(
+        &self,
+        session: &Session,
+        id: GrantId,
+    ) -> Result<bool, GrantSinkError> {
+        let Some(grant) = cell_remove(session.grants_cell(), id) else {
+            return Ok(false);
+        };
+        let cx = SinkContext::new(Some(session.id().clone()), None);
+        let budget = SinkBudget::new(self.limits.sink_timeout);
+        self.unsave_grant(&grant, &cx, &budget, None)
+            .await
+            .map(|()| true)
+    }
+
+    /// Removes every Session-scope grant of `session` at once, then tells the sink about each under one total
+    /// budget, and returns how many there were. The first sink error is returned after every grant was tried.
+    pub(crate) async fn clear_session_grants(
+        &self,
+        session: &Session,
+    ) -> Result<usize, GrantSinkError> {
+        let taken = cell_take_scope(session.grants_cell(), GrantScope::Session);
+        let cx = SinkContext::new(Some(session.id().clone()), None);
+        let budget = SinkBudget::new(self.limits.sink_timeout);
+        let mut first_error = None;
+        for grant in &taken {
+            if let Err(error) = self.unsave_grant(grant, &cx, &budget, None).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(taken.len()),
+        }
     }
 }
 
-/// Validates the standing seeds from `AgentBuilder::grants` at `build()` (never a build error). Returns the
-/// grants to hold, with their fresh ids, and the import report.
+/// The total time that one admission's sink calls may take (BE-M7). Every call of the admission draws on the
+/// same deadline, so a slow sink cannot hold the turn for `calls x timeout`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SinkBudget {
+    deadline: tokio::time::Instant,
+}
+
+impl SinkBudget {
+    /// A budget of `total`, starting now.
+    pub(crate) fn new(total: Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + total,
+        }
+    }
+}
+
+/// How a saved grant must be held.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SaveOutcome {
+    /// The grant to hold, narrowed when the save failed.
+    pub(crate) grant: Grant,
+    /// Whether the app's sink took it (or no sink call was needed).
+    pub(crate) saved: bool,
+    /// Why the save failed, for `Warning::GrantNotSaved`.
+    pub(crate) error: Option<GrantSinkError>,
+}
+
+/// Which sink method to call.
+#[derive(Debug, Clone, Copy)]
+enum SinkCall {
+    Save,
+    Revoke,
+}
+
+/// One sink call, under the shared deadline, the cancel token and `catch_unwind`. An error, a timeout, a cancel
+/// and a panic all come back as a `GrantSinkError` with a fixed text, never the sink's own panic message.
+async fn drive(
+    sink: &dyn GrantSink,
+    call: SinkCall,
+    grant: &Grant,
+    cx: &SinkContext,
+    budget: &SinkBudget,
+    cancel: Option<&CancelToken>,
+) -> Result<(), GrantSinkError> {
+    let work = async {
+        match call {
+            SinkCall::Save => sink.save(grant, cx).await,
+            SinkCall::Revoke => sink.revoke(grant, cx).await,
+        }
+    };
+    let guarded = tokio::time::timeout_at(budget.deadline, AssertUnwindSafe(work).catch_unwind());
+    let outcome = match cancel {
+        Some(token) => tokio::select! {
+            outcome = guarded => outcome,
+            () = token.cancelled() => return Err(GrantSinkError::new("the turn was cancelled")),
+        },
+        None => guarded.await,
+    };
+    match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(_panic)) => Err(GrantSinkError::new("the sink panicked")),
+        Err(_elapsed) => Err(GrantSinkError::new("the sink did not answer in time")),
+    }
+}
+
+/// Validates the standing seeds from `AgentBuilder::grants` at `build()` (never a build error), against the
+/// final policy and the registered toolkit names. Returns the grants to hold, with their fresh ids, and the
+/// import report. Only `Always` is accepted here.
 pub(crate) fn import_standing<C>(
     policy: &Arc<dyn ToolPolicy<C>>,
     registered: &[ToolkitName],
     seeds: Vec<Grant>,
 ) -> (Vec<Grant>, GrantImport) {
-    // STUB(0008): AP1 writes the validation. Fail closed: every seed is refused and nothing is held.
-    let _ = (policy, registered);
-    (Vec::new(), refuse_all(seeds))
+    import_standing_with(policy, registered, seeds, &GrantLimits::default())
 }
 
-/// An import that refused every seed and holds nothing.
-fn refuse_all(seeds: Vec<Grant>) -> GrantImport {
-    GrantImport {
-        accepted: Vec::new(),
-        refused: seeds
-            .into_iter()
-            .map(|grant| RefusedGrant {
-                grant,
-                reason: GrantRefusal::NotEligible,
-            })
-            .collect(),
+/// [`import_standing`] with the caps of the agent's `ApprovalConfig`.
+pub(crate) fn import_standing_with<C>(
+    policy: &Arc<dyn ToolPolicy<C>>,
+    registered: &[ToolkitName],
+    seeds: Vec<Grant>,
+    limits: &GrantLimits,
+) -> (Vec<Grant>, GrantImport) {
+    let import = import_grants(
+        policy,
+        registered,
+        &[GrantScope::Always],
+        limits,
+        &[],
+        seeds,
+    );
+    (import.accepted.clone(), import)
+}
+
+/// The one validation of every seed (S-H3, D244), in order, for each grant:
+///
+/// 1. the scope is one of `scopes`;
+/// 2. the owner: `agent` keys are checked by the library itself (a toolkit must be registered, a tool key must
+///    have the D219 form); every other owner by the policy's `accept_grant`;
+/// 3. the key and action are not already held (in `existing` or earlier in `seeds`);
+/// 4. the set is not past its cap.
+///
+/// The strict D211 rules (key, label) hold by construction: a `Grant` is built or decoded through them. Each
+/// accepted grant gets a fresh id, a time and an empty `tool`; whatever the app sent is ignored (D247).
+fn import_grants<C>(
+    policy: &Arc<dyn ToolPolicy<C>>,
+    registered: &[ToolkitName],
+    scopes: &[GrantScope],
+    limits: &GrantLimits,
+    existing: &[Grant],
+    seeds: Vec<Grant>,
+) -> GrantImport {
+    let mut import = GrantImport::default();
+    for seed in seeds {
+        let verdict = check_seed(
+            policy,
+            registered,
+            scopes,
+            limits,
+            existing,
+            &import.accepted,
+            &seed,
+        );
+        match verdict {
+            Ok(()) => import.accepted.push(seed.into_held(fresh_id(), now_ms())),
+            Err(reason) => import.refused.push(RefusedGrant {
+                grant: seed,
+                reason,
+            }),
+        }
     }
+    import
+}
+
+fn check_seed<C>(
+    policy: &Arc<dyn ToolPolicy<C>>,
+    registered: &[ToolkitName],
+    scopes: &[GrantScope],
+    limits: &GrantLimits,
+    existing: &[Grant],
+    accepted: &[Grant],
+    seed: &Grant,
+) -> Result<(), GrantRefusal> {
+    if !scopes.contains(&seed.scope) {
+        return Err(GrantRefusal::Scope);
+    }
+    if seed.key.owner == AGENT_OWNER {
+        check_agent_key(&seed.key, registered)?;
+    } else if !policy.accept_grant(seed) {
+        return Err(GrantRefusal::NotEligible);
+    }
+    let held = || existing.iter().chain(accepted.iter());
+    if held().any(|g| g.key == seed.key && g.action == seed.action) {
+        return Err(GrantRefusal::Duplicate);
+    }
+    if held().filter(|g| g.scope == seed.scope).count() >= limits.cap(seed.scope) {
+        return Err(GrantRefusal::OverCap);
+    }
+    Ok(())
+}
+
+/// The library's own keys (S-H1, D219): `agent/toolkit/<name>` must name a registered toolkit, and
+/// `agent/tool/<value>` must have the form of [`tool_key_value`]. Any other `agent` kind is unknown.
+fn check_agent_key(key: &GrantKey, registered: &[ToolkitName]) -> Result<(), GrantRefusal> {
+    let ok = match key.kind.as_str() {
+        "toolkit" => registered.iter().any(|name| name.as_str() == key.value),
+        "tool" => is_tool_key_value(&key.value),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(GrantRefusal::UnknownSubject)
+    }
+}
+
+/// `[A-Za-z0-9_-]{1,64}`.
+fn is_name_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 32 lowercase hex characters: 128 bits of a SHA-256.
+fn is_digest(s: &str) -> bool {
+    s.len() == DIGEST_HEX_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `value` has one of the three forms of an `agent/tool` key value (D219, D252): `<tool>`,
+/// `<prefix>/<tool>`, or `<source>/<tool>#<digest>`. Every part is in the `ToolName` charset, so none holds
+/// `/` or `#`, and the value is unambiguous (BE-L6).
+pub(crate) fn is_tool_key_value(value: &str) -> bool {
+    let (path, digest) = match value.split_once('#') {
+        Some((path, digest)) => (path, Some(digest)),
+        None => (value, None),
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    match (parts.as_slice(), digest) {
+        ([tool], None) => is_name_part(tool),
+        ([source, tool], None) => is_name_part(source) && is_name_part(tool),
+        ([source, tool], Some(digest)) => {
+            is_name_part(source) && is_name_part(tool) && is_digest(digest)
+        }
+        _ => false,
+    }
+}
+
+/// The key value of a tool (D219, D252): `<tool>` for a local tool, `<prefix>/<tool>` for a trusted
+/// `ToolSource`, and `<source>/<tool>#<digest>` for an untrusted one, which needs its `digest`. An untrusted
+/// source with no digest gets the trusted form's value with an all-zero digest, which no real definition has.
+pub(crate) fn tool_key_value(
+    source: Option<&str>,
+    tool: &str,
+    untrusted: bool,
+    digest: Option<&str>,
+) -> String {
+    match (source, untrusted) {
+        (Some(source), true) => {
+            format!(
+                "{source}/{tool}#{}",
+                digest.unwrap_or("00000000000000000000000000000000")
+            )
+        }
+        (Some(source), false) => format!("{source}/{tool}"),
+        (None, _) => tool.to_owned(),
+    }
+}
+
+/// The library's own subject for a tool that the D78/D80 floor lifted to an ask (D219, Y24): kind `Tool`, the
+/// label `<source>/<tool>` or `<tool>`, the action `Other`, the `agent/tool/<value>` key, and `untrusted` set
+/// when the source is. The label goes through the same escape and cap as any other.
+pub(crate) fn floor_subject(
+    source: Option<&str>,
+    tool: &str,
+    untrusted: bool,
+    digest: Option<&str>,
+) -> super::detail::Subject {
+    let key = GrantKey::agent("tool", &tool_key_value(source, tool, untrusted, digest));
+    let mut subject = super::detail::Subject::tool(source, tool, SubjectAction::Other, key);
+    subject.set_untrusted(untrusted);
+    subject
+}
+
+/// The hex length of a definition digest: 128 bits.
+const DIGEST_HEX_LEN: usize = 32;
+
+/// The digest of an untrusted tool's definition (OD-17, D252): the first 32 lowercase hex characters of a
+/// SHA-256 over the `name`, the `description` and the canonical `parameters`, each prefixed with its length as a
+/// `u64` little-endian. A server that changes any of them gets another key, so an old grant no longer matches.
+pub(crate) fn definition_digest(
+    name: &str,
+    description: &str,
+    parameters: &serde_json::Value,
+) -> String {
+    let mut canonical = Vec::new();
+    write_canonical(parameters, &mut canonical);
+    let mut hasher = Sha256::new();
+    for part in [name.as_bytes(), description.as_bytes(), &canonical] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let sum = hasher.finalize();
+    let mut hex = String::with_capacity(DIGEST_HEX_LEN);
+    for byte in sum.iter().take(DIGEST_HEX_LEN / 2) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// JSON with sorted object keys, no whitespace and full string escaping, so the bytes do not depend on
+/// `serde_json`'s map order (a dependency may turn on `preserve_order`). A number is written as `serde_json`
+/// writes the parsed `Number`: `1.0` and `1e0` read alike, and `1` differs from `1.0`.
+fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
+        Value::String(s) => write_string(s, out),
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_string(key, out);
+                out.push(b':');
+                if let Some(item) = map.get(key) {
+                    write_canonical(item, out);
+                }
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// A JSON string with every quote, backslash and control character escaped.
+fn write_string(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for c in s.chars() {
+        match c {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            c if u32::from(c) < 0x20 => {
+                out.extend_from_slice(format!("\\u{:04x}", u32::from(c)).as_bytes());
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
 }
 
 #[cfg(test)]
@@ -753,32 +1368,396 @@ mod tests {
         use super::*;
 
         #[test]
-        fn g06_stub_imports_refuse_everything() {
+        fn g06_imports_validate_and_hold_with_fresh_ids() {
             let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
-            let key = GrantKey::new("fs", "dir", "/a").unwrap();
+            let seed = |scope| {
+                Grant::seed(
+                    GrantKey::new("fs", "dir", "/a").unwrap(),
+                    SubjectAction::Read,
+                    scope,
+                    "p",
+                    SubjectKind::Path,
+                )
+            };
+            // standing: Always only
+            let (held, import) = import_standing(
+                &policy,
+                &[],
+                vec![seed(GrantScope::Session), seed(GrantScope::Always)],
+            );
+            assert_eq!(held.len(), 1);
+            assert_eq!(import.refused.len(), 1);
+            assert_eq!(import.refused[0].reason, GrantRefusal::Scope);
+            assert_ne!(held[0].id(), GrantId::new(0));
+            assert!(held[0].at_ms() > 0 && held[0].tool().is_empty());
+            let state = GrantState::new(None, StandingGrants::default(), held, import, Vec::new());
+            assert_eq!(state.standing_grants().len(), 1);
+            // session: Session only under Shared; a second copy is a duplicate
+            let session = Session::transient();
+            let done = state.import_session(
+                &policy,
+                &session,
+                vec![
+                    seed(GrantScope::Session),
+                    seed(GrantScope::Session),
+                    seed(GrantScope::Always),
+                ],
+            );
+            assert_eq!(done.accepted.len(), 1);
+            assert_eq!(done.refused[0].reason, GrantRefusal::Duplicate);
+            assert_eq!(done.refused[1].reason, GrantRefusal::Scope);
+            assert_eq!(session.grants().len(), 1);
+            assert_ne!(session.grants()[0].id(), state.standing_grants()[0].id());
+            // turn: any scope, nothing is held in the state
+            let turn = state.import_turn(&policy, vec![seed(GrantScope::Turn)]);
+            assert_eq!(turn.accepted.len(), 1);
+            assert!(format!("{state:?}").contains("GrantState"));
+        }
+
+        #[test]
+        fn y01_agent_keys_are_checked_by_the_library() {
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let shell = ToolkitName::new("shell").unwrap();
+            let seed = |kind: &str, value: &str| {
+                Grant::seed(
+                    serde_json::from_str::<GrantKey>(&format!(
+                        r#"{{"owner":"agent","kind":"{kind}","value":"{value}"}}"#
+                    ))
+                    .unwrap(),
+                    SubjectAction::Other,
+                    GrantScope::Always,
+                    "p",
+                    SubjectKind::Tool { source: None },
+                )
+            };
+            let digest = "0123456789abcdef0123456789abcdef";
+            let (held, import) = import_standing(
+                &policy,
+                std::slice::from_ref(&shell),
+                vec![
+                    seed("toolkit", "shell"),
+                    seed("toolkit", "other"),
+                    seed("tool", "read"),
+                    seed("tool", "mcp/read"),
+                    seed("tool", &format!("mcp/read#{digest}")),
+                    seed("tool", "mcp/read#short"),
+                    seed("tool", "a/b/c"),
+                    seed("tool", "a#b"),
+                    seed("mystery", "x"),
+                ],
+            );
+            assert_eq!(held.len(), 4);
+            assert_eq!(import.refused.len(), 5);
+            assert!(
+                import
+                    .refused
+                    .iter()
+                    .all(|r| r.reason == GrantRefusal::UnknownSubject)
+            );
+        }
+
+        #[test]
+        fn y03_other_owners_go_through_accept_grant() {
+            struct Deny;
+            impl ToolPolicy<()> for Deny {
+                fn check<'a>(
+                    &'a self,
+                    _: &'a llm_discovery_client::ToolCall,
+                    _: &'a llm_discovery_client::ToolSpec,
+                    _: &'a crate::agent::TurnContext<()>,
+                ) -> BoxFuture<'a, crate::policy::Verdict> {
+                    Box::pin(async { crate::policy::Verdict::Allow })
+                }
+                fn accept_grant(&self, _: &Grant) -> bool {
+                    false
+                }
+            }
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(Deny);
             let seed = Grant::seed(
+                GrantKey::new("fs", "dir", "/a").unwrap(),
+                SubjectAction::Read,
+                GrantScope::Always,
+                "p",
+                SubjectKind::Path,
+            );
+            let (held, import) = import_standing(&policy, &[], vec![seed]);
+            assert!(held.is_empty());
+            assert_eq!(import.refused[0].reason, GrantRefusal::NotEligible);
+        }
+
+        #[test]
+        fn y08u_caps_drop_the_oldest_of_a_scope() {
+            let cell: GrantCell = Mutex::new(Arc::from(Vec::new()));
+            let make = |n: u64| {
+                Grant::seed(
+                    GrantKey::new("fs", "dir", &format!("/d{n}")).unwrap(),
+                    SubjectAction::Read,
+                    GrantScope::Session,
+                    "p",
+                    SubjectKind::Path,
+                )
+                .into_held(GrantId::new(n), 1)
+            };
+            assert!(cell_add(&cell, make(1), 2).is_empty());
+            assert!(cell_add(&cell, make(2), 2).is_empty());
+            let dropped = cell_add(&cell, make(3), 2);
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0].id(), GrantId::new(1));
+            let ids: Vec<u64> = cell_snapshot(&cell).iter().map(|g| g.id().get()).collect();
+            assert_eq!(ids, [2, 3]);
+            assert!(cell_remove(&cell, GrantId::new(2)).is_some());
+            assert!(cell_remove(&cell, GrantId::new(2)).is_none());
+            assert_eq!(cell_take_scope(&cell, GrantScope::Session).len(), 1);
+            assert!(cell_snapshot(&cell).is_empty());
+        }
+
+        #[test]
+        fn y13_ids_are_fresh_and_never_reused() {
+            let a = fresh_id();
+            let b = fresh_id();
+            assert!(b.get() > a.get());
+        }
+
+        #[test]
+        fn y18_find_prefers_the_widest_scope_and_covering_action() {
+            let key = GrantKey::new("fs", "dir", "/a").unwrap();
+            let make = |n: u64, scope, action| {
+                Grant::seed(key.clone(), action, scope, "p", SubjectKind::Path)
+                    .into_held(GrantId::new(n), 1)
+            };
+            let view = GrantsView::from_grants(Arc::from(vec![
+                make(1, GrantScope::Turn, SubjectAction::Read),
+                make(2, GrantScope::Always, SubjectAction::Read),
+                make(3, GrantScope::Session, SubjectAction::Write),
+            ]));
+            assert_eq!(
+                view.find(&key, SubjectAction::Read).map(Grant::id),
+                Some(GrantId::new(2))
+            );
+            assert!(view.find(&key, SubjectAction::Execute).is_none());
+            let other = GrantKey::new("fs", "dir", "/b").unwrap();
+            assert!(view.find(&other, SubjectAction::Read).is_none());
+            assert!(view.is_live(GrantId::new(2), &key));
+            assert!(!view.is_live(GrantId::new(2), &other));
+            assert!(!view.is_live(GrantId::new(9), &key));
+            let owned: Vec<u64> = view.owned_by("fs").map(|g| g.id().get()).collect();
+            assert_eq!(owned, [3, 2, 1]);
+        }
+
+        #[test]
+        fn y19_digest_is_stable_and_injective() {
+            let params = serde_json::json!({"b": 1, "a": [1, 2.5, "x\"\n"]});
+            let reordered = serde_json::json!({"a": [1, 2.5, "x\"\n"], "b": 1});
+            let d = definition_digest("n", "d", &params);
+            assert_eq!(d.len(), 32);
+            assert!(is_digest(&d));
+            assert_eq!(d, definition_digest("n", "d", &reordered));
+            assert_ne!(d, definition_digest("n", "e", &params));
+            assert_ne!(d, definition_digest("m", "d", &params));
+            assert_ne!(d, definition_digest("n", "d", &serde_json::json!({"b": 2})));
+            // the length prefix keeps the parts apart
+            assert_ne!(
+                definition_digest("ab", "c", &serde_json::Value::Null),
+                definition_digest("a", "bc", &serde_json::Value::Null)
+            );
+            assert_ne!(
+                definition_digest("n", "d", &serde_json::json!(1)),
+                definition_digest("n", "d", &serde_json::json!(1.0))
+            );
+        }
+
+        #[test]
+        fn y22_tool_key_values_have_the_three_forms() {
+            let digest = definition_digest("t", "", &serde_json::Value::Null);
+            assert_eq!(tool_key_value(None, "t", false, None), "t");
+            assert_eq!(tool_key_value(Some("s"), "t", false, None), "s/t");
+            let untrusted = tool_key_value(Some("s"), "t", true, Some(&digest));
+            assert_eq!(untrusted, format!("s/t#{digest}"));
+            assert!(is_tool_key_value(&untrusted));
+            assert!(is_tool_key_value(&tool_key_value(
+                Some("s"),
+                "t",
+                true,
+                None
+            )));
+            let subject = floor_subject(Some("s"), "t", true, Some(&digest));
+            assert_eq!(subject.key().value(), untrusted);
+            assert_eq!(subject.key().owner(), "agent");
+            assert!(subject.untrusted());
+        }
+
+        #[test]
+        fn uxl6_refusal_text_names_the_field() {
+            for (reason, word) in [
+                (GrantRefusal::Scope, "scope"),
+                (GrantRefusal::NotEligible, "eligibility"),
+                (GrantRefusal::UnknownSubject, "subject"),
+                (GrantRefusal::Duplicate, "key"),
+                (GrantRefusal::OverCap, "cap"),
+            ] {
+                assert!(reason.to_string().starts_with(word));
+            }
+        }
+
+        #[tokio::test]
+        async fn y24_save_falls_back_when_the_sink_fails() {
+            struct Failing(bool);
+            impl GrantSink for Failing {
+                fn save<'a>(
+                    &'a self,
+                    _: &'a Grant,
+                    _: &'a SinkContext,
+                ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+                    let panics = self.0;
+                    Box::pin(async move {
+                        if panics {
+                            panic!("boom");
+                        }
+                        Err(GrantSinkError::new("disk full"))
+                    })
+                }
+            }
+            let key = GrantKey::new("fs", "dir", "/a").unwrap();
+            let always = Grant::seed(
                 key,
+                SubjectAction::Read,
+                GrantScope::Always,
+                "p",
+                SubjectKind::Path,
+            );
+            for sink in [Failing(false), Failing(true)] {
+                let state = GrantState::new(
+                    Some(Arc::new(sink)),
+                    StandingGrants::default(),
+                    Vec::new(),
+                    GrantImport::default(),
+                    Vec::new(),
+                );
+                let cx = SinkContext::new(None, None);
+                let budget = SinkBudget::new(Duration::from_secs(5));
+                let out = state
+                    .save_grant(always.clone(), true, &cx, &budget, None)
+                    .await;
+                assert!(!out.saved && out.error.is_some());
+                assert_eq!(out.grant.scope(), GrantScope::Session);
+                let out = state
+                    .save_grant(always.clone(), false, &cx, &budget, None)
+                    .await;
+                assert_eq!(out.grant.scope(), GrantScope::Turn);
+            }
+        }
+
+        #[tokio::test]
+        async fn y25_sink_timeout_is_one_total_budget() {
+            struct Slow;
+            impl GrantSink for Slow {
+                fn save<'a>(
+                    &'a self,
+                    _: &'a Grant,
+                    _: &'a SinkContext,
+                ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Ok(())
+                    })
+                }
+            }
+            let grant = Grant::seed(
+                GrantKey::new("fs", "dir", "/a").unwrap(),
                 SubjectAction::Read,
                 GrantScope::Session,
                 "p",
                 SubjectKind::Path,
             );
-            let (held, import) = import_standing(&policy, &[], vec![seed.clone()]);
-            assert!(held.is_empty() && import.accepted.is_empty());
-            assert_eq!(import.refused.len(), 1);
-            let state = GrantState::new(None, StandingGrants::default(), held, import, Vec::new());
-            let session = Session::transient();
-            assert!(
-                state
-                    .import_session(&policy, &session, vec![seed.clone()])
-                    .accepted
-                    .is_empty()
+            let state = GrantState::new(
+                Some(Arc::new(Slow)),
+                StandingGrants::default(),
+                Vec::new(),
+                GrantImport::default(),
+                Vec::new(),
             );
-            assert!(state.import_turn(&policy, vec![seed]).accepted.is_empty());
-            assert!(state.standing_grants().is_empty());
-            assert_eq!(state.next_id(), GrantId::new(1));
-            assert_eq!(state.next_id(), GrantId::new(2));
-            assert!(format!("{state:?}").contains("GrantState"));
+            let cx = SinkContext::new(None, None);
+            let budget = SinkBudget::new(Duration::from_millis(30));
+            let started = std::time::Instant::now();
+            let out = state
+                .save_grant(grant.clone(), true, &cx, &budget, None)
+                .await;
+            let again = state.save_grant(grant, true, &cx, &budget, None).await;
+            assert!(!out.saved && !again.saved);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(out.error.unwrap().reason().contains("in time"));
+        }
+
+        #[tokio::test]
+        async fn y30_revoke_removes_first_then_tells_the_sink() {
+            let state = GrantState::new(
+                None,
+                StandingGrants::default(),
+                Vec::new(),
+                GrantImport::default(),
+                Vec::new(),
+            );
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let session = Session::transient();
+            let seed = |value: &str| {
+                Grant::seed(
+                    GrantKey::new("fs", "dir", value).unwrap(),
+                    SubjectAction::Read,
+                    GrantScope::Session,
+                    "p",
+                    SubjectKind::Path,
+                )
+            };
+            let done = state.import_session(&policy, &session, vec![seed("/a"), seed("/b")]);
+            let first = done.accepted[0].id();
+            assert!(state.revoke_session_grant(&session, first).await.unwrap());
+            assert!(!state.revoke_session_grant(&session, first).await.unwrap());
+            assert_eq!(state.clear_session_grants(&session).await.unwrap(), 1);
+            assert!(session.grants().is_empty());
+            assert!(!state.revoke_standing(GrantId::new(12345)).await.unwrap());
+        }
+
+        #[test]
+        fn y29u_sink_futures_are_send() {
+            fn is_send<T: Send>(_: &T) {}
+            let state = GrantState::new(
+                None,
+                StandingGrants::default(),
+                Vec::new(),
+                GrantImport::default(),
+                Vec::new(),
+            );
+            let grant = Grant::seed(
+                GrantKey::new("fs", "dir", "/a").unwrap(),
+                SubjectAction::Read,
+                GrantScope::Session,
+                "p",
+                SubjectKind::Path,
+            );
+            let cx = SinkContext::new(None, None);
+            let budget = SinkBudget::new(Duration::from_secs(1));
+            let save = state.save_grant(grant.clone(), true, &cx, &budget, None);
+            is_send(&save);
+            let unsave = state.unsave_grant(&grant, &cx, &budget, None);
+            is_send(&unsave);
+            is_send(&state.revoke_standing(GrantId::new(1)));
+            is_send(&state.clear_session_grants(&Session::transient()));
+        }
+
+        #[test]
+        fn y31u_scopes_are_normalised() {
+            use crate::policy::detail::normalize_scopes as n;
+            use GrantScope::{Always, Once, Session, Turn};
+            let all = [Always, Session, Turn];
+            assert_eq!(
+                n(&all, false, true, true, Always),
+                [Once, Turn, Session, Always]
+            );
+            assert_eq!(n(&all, false, false, true, Always), [Once, Turn, Always]);
+            assert_eq!(n(&all, false, true, false, Always), [Once, Turn, Session]);
+            assert_eq!(n(&all, false, true, true, Turn), [Once, Turn]);
+            assert_eq!(n(&all, true, true, true, Always), [Once]);
+            assert_eq!(n(&[], false, true, true, Always), [Once]);
         }
 
         #[test]
@@ -897,7 +1876,8 @@ mod tests {
             assert_eq!(view.iter().count(), 1);
             assert_eq!(view.owned_by("fs").count(), 1);
             assert_eq!(view.owned_by("other").count(), 0);
-            assert!(view.find(&key, SubjectAction::Read).is_none());
+            assert!(view.find(&key, SubjectAction::Read).is_some());
+            assert!(view.find(&key, SubjectAction::Network).is_none());
         }
     }
 }
