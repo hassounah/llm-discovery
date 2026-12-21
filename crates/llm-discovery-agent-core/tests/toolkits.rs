@@ -13,7 +13,8 @@ mod rows {
     use llm_discovery_agent_core::{
         Agent, AgentBuilder, AgentConfig, AgentEvent, BoxFuture, ChatRequest, Decision, DenyReason,
         FnTool, LoadVia, Message, TokenCounter, TokenEstimate, ToolCall, ToolError, ToolName,
-        ToolOutput, ToolResult, ToolSpec, ToolTraits, Toolkit, ToolkitConfig, Warning,
+        ToolOutput, ToolPolicy, ToolResult, ToolSpec, ToolTraits, Toolkit, ToolkitConfig,
+        ToolkitInfo, TurnContext, Verdict, Warning,
     };
     use serde_json::{Value, json};
 
@@ -21,12 +22,20 @@ mod rows {
 
     /// A spec that weighs a few thousand tokens, so a toolkit dwarfs the loader's own spec in budget rows.
     fn spec(tool: &str) -> ToolSpec {
-        ToolSpec::new(tool, "a tool ".repeat(600), json!({"type": "object"}))
+        sized_spec(tool, 600)
+    }
+
+    fn sized_spec(tool: &str, repeat: usize) -> ToolSpec {
+        ToolSpec::new(tool, "a tool ".repeat(repeat), json!({"type": "object"}))
     }
 
     fn counting(tool: &str, runs: &Arc<AtomicUsize>) -> FnTool<()> {
+        counting_with(spec(tool), runs)
+    }
+
+    fn counting_with(spec: ToolSpec, runs: &Arc<AtomicUsize>) -> FnTool<()> {
         let runs = Arc::clone(runs);
-        FnTool::<()>::new(spec(tool), move |_: Value, _cx| {
+        FnTool::<()>::new(spec, move |_: Value, _cx| {
             let runs = Arc::clone(&runs);
             async move {
                 runs.fetch_add(1, Ordering::SeqCst);
@@ -507,5 +516,132 @@ mod rows {
             1,
             "one count for the toolkit, however many turns load it"
         );
+    }
+
+    // L12 / L15 / L16 / X03 ------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn l12_base_tools_over_the_budget_leave_nothing_loadable() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m").reply(said("done"));
+        let config = ToolkitConfig::new().with_schema_budget(1);
+        let (model, b) = with_kits(model, &["alpha"], &runs, config);
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Warning(Warning::ToolBudgetExceeded { budget: 1, .. })
+        )));
+        assert!(tool_names(&model.requests()[0]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn l16_five_parallel_loads_meet_the_limit_of_four() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let names = ["a", "b", "c", "d", "e"];
+        let model = MockChatModel::new("m")
+            .reply(asks(
+                names.iter().map(|n| load(&format!("l_{n}"), n)).collect(),
+            ))
+            .reply(said("done"));
+        // light toolkits: five heavy ones would not fit the window the mock is assumed to have
+        let (model, mut b) = builder(model);
+        for name in names {
+            b = b.toolkit(
+                Toolkit::named(name, format!("the {name} toolkit"))
+                    .unwrap()
+                    .with_guide(format!("GUIDE of {name}"))
+                    .tool(counting_with(sized_spec(&format!("{name}_tool"), 2), &runs)),
+            );
+        }
+        let agent = b
+            .config(AgentConfig::new().with_toolkits(roomy()))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2, "{:?}", outcome(&events));
+        for n in &names[..4] {
+            assert!(answer_to(&requests[1], &format!("l_{n}")).starts_with("Loaded toolkit"));
+        }
+        assert_eq!(
+            answer_to(&requests[1], "l_e"),
+            "no more toolkits can be loaded in this turn (limit 4); continue with the loaded tools"
+        );
+        assert_eq!(loaded_events(&events).len(), 4);
+    }
+
+    /// A policy that hides what it is told to and allows every call.
+    struct Hiding {
+        tool: Option<&'static str>,
+        toolkit: Option<&'static str>,
+    }
+
+    impl ToolPolicy<()> for Hiding {
+        fn visible(&self, spec: &ToolSpec, _cx: &TurnContext<()>) -> bool {
+            self.tool != Some(spec.name.as_str())
+        }
+
+        fn toolkit_visible(&self, toolkit: &ToolkitInfo, _cx: &TurnContext<()>) -> bool {
+            self.toolkit != Some(toolkit.name.as_str())
+        }
+
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            Box::pin(std::future::ready(Verdict::Allow))
+        }
+    }
+
+    #[tokio::test]
+    async fn l15_a_policy_that_hides_the_loader_leaves_it_out() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m").reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .policy(Hiding {
+                tool: Some("load_toolkit"),
+                toolkit: None,
+            })
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        assert!(!tool_names(&model.requests()[0]).contains(&"load_toolkit".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn x03_a_hidden_toolkit_answers_like_a_missing_one() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![
+                load("hid", "secret"),
+                load("mis", "missing"),
+                use_tool("t", "secret_tool"),
+                use_tool("u", "nothing_tool"),
+            ]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha", "secret"], &runs, roomy());
+        let agent = b
+            .policy(Hiding {
+                tool: None,
+                toolkit: Some("secret"),
+            })
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        let hidden = answer_to(&requests[1], "hid");
+        let missing = answer_to(&requests[1], "mis");
+        assert_eq!(hidden.replace("secret", "missing"), missing);
+        let hidden_tool = answer_to(&requests[1], "t");
+        let missing_tool = answer_to(&requests[1], "u");
+        assert_eq!(
+            hidden_tool.replace("secret_tool", "nothing_tool"),
+            missing_tool
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 }
