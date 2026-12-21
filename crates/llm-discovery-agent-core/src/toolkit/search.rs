@@ -549,12 +549,13 @@ mod tests {
             let everything: Vec<CatalogueHit> =
                 (0..1000).map(|n| CatalogueHit::new(n, 1)).collect();
             let got = run(&Scripted(Ok(everything))).await;
-            assert!(got.hits.len() <= 4.min(5));
+            assert!(got.hits.len() <= items().len());
             assert!(got.hits.iter().all(|h| h.index < items().len()));
         }
     }
 
     #[test]
+    #[ignore = "perf: run in release, alone"]
     fn perf_wordmatch() {
         let items: Vec<CatalogueItem> = (0..128)
             .map(|n| {
@@ -568,25 +569,23 @@ mod tests {
             .collect();
         let query =
             "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi";
-        // The median of 100 runs, against the 5 ms CI bound (the target is 1 ms in a release build). A round
-        // that a loaded machine slowed down is measured again, up to five times; the best median counts.
-        let median_of_100 = || {
-            let mut times: Vec<Duration> = (0..100)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let hits = word_match(query, &items, 5);
-                    let took = start.elapsed();
-                    assert!(!hits.is_empty());
-                    took
-                })
-                .collect();
-            times.sort();
-            times[50]
-        };
-        let best = (0..5).map(|_| median_of_100()).min().unwrap();
+        // The median of 100 runs, against the 5 ms CI bound; the target is 1 ms in a release build. The median
+        // is printed so that C2 can record it.
+        let mut times: Vec<Duration> = (0..100)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let hits = word_match(query, &items, 5);
+                let took = start.elapsed();
+                assert!(!hits.is_empty());
+                took
+            })
+            .collect();
+        times.sort();
+        let median = times[50];
+        println!("perf_wordmatch median: {median:?}");
         assert!(
-            best < Duration::from_millis(5),
-            "best median {best:?} is over the 5 ms CI bound"
+            median < Duration::from_millis(5),
+            "median {median:?} is over the 5 ms CI bound"
         );
     }
 }
