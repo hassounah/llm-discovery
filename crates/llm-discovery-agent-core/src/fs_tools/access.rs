@@ -21,9 +21,10 @@ use crate::ids::ToolkitName;
 use crate::toolkit::Toolkit;
 
 /// The toolkit's one-line description (63 bytes).
-const DESCRIPTION: &str = "List, find, read, search and edit files in the allowed folders.";
+pub(super) const DESCRIPTION: &str =
+    "List, find, read, search and edit files in the allowed folders.";
 /// The toolkit's tags: the D173 maximum of eight.
-const TAGS: [&str; 8] = [
+pub(super) const TAGS: [&str; 8] = [
     "files", "folder", "find", "read", "write", "edit", "grep", "code",
 ];
 
@@ -299,13 +300,7 @@ impl FsAccess {
     #[allow(clippy::expect_used)] // TOOLKIT is a fixed, valid name; a test pins it.
     pub fn toolkit<C: Send + Sync + 'static>(&self) -> Toolkit<C> {
         let name = ToolkitName::new(TOOLKIT).expect("the fs toolkit name is valid");
-        let guide = format!(
-            "Your working directory is {}. Paths may be relative to it or absolute. \"~\", \"..\" and symbolic links \
-             are refused. Files outside the allowed folders need the user's approval, which the tool asks for. \
-             Secrets, build and start-up files, and this app's settings are always refused: tell the user instead \
-             of trying another path. Read a file before you edit it.",
-            self.sandbox().anchor().display()
-        );
+        let guide = super::guide(self.sandbox().anchor().display());
         Toolkit::new(name, DESCRIPTION)
             .with_tags(TAGS.iter().map(|t| (*t).to_owned()).collect())
             .with_guide(guide)

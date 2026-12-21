@@ -18,8 +18,9 @@ pub(super) const SNIFF_BYTES: usize = 8 << 10;
 pub(super) const REGEX_WINDOW: usize = 64 << 10;
 /// How much consecutive windows share, so a match that crosses an edge is found.
 pub(super) const REGEX_OVERLAP: usize = 4 << 10;
-/// The compiled-program limit of a regex (S-H5, D249).
-const REGEX_SIZE_LIMIT: usize = 256 << 10;
+/// The compiled-program limit of a regex (S-H5, D249): the TRD's ceiling of 1 MiB. At 256 KiB a Unicode `\w{1,n}`
+/// fits only to n = 5; at 1 MiB it fits to n = 20, and the ASCII form `(?-u:\w){1,n}` to n = 7,708 (F72's table).
+pub(super) const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// The lazy-DFA cache of one regex.
 const REGEX_DFA_LIMIT: usize = 1 << 21;
 /// The nesting depth of a regex.
@@ -334,7 +335,7 @@ impl RegexRefusal {
                 "invalid regex: Unicode classes such as \\p{...} are not supported; use \\w, \\d, \\s or [a-z] style classes"
             }
             RegexRefusal::TooBig => {
-                "invalid regex: the pattern is too large once compiled; use fewer or smaller repetitions"
+                "invalid regex: the pattern is too large once compiled; use fewer or smaller repetitions, or an ASCII class such as [A-Za-z0-9_] or (?-u:\\w) instead of \\w"
             }
             RegexRefusal::Other => {
                 "invalid regex: the syntax is not supported; use plain text (regex: false) or simpler syntax"
@@ -597,6 +598,47 @@ mod tests {
         assert!(find("needle$", &exact));
     }
 
+    /// The largest `n` for which `pattern(n)` compiles under `limit` bytes of program.
+    fn boundary(pattern: impl Fn(usize) -> String, limit: usize) -> usize {
+        let fits = |n: usize| {
+            RegexBuilder::new(&pattern(n))
+                .size_limit(limit)
+                .nest_limit(REGEX_NEST_LIMIT)
+                .build()
+                .is_ok()
+        };
+        let (mut lo, mut hi) = (0, 1 << 16);
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    #[test]
+    #[ignore = "measurement: prints the F72 table"]
+    fn measure_the_regex_size_boundaries() {
+        for (name, limit) in [
+            ("256 KiB", 256 << 10),
+            ("512 KiB", 512 << 10),
+            ("1 MiB", 1 << 20),
+        ] {
+            println!(
+                "{name}: \\w{{n}} {}, \\w{{1,n}} {}, [\\s\\S]{{n}} {}, (?-u:\\w){{1,n}} {}, [a-z]{{1,n}} {}, \\d{{1,n}} {}",
+                boundary(|n| format!("\\w{{{n}}}"), limit),
+                boundary(|n| format!("\\w{{1,{n}}}"), limit),
+                boundary(|n| format!("[\\s\\S]{{{n}}}"), limit),
+                boundary(|n| format!("(?-u:\\w){{1,{n}}}"), limit),
+                boundary(|n| format!("[a-z]{{1,{n}}}"), limit),
+                boundary(|n| format!("\\d{{1,{n}}}"), limit),
+            );
+        }
+    }
+
     #[test]
     fn regex_failures_are_classified_and_never_quote_the_pattern() {
         let nested = format!("{}a{}", "(".repeat(40), ")".repeat(40));
@@ -618,8 +660,7 @@ mod tests {
             assert_eq!(got, want, "{pattern}");
             assert!(!got.text().contains(pattern.as_str()), "{pattern}");
         }
-        // Ordinary patterns compile at the 256 KiB limit. (A Unicode `\w{1,50}` does not: it needs 4 MiB. B3
-        // measures the table of F72 and settles the limit; see the hand-off.)
+        // Ordinary patterns compile at the 1 MiB limit. (A Unicode `\w{1,50}` does not; F72 pins the table.)
         for ok in [
             "foo|bar",
             "^\\s*fn\\s+\\w+",

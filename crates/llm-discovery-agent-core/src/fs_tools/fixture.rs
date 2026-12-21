@@ -1,0 +1,73 @@
+//! A temp tree and a sandbox over it, for the unit rows of the tools.
+
+use std::fs;
+use std::path::PathBuf;
+
+use tempfile::TempDir;
+
+use super::access::FsLimits;
+use super::run::Stop;
+use crate::fs_sandbox::{Access, Sandbox};
+
+/// A temp folder `root` with the sandbox anchored in it.
+pub(super) struct Tree {
+    _tmp: TempDir,
+    pub(super) root: PathBuf,
+    pub(super) sandbox: Sandbox,
+}
+
+impl Tree {
+    /// An empty tree the sandbox may read and write.
+    pub(super) fn new() -> Self {
+        Self::with_access(Access::ReadWrite)
+    }
+
+    /// An empty tree the sandbox may only read.
+    pub(super) fn read_only() -> Self {
+        Self::with_access(Access::Read)
+    }
+
+    fn with_access(access: Access) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let sandbox = Sandbox::for_dir(&root, access).unwrap();
+        Self {
+            _tmp: tmp,
+            root,
+            sandbox,
+        }
+    }
+
+    /// A file with `content`, and the folders above it.
+    pub(super) fn put(&self, rel: &str, content: impl AsRef<[u8]>) {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// A file of one byte.
+    pub(super) fn file(&self, rel: &str) {
+        self.put(rel, b"x");
+    }
+
+    /// A folder.
+    pub(super) fn dir(&self, rel: &str) {
+        fs::create_dir_all(self.root.join(rel)).unwrap();
+    }
+
+    /// What a file holds now.
+    pub(super) fn read(&self, rel: &str) -> Vec<u8> {
+        fs::read(self.root.join(rel)).unwrap()
+    }
+}
+
+/// The default limits.
+pub(super) fn limits() -> FsLimits {
+    FsLimits::new()
+}
+
+/// A stop that nothing sets.
+pub(super) fn never() -> Stop {
+    Stop::never()
+}

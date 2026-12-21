@@ -17,5 +17,25 @@ repetition: invalid regex: a repetition such as {2,5}, *, + or ? is malformed
 bracket: invalid regex: a bracket or parenthesis is not closed or is malformed; to search for these characters as text, set regex: false
 escape: invalid regex: an escape such as \x is not valid; to search for a backslash as text, set regex: false
 unicode_class: invalid regex: Unicode classes such as \p{...} are not supported; use \w, \d, \s or [a-z] style classes
-too_big: invalid regex: the pattern is too large once compiled; use fewer or smaller repetitions
+too_big: invalid regex: the pattern is too large once compiled; use fewer or smaller repetitions, or an ASCII class such as [A-Za-z0-9_] or (?-u:\w) instead of \w
 other: invalid regex: the syntax is not supported; use plain text (regex: false) or simpler syntax
+
+# tool texts
+list_files empty: (empty folder)
+list_files cut: [truncated: the list is longer than the output limit; list a sub-folder, or use find_files]
+list_files limit: [truncated: the limit of 200 entries was reached, so there may be more; list a sub-folder, or use find_files]
+list_files handles: [stopped descending: too many folders at once; list a sub-folder, or use find_files]
+search_text pattern: pattern must be between 1 and 256 bytes
+search_text too slow: [stopped: the pattern is too slow on this input; use plain text (regex: false), a simpler pattern, or a narrower path or glob]
+search_text parts: ; a line over 64 KiB was searched in parts
+read_file binary: binary file; it cannot be shown as text
+read_file lossy: [note: the file is not valid UTF-8; invalid bytes are shown as �]
+read_file line cut: … [line cut]
+write_file executable:  It stays executable.
+write_file unconfirmed:  It is written, but the system could not confirm it is on disk.
+edit_file not found: the text to replace was not found; read the file again and copy the text exactly, including spaces and line ends
+edit_file crlf:  (the file uses \r\n line ends)
+edit_file many: the text to replace appears 2 times; include more of the surrounding lines so it appears once, or set replace_all: true
+edit_file not utf8: the file is not valid UTF-8; edit_file only edits text files
+edit_file file too large: the file is larger than 2 MiB; edit_file cannot read it
+edit_file result too large: the edited file would be larger than 2 MiB; make a smaller change
