@@ -1054,6 +1054,75 @@ mod rows {
         assert!(loaded_events(&events).is_empty());
     }
 
+    /// A policy that asks about every call of the loader.
+    struct AsksForLoads;
+
+    impl ToolPolicy<()> for AsksForLoads {
+        fn check<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let verdict = if call.name == "load_toolkit" {
+                Verdict::ask("a load")
+            } else {
+                Verdict::Allow
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+
+    /// Y20: an `ApproveWith` that rewrites the loader's `name` to a gated toolkit does not carry the first
+    /// approval over: the floor is read again, the approver is asked about the new name, and a second rewrite
+    /// that still needs a floor is denied.
+    #[tokio::test]
+    async fn y20_approve_with_rewrite_to_gated_toolkit_reasks_the_approver() {
+        for second_rewrites in [false, true] {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let questions = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = Arc::clone(&questions);
+            let model = MockChatModel::new("m")
+                .reply(asks(vec![load("l", "free")]))
+                .reply(said("done"));
+            let (_model, b) = builder(model);
+            let agent = b
+                .toolkit(kit("free", &runs))
+                .toolkit(kit("gated", &runs).with_load_approval(true))
+                .config(AgentConfig::new().with_toolkits(roomy()))
+                .policy(AsksForLoads)
+                .approver(ApproverFn::<()>::new(move |request, _cx| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        let mut log = log.lock().unwrap();
+                        log.push(request.detail.map(|d| d.subjects()[0].label().to_owned()));
+                        if log.len() == 1 || second_rewrites {
+                            ApprovalDecision::approve_with(json!({"name": "gated"}))
+                        } else {
+                            ApprovalDecision::approve()
+                        }
+                    }
+                }))
+                .build()
+                .unwrap();
+            let events = ask(&agent, "go").await;
+            let log = questions.lock().unwrap();
+            assert_eq!(log.len(), 2, "second_rewrites={second_rewrites}: {log:?}");
+            assert_eq!(log[1].as_deref(), Some("gated"));
+            let loaded = loaded_events(&events);
+            if second_rewrites {
+                assert!(loaded.is_empty(), "{loaded:?}");
+                assert!(matches!(
+                    finished(&events, "l").decision,
+                    Decision::Denied { .. }
+                ));
+            } else {
+                assert_eq!(loaded.len(), 1);
+                assert_eq!(loaded[0].0, "gated");
+            }
+        }
+    }
+
     /// X06: injected text that makes the model call `load_toolkit` for a gated toolkit still needs a person:
     /// the approver is asked, denies, and nothing is loaded.
     #[tokio::test]

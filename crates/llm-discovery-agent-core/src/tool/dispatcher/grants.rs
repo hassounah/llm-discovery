@@ -363,6 +363,79 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                             }
                             _ => {}
                         }
+                        // the floor is read again from the rewritten arguments: an approval of one toolkit is
+                        // not an approval of another. A floor the first approval did not cover is asked once
+                        // more with its own detail, and a second rewrite is denied.
+                        let wider = self.floor_for(entry, &arguments, env.state).filter(|new| {
+                            floor
+                                .as_ref()
+                                .is_none_or(|old| old.subject.key() != new.subject.key())
+                        });
+                        if let Some(new_floor) = wider {
+                            let covered = new_floor.grantable
+                                && (admitting.iter().any(|g| g.key() == new_floor.subject.key())
+                                    || view.as_ref().is_some_and(|view| {
+                                        view.find(new_floor.subject.key(), SubjectAction::Other)
+                                            .is_some()
+                                    }));
+                            if covered {
+                                if let Some(live) = view.as_ref().and_then(|view| {
+                                    view.find(new_floor.subject.key(), SubjectAction::Other)
+                                }) && admitting.is_empty()
+                                {
+                                    obs::grant_used(live.scope(), live.key());
+                                    admitting = vec![live.clone()];
+                                }
+                            } else {
+                                let again = self.asked_detail(
+                                    None,
+                                    Some(&new_floor),
+                                    view.as_ref(),
+                                    entry,
+                                    env,
+                                );
+                                let (second, second_id) = self
+                                    .ask(
+                                        approver,
+                                        &rewritten,
+                                        FLOOR_REASON,
+                                        again.as_ref(),
+                                        entry,
+                                        env,
+                                    )
+                                    .await?;
+                                match second {
+                                    ApprovalDecision::Approve
+                                    | ApprovalDecision::ApproveFor { .. } => {
+                                        admitting = self
+                                            .record(
+                                                again.as_ref(),
+                                                GrantScope::Once,
+                                                &second_id,
+                                                entry,
+                                                env,
+                                            )
+                                            .await;
+                                    }
+                                    ApprovalDecision::Deny { reason, .. } => {
+                                        env.state.remember_denied(key.to_owned());
+                                        return Err(unrun(
+                                            call.clone(),
+                                            DenyReason::approver(&reason),
+                                        ));
+                                    }
+                                    _ => {
+                                        env.state.remember_denied(key.to_owned());
+                                        return Err(unrun(
+                                            call.clone(),
+                                            DenyReason::policy(
+                                                "the rewritten call needs another approval",
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         decision = Decision::rewritten(arguments.clone());
                         run_arguments = arguments;
                     }
