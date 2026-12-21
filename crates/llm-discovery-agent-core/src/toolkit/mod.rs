@@ -62,6 +62,8 @@ pub struct Toolkit<C = ()> {
     tools: Vec<Arc<dyn Tool<C>>>,
     load_approval: bool,
     requires_policy: bool,
+    /// Called at every turn start with the session store's location; the fs toolkit protects its folder here.
+    on_turn_start: Option<crate::agent::TurnStartHook>,
 }
 
 impl<C> Clone for Toolkit<C> {
@@ -74,6 +76,7 @@ impl<C> Clone for Toolkit<C> {
             tools: self.tools.clone(),
             load_approval: self.load_approval,
             requires_policy: self.requires_policy,
+            on_turn_start: self.on_turn_start.clone(),
         }
     }
 }
@@ -104,7 +107,23 @@ impl<C: Send + Sync + 'static> Toolkit<C> {
             tools: Vec::new(),
             load_approval: false,
             requires_policy: false,
+            on_turn_start: None,
         }
+    }
+
+    /// Sets the hook `build()` installs for the agent: it runs at every turn start with the session store's
+    /// location, and an error from it makes the toolkit refuse its work (P-SEC-M2). Crate-private: only the fs
+    /// toolkit uses it.
+    #[cfg_attr(not(feature = "fs-tools"), allow(dead_code))]
+    #[must_use]
+    pub(crate) fn with_turn_start(mut self, hook: crate::agent::TurnStartHook) -> Self {
+        self.on_turn_start = Some(hook);
+        self
+    }
+
+    /// The turn-start hook this toolkit carries, if any.
+    pub(crate) fn turn_start_hook(&self) -> Option<crate::agent::TurnStartHook> {
+        self.on_turn_start.clone()
     }
 
     /// `Toolkit::new(ToolkitName::new(name)?, description)` in one step (UX-M9). Every other limit is checked by
@@ -480,6 +499,17 @@ mod rows {
     fn k04_a_toolkit_is_neither_serialize_nor_deserialize() {
         static_assertions::assert_not_impl_any!(Toolkit<()>: Serialize, serde::de::DeserializeOwned);
         static_assertions::assert_impl_all!(Toolkit<()>: Send, Sync, Clone);
+    }
+
+    // K10: a toolkit carries its turn-start hook through a clone, and has none unless one is set.
+    #[test]
+    fn k10_a_toolkit_carries_its_turn_start_hook() {
+        let plain = Toolkit::<()>::named("git", "d").unwrap();
+        assert!(plain.turn_start_hook().is_none());
+        let hook: crate::agent::TurnStartHook = Arc::new(|_| Ok(()));
+        let kit = plain.with_turn_start(hook);
+        assert!(kit.turn_start_hook().is_some());
+        assert!(kit.clone().turn_start_hook().is_some());
     }
 
     // K09: `named` builds from text.

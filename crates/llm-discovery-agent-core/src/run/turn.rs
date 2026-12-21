@@ -1076,7 +1076,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }
             self.write(record).await.map_err(Ending::Fail)?;
         }
-        // the three frozen calls for toolkits and grants (§3.8); each is inert until A3, AP2 and B4 write it
+        // every registered toolkit's turn-start hook runs for a bound session. A failing hook has already warned
+        // (once) and put its toolkit in the refusing state, which is where it fails closed (P-SEC-M2); the turn
+        // itself goes on, so a model that needs no fs tool still answers
         let bound = self.binding.as_ref().map(|b| b.session.store_location());
         let _protected = toolkits::run_turn_start(&self.agent, bound);
         self.hold_run_seeds(input.grants).await;

@@ -759,9 +759,44 @@ mod rows {
         for (n, name) in names.iter().enumerate() {
             let text = answer_to(&requests[1], &format!("h{n}"));
             assert!(text.contains(name), "{text}");
+            assert!(
+                !text.contains("find_tools"),
+                "plain text without search: {text}"
+            );
         }
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         let _ = ToolName::new("x");
+    }
+
+    /// X08, with `find_tools` offered: the same hallucinated names get the search tail, and nothing runs.
+    #[tokio::test]
+    async fn x08b_hallucinated_names_get_the_search_tail_when_find_tools_is_offered() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let names = ["read", "readFile", "fs.read_file", "fs__read_file"];
+        let model = MockChatModel::new("m")
+            .reply(asks(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(n, name)| use_tool(&format!("h{n}"), name))
+                    .collect(),
+            ))
+            .reply(said("done"));
+        let config = ToolkitConfig::new().with_search(SearchOffer::Always);
+        let (model, b) = with_kits(model, &["alpha"], &runs, config);
+        let agent = b.build().unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(tool_names(&requests[0]).contains(&"find_tools".to_owned()));
+        for (n, name) in names.iter().enumerate() {
+            let text = answer_to(&requests[1], &format!("h{n}"));
+            assert!(text.contains(name), "{text}");
+            assert!(
+                text.ends_with("to find other tools, call find_tools"),
+                "{text}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
     // L13 / L18 -------------------------------------------------------------------------------------------

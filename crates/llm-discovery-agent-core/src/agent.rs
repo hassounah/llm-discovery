@@ -431,8 +431,9 @@ pub(crate) struct AgentInner<C> {
     pub(crate) catalogue_search: Option<Arc<dyn CatalogueSearch<C>>>,
     /// The grant state: the standing set, the sink, the mode and the id counter (P-SEC-H1).
     pub(crate) grants: Arc<GrantState>,
-    /// Runs at every turn start with the session store's location; fails closed (P-SEC-M2).
-    pub(crate) turn_start: Option<TurnStartHook>,
+    /// What the registered toolkits run at every turn start with the session store's location; fails closed
+    /// (P-SEC-M2). Collected from the toolkits at `build()`.
+    pub(crate) turn_start: Vec<TurnStartHook>,
     /// What each toolkit's schemas cost per counter, counted once per (toolkit, counter) (§3.9, D262).
     pub(crate) cost_memo: budget::CostMemo,
 }
@@ -724,7 +725,6 @@ pub struct AgentBuilder<C = ()> {
     grant_sink: Option<Arc<dyn GrantSink>>,
     grant_seeds: Vec<Grant>,
     standing_mode: StandingGrants,
-    turn_start: Option<TurnStartHook>,
 }
 
 /// What the shortcut setters of the builder ask for. They are kept apart from the configuration and applied over
@@ -803,7 +803,6 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
             grant_sink: None,
             grant_seeds: Vec::new(),
             standing_mode: StandingGrants::default(),
-            turn_start: None,
         }
     }
 
@@ -890,9 +889,9 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         let fallback: Arc<dyn ToolPolicy<C>> =
             self.policy.take().unwrap_or_else(|| Arc::new(AllowAll));
         self.policy = Some(Arc::new(access.policy().with_fallback(fallback)));
-        // every turn protects the session store's folder before any tool runs (D255)
-        self.turn_start = Some(access.turn_start_hook());
-        self.toolkit(access.toolkit())
+        // every turn protects the session store's folder before any tool runs (D255); the toolkit carries the hook,
+        // so an app that registers the toolkit by hand gets it too
+        self.toolkit(access.toolkit().with_turn_start(access.turn_start_hook()))
     }
 
     /// Sets the sink that receives every Session and Always grant and every revoke (D245). Without one,
@@ -1152,6 +1151,11 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         check_windows(&self.pool, context.as_ref())?;
         warn_unbounded(&self.config);
         let redactor = Arc::new(redactor);
+        let turn_start: Vec<TurnStartHook> = self
+            .toolkits
+            .iter()
+            .filter_map(Toolkit::turn_start_hook)
+            .collect();
         let dispatcher = Arc::new(
             ToolDispatcher::new(
                 &self.tools,
@@ -1189,7 +1193,7 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                 toolkits: self.toolkits,
                 catalogue_search: self.catalogue_search,
                 grants,
-                turn_start: self.turn_start,
+                turn_start,
                 cost_memo: budget::CostMemo::default(),
             }),
         })

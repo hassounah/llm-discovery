@@ -463,18 +463,20 @@ impl<C: Send + Sync + 'static> Turn<C> {
 /// warn that a store is unprotected). `Some(location)` is the bound session's store location, itself `None` for a
 /// store with none.
 pub(super) fn run_turn_start<C>(agent: &AgentInner<C>, bound: Option<Option<&Path>>) -> bool {
-    call_turn_start(agent.turn_start.as_ref(), bound)
+    call_turn_start(&agent.turn_start, bound)
 }
 
-/// The body of [`run_turn_start`], on the hook alone.
-fn call_turn_start(
-    hook: Option<&crate::agent::TurnStartHook>,
-    bound: Option<Option<&Path>>,
-) -> bool {
-    match (hook, bound) {
-        (Some(hook), Some(location)) => hook(location).is_ok(),
-        _ => true,
+/// The body of [`run_turn_start`], on the hooks alone. Every hook runs (one failing does not skip the next);
+/// the result is `false` when any of them failed.
+fn call_turn_start(hooks: &[crate::agent::TurnStartHook], bound: Option<Option<&Path>>) -> bool {
+    let Some(location) = bound else {
+        return true;
+    };
+    let mut all_ok = true;
+    for hook in hooks {
+        all_ok &= hook(location).is_ok();
     }
+    all_ok
 }
 
 /// Seeds the grants a sessionless run brings with `TurnInput::with_grants` (D244). They are held for this run
@@ -790,15 +792,19 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             });
-            assert!(call_turn_start(Some(&hook), None));
+            let hooks = [hook];
+            assert!(call_turn_start(&hooks, None));
             assert_eq!(calls.load(Ordering::Relaxed), 0);
-            assert!(call_turn_start(Some(&hook), Some(None)));
-            assert!(call_turn_start(Some(&hook), Some(Some(Path::new("/s")))));
+            assert!(call_turn_start(&hooks, Some(None)));
+            assert!(call_turn_start(&hooks, Some(Some(Path::new("/s")))));
             assert_eq!(calls.load(Ordering::Relaxed), 2);
-            assert!(call_turn_start(None, Some(None)));
+            assert!(call_turn_start(&[], Some(None)));
+            // a failing hook is reported, and does not stop the next one from running
             let failing: crate::agent::TurnStartHook =
                 Arc::new(|_| Err(crate::agent::FsProtectError("no")));
-            assert!(!call_turn_start(Some(&failing), Some(None)));
+            let both = [failing, hooks[0].clone()];
+            assert!(!call_turn_start(&both, Some(None)));
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
         }
 
         /// S09: equal `idle_turns`: the earliest loaded is evicted.

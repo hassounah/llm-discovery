@@ -438,6 +438,18 @@ impl ToolResult {
             }
             Self::Error { error } => {
                 let text = match error {
+                    ToolError::UnknownTool {
+                        available,
+                        search: Some(search),
+                        ..
+                    } => render(
+                        &notices.unknown_tool_search,
+                        &[
+                            ("name", &echo(&call.name)),
+                            ("available", &available.join(", ")),
+                            ("search", search),
+                        ],
+                    ),
                     ToolError::UnknownTool { available, .. } => render(
                         &notices.unknown_tool,
                         &[
@@ -482,6 +494,10 @@ pub enum ToolError {
         /// The offered names: sanitized, at most 32 names and 1 KiB.
         #[serde(default)]
         available: Vec<String>,
+        /// The name of the search tool when it was offered in that step: the model's text then ends with the
+        /// `unknown_tool_search` tail (D181). Absent when it was not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
     },
     /// The arguments do not match the schema.
     #[non_exhaustive]
@@ -531,7 +547,22 @@ impl ToolError {
             }
             available.push(shown);
         }
-        Self::UnknownTool { available }
+        Self::UnknownTool {
+            available,
+            search: None,
+        }
+    }
+
+    /// An unknown tool in a step that offers the search tool `search`: the text points the model at it (D181).
+    #[must_use]
+    pub fn unknown_tool_with_search<S: AsRef<str>>(offered: &[S], search: &str) -> Self {
+        match Self::unknown_tool(offered) {
+            Self::UnknownTool { available, .. } => Self::UnknownTool {
+                available,
+                search: Some(echo(search)),
+            },
+            other => other,
+        }
     }
 
     /// Arguments that do not decode; the reason is sanitized and capped.
@@ -935,17 +966,17 @@ mod tests {
     #[test]
     fn unknown_tool_lists_are_sanitized_and_bounded() {
         let many: Vec<String> = (0..100).map(|n| format!("tool_{n}")).collect();
-        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&many) else {
+        let ToolError::UnknownTool { available, .. } = ToolError::unknown_tool(&many) else {
             unreachable!("unknown tool")
         };
         assert_eq!(available.len(), MAX_AVAILABLE_NAMES);
         let long: Vec<String> = (0..32).map(|n| format!("{n}{}", "x".repeat(60))).collect();
-        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&long) else {
+        let ToolError::UnknownTool { available, .. } = ToolError::unknown_tool(&long) else {
             unreachable!("unknown tool")
         };
         let total: usize = available.iter().map(|n| n.len() + 2).sum();
         assert!(total <= MAX_AVAILABLE_BYTES && available.len() < 32);
-        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&["a\u{1b}[31mb\n"])
+        let ToolError::UnknownTool { available, .. } = ToolError::unknown_tool(&["a\u{1b}[31mb\n"])
         else {
             unreachable!("unknown tool")
         };

@@ -86,6 +86,8 @@ pub(crate) struct DispatchConfig {
     loader: String,
     /// The toolkit loader's name (`ToolkitConfig::loader_name`).
     toolkit_loader: String,
+    /// The search tool's name (`ToolkitConfig::search_name`).
+    toolkit_search: String,
     gating: ToolGating,
     notices: Arc<Notices>,
     redact_content: bool,
@@ -104,6 +106,7 @@ impl DispatchConfig {
             approval: config.approval.clone(),
             loader: config.skills.tool_name.as_str().to_owned(),
             toolkit_loader: config.toolkits.loader_name.as_str().to_owned(),
+            toolkit_search: config.toolkits.search_name.as_str().to_owned(),
             gating: config.skills.gating.clone(),
             notices: Arc::new(config.notices.clone()),
             redact_content,
@@ -856,10 +859,16 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             }
             // unknown, hidden and gated-out tools get one text, listing what is offered (D26)
             let names: Vec<&str> = env.offered.specs.iter().map(|s| s.name.as_str()).collect();
+            // when the search tool is offered in this step the text also points the model at it (D181)
+            let error = if env.offered.contains(&self.config.toolkit_search) {
+                ToolError::unknown_tool_with_search(&names, &self.config.toolkit_search)
+            } else {
+                ToolError::unknown_tool(&names)
+            };
             return Admission::Done(ToolExchange::new(
                 call,
                 Decision::denied(DenyReason::Hidden),
-                ToolResult::error(ToolError::unknown_tool(&names)),
+                ToolResult::error(error),
                 Duration::ZERO,
             ));
         };
