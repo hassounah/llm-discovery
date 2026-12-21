@@ -72,25 +72,8 @@ impl<C: Send + Sync + 'static> FnTool<C> {
         A: DeserializeOwned + Send + 'static,
         F: Fn(A, &C) -> Result<ToolOutput, ToolError> + Send + Sync + 'static,
     {
-        let f = Arc::new(f);
-        let handler = move |call: ToolCall,
-                            cx: ToolContext<C>|
-              -> BoxFuture<'static, Result<ToolOutput, ToolError>> {
-            let f = Arc::clone(&f);
-            Box::pin(async move {
-                let args = decode_arguments::<A>(&call)?;
-                tokio::task::spawn_blocking(move || {
-                    crate::worker::off_the_workers(|| f(args, cx.app()))
-                })
-                .await
-                .unwrap_or_else(|_| Err(ToolError::failed(TOOL_FAILED)))
-            })
-        };
-        Self {
-            spec,
-            traits: ToolTraits::default(),
-            handler: Box::new(handler),
-        }
+        // the same runner, with a token the closure does not look at
+        Self::blocking_cancellable(spec, move |args, app, _token| f(args, app))
     }
 
     /// A tool from a sync closure that also gets the call's cancel token, run on `spawn_blocking` (G7, D192).

@@ -2700,6 +2700,36 @@ mod rows {
         assert_eq!(*asked.lock().unwrap(), ["alpha"]);
     }
 
+    /// P03b: two parallel `load_skill` calls for one skill leave the model with the toolkit or the hint line, never
+    /// with neither (the reservation of an undelivered call is given back).
+    #[tokio::test]
+    async fn p03b_parallel_loads_of_one_skill_leave_the_toolkit_or_the_hint() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![
+                load_skill("s1", "review"),
+                load_skill("s2", "review"),
+            ]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .skills(needing(SkillTrust::Trusted, &["alpha_tool"]))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let requests = model.requests();
+        let delivered = ["s1", "s2"]
+            .iter()
+            .map(|id| answer_to(&requests[1], id))
+            .find(|text| text.contains("BODY-OF-REVIEW"))
+            .expect("one call gets the body");
+        let loaded = loaded_events(&events).len() == 1;
+        assert!(
+            loaded || delivered.contains(HINT_ALPHA),
+            "neither the toolkit nor the hint: {delivered}"
+        );
+    }
+
     /// P04: an untrusted skill loads nothing; the hint line is after the body, outside the fence.
     #[tokio::test]
     async fn p04_an_untrusted_skill_gets_the_hint_line_outside_the_fence() {

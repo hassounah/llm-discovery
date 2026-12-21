@@ -834,6 +834,22 @@ mod tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicU32, Ordering};
 
+        #[cfg(feature = "file-store")]
+        use llm_discovery_client::mock::MockChatModel;
+        #[cfg(feature = "file-store")]
+        use llm_discovery_client::{AiMessage, ChatResponse, FinishReason};
+
+        #[cfg(feature = "file-store")]
+        use crate::outcome::UsageTotals;
+        #[cfg(feature = "file-store")]
+        use crate::session::{HistoryStore, NewRecord, Session};
+        #[cfg(feature = "file-store")]
+        use crate::testing::tool_named;
+        #[cfg(feature = "file-store")]
+        use crate::toolkit::{Toolkit, ToolkitConfig};
+        #[cfg(feature = "file-store")]
+        use crate::{Agent, AgentConfig, AgentEvent, FileStore, ModelPool};
+
         /// B4 (lead): a run with no session never calls the turn-start hook, so it cannot warn that a store is
         /// unprotected; a bound session calls it with its location (itself `None` for a store with none).
         #[tokio::test]
@@ -904,17 +920,9 @@ mod tests {
 
         /// S18 (turn end): a `turn_end` whose snapshot would pass the record cap is written without it, with
         /// `SnapshotDropped`; the turn does not fail, and the next restore uses the snapshot before it.
+        #[cfg(feature = "file-store")]
         #[tokio::test]
         async fn s18_a_snapshot_over_the_cap_is_dropped_and_the_turn_goes_on() {
-            use llm_discovery_client::mock::MockChatModel;
-            use llm_discovery_client::{AiMessage, ChatResponse, FinishReason};
-
-            use crate::outcome::UsageTotals;
-            use crate::session::{HistoryStore, NewRecord, Session};
-            use crate::testing::tool_named;
-            use crate::toolkit::{Toolkit, ToolkitConfig};
-            use crate::{Agent, AgentConfig, AgentEvent, FileStore, ModelPool};
-
             let long = |n: usize| format!("toolkit_with_a_long_name_{n:02}");
             let dir = tempfile::tempdir().unwrap();
             let id = crate::ids::SessionId::new("s18").unwrap();

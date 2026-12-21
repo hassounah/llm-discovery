@@ -329,11 +329,20 @@ impl LoadStore {
         }
     }
 
-    /// Whether `name` is loaded now or reserved by a call of this step.
-    pub(crate) fn is_loaded_or_pending(&self, name: &ToolkitName) -> bool {
+    /// Whether `name` is loaded now, or reserved by the call `call_id` itself (a load the skill's call already
+    /// made). A reservation of another call does not count: that call may not be delivered.
+    pub(crate) fn is_loaded_or_held_by(&self, name: &ToolkitName, call_id: &str) -> bool {
         let state = self.lock();
         state.loaded.iter().any(|l| l.name == *name)
-            || state.pending.iter().any(|p| p.name == *name)
+            || state
+                .pending
+                .iter()
+                .any(|p| p.name == *name && p.call_id == call_id)
+    }
+
+    /// Whether a call of this step holds a reservation for `name`.
+    pub(crate) fn is_reserved(&self, name: &ToolkitName) -> bool {
+        self.lock().pending.iter().any(|p| p.name == *name)
     }
 
     /// Reserves the toolkit `name` for the load of `skill` under the skill call's `call_id` (D185). It is the same

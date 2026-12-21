@@ -44,6 +44,10 @@ const INVALID_NAME: &str =
 /// the part that is cut.
 const FENCE_SLACK: usize = 2048;
 
+/// The room above that for the toolkit hint lines after a body (about 130 bytes each), so a body near its limit
+/// does not push the hints over the output cap.
+const HINT_SLACK: usize = 4096;
+
 /// One skill body that `load_skill` handed out in a step: the loop turns it into `SkillLoaded`, marks the tool
 /// message's origin and writes `skill: Some(name)` on its record.
 #[derive(Debug, Clone)]
@@ -210,11 +214,15 @@ impl SkillRun {
             }
             seen.push(&info.name);
             if !link.store.is_catalogued(info.name.as_str())
-                || link.store.is_loaded_or_pending(&info.name)
+                || link.store.is_loaded_or_held_by(&info.name, call_id)
             {
                 continue;
             }
-            let loaded = (link.gate)(skill, trust, info)
+            // a toolkit another call of this step holds is not ours to count on: that call may not be delivered,
+            // and the reservation is then given back, so the hint is given
+            let held_elsewhere = link.store.is_reserved(&info.name);
+            let loaded = !held_elsewhere
+                && (link.gate)(skill, trust, info)
                 && match link
                     .store
                     .reserve_for_skill(&info.name, call_id, &skill.name)
@@ -448,7 +456,7 @@ impl<C> Tool<C> for LoadSkillTool {
             .with_untrusted_output(false)
             .with_read_only(true)
             .with_parallel_safe(true)
-            .with_output_cap(OutputCap::new(MAX_SKILL_BYTES + FENCE_SLACK))
+            .with_output_cap(OutputCap::new(MAX_SKILL_BYTES + FENCE_SLACK + HINT_SLACK))
     }
 
     fn call(
