@@ -1962,6 +1962,36 @@ fn h91_the_path_form_of_always_eligible_matches_the_dir_form() {
     assert!(!sandbox.path_always_eligible(&fx.outside.path().join(".")));
 }
 
+/// H91 (more): a path with a trailing slash is judged like the same path without it, a non-UTF-8 path is never
+/// eligible, and a link is judged as written (the caller passes the canonical form).
+#[test]
+fn h91_trailing_slash_non_utf8_and_link_paths() {
+    let fx = Fx::new();
+    fs::create_dir_all(fx.root.path().join("plain")).unwrap();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let plain = fx.root.path().join("plain");
+    let slashed = PathBuf::from(format!("{}/", plain.display()));
+    assert_eq!(
+        sandbox.path_always_eligible(&slashed),
+        sandbox.path_always_eligible(&plain)
+    );
+    let home = PathBuf::from(format!("{}/", fx.home.path().display()));
+    assert!(!sandbox.path_always_eligible(&home));
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = fx.outside.path().join(OsStr::from_bytes(b"caf\xe9"));
+        assert!(!sandbox.path_always_eligible(&bad));
+        // as written: a link to home is not home, so the text alone says it is eligible
+        let link = fx.outside.path().join("to-home");
+        std::os::unix::fs::symlink(fx.home.path(), &link).unwrap();
+        assert!(sandbox.path_always_eligible(&link));
+        let dir = CanonicalDir::new(&link).unwrap();
+        assert!(!sandbox.always_eligible(&dir));
+    }
+}
+
 #[test]
 fn h91_the_path_form_makes_no_system_call() {
     let fx = Fx::new();
@@ -2027,6 +2057,13 @@ fn h92_with_protected_adds_one_dir_and_keeps_the_rest() {
             "{rel}"
         );
     }
+    // The same dir again adds nothing.
+    let again = derived.with_protected(&fx.root.path().join("app")).unwrap();
+    assert_eq!(again.inner.protected.len(), derived.inner.protected.len());
+    assert_eq!(
+        derived.inner.protected.len(),
+        original.inner.protected.len() + 1
+    );
     // Other dirs are not affected, and the original is unchanged.
     assert!(derived.open_file(&path("open/f")).is_ok());
     assert!(original.open_file(&path("app/sub/f")).is_ok());

@@ -123,6 +123,12 @@ does not depend on an earlier read (on Windows it moves the position, so do not 
 A [`SandboxDir`] opens its own children with `open_dir` and `open_file`. A child name is one plain name: it is
 checked and denied before anything is opened, and a child on another mounted file system is not opened.
 
+A child name that starts with `~` is a plain name here: a [`SandboxDir`] child is never expanded, so `~notes` is
+the file `~notes`. Only a path the model writes whole is refused as `Tilde`, and a listing prints such a child at
+the top of an anchor-relative listing as `./~name`, so the printed path can be passed back unchanged. A child
+name with a colon is refused as `Colon` on every platform, so a listing never shows a name that Windows cannot
+hold.
+
 # Common refusals
 
 Every refusal reads `<input>: refused, <reason>. <next step>.` where `<input>` is the model's own text, escaped
@@ -365,13 +371,23 @@ What the sandbox does not close:
     edit. `Expect::Unchanged` cannot see a rewrite in the same tick at the same size (see the threat model).
 15. **Persist "always" as data.** An "always" answer is an entry: store `dir().path()` and `access()` as text
     (`Access::as_str` gives `read` or `read_write`), and on load call [`CanonicalDir::new`] on the path, map the
-    text back with a `match` of your own (an unknown text is "forget it"), and call `with_entry` with
+    text back with `str::parse::<Access>()` (it accepts exactly those two names; an error is "forget it"), and call `with_entry` with
     `AllowedEntry::new(dir, access)`. Treat a [`SandboxBuildError`] on load (the folder is gone, or is now
     denied, or its path is not UTF-8 and so is not an entry to keep) as "forget this entry", and log it. Do not store a [`Grant`]: it is valid for one sandbox only.
 16. **Retry by class.** [`SandboxError::class`] tells a retry loop what to do: `Retryable` kinds can be shown to
     the model so it tries again; a `Refusal` is final for that request; a `Bug` goes to the developer. Show the
     text to the model in every case.
-17. **`~/bin` and `.local/bin`.** A write under the `bin` folder of home, or under `.local/bin`, is denied as
+17. **Judge a seeded folder without opening it.** [`Sandbox::path_always_eligible`] gives the answer of
+    [`Sandbox::always_eligible`] for a canonical absolute **path**, from its text alone and with no system call.
+    A relative path, a path that is not UTF-8, and a path with a `.` or `..` component are never eligible. Pass
+    the canonical form: a link is judged as written.
+18. **Protect a folder after build.** [`Sandbox::with_protected`] returns a derived sandbox with one more protected
+    folder (the session store's, for example) by the rule of `SandboxBuilder::protect`; this sandbox is
+    unchanged, and the same folder twice adds nothing. Reading, writing and listing under it are then denied.
+19. **Tell the person about hard links.** A read of a file with more than one hard link is allowed, because
+    package stores use them. [`SandboxFile::link_count`] gives the count (`None` on Windows) so the app can show a
+    note; it is not an error, and the model is not told.
+20. **`~/bin` and `.local/bin`.** A write under the `bin` folder of home, or under `.local/bin`, is denied as
     `AutoRun`, because a file there runs when the user types its name. They are never offered as "always".
 
 # What an app cannot do

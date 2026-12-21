@@ -16,7 +16,12 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
+#[cfg(not(unix))]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags};
 
 use super::EntryKind;
 use super::build_error::SandboxBuildError;
@@ -331,7 +336,6 @@ pub(super) mod probe {
         record(Call::OpenDirIdentity, path);
         #[cfg(unix)]
         {
-            use rustix::fs::{Mode, OFlags};
             let fd = rustix::fs::open(
                 path,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -341,7 +345,6 @@ pub(super) mod probe {
         }
         #[cfg(not(unix))]
         {
-            use std::os::windows::fs::MetadataExt;
             let meta = std::fs::metadata(path)?;
             if !meta.is_dir() {
                 return Err(io::Error::from(io::ErrorKind::NotADirectory));
@@ -400,6 +403,12 @@ pub(super) mod counter {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
 
     use tempfile::TempDir;
 
@@ -427,7 +436,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_identity_comes_from_the_opened_fd() {
-        use std::os::unix::fs::MetadataExt;
         let (_guard, real) = tmp();
         let dir = CanonicalDir::new(&real).unwrap();
         let meta = std::fs::metadata(&real).unwrap();
@@ -521,8 +529,6 @@ mod tests {
     #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn a_non_utf8_canonical_path_is_refused() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let (_guard, real) = tmp();
         let bad = real.join(OsStr::from_bytes(b"caf\xe9"));
         std::fs::create_dir(&bad).unwrap();

@@ -550,7 +550,13 @@ impl Sandbox {
     pub fn with_protected(&self, dir: &std::path::Path) -> Result<Sandbox, SandboxBuildError> {
         let added = protect_one(dir)?;
         let mut protected = self.inner.protected.to_vec();
-        protected.push(added);
+        // the same dir twice adds nothing: repeated calls must not grow the set
+        if !protected
+            .iter()
+            .any(|p| p.lexical == added.lexical && p.canonical == added.canonical)
+        {
+            protected.push(added);
+        }
         let set = Arc::new(
             deny::ProtectedSet::new(
                 protected
