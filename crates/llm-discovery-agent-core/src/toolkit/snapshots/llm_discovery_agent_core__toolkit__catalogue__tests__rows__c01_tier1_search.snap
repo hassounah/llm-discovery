@@ -1,0 +1,9 @@
+---
+source: crates/llm-discovery-agent-core/src/toolkit/catalogue.rs
+expression: text
+---
+## Toolkits
+Tools are grouped in toolkits, and only the tools of loaded toolkits can be called. Load one with load_toolkit(name="<toolkit>"); its tools are offered from your next step and stay loaded in later turns. find_tools also finds skills.
+- fs (loaded): List, find, read, search and edit files in the allowed folders. Tools: list_files, find_files, read_file.
+- git: Read the repository history. Tools: git_log, git_show.
+- http: Fetch web pages. Tools: http_get.

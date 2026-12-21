@@ -1,0 +1,7 @@
+---
+source: crates/llm-discovery-agent-core/src/toolkit/catalogue.rs
+expression: text
+---
+## Toolkits
+Tools are grouped in toolkits, and only the tools of loaded toolkits can be called. Load one with load_toolkit(name="<toolkit>").
+Loaded: fs. Available: git, http.

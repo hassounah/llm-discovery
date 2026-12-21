@@ -1,0 +1,6 @@
+---
+source: crates/llm-discovery-agent-core/src/toolkit/catalogue.rs
+expression: text
+---
+## Toolkits
+Tools are grouped in toolkits. Loaded: fs. 2 more are available.
