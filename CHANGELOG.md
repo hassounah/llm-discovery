@@ -10,6 +10,12 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/hassounah/llm-discovery/compare/v0.1.4...v0.1.6) - 2026-12-21
+
+### Fixed
+
+- *(release)* Release test job mounts the fs_sandbox fixture; next patch for the unpublished release ([#38](https://github.com/hassounah/llm-discovery/pull/38))
+
 ## [0.1.4](https://github.com/hassounah/llm-discovery/compare/v0.1.3...v0.1.4) - 2026-12-19
 
 ### Added
