@@ -56,23 +56,22 @@ pub(super) fn spec() -> ToolSpec {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "the file to edit, relative to the working folder or absolute"
+                    "description": "file, relative or absolute"
                 },
                 "old": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 65_536,
-                    "description": "the exact text to replace, copied from the file"
+                    "description": "exact text to replace, copied from the file"
                 },
                 "new": {
                     "type": "string",
                     "maxLength": 65_536,
-                    "description": "the text to put in its place"
+                    "description": "replacement text"
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "default": false,
-                    "description": "replace every match instead of requiring exactly one"
+                    "description": "replace every match, not just a unique one"
                 }
             },
             "required": ["path", "old", "new"],

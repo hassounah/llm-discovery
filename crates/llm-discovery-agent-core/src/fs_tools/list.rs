@@ -49,21 +49,18 @@ pub(super) fn spec() -> ToolSpec {
             "properties": {
                 "path": {
                     "type": "string",
-                    "default": ".",
-                    "description": "the folder to show, relative to the working folder or absolute"
+                    "description": "folder, relative or absolute"
                 },
                 "max_depth": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 8,
-                    "default": 3,
                     "description": "folder levels to show"
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 500,
-                    "default": 200,
                     "description": "entries to show"
                 }
             },

@@ -39,8 +39,8 @@ pub(super) struct Args {
 pub(super) fn spec() -> ToolSpec {
     ToolSpec::new(
         "find_files",
-        "Find files whose name or path matches a glob, anywhere under a folder: \"*.rs\" matches at any depth, \
-         \"src/*.rs\" matches from the folder. Returns paths only. To find text inside files, use search_text.",
+        "Find files by name or path glob under a folder: \"*.rs\" matches at any depth, \"src/*.rs\" from the \
+         folder. Paths only. To find text inside files, use search_text.",
         json!({
             "type": "object",
             "properties": {
@@ -48,31 +48,27 @@ pub(super) fn spec() -> ToolSpec {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 256,
-                    "description": "a name or path glob such as \"*.rs\"; a glob without \"/\" matches names at any depth"
+                    "description": "name or path glob such as \"*.rs\" (no \"/\": names at any depth)"
                 },
                 "path": {
                     "type": "string",
-                    "default": ".",
-                    "description": "the folder to search under, relative to the working folder or absolute"
+                    "description": "folder, relative or absolute"
                 },
                 "type": {
                     "type": "string",
                     "enum": ["file", "dir", "any"],
-                    "default": "file",
-                    "description": "what to return: files, folders or both"
+                    "description": "what to return (default file)"
                 },
                 "max_depth": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 32,
-                    "default": 16,
-                    "description": "folder levels to search; deeper than list_files because it prints only matches"
+                    "description": "folder levels to search"
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 1000,
-                    "default": 200,
                     "description": "paths to return"
                 }
             },

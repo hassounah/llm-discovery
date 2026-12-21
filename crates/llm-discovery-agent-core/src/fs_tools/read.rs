@@ -48,19 +48,17 @@ pub(super) fn spec() -> ToolSpec {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "the file to read, relative to the working folder or absolute"
+                    "description": "file, relative or absolute"
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 1,
-                    "default": 1,
-                    "description": "the first line to show"
+                    "description": "first line to show"
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 2000,
-                    "default": 400,
                     "description": "lines to show"
                 }
             },

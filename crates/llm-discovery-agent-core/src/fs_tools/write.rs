@@ -40,17 +40,16 @@ pub(super) fn spec() -> ToolSpec {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "the file to write, relative to the working folder or absolute"
+                    "description": "file, relative or absolute"
                 },
                 "content": {
                     "type": "string",
                     "maxLength": 262_144,
-                    "description": "the whole new content of the file"
+                    "description": "the whole new content"
                 },
                 "create_dirs": {
                     "type": "boolean",
-                    "default": false,
-                    "description": "create missing folders on the way"
+                    "description": "create missing folders"
                 }
             },
             "required": ["path", "content"],

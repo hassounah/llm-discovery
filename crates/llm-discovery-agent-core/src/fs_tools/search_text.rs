@@ -56,8 +56,8 @@ pub(super) struct Args {
 pub(super) fn spec() -> ToolSpec {
     ToolSpec::new(
         "search_text",
-        "Find lines that contain a text inside files under a folder, like grep. The pattern is plain text unless \
-         you set regex: true. To find files by name, use find_files.",
+        "Find lines containing a text in files under a folder, like grep. The pattern is plain text unless \
+         regex: true. To find files by name, use find_files.",
         json!({
             "type": "object",
             "properties": {
@@ -65,34 +65,30 @@ pub(super) fn spec() -> ToolSpec {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 256,
-                    "description": "the text to find inside files"
+                    "description": "text to find inside files"
                 },
                 "regex": {
                     "type": "boolean",
-                    "default": false,
                     "description": "Treat pattern as a regular expression. Default false: plain text, every character literal."
                 },
                 "path": {
                     "type": "string",
-                    "default": ".",
-                    "description": "the folder to search under, relative to the working folder or absolute"
+                    "description": "folder, relative or absolute"
                 },
                 "glob": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 256,
-                    "description": "a name or path glob such as \"*.rs\"; a glob without \"/\" matches names at any depth; this is not the text to find"
+                    "description": "name or path glob such as \"*.rs\" (no \"/\": names at any depth); not the text to find"
                 },
                 "case_insensitive": {
                     "type": "boolean",
-                    "default": false,
-                    "description": "ignore upper and lower case"
+                    "description": "ignore case"
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 200,
-                    "default": 50,
                     "description": "matching lines to return"
                 }
             },
