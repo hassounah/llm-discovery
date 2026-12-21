@@ -218,6 +218,15 @@ impl<C> Prepared<C> {
     }
 }
 
+impl<C> Prepared<C> {
+    /// The registered toolkit that owns the visible tool `name`, if it is a toolkit's (D185).
+    pub(crate) fn toolkit_of(&self, name: &str) -> Option<&PreparedToolkit> {
+        self.toolkits
+            .iter()
+            .find(|kit| kit.info.tools.iter().any(|tool| tool.as_str() == name))
+    }
+}
+
 /// What a skill's required tool is this turn (D74, D97).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolStatus {
@@ -510,6 +519,19 @@ pub(crate) trait Dispatcher<C>: Send + Sync {
     fn skill_visible(&self, skill: &Skill, trust: SkillTrust, cx: &TurnContext<C>) -> bool {
         let _ = (skill, trust, cx);
         true
+    }
+
+    /// Whether loading `skill` may also load `toolkit`, which the skill's required tools need (D185); a panic
+    /// gives `false`.
+    fn load_for_skill(
+        &self,
+        skill: &Skill,
+        trust: SkillTrust,
+        toolkit: &ToolkitInfo,
+        cx: &TurnContext<C>,
+    ) -> bool {
+        let _ = (skill, trust, toolkit, cx);
+        false
     }
 
     /// Adds the skill loader to the turn's tools (D71). Like any tool it passes `ToolPolicy::visible`, so the

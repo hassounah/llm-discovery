@@ -66,8 +66,20 @@ An agent with no toolkit is checked as before: a tool may be named `load_toolkit
 
 ### Skills and toolkit tools
 
-A skill's `required_tools` may name a tool of a registered toolkit. The agent builds, and loading the skill loads
-the toolkit. A name that nothing provides is still a build error.
+A skill's `required_tools` may name a tool of a registered toolkit. The agent builds. A name that nothing provides
+is still a build error.
+
+When the model loads such a skill, `ToolPolicy::load_for_skill(skill, trust, toolkit, cx)` decides whether the
+toolkit loads with it (default: a trusted skill only). If it says yes, and the toolkit does not ask for approval
+(`with_load_approval`), and the per-turn load limit and the schema budget allow it, the toolkit loads with the skill's
+own call (`LoadVia::Skill`) once the model has the body. Loading never skips `check` or approval: a toolkit that
+asks for approval is never loaded by a skill. In every other case the body is followed by one line, after the fence
+for an untrusted skill, that tells the model how to load it:
+`[This skill uses toolkit fs. Call load_toolkit(name="fs") to use it.]`
+
+A skill whose required tool belongs to a toolkit the policy hides (`toolkit_visible`), or that `RunOverrides::toolkits`
+leaves out, is not offered: it is hidden with `SkillHiddenReason::ToolHidden`, which only the app sees.
+`load_skill` called with a toolkit's name answers `'x' is a toolkit; call load_toolkit(name="x")`.
 
 Under `ToolGating::SkillScoped`, the base set may not name a toolkit tool: the error says
 `the tool 'x' belongs to toolkit 'y'; add 'y' to toolkits.preload instead`.

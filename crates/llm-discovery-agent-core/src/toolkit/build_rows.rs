@@ -489,6 +489,38 @@ pub mod rows {
         assert!(!prepared.toolkits[0].catalogued);
     }
 
+    // P02: a `toolkit_visible` that panics hides the toolkit (it is not catalogued) and does not crash the turn setup.
+    #[tokio::test]
+    async fn p02_a_panicking_toolkit_visible_hides_the_toolkit() {
+        struct Panics;
+        impl ToolPolicy<()> for Panics {
+            fn check<'a>(
+                &'a self,
+                _call: &'a llm_discovery_client::ToolCall,
+                _spec: &'a ToolSpec,
+                _cx: &'a crate::agent::TurnContext<()>,
+            ) -> crate::ids::BoxFuture<'a, crate::policy::Verdict> {
+                Box::pin(std::future::ready(crate::policy::Verdict::Allow))
+            }
+
+            fn toolkit_visible(
+                &self,
+                _t: &ToolkitInfo,
+                _cx: &crate::agent::TurnContext<()>,
+            ) -> bool {
+                panic!("the policy failed")
+            }
+        }
+        let agent = Agent::builder(mock_pool())
+            .toolkit(kit("git", &["log", "diff"]))
+            .policy(Panics)
+            .build()
+            .unwrap();
+        let prepared = agent.dispatcher().prepare(&turn_context(())).await;
+        assert_eq!(prepared.toolkits.len(), 1);
+        assert!(!prepared.toolkits[0].catalogued, "a panic means hidden");
+    }
+
     // UX-L1: a toolkit name is built from a `String` or a `&str`.
     #[test]
     fn uxl1_a_name_takes_a_string() {

@@ -8,20 +8,20 @@ use std::sync::Arc;
 use super::Turn;
 use crate::agent::{AgentInner, GrantsSource};
 use crate::context::{PromptSection, SectionPriority};
-use crate::dispatch::Offered;
+use crate::dispatch::{Dispatcher, Offered};
 use crate::event::{AgentEvent, Warning};
 use crate::ids::ToolkitName;
 use crate::obs;
 use crate::policy::{Grant, GrantImport, GrantKey, SubjectAction};
 use crate::session::MAX_RECORD_TOOLKITS;
-use crate::skill::{self, LoadSkillTool, SkillRun};
+use crate::skill::{self, LoadSkillTool, SkillLoadGate, SkillRun, ToolkitLink};
 use crate::tool::{Tool, ToolExchange, ToolResult};
 use crate::toolkit::budget::{self, SpecCounter};
 use crate::toolkit::catalogue::{Catalogue, Tier};
 use crate::toolkit::load::{CatalogueSource, FindToolsTool, MAX_ENUM_NAMES, find_tools_spec};
 use crate::toolkit::load::{LoadToolkitTool, load_toolkit_spec};
 use crate::toolkit::store::{CatalogueEntry, Limits, LoadStore};
-use crate::toolkit::{CatalogueItem, CatalogueKind, SearchOffer};
+use crate::toolkit::{CatalogueItem, CatalogueKind, SearchOffer, ToolkitInfo};
 use crate::toolkit::{DormantReason, ToolkitDropReason, UnloadReason};
 use crate::toolkit::{LoadVia, LoadedToolkit};
 
@@ -195,10 +195,6 @@ impl<C: Send + Sync + 'static> Turn<C> {
             fixed,
             catalogue,
         );
-        if let Some(run) = &self.skills {
-            run.attach_toolkits(Arc::clone(&store), config.loader_name.as_str());
-        }
-
         // loaded at turn start: the restored ones, then the preloaded ones that are missing. A preload stays
         // when it does not fit, with the warning above (D180); a hidden or unregistered one never loads.
         let live = self
@@ -262,6 +258,29 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .clone()
             .with_deadline(self.deadline)
             .with_model(self.info.clone());
+        // what a skill's load may bring (D185): the toolkit that owns each tool, and the policy's say on it
+        if let Some(run) = &self.skills {
+            let owners: HashMap<String, ToolkitInfo> = kits
+                .iter()
+                .filter(|kit| store.is_catalogued(kit.info.name.as_str()))
+                .flat_map(|kit| {
+                    kit.info
+                        .tools
+                        .iter()
+                        .map(|tool| (tool.as_str().to_owned(), kit.info.clone()))
+                })
+                .collect();
+            let (dispatcher, gate_cx) = (Arc::clone(&agent.dispatcher), cx.clone());
+            let gate: SkillLoadGate = Arc::new(move |skill, trust, info| {
+                Dispatcher::load_for_skill(&*dispatcher, skill, trust, info, &gate_cx)
+            });
+            run.attach_toolkits(ToolkitLink::new(
+                Arc::clone(&store),
+                config.loader_name.as_str(),
+                owners,
+                gate,
+            ));
+        }
         let finder = FindToolsTool::<C>::new(
             config.search_name.clone(),
             Arc::clone(&source),
@@ -461,12 +480,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
         });
         let budget = self.toolkit_budget;
         for load in settled {
-            obs::toolkit_loaded(&load.name, &LoadVia::Model, load.tokens, budget);
+            let via = load
+                .skill
+                .map_or(LoadVia::Model, |skill| LoadVia::Skill { skill });
+            obs::toolkit_loaded(&load.name, &via, load.tokens, budget);
             self.emitter
                 .emit(AgentEvent::ToolkitLoaded {
                     name: load.name,
                     call_id: Some(load.call_id),
-                    via: LoadVia::Model,
+                    via,
                     tokens: load.tokens,
                     budget,
                 })

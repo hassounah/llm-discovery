@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::ids::ToolkitName;
+use crate::skill::SkillName;
 
 /// What a toolkit costs, and what its load shows the model.
 #[derive(Debug, Clone)]
@@ -69,6 +70,22 @@ pub(crate) struct Settled {
     pub(crate) call_id: String,
     /// The schema cost.
     pub(crate) tokens: u64,
+    /// The skill whose load brought the toolkit in, `None` for a model load (D185).
+    pub(crate) skill: Option<SkillName>,
+}
+
+/// What a skill's load found for one toolkit its required tools need (D185).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkillLoad {
+    /// Reserved under the skill's call id; it takes effect at settle, once the model has the body.
+    Reserved,
+    /// Loaded already, or reserved by another call of this step: nothing to say.
+    AlreadyLoaded,
+    /// Not loaded: the toolkit asks for approval, or the limit or the budget does not allow it. The skill's text
+    /// says how to load it.
+    Refused,
+    /// Not catalogued (too large, narrowed, hidden): the skill's text says nothing about it.
+    NotCatalogued,
 }
 
 /// Why a call to a toolkit's tool is not run: its toolkit is not loaded.
@@ -86,6 +103,8 @@ struct Pending {
     tokens: u64,
     /// The loader's `call` took the outcome, so the guard no longer gives the reservation back.
     claimed: bool,
+    /// The skill that brought the toolkit in, for a skill-driven load.
+    skill: Option<SkillName>,
 }
 
 #[derive(Debug, Clone)]
@@ -301,12 +320,63 @@ impl LoadStore {
             call_id: call_id.to_owned(),
             tokens: entry.tokens,
             claimed: false,
+            skill: None,
         });
         LoadOutcome::Reserved {
             name: entry.name,
             tools: entry.tools,
             guide: entry.guide,
         }
+    }
+
+    /// Whether `name` is loaded now or reserved by a call of this step.
+    pub(crate) fn is_loaded_or_pending(&self, name: &ToolkitName) -> bool {
+        let state = self.lock();
+        state.loaded.iter().any(|l| l.name == *name)
+            || state.pending.iter().any(|p| p.name == *name)
+    }
+
+    /// Reserves the toolkit `name` for the load of `skill` under the skill call's `call_id` (D185). It is the same
+    /// check as a model load (the catalogue, the limit and the budget, in one critical section), except that a
+    /// toolkit that asks for approval is never loaded this way (P07). The reservation is the skill's own: it is
+    /// settled, or given back, with the skill call's exchange.
+    pub(crate) fn reserve_for_skill(
+        &self,
+        name: &ToolkitName,
+        call_id: &str,
+        skill: &SkillName,
+    ) -> SkillLoad {
+        let mut state = self.lock();
+        let Some(entry) = state
+            .catalogue
+            .iter()
+            .find(|entry| entry.name == *name)
+            .cloned()
+        else {
+            return SkillLoad::NotCatalogued;
+        };
+        if state.loaded.iter().any(|l| l.name == entry.name)
+            || state.pending.iter().any(|p| p.name == entry.name)
+        {
+            return SkillLoad::AlreadyLoaded;
+        }
+        let after = state
+            .offered_tokens
+            .saturating_add(state.reserved_tokens)
+            .saturating_add(entry.tokens);
+        if entry.gated || state.loads >= self.limits.max_loads || after > state.budget {
+            return SkillLoad::Refused;
+        }
+        state.loads += 1;
+        state.reserved_tokens = state.reserved_tokens.saturating_add(entry.tokens);
+        state.pending.push(Pending {
+            name: entry.name,
+            call_id: call_id.to_owned(),
+            tokens: entry.tokens,
+            claimed: true,
+            skill: Some(skill.clone()),
+        });
+        SkillLoad::Reserved
     }
 
     /// Whether a load under `call_id` is already admitted in this step (its outcome waits, or its reservation
@@ -367,6 +437,7 @@ impl LoadStore {
                     name: pending.name,
                     call_id: pending.call_id,
                     tokens: pending.tokens,
+                    skill: pending.skill,
                 });
             } else {
                 Self::give_back(&mut state, &pending);

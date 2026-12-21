@@ -46,9 +46,9 @@ use crate::policy::{
 use crate::redact::Redactor;
 use crate::skill::{Skill, SkillTrust, ToolGating};
 use crate::step::{guarded, scrub_value};
-use crate::toolkit::Toolkit;
 use crate::toolkit::load::{INVALID_NAME, not_loaded_text, requested_name};
 use crate::toolkit::store::{NotLoaded, ReservationGuard};
+use crate::toolkit::{Toolkit, ToolkitInfo};
 
 /// The most tools one source may list per turn (D80).
 pub(crate) const MAX_SOURCE_TOOLS: usize = 128;
@@ -1367,6 +1367,19 @@ impl<C: Send + Sync + 'static> Dispatcher<C> for ToolDispatcher<C> {
 
     fn skill_visible(&self, skill: &Skill, trust: SkillTrust, cx: &TurnContext<C>) -> bool {
         ToolDispatcher::skill_visible(self, skill, trust, cx)
+    }
+
+    fn load_for_skill(
+        &self,
+        skill: &Skill,
+        trust: SkillTrust,
+        toolkit: &ToolkitInfo,
+        cx: &TurnContext<C>,
+    ) -> bool {
+        guard_sync(ToolSeam::SkillGate, || {
+            self.policy.load_for_skill(skill, trust, toolkit, cx)
+        })
+        .unwrap_or(false)
     }
 
     fn add_loader(&self, prepared: &mut Prepared<C>, tool: Arc<dyn Tool<C>>, cx: &TurnContext<C>) {

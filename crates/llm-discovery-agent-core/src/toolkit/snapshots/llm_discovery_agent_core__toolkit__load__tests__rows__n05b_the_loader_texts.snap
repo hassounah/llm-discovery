@@ -48,6 +48,10 @@ expression: texts
     "tool 'read_file' became available just now; call it again in your next step"
   ],
   [
+    "skill_toolkit_hint",
+    "[This skill uses toolkit fs. Call load_toolkit(name=\"fs\") to use it.]"
+  ],
+  [
     "toolkit_dropped_needs_approval",
     "{\"type\":\"toolkit_dropped\",\"name\":\"shell\",\"reason\":\"needs_approval\"}"
   ]

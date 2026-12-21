@@ -5,7 +5,7 @@
 //! it, its calls are counted, and its result is a tool message. What is special is only what it knows: the run's
 //! loadable set, and the activation it records for the next step (D72).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use llm_discovery::sanitize_multiline;
@@ -18,10 +18,11 @@ use crate::config::{Notices, OutputCap};
 use crate::dispatch::{ActiveSkill, ActiveSkills};
 use crate::error::echo;
 use crate::fence::fence;
-use crate::ids::{BoxFuture, ToolName};
+use crate::ids::{BoxFuture, ToolName, ToolkitName};
 use crate::tool::{Tool, ToolContext, ToolError, ToolTraits};
-use crate::toolkit::store::LoadStore;
-use crate::toolkit::{CatalogueItem, CatalogueKind};
+use crate::toolkit::load::skill_toolkit_hint;
+use crate::toolkit::store::{LoadStore, SkillLoad};
+use crate::toolkit::{CatalogueItem, CatalogueKind, ToolkitInfo};
 
 /// The text for a name that cannot be loaded. The same for a skill that is hidden, dropped or not there, so the
 /// model cannot tell which skills exist (D71, outcome 13).
@@ -68,8 +69,38 @@ struct State {
     no_loader: bool,
     /// The loader tool has been added to the turn's tools.
     loader_added: bool,
-    /// The turn's toolkits, and the toolkit loader's name, for the redirect on a toolkit's name.
-    toolkits: Option<(Arc<LoadStore>, String)>,
+    /// The turn's toolkits: the redirect on a toolkit's name, and the loads a skill brings (D185).
+    toolkits: Option<ToolkitLink>,
+}
+
+/// Whether the policy lets a skill load a toolkit (`ToolPolicy::load_for_skill`, panics counted as no).
+pub(crate) type SkillLoadGate = Arc<dyn Fn(&Skill, SkillTrust, &ToolkitInfo) -> bool + Send + Sync>;
+
+/// What a run's skills know of the turn's toolkits.
+#[derive(Clone)]
+pub(crate) struct ToolkitLink {
+    store: Arc<LoadStore>,
+    /// The toolkit loader's name, for the redirect and the hint line.
+    loader: String,
+    /// The visible, catalogued toolkit that owns each tool name.
+    owners: Arc<HashMap<String, ToolkitInfo>>,
+    gate: SkillLoadGate,
+}
+
+impl ToolkitLink {
+    pub(crate) fn new(
+        store: Arc<LoadStore>,
+        loader: &str,
+        owners: HashMap<String, ToolkitInfo>,
+        gate: SkillLoadGate,
+    ) -> Self {
+        Self {
+            store,
+            loader: loader.to_owned(),
+            owners: Arc::new(owners),
+            gate,
+        }
+    }
 }
 
 /// What one run knows about its skills. Shared between the loop and the loader tool.
@@ -144,9 +175,61 @@ impl SkillRun {
             .any(|skill| skill.as_str() == name)
     }
 
-    /// Lets `load_skill` answer a catalogued toolkit's name with a redirect to the toolkit loader (§3.6).
-    pub(crate) fn attach_toolkits(&self, store: Arc<LoadStore>, loader: &str) {
-        self.lock().toolkits = Some((store, loader.to_owned()));
+    /// Lets `load_skill` answer a catalogued toolkit's name with a redirect to the toolkit loader (§3.6), and load
+    /// the toolkits a skill's required tools need (D185).
+    pub(crate) fn attach_toolkits(&self, link: ToolkitLink) {
+        self.lock().toolkits = Some(link);
+    }
+
+    /// The skill whose body the call `call_id` just handed out, when that load is waiting to settle.
+    fn pending_skill(&self, call_id: &str) -> Option<(Arc<Skill>, SkillTrust)> {
+        self.lock()
+            .pending
+            .iter()
+            .find(|(load, _)| load.call_id == call_id)
+            .map(|(load, skill)| (Arc::clone(skill), load.trust))
+    }
+
+    /// The text a skill load adds about the toolkits its required tools need (D185, §3.13). A toolkit the policy
+    /// lets the skill load, and the limit and the budget allow, is reserved under the call and loads at settle,
+    /// once the model has the body. For another catalogued toolkit (the policy says no, it asks for approval, or
+    /// there is no room) one fixed line says how to load it. It is appended after the body, so for an untrusted
+    /// skill it is outside the fence. The policy runs here, with no lock held: it is app code.
+    fn toolkit_text(&self, skill: &Skill, trust: SkillTrust, call_id: &str) -> String {
+        let Some(link) = self.lock().toolkits.clone() else {
+            return String::new();
+        };
+        let mut seen: Vec<&ToolkitName> = Vec::new();
+        let mut lines = String::new();
+        for tool in &skill.required_tools {
+            let Some(info) = link.owners.get(tool.as_str()) else {
+                continue;
+            };
+            if seen.contains(&&info.name) {
+                continue;
+            }
+            seen.push(&info.name);
+            if !link.store.is_catalogued(info.name.as_str())
+                || link.store.is_loaded_or_pending(&info.name)
+            {
+                continue;
+            }
+            let loaded = (link.gate)(skill, trust, info)
+                && match link
+                    .store
+                    .reserve_for_skill(&info.name, call_id, &skill.name)
+                {
+                    SkillLoad::Reserved | SkillLoad::AlreadyLoaded | SkillLoad::NotCatalogued => {
+                        true
+                    }
+                    SkillLoad::Refused => false,
+                };
+            if !loaded {
+                lines.push('\n');
+                lines.push_str(&skill_toolkit_hint(info.name.as_str(), &link.loader));
+            }
+        }
+        lines
     }
 
     /// The skills `load_skill` can load now, as catalogue rows for `find_tools`: a skill the fit dropped from the
@@ -259,12 +342,13 @@ impl SkillRun {
         let mut state = self.lock();
         let Some(listed) = state.loadable.get(name).cloned() else {
             // a catalogued toolkit's name gets a pointer to the other loader; nothing else is revealed (§3.6)
-            if let Some((store, loader)) = &state.toolkits
-                && store.is_catalogued(name.as_str())
+            if let Some(link) = &state.toolkits
+                && link.store.is_catalogued(name.as_str())
             {
                 return Err(ToolError::failed(format!(
-                    "'{0}' is a toolkit; call {loader}(name=\"{0}\")",
-                    echo(name.as_str())
+                    "'{0}' is a toolkit; call {1}(name=\"{0}\")",
+                    echo(name.as_str()),
+                    link.loader
                 )));
             }
             return Err(ToolError::failed(not_found(name.as_str())));
@@ -318,7 +402,18 @@ impl LoadSkillTool {
         let Ok(name) = SkillName::new(args.name.as_str()) else {
             return Err(ToolError::invalid_arguments(INVALID_NAME));
         };
-        self.run.load(&name, call_id)
+        let output = self.run.load(&name, call_id)?;
+        // a body handed out now (not "already loaded") may bring the toolkits its required tools need
+        let Some((skill, trust)) = self.run.pending_skill(call_id) else {
+            return Ok(output);
+        };
+        let extra = self.run.toolkit_text(&skill, trust, call_id);
+        match output {
+            ToolOutput::Text { text, .. } if !extra.is_empty() => {
+                Ok(ToolOutput::text(format!("{text}{extra}")))
+            }
+            other => Ok(other),
+        }
     }
 }
 

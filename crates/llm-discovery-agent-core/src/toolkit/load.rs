@@ -24,6 +24,12 @@ const LOADER_OUTPUT_BYTES: usize = 8 * 1024;
 pub(crate) const INVALID_NAME: &str =
     "expected {\"name\": \"<toolkit>\"} with a name from the toolkit catalogue";
 
+/// The one line a skill's body is given, after the body and outside the untrusted fence, for a toolkit its required
+/// tools need and its load did not bring (D185, §3.13). Fixed text: the toolkit name is a validated name.
+pub(crate) fn skill_toolkit_hint(toolkit: &str, loader: &str) -> String {
+    format!("[This skill uses toolkit {toolkit}. Call {loader}(name=\"{toolkit}\") to use it.]")
+}
+
 /// The text of a call to a tool whose toolkit is not loaded (D181, §3.10). `loader` is the loader's name and
 /// `tool` the name the model called, echoed through `echo`.
 pub(crate) fn not_loaded_text(
@@ -526,6 +532,11 @@ mod tests {
                             same_step: true,
                         },
                     ),
+                ),
+                (
+                    // A5: the line after a skill's body for a toolkit its tools need and its load did not bring
+                    "skill_toolkit_hint",
+                    skill_toolkit_hint("fs", "load_toolkit"),
                 ),
                 (
                     // A3: a gated toolkit saved in the session is not restored without a live grant

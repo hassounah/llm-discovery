@@ -17,7 +17,7 @@ pub(crate) use catalogue::render_catalogue;
 pub(crate) use catalogue::{
     SECTION as CATALOGUE_SECTION, add_entry, remove_entries, section_texts,
 };
-pub(crate) use load::{LoadSkillTool, SkillRun, load_skill_spec};
+pub(crate) use load::{LoadSkillTool, SkillLoadGate, SkillRun, ToolkitLink, load_skill_spec};
 pub(crate) use select::{Env as SelectEnv, entry_of, select as select_skills};
 pub use select::{MatchTriggers, SelectAll};
 pub use set::SkillSet;

@@ -2042,8 +2042,8 @@ mod rows {
     // A4: the catalogue in the turn (C, L08) ---------------------------------------------------------------
 
     use llm_discovery_agent_core::{
-        ContentPart, ContextConfig, SearchError, SearchOffer, SectionPriority, Skill, SkillName,
-        SkillSet, SkillTrust, StagedContext,
+        ContentPart, ContextConfig, SearchError, SearchOffer, SectionPriority, Skill,
+        SkillHiddenReason, SkillName, SkillSet, SkillTrust, StagedContext,
     };
 
     fn system_text(request: &ChatRequest) -> String {
@@ -2542,5 +2542,337 @@ mod rows {
             ends.iter()
                 .all(|e| e.as_ref().is_some_and(|l| l.len() <= 2))
         );
+    }
+
+    // A5: the policy hooks and the skill-driven loads (P, X05) -----------------------------------------------
+
+    /// What the policy of the A5 rows answers.
+    #[derive(Default)]
+    struct SkillRig {
+        /// A toolkit `toolkit_visible` hides.
+        hide: Option<&'static str>,
+        /// The answer of `load_for_skill`, `None` for the default (a trusted skill only).
+        load_for_skill: Option<bool>,
+        /// A tool whose call `check` denies.
+        deny_tool: Option<&'static str>,
+        /// The toolkits `load_for_skill` was asked about.
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ToolPolicy<()> for SkillRig {
+        fn toolkit_visible(&self, toolkit: &ToolkitInfo, _cx: &TurnContext<()>) -> bool {
+            self.hide != Some(toolkit.name.as_str())
+        }
+
+        fn load_for_skill(
+            &self,
+            _skill: &Skill,
+            trust: SkillTrust,
+            toolkit: &ToolkitInfo,
+            _cx: &TurnContext<()>,
+        ) -> bool {
+            self.asked.lock().unwrap().push(toolkit.name.to_string());
+            self.load_for_skill.unwrap_or(trust == SkillTrust::Trusted)
+        }
+
+        fn check<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let verdict = if self.deny_tool == Some(call.name.as_str()) {
+                Verdict::deny("not here")
+            } else {
+                Verdict::Allow
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+
+    /// The skill `review`, requiring the tools `tools`, with `body`.
+    fn needing(trust: SkillTrust, tools: &[&str]) -> SkillSet {
+        let skill = Skill::new(
+            SkillName::new("review").unwrap(),
+            "Review work with the review skill",
+            "BODY-OF-REVIEW",
+        )
+        .with_required_tools(tools.iter().map(|t| ToolName::new(*t).unwrap()).collect());
+        SkillSet::new().with_trust(trust).with(skill).unwrap()
+    }
+
+    fn load_skill(id: &str, name: &str) -> ToolCall {
+        ToolCall::new(id, "load_skill", json!({ "name": name }))
+    }
+
+    const HINT_ALPHA: &str =
+        "[This skill uses toolkit alpha. Call load_toolkit(name=\"alpha\") to use it.]";
+
+    fn skill_hidden(events: &[AgentEvent]) -> Vec<(String, SkillHiddenReason)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning(Warning::SkillHidden { name, reason, .. }) => {
+                    Some((name.to_string(), reason.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// P01: a toolkit the policy hides is not in the catalogue, the search or the loader, and its tool is an
+    /// unknown tool.
+    #[tokio::test]
+    async fn p01_a_hidden_toolkit_is_nowhere_and_its_tool_is_unknown() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![
+                load("l1", "alpha"),
+                use_tool("u1", "alpha_tool"),
+                find("f1", "alpha"),
+            ]))
+            .reply(said("done"));
+        let (model, b) = with_kits(
+            model,
+            &["alpha", "beta"],
+            &runs,
+            roomy().with_search(SearchOffer::Always),
+        );
+        let agent = b
+            .policy(SkillRig {
+                hide: Some("alpha"),
+                ..SkillRig::default()
+            })
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        let system = system_text(&requests[0]);
+        assert!(system.contains("beta"), "{system}");
+        assert!(!system.contains("alpha"), "{system}");
+        let loader = requests[0]
+            .tools
+            .iter()
+            .find(|t| t.name == "load_toolkit")
+            .unwrap();
+        assert!(!loader.parameters.to_string().contains("alpha"));
+        let found = answer_to(&requests[1], "f1");
+        assert!(!found.contains("alpha"), "{found}");
+        let unknown = answer_to(&requests[1], "u1");
+        assert!(unknown.contains("unknown tool"), "{unknown}");
+        let refused = answer_to(&requests[1], "l1");
+        assert!(refused.contains("not found"), "{refused}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// P03: a trusted skill whose required tool is a toolkit's loads the toolkit with the skill's own call,
+    /// `via: Skill`, and the tool is offered in the next step.
+    #[tokio::test]
+    async fn p03_a_trusted_skill_loads_the_toolkit_its_tools_need() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load_skill("s1", "review")]))
+            .reply(asks(vec![use_tool("u1", "alpha_tool")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = b
+            .skills(needing(SkillTrust::Trusted, &["alpha_tool"]))
+            .policy(SkillRig {
+                asked: Arc::clone(&asked),
+                ..SkillRig::default()
+            })
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let loads = loaded_events(&events);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0].0, "alpha");
+        assert_eq!(loads[0].1.as_deref(), Some("s1"));
+        assert!(matches!(&loads[0].2, LoadVia::Skill { skill, .. } if skill.as_str() == "review"));
+        let requests = model.requests();
+        assert!(!tool_names(&requests[0]).contains(&"alpha_tool".to_owned()));
+        assert!(tool_names(&requests[1]).contains(&"alpha_tool".to_owned()));
+        let body = answer_to(&requests[1], "s1");
+        assert!(body.contains("BODY-OF-REVIEW"), "{body}");
+        assert!(!body.contains("This skill uses toolkit"), "{body}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(*asked.lock().unwrap(), ["alpha"]);
+    }
+
+    /// P04: an untrusted skill loads nothing; the hint line is after the body, outside the fence.
+    #[tokio::test]
+    async fn p04_an_untrusted_skill_gets_the_hint_line_outside_the_fence() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load_skill("s1", "review")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .skills(needing(SkillTrust::Untrusted, &["alpha_tool"]))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(loaded_events(&events).is_empty());
+        let requests = model.requests();
+        assert!(!tool_names(&requests[1]).contains(&"alpha_tool".to_owned()));
+        let body = answer_to(&requests[1], "s1");
+        let (before_hint, tail) = body
+            .rsplit_once(HINT_ALPHA)
+            .unwrap_or_else(|| panic!("no hint line: {body}"));
+        assert!(tail.trim().is_empty(), "the hint ends the text: {body}");
+        // the body is inside the fence, and the fence is closed (its end line comes after the body) before the hint
+        let (_, after_body) = before_hint.split_once("BODY-OF-REVIEW").unwrap();
+        assert!(
+            after_body.trim().len() > 2,
+            "the fence closes before the hint line: {body}"
+        );
+    }
+
+    /// P05: a skill-driven load over the per-turn limit gets the hint line instead.
+    #[tokio::test]
+    async fn p05_a_skill_load_over_the_per_turn_limit_gets_the_hint_line() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load_skill("s1", "review")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(
+            model,
+            &["alpha", "beta"],
+            &runs,
+            roomy().with_max_loads_per_turn(1),
+        );
+        let agent = b
+            .skills(needing(SkillTrust::Trusted, &["alpha_tool", "beta_tool"]))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let loads = loaded_events(&events);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0].0, "alpha");
+        let body = answer_to(&model.requests()[1], "s1");
+        assert!(body.contains("toolkit beta. Call load_toolkit"), "{body}");
+        assert!(!body.contains("toolkit alpha."), "{body}");
+    }
+
+    /// P05: a skill-driven load that does not fit the schema budget gets the hint line instead.
+    #[tokio::test]
+    async fn p05_a_skill_load_over_the_budget_gets_the_hint_line() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let probe = with_kits(MockChatModel::new("m"), &["alpha", "beta"], &runs, roomy())
+            .1
+            .build()
+            .unwrap();
+        let each = cost_of(&probe, "alpha");
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load_skill("s1", "review")]))
+            .reply(said("done"));
+        let config = ToolkitConfig::new().with_schema_budget(each + each / 2);
+        let (model, b) = with_kits(model, &["alpha", "beta"], &runs, config);
+        let agent = b
+            .skills(needing(SkillTrust::Trusted, &["alpha_tool", "beta_tool"]))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let loads = loaded_events(&events);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        let body = answer_to(&model.requests()[1], "s1");
+        assert!(body.contains("toolkit beta. Call load_toolkit"), "{body}");
+    }
+
+    /// P07: a toolkit that asks for approval is never loaded by a skill, whatever the policy says; the hint line
+    /// says how to load it.
+    #[tokio::test]
+    async fn p07_a_gated_toolkit_is_never_loaded_by_a_skill() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load_skill("s1", "review")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &[], &runs, roomy());
+        let agent = b
+            .toolkit(kit("alpha", &runs).with_load_approval(true))
+            .skills(needing(SkillTrust::Trusted, &["alpha_tool"]))
+            .policy(SkillRig {
+                load_for_skill: Some(true),
+                ..SkillRig::default()
+            })
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(loaded_events(&events).is_empty());
+        let body = answer_to(&model.requests()[1], "s1");
+        assert!(body.contains(HINT_ALPHA), "{body}");
+    }
+
+    /// P08: a policy that denies `load_toolkit` by name answers the model with the deny text, and nothing loads.
+    #[tokio::test]
+    async fn p08_a_policy_that_denies_the_loader_by_name_refuses_the_load() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .policy(SkillRig {
+                deny_tool: Some("load_toolkit"),
+                ..SkillRig::default()
+            })
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(loaded_events(&events).is_empty());
+        let answer = answer_to(&model.requests()[1], "l1");
+        assert!(answer.contains("not here"), "{answer}");
+    }
+
+    /// P10: a skill whose required toolkit tool is hidden with its toolkit is hidden with `ToolHidden`, and is not
+    /// in the catalogue.
+    #[tokio::test]
+    async fn p10_a_skill_whose_toolkit_is_hidden_is_hidden() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m").reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .skills(needing(SkillTrust::Trusted, &["alpha_tool"]))
+            .policy(SkillRig {
+                hide: Some("alpha"),
+                ..SkillRig::default()
+            })
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let hidden = skill_hidden(&events);
+        assert_eq!(hidden.len(), 1, "{hidden:?}");
+        assert_eq!(hidden[0].0, "review");
+        assert!(matches!(
+            &hidden[0].1,
+            SkillHiddenReason::ToolHidden { tool, .. } if tool.as_str() == "alpha_tool"
+        ));
+        let system = system_text(&model.requests()[0]);
+        assert!(!system.contains("review"), "{system}");
+    }
+
+    /// X05: `load_skill` with a catalogued toolkit's name points to the loader; an unknown name is `not found`.
+    #[tokio::test]
+    async fn x05_load_skill_on_a_toolkit_name_redirects_to_the_loader() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![
+                load_skill("s1", "alpha"),
+                load_skill("s2", "nowhere"),
+            ]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b.skills(needing(SkillTrust::Trusted, &[])).build().unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        let redirect = answer_to(&requests[1], "s1");
+        assert!(
+            redirect.contains("'alpha' is a toolkit; call load_toolkit(name=\"alpha\")"),
+            "{redirect}"
+        );
+        let missing = answer_to(&requests[1], "s2");
+        assert!(missing.contains("not found"), "{missing}");
+        assert!(!missing.contains("toolkit"), "{missing}");
     }
 }
