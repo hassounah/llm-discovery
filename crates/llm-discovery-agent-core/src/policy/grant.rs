@@ -14,9 +14,9 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use llm_discovery::CancelToken;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 
-use super::detail::{DetailError, SubjectAction, SubjectKind, check_text, tidy};
+use super::detail::{DetailError, SubjectAction, SubjectKind, check_text, normalize_scopes, tidy};
 use super::{ApprovalConfig, ToolPolicy};
 use crate::ids::{BoxFuture, SessionId, Timestamp, ToolkitName, TurnId};
 use crate::session::Session;
@@ -521,18 +521,37 @@ impl GrantsView {
 }
 
 /// Why a grant could not be saved or removed at the app's store. The reason is sanitized and capped at 256 bytes.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the grant could not be saved: {reason}")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantSinkError {
     reason: String,
+    removing: bool,
 }
+
+impl fmt::Display for GrantSinkError {
+    /// Names the operation: "saved" for a save, "removed" when the library was removing a grant.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = if self.removing { "removed" } else { "saved" };
+        write!(f, "the grant could not be {what}: {}", self.reason)
+    }
+}
+
+impl std::error::Error for GrantSinkError {}
 
 impl GrantSinkError {
     /// A failure with `reason`, sanitized and capped at 256 bytes.
     #[must_use]
     pub fn new(reason: &str) -> Self {
         let (clean, _) = tidy(reason, MAX_SINK_REASON_BYTES);
-        Self { reason: clean }
+        Self {
+            reason: clean,
+            removing: false,
+        }
+    }
+
+    /// The same failure, reported for a removal (a revoke or a clear).
+    pub(crate) fn while_removing(mut self) -> Self {
+        self.removing = true;
+        self
     }
 
     /// The sanitized reason, for a warning.
@@ -728,13 +747,42 @@ pub(crate) fn cell_snapshot(cell: &GrantCell) -> Arc<[Grant]> {
     Arc::clone(&cell.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+/// What adding a grant to a set did.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Added {
+    /// The grant is held; these older grants of its scope went to make room (D211), for the sink and events.
+    Held(Vec<Grant>),
+    /// The grant is **not** held (a cap of 0, or no place for it). The caller treats the approval as `Once`;
+    /// a grant is never held wider than asked.
+    NotHeld,
+}
+
+impl Added {
+    /// The grants that went to make room; none when the grant is not held.
+    pub(crate) fn dropped(self) -> Vec<Grant> {
+        match self {
+            Self::Held(dropped) => dropped,
+            Self::NotHeld => Vec::new(),
+        }
+    }
+
+    /// Whether the grant is held.
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self, Self::Held(_))
+    }
+}
+
 /// Adds `grant`. When the cell already holds `cap` grants of the same scope, the oldest of that scope goes first
-/// (D211); the dropped grants are returned, so the caller can tell the sink and the event stream.
-pub(crate) fn cell_add(cell: &GrantCell, grant: Grant, cap: usize) -> Vec<Grant> {
+/// (D211); the dropped grants are returned, so the caller can tell the sink and the event stream. A `cap` of 0
+/// holds nothing.
+pub(crate) fn cell_add(cell: &GrantCell, grant: Grant, cap: usize) -> Added {
+    if cap == 0 {
+        return Added::NotHeld;
+    }
     let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
     let mut all: Vec<Grant> = guard.to_vec();
     let mut dropped = Vec::new();
-    while all.iter().filter(|g| g.scope == grant.scope).count() >= cap.max(1) {
+    while all.iter().filter(|g| g.scope == grant.scope).count() >= cap {
         match all.iter().position(|g| g.scope == grant.scope) {
             Some(oldest) => dropped.push(all.remove(oldest)),
             None => break,
@@ -742,7 +790,7 @@ pub(crate) fn cell_add(cell: &GrantCell, grant: Grant, cap: usize) -> Vec<Grant>
     }
     all.push(grant);
     *guard = Arc::from(all);
-    dropped
+    Added::Held(dropped)
 }
 
 /// Removes the grant with `id`, and returns it.
@@ -845,29 +893,60 @@ impl GrantState {
         GrantsView::from_parts(&parts)
     }
 
-    /// Holds `grant` in the standing set, and returns the grants the cap dropped.
-    pub(crate) fn hold_standing(&self, grant: Grant) -> Vec<Grant> {
+    /// Holds `grant` in the standing set; the grants the cap dropped come back.
+    pub(crate) fn hold_standing(&self, grant: Grant) -> Added {
         cell_add(&self.standing, grant, self.limits.standing)
     }
 
-    /// Holds `grant` in `session`'s set, and returns the grants the cap dropped.
-    pub(crate) fn hold_session(&self, session: &Session, grant: Grant) -> Vec<Grant> {
+    /// Holds `grant` in `session`'s set; the grants the cap dropped come back.
+    pub(crate) fn hold_session(&self, session: &Session, grant: Grant) -> Added {
         cell_add(session.grants_cell(), grant, self.limits.session)
     }
 
-    /// Holds `grant` in a turn's cell, and returns the grants the cap dropped.
-    pub(crate) fn hold_turn(&self, turn: &GrantCell, grant: Grant) -> Vec<Grant> {
+    /// Holds `grant` in a turn's cell; the grants the cap dropped come back.
+    pub(crate) fn hold_turn(&self, turn: &GrantCell, grant: Grant) -> Added {
         cell_add(turn, grant, self.limits.turn)
     }
 
-    /// The set an Always grant is held in: the standing set, or the session's under `PerSession` (D269).
-    pub(crate) fn hold_always(&self, session: Option<&Session>, grant: Grant) -> Vec<Grant> {
+    /// The set an Always grant is held in (D269): the agent-wide standing set under `Shared`, and under
+    /// `PerSession` the session's own set. Under `PerSession` with no session an Always grant has no place
+    /// and is **not held** (`Added::NotHeld`; the caller treats the approval as Once). It never joins the
+    /// agent-wide set, which would carry one user's approval to every other (S-M6).
+    pub(crate) fn hold_always(&self, session: Option<&Session>, grant: Grant) -> Added {
         match (self.mode, session) {
+            (StandingGrants::Shared, _) => self.hold_standing(grant),
             (StandingGrants::PerSession, Some(session)) => {
                 cell_add(session.grants_cell(), grant, self.limits.standing)
             }
-            _ => self.hold_standing(grant),
+            (StandingGrants::PerSession, None) => Added::NotHeld,
         }
+    }
+
+    /// The scopes to offer for one ask (D212, S-M3): `offered` normalised by [`normalize_scopes`], keeping only
+    /// a scope that the agent can hold. `Session` needs a session and a cap over 0; `Always` needs a sink, a
+    /// cap over 0 and a place to live (a session under `PerSession`); `Turn` needs a cap over 0.
+    pub(crate) fn offer_scopes(
+        &self,
+        offered: &[GrantScope],
+        any_truncated: bool,
+        has_session: bool,
+        max_grant_scope: GrantScope,
+    ) -> Vec<GrantScope> {
+        normalize_scopes(
+            offered,
+            any_truncated,
+            max_grant_scope,
+            |scope| match scope {
+                GrantScope::Once => true,
+                GrantScope::Turn => self.limits.turn > 0,
+                GrantScope::Session => has_session && self.limits.session > 0,
+                GrantScope::Always => {
+                    self.sink.is_some()
+                        && self.limits.standing > 0
+                        && (self.mode == StandingGrants::Shared || has_session)
+                }
+            },
+        )
     }
 
     /// What `AgentBuilder::grants` imported at build.
@@ -923,11 +1002,25 @@ impl GrantState {
         policy: &Arc<dyn ToolPolicy<C>>,
         grants: Vec<Grant>,
     ) -> GrantImport {
-        const WIDER: [GrantScope; 3] = [GrantScope::Turn, GrantScope::Session, GrantScope::Always];
+        // OWNER OPEN QUESTION (Once seeds): flip this constant to accept a `Once` seed (held as Turn) as well.
+        const REFUSE_ONCE_SEEDS: bool = true;
+        const WIDER: [GrantScope; 4] = [
+            GrantScope::Once,
+            GrantScope::Turn,
+            GrantScope::Session,
+            GrantScope::Always,
+        ];
+        let scopes = if REFUSE_ONCE_SEEDS {
+            &WIDER[1..]
+        } else {
+            &WIDER[..]
+        };
+        // The accepted grants are for this run only: the caller keeps them in the run's own cell, never in the
+        // standing or a session set, and they are never handed to the sink.
         import_grants(
             policy,
             &self.registered,
-            &WIDER,
+            scopes,
             &self.limits,
             None,
             Some(GrantScope::Turn),
@@ -954,6 +1047,12 @@ impl GrantState {
         budget: &SinkBudget,
         cancel: Option<&CancelToken>,
     ) -> SaveOutcome {
+        // A Session grant with no session has nowhere to live: it is held as Turn, and the sink never hears of it.
+        let grant = if grant.scope == GrantScope::Session && !has_session {
+            grant.with_scope(GrantScope::Turn)
+        } else {
+            grant
+        };
         if !matches!(grant.scope, GrantScope::Session | GrantScope::Always) {
             return SaveOutcome {
                 grant,
@@ -1097,6 +1196,22 @@ enum SinkCall {
 /// One sink call, under the shared deadline, the cancel token and `catch_unwind`. An error, a timeout, a cancel
 /// and a panic all come back as a `GrantSinkError` with a fixed text, never the sink's own panic message.
 async fn drive(
+    sink: &dyn GrantSink,
+    call: SinkCall,
+    grant: &Grant,
+    cx: &SinkContext,
+    budget: &SinkBudget,
+    cancel: Option<&CancelToken>,
+) -> Result<(), GrantSinkError> {
+    drive_call(sink, call, grant, cx, budget, cancel)
+        .await
+        .map_err(|error| match call {
+            SinkCall::Save => error,
+            SinkCall::Revoke => error.while_removing(),
+        })
+}
+
+async fn drive_call(
     sink: &dyn GrantSink,
     call: SinkCall,
     grant: &Grant,
@@ -1290,9 +1405,12 @@ fn is_name_part(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// 32 lowercase hex characters: 128 bits of a SHA-256.
+/// 32 lowercase hex characters: 128 bits of a SHA-256. All zeros is refused: no real definition has it, and as
+/// a key it would be shared by every definition of a tool (OD-17).
 fn is_digest(s: &str) -> bool {
-    s.len() == DIGEST_HEX_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == DIGEST_HEX_LEN
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && s.bytes().any(|b| b != b'0')
 }
 
 /// Whether `value` has one of the three forms of an `agent/tool` key value (D219, D252): `<tool>`,
@@ -1315,38 +1433,67 @@ pub(crate) fn is_tool_key_value(value: &str) -> bool {
 }
 
 /// The key value of a tool (D219, D252): `<tool>` for a local tool, `<prefix>/<tool>` for a trusted
-/// `ToolSource`, and `<source>/<tool>#<digest>` for an untrusted one, which needs its `digest`. An untrusted
-/// source with no digest gets the trusted form's value with an all-zero digest, which no real definition has.
-pub(crate) fn tool_key_value(
-    source: Option<&str>,
-    tool: &str,
-    untrusted: bool,
-    digest: Option<&str>,
-) -> String {
-    match (source, untrusted) {
-        (Some(source), true) => {
-            format!(
-                "{source}/{tool}#{}",
-                digest.unwrap_or("00000000000000000000000000000000")
-            )
+/// `ToolSource`, and `<source>/<tool>#<digest>` for an untrusted one, whose [`Digest`] is required by type.
+pub(crate) fn tool_key_value(source: Option<&str>, tool: &str, trust: &ToolTrust) -> String {
+    match (source, trust) {
+        (Some(source), ToolTrust::Untrusted(digest)) => {
+            format!("{source}/{tool}#{}", digest.as_str())
         }
-        (Some(source), false) => format!("{source}/{tool}"),
+        (Some(source), _) => format!("{source}/{tool}"),
         (None, _) => tool.to_owned(),
+    }
+}
+
+/// How far a tool's source is trusted, as the key and the subject need to know (OD-17, D252).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolTrust {
+    /// A local tool or a trusted source: the key is `<tool>` or `<prefix>/<tool>`.
+    Trusted,
+    /// An untrusted source whose definition was hashed: the key carries the digest, so a changed definition is
+    /// a new key and an old grant does not match it.
+    Untrusted(Digest),
+    /// An untrusted source whose definition could not be hashed. The subject is offered **Once only**: no key
+    /// of this form is ever saved, so one approval cannot cover a later, different definition.
+    UntrustedUnhashed,
+}
+
+/// The first 128 bits of the SHA-256 of an untrusted tool's definition, as 32 lowercase hex characters. A
+/// `Digest` cannot be all zeros: that value would be one key shared by every definition (OD-17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Digest(String);
+
+impl Digest {
+    /// The digest of a definition (see [`definition_digest`]).
+    pub(crate) fn of(name: &str, description: &str, parameters: &serde_json::Value) -> Self {
+        Self(definition_digest(name, description, parameters))
+    }
+
+    /// A digest read back from text, when it has the form of one.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        is_digest(text).then(|| Self(text.to_owned()))
+    }
+
+    /// The 32 hex characters.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
 /// The library's own subject for a tool that the D78/D80 floor lifted to an ask (D219, Y24): kind `Tool`, the
 /// label `<source>/<tool>` or `<tool>`, the action `Other`, the `agent/tool/<value>` key, and `untrusted` set
-/// when the source is. The label goes through the same escape and cap as any other.
+/// when the source is. The label goes through the same escape and cap as any other. An untrusted tool with no
+/// digest is marked truncated, so it is offered Once only.
 pub(crate) fn floor_subject(
     source: Option<&str>,
     tool: &str,
-    untrusted: bool,
-    digest: Option<&str>,
+    trust: &ToolTrust,
 ) -> super::detail::Subject {
-    let key = GrantKey::agent("tool", &tool_key_value(source, tool, untrusted, digest));
+    let key = GrantKey::agent("tool", &tool_key_value(source, tool, trust));
     let mut subject = super::detail::Subject::tool(source, tool, SubjectAction::Other, key);
-    subject.set_untrusted(untrusted);
+    subject.set_untrusted(*trust != ToolTrust::Trusted);
+    if *trust == ToolTrust::UntrustedUnhashed {
+        subject.set_truncated();
+    }
     subject
 }
 
@@ -1577,9 +1724,11 @@ mod tests {
                 )
                 .into_held(GrantId::new(n), 1)
             };
-            assert!(cell_add(&cell, make(1), 2).is_empty());
-            assert!(cell_add(&cell, make(2), 2).is_empty());
-            let dropped = cell_add(&cell, make(3), 2);
+            assert!(cell_add(&cell, make(1), 2).dropped().is_empty());
+            assert!(cell_add(&cell, make(2), 2).dropped().is_empty());
+            let added = cell_add(&cell, make(3), 2);
+            assert!(added.is_held());
+            let dropped = added.dropped();
             assert_eq!(dropped.len(), 1);
             assert_eq!(dropped[0].id(), GrantId::new(1));
             let ids: Vec<u64> = cell_snapshot(&cell).iter().map(|g| g.id().get()).collect();
@@ -1647,22 +1796,149 @@ mod tests {
 
         #[test]
         fn y22_tool_key_values_have_the_three_forms() {
-            let digest = definition_digest("t", "", &serde_json::Value::Null);
-            assert_eq!(tool_key_value(None, "t", false, None), "t");
-            assert_eq!(tool_key_value(Some("s"), "t", false, None), "s/t");
-            let untrusted = tool_key_value(Some("s"), "t", true, Some(&digest));
-            assert_eq!(untrusted, format!("s/t#{digest}"));
+            let digest = Digest::of("t", "", &serde_json::Value::Null);
+            let trust = ToolTrust::Untrusted(digest.clone());
+            assert_eq!(tool_key_value(None, "t", &ToolTrust::Trusted), "t");
+            assert_eq!(tool_key_value(Some("s"), "t", &ToolTrust::Trusted), "s/t");
+            let untrusted = tool_key_value(Some("s"), "t", &trust);
+            assert_eq!(untrusted, format!("s/t#{}", digest.as_str()));
             assert!(is_tool_key_value(&untrusted));
-            assert!(is_tool_key_value(&tool_key_value(
-                Some("s"),
-                "t",
-                true,
-                None
-            )));
-            let subject = floor_subject(Some("s"), "t", true, Some(&digest));
+            let subject = floor_subject(Some("s"), "t", &trust);
             assert_eq!(subject.key().value(), untrusted);
             assert_eq!(subject.key().owner(), "agent");
-            assert!(subject.untrusted());
+            assert!(subject.untrusted() && !subject.truncated());
+        }
+
+        #[test]
+        fn y31u_no_digest_is_offered_once_only_and_shares_no_key() {
+            let subject = floor_subject(Some("s"), "t", &ToolTrust::UntrustedUnhashed);
+            assert!(subject.untrusted() && subject.truncated());
+            assert_eq!(subject.key().value(), "s/t");
+            // the all-zero stand-in is gone: a key with it is not a valid tool key, and not a Digest
+            assert!(Digest::parse(&"0".repeat(32)).is_none());
+            assert!(!is_tool_key_value(&format!("s/t#{}", "0".repeat(32))));
+            // Once only is what the scope normalisation makes of a truncated subject
+            let kept = normalize_scopes(
+                &[GrantScope::Session, GrantScope::Always],
+                subject.truncated(),
+                GrantScope::Always,
+                |_| true,
+            );
+            assert_eq!(kept, [GrantScope::Once]);
+        }
+
+        #[test]
+        fn x16_zero_digest_seed_is_refused() {
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let zero = format!("s/t#{}", "0".repeat(32));
+            let real = format!(
+                "s/t#{}",
+                Digest::of("t", "d", &serde_json::Value::Null).as_str()
+            );
+            let seed = |value: &str| {
+                Grant::seed(
+                    GrantKey::agent("tool", value),
+                    SubjectAction::Other,
+                    GrantScope::Always,
+                    "p",
+                    SubjectKind::Tool {
+                        source: Some("s".into()),
+                    },
+                )
+            };
+            let (held, import) = import_standing(&policy, &[], vec![seed(&zero), seed(&real)]);
+            assert_eq!(held.len(), 1);
+            assert_eq!(import.refused[0].reason, GrantRefusal::UnknownSubject);
+        }
+
+        #[test]
+        fn g08_cap_zero_holds_nothing_and_offers_nothing() {
+            let cell: GrantCell = Mutex::new(Arc::from(Vec::new()));
+            let grant = plain_seed("/a", GrantScope::Session).into_held(GrantId::new(1), 1);
+            assert_eq!(cell_add(&cell, grant, 0), Added::NotHeld);
+            assert!(cell_snapshot(&cell).is_empty());
+            let state = bare_state().with_limits(GrantLimits {
+                turn: 0,
+                session: 0,
+                standing: 0,
+                ..GrantLimits::default()
+            });
+            let all = [GrantScope::Turn, GrantScope::Session, GrantScope::Always];
+            assert_eq!(
+                state.offer_scopes(&all, false, true, GrantScope::Always),
+                [GrantScope::Once]
+            );
+        }
+
+        #[test]
+        fn y33b_per_session_without_a_session_never_touches_the_standing_set() {
+            struct Sink;
+            impl GrantSink for Sink {
+                fn save<'a>(
+                    &'a self,
+                    _: &'a Grant,
+                    _: &'a SinkContext,
+                ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+                    Box::pin(async { Ok(()) })
+                }
+            }
+            let state = GrantState::new(
+                Some(Arc::new(Sink)),
+                StandingGrants::PerSession,
+                Vec::new(),
+                GrantImport::default(),
+                Vec::new(),
+            );
+            let all = [GrantScope::Turn, GrantScope::Session, GrantScope::Always];
+            // sessionless: Always is not offered, whatever the policy lists
+            assert_eq!(
+                state.offer_scopes(&all, false, false, GrantScope::Always),
+                [GrantScope::Once, GrantScope::Turn]
+            );
+            // with a session it is
+            assert!(
+                state
+                    .offer_scopes(&all, false, true, GrantScope::Always)
+                    .contains(&GrantScope::Always)
+            );
+            // forced: it is not held, and the standing set stays empty
+            let forced = plain_seed("/a", GrantScope::Always).into_held(GrantId::new(1), 1);
+            assert_eq!(state.hold_always(None, forced.clone()), Added::NotHeld);
+            assert!(state.standing_grants().is_empty());
+            // with a session it lands in the session's own set, never in the standing set
+            let session = Session::transient();
+            assert!(state.hold_always(Some(&session), forced).is_held());
+            assert_eq!(session.grants().len(), 1);
+            assert!(state.standing_grants().is_empty());
+            // Shared mode holds it in the standing set
+            let shared = bare_state();
+            let again = plain_seed("/b", GrantScope::Always).into_held(GrantId::new(2), 1);
+            assert!(shared.hold_always(None, again).is_held());
+            assert_eq!(shared.standing_grants().len(), 1);
+        }
+
+        #[test]
+        fn y33b_a_session_scope_without_a_session_narrows_to_turn() {
+            let state = bare_state();
+            let cx = SinkContext::new(None, None);
+            let budget = SinkBudget::new(Duration::from_secs(1));
+            let grant = plain_seed("/a", GrantScope::Session).into_held(GrantId::new(1), 1);
+            let out = futures_util::FutureExt::now_or_never(
+                state.save_grant(grant, false, &cx, &budget, None),
+            )
+            .unwrap();
+            // no sink: a Session grant "saves" trivially, but with no session it can only be held as Turn
+            assert_eq!(out.grant.scope(), GrantScope::Turn);
+        }
+
+        #[test]
+        fn uxl6_sink_error_names_the_operation() {
+            let error = GrantSinkError::new("disk full");
+            assert_eq!(error.to_string(), "the grant could not be saved: disk full");
+            assert_eq!(
+                error.while_removing().to_string(),
+                "the grant could not be removed: disk full"
+            );
         }
 
         #[test]
@@ -1840,7 +2116,7 @@ mod tests {
         }
 
         #[test]
-        fn y08u_concurrent_imports_never_hold_a_duplicate() {
+        fn y13_concurrent_import_never_holds_a_duplicate() {
             let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
             let state = bare_state();
             let session = Session::transient();
@@ -1987,18 +2263,29 @@ mod tests {
 
         #[test]
         fn y31u_scopes_are_normalised() {
-            use crate::policy::detail::normalize_scopes as n;
             use GrantScope::{Always, Once, Session, Turn};
+            let n = |offered: &[GrantScope], truncated, max, usable: [bool; 3]| {
+                normalize_scopes(offered, truncated, max, |s| match s {
+                    Once => true,
+                    Turn => usable[0],
+                    Session => usable[1],
+                    Always => usable[2],
+                })
+            };
             let all = [Always, Session, Turn];
+            let yes = [true; 3];
+            assert_eq!(n(&all, false, Always, yes), [Once, Turn, Session, Always]);
             assert_eq!(
-                n(&all, false, true, true, Always),
-                [Once, Turn, Session, Always]
+                n(&all, false, Always, [true, false, true]),
+                [Once, Turn, Always]
             );
-            assert_eq!(n(&all, false, false, true, Always), [Once, Turn, Always]);
-            assert_eq!(n(&all, false, true, false, Always), [Once, Turn, Session]);
-            assert_eq!(n(&all, false, true, true, Turn), [Once, Turn]);
-            assert_eq!(n(&all, true, true, true, Always), [Once]);
-            assert_eq!(n(&[], false, true, true, Always), [Once]);
+            assert_eq!(
+                n(&all, false, Always, [true, true, false]),
+                [Once, Turn, Session]
+            );
+            assert_eq!(n(&all, false, Turn, yes), [Once, Turn]);
+            assert_eq!(n(&all, true, Always, yes), [Once]);
+            assert_eq!(n(&[], false, Always, yes), [Once]);
         }
 
         #[test]

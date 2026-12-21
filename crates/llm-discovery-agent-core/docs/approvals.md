@@ -74,6 +74,9 @@ a single `sink_timeout`, and no lock is held while the sink runs.
 
 A seed is never trusted. Each one is checked for its scope, its owner (the library checks `agent` keys itself;
 the policy's `accept_grant` checks every other owner), duplicates and the cap, and each accepted grant gets a
-fresh id. The report lists what was held and, for each refusal, which field was wrong.
+fresh id. The report lists what was held and, for each refusal, which field was wrong. A seed that would pass a
+cap is refused (`GrantRefusal::OverCap`); nothing already held is dropped to make room. Under
+`StandingGrants::PerSession` an Always approval is held in the session's own set, and a run with no session is not
+offered Always at all, so one user's approval never reaches another's.
 
 <!-- STUB(0008): the second half (the approver, events, revocation, untrusted tools) is written in AP2 -->

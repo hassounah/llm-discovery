@@ -486,6 +486,11 @@ impl Subject {
         self.untrusted = yes;
     }
 
+    /// The library marks a subject it could not describe in full (no definition digest): Once only.
+    pub(crate) fn set_truncated(&mut self) {
+        self.truncated = true;
+    }
+
     /// The library sets this, last, at admission.
     pub(crate) fn set_changed(&mut self, yes: bool) {
         self.changed = yes;
@@ -505,24 +510,23 @@ impl Subject {
 /// The scopes the library offers for one ask (D212, S-M3, S-H1), from what a policy listed:
 ///
 /// 1. `Once` is added when missing (an ask can always be approved for this call);
-/// 2. `Session` goes when the turn has no session;
-/// 3. `Always` goes when no `GrantSink` is set;
-/// 4. every scope wider than the called tool's `max_grant_scope` goes;
-/// 5. only `Once` stays when any subject is `truncated`: one answer covers every subject, and a person cannot
+/// 2. a scope the agent cannot hold goes: `usable` says no for `Session` without a session, for `Always`
+///    without a sink (or under `PerSession` without a session, where an Always grant has nowhere to live), and
+///    for any scope whose cap is 0 (see `GrantState::offer_scopes`);
+/// 3. every scope wider than the called tool's `max_grant_scope` goes;
+/// 4. only `Once` stays when any subject is `truncated`: one answer covers every subject, and a person cannot
 ///    judge a wide grant on a label they cannot fully see;
-/// 6. duplicates go, and the rest is sorted: Once, Turn, Session, Always.
+/// 5. duplicates go, and the rest is sorted: Once, Turn, Session, Always.
 pub(crate) fn normalize_scopes(
     offered: &[GrantScope],
     any_truncated: bool,
-    has_session: bool,
-    has_sink: bool,
     max_grant_scope: GrantScope,
+    usable: impl Fn(GrantScope) -> bool,
 ) -> Vec<GrantScope> {
     let mut scopes: Vec<GrantScope> = offered
         .iter()
         .copied()
-        .filter(|s| has_session || *s != GrantScope::Session)
-        .filter(|s| has_sink || *s != GrantScope::Always)
+        .filter(|s| *s == GrantScope::Once || usable(*s))
         .filter(|s| *s <= max_grant_scope)
         .filter(|s| !any_truncated || *s == GrantScope::Once)
         .collect();
