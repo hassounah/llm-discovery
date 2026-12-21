@@ -1390,6 +1390,41 @@ mod rows {
         assert_eq!(snapshot_of(outcome(&events)), vec![("alpha".to_owned(), 1)]);
     }
 
+    /// §4.9.2: the next turn after a process restart with a `FileStore`. A new agent over the reopened store has the
+    /// toolkit at step 0 with its guide in the system prompt, and the model calls its tool without loading it.
+    #[tokio::test]
+    async fn flow_the_next_turn_after_a_restart_calls_the_tool_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let sid = SessionId::new("flow-restart").unwrap();
+        {
+            let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(&root).build().unwrap());
+            let session = Session::open_or_create(store, sid.clone())
+                .await
+                .unwrap()
+                .session;
+            let model = MockChatModel::new("m")
+                .reply(asks(vec![load("l1", "alpha")]))
+                .reply(said("done"));
+            let (_m, agent, _runs) = kit_agent(model, &["alpha"], roomy());
+            invariants::check(&drain(agent.chat(&session, "go")).await);
+        }
+        let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(&root).build().unwrap());
+        let session = Session::open(store, sid).await.unwrap().session;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![use_tool("u1", "alpha_tool")]))
+            .reply(said("done"));
+        let (model, agent, runs) = kit_agent(model, &["alpha"], roomy());
+        let events = drain(agent.chat(&session, "again")).await;
+        invariants::check(&events);
+        let requests = model.requests();
+        assert!(tool_names(&requests[0]).contains(&"alpha_tool".to_owned()));
+        assert!(system_text(&requests[0]).contains("GUIDE of alpha"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(warnings(&events).is_empty(), "{:?}", warnings(&events));
+        assert_eq!(finished(&events, "u1").call.name, "alpha_tool");
+    }
+
     /// S01: a session with no snapshot at all loads nothing, and an agent without toolkits never writes the field.
     #[tokio::test]
     async fn s01_a_session_without_a_snapshot_restores_nothing() {
@@ -2756,13 +2791,19 @@ mod rows {
             times[25]
         }
         let names: Vec<String> = (0..64).map(|n| format!("kit{n:02}")).collect();
-        let baseline = median_ms(&[]).await;
-        let with = median_ms(&names).await;
-        eprintln!("turn start with 64 toolkits: median {with:.3} ms, baseline {baseline:.3} ms");
+        // the least of three measurements, so one busy moment of a shared runner does not fail the row
+        let mut added = f64::MAX;
+        for _ in 0..3 {
+            let baseline = median_ms(&[]).await;
+            let with = median_ms(&names).await;
+            eprintln!(
+                "turn start with 64 toolkits: median {with:.3} ms, baseline {baseline:.3} ms"
+            );
+            added = added.min(with - baseline);
+        }
         assert!(
-            with - baseline <= 10.0,
-            "64 toolkits added {:.2} ms (baseline {baseline:.2} ms)",
-            with - baseline
+            added <= 10.0,
+            "64 toolkits added {added:.2} ms at the least"
         );
     }
 
