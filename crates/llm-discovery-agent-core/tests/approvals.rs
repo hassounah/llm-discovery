@@ -2237,9 +2237,10 @@ mod rows {
         assert_eq!(names, ["edit", "load_toolkit", "search"]);
         insta::assert_snapshot!("y27a_edit", &texts[0].1);
         insta::assert_snapshot!("y27a_load_toolkit", &texts[1].1);
-        // The `search` ask lists `Once` and `Session`, yet the text says "This call" only: this run has no `Session`
-        // (`agent.ask`), and the library drops a scope the agent cannot hold. The other two asks list `Turn`, which
-        // a sessionless run can hold.
+        // The `search` ask lists `Once` and `Session`, yet the text says "This call" only: this run has no
+        // `Session` (`agent.ask`), and the library drops a scope the agent cannot hold (`normalize_scopes`,
+        // rule 2). The ask comes from a test policy, not a real untrusted source. The other two asks list
+        // `Turn`, which a sessionless run can hold.
         insta::assert_snapshot!("y27a_search", &texts[2].1);
     }
 }
