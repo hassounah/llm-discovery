@@ -171,7 +171,7 @@ mod rows {
     // R03: SkillScoped. An unlocked tool is appended after the base tools (0.1.3 inserted it); this snapshot is
     // the 0.1.3 order, and A2 re-records it once, deliberately.
     #[tokio::test]
-    async fn r03_skill_scoped_unlocks_a_tool_at_the_0_1_3_position() {
+    async fn r03_skill_scoped_unlock_appends_after_base_tools() {
         let runs = Arc::new(AtomicUsize::new(0));
         let (model, b) = builder(
             MockChatModel::new("m")

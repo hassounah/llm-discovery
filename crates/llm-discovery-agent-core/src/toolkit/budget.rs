@@ -2,6 +2,8 @@
 //! per-turn counter chain and the load refusals.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use llm_discovery_client::{ChatRequest, ToolSpec};
@@ -125,7 +127,20 @@ impl CostMemo {
         specs: &[ToolSpec],
         counter: &SpecCounter,
     ) -> u64 {
-        let key = counter.memo_key().map(|key| (name.clone(), key));
+        // the visible subset of a toolkit's tools can differ between turns (the policy's `toolkit_visible`), so
+        // the key holds a fingerprint of the specs that are counted
+        let fingerprint = {
+            let mut hasher = DefaultHasher::new();
+            for spec in specs {
+                spec.name.hash(&mut hasher);
+                spec.description.hash(&mut hasher);
+                spec.parameters.to_string().hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        let key = counter
+            .memo_key()
+            .map(|key| (name.clone(), format!("{key}#{fingerprint:x}")));
         if let Some(key) = &key
             && let Some(known) = self
                 .costs
@@ -202,6 +217,29 @@ mod tests {
     use super::*;
     use crate::tool::{FnTool, Tool};
     use crate::{ToolOutput, ToolkitName};
+
+    /// One agent, two turns that see different subsets of one toolkit's tools: each is costed on its own specs.
+    #[tokio::test]
+    async fn a2_budget_memo_visible_subset_is_costed_on_its_own_specs() {
+        let memo = CostMemo::default();
+        let counter = SpecCounter::Plain;
+        let name = ToolkitName::new("fs").unwrap();
+        let small = ToolSpec::new("a", "short", serde_json::json!({"type": "object"}));
+        let big = ToolSpec::new(
+            "b",
+            "long ".repeat(400),
+            serde_json::json!({"type": "object"}),
+        );
+        let both = vec![small.clone(), big];
+        let full = memo.cost(&name, &both, &counter).await;
+        let subset = memo
+            .cost(&name, std::slice::from_ref(&small), &counter)
+            .await;
+        assert!(subset < full, "{subset} vs {full}");
+        assert_eq!(subset, spec_tokens(&small));
+        // and the first answer is still memoised per subset
+        assert_eq!(memo.cost(&name, &both, &counter).await, full);
+    }
 
     fn tool(name: &str, description: &str) -> FnTool<()> {
         FnTool::new(
