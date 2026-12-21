@@ -23,6 +23,8 @@ mod rows {
         Session, SessionId, Skill, SkillConfig, SkillName, SkillSet, SkillTrust, ToolCall,
         ToolGating, ToolName, ToolOutput, ToolSpec, ToolTraits,
     };
+    #[cfg(feature = "context")]
+    use llm_discovery_agent_core::{ContextConfig, StagedContext};
     use serde_json::{Value, json};
 
     use crate::common::{asks, builder, drain, invariants, outcome, said};
@@ -141,8 +143,6 @@ mod rows {
     #[cfg(feature = "context")]
     #[tokio::test]
     async fn r02_open_with_a_skill_fall_back_adds_the_loader_in_the_same_order() {
-        use llm_discovery_agent_core::{ContextConfig, StagedContext};
-
         let huge = "rules ".repeat(700);
         let runs = Arc::new(AtomicUsize::new(0));
         let (model, b) = builder(
