@@ -1,0 +1,223 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_tools/mod.rs
+expression: specs
+---
+[
+  {
+    "name": "list_files",
+    "description": "Show what is in one folder (names and sizes, a few levels deep). To find a file by name, use find_files.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 200,
+          "description": "entries to show",
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_depth": {
+          "default": 3,
+          "description": "folder levels to show",
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "default": ".",
+          "description": "the folder to show, relative to the working folder or absolute",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "find_files",
+    "description": "Find files whose name or path matches a glob, anywhere under a folder: \"*.rs\" matches at any depth, \"src/*.rs\" matches from the folder. Returns paths only. To find text inside files, use search_text.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "glob": {
+          "description": "a name or path glob such as \"*.rs\"; a glob without \"/\" matches names at any depth",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "default": 200,
+          "description": "paths to return",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_depth": {
+          "default": 16,
+          "description": "folder levels to search; deeper than list_files because it prints only matches",
+          "maximum": 32,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "default": ".",
+          "description": "the folder to search under, relative to the working folder or absolute",
+          "type": "string"
+        },
+        "type": {
+          "default": "file",
+          "description": "what to return: files, folders or both",
+          "enum": [
+            "file",
+            "dir",
+            "any"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "glob"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "search_text",
+    "description": "Find lines that contain a text inside files under a folder, like grep. The pattern is plain text unless you set regex: true. To find files by name, use find_files.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "case_insensitive": {
+          "default": false,
+          "description": "ignore upper and lower case",
+          "type": "boolean"
+        },
+        "glob": {
+          "description": "a name or path glob such as \"*.rs\"; a glob without \"/\" matches names at any depth; this is not the text to find",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "default": 50,
+          "description": "matching lines to return",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "default": ".",
+          "description": "the folder to search under, relative to the working folder or absolute",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "the text to find inside files",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "regex": {
+          "default": false,
+          "description": "Treat pattern as a regular expression. Default false: plain text, every character literal.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "read_file",
+    "description": "Read a text file, 400 lines at a time; use offset for more.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 400,
+          "description": "lines to show",
+          "maximum": 2000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 1,
+          "description": "the first line to show",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "the file to read, relative to the working folder or absolute",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "write_file",
+    "description": "Create a file or replace a whole file with the content you give. To change part of a file, use edit_file.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "description": "the whole new content of the file",
+          "maxLength": 262144,
+          "type": "string"
+        },
+        "create_dirs": {
+          "default": false,
+          "description": "create missing folders on the way",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "the file to write, relative to the working folder or absolute",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "edit_file",
+    "description": "Replace an exact, unique piece of text in a file. Read the file first.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "new": {
+          "description": "the text to put in its place",
+          "maxLength": 65536,
+          "type": "string"
+        },
+        "old": {
+          "description": "the exact text to replace, copied from the file",
+          "maxLength": 65536,
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "description": "the file to edit, relative to the working folder or absolute",
+          "type": "string"
+        },
+        "replace_all": {
+          "default": false,
+          "description": "replace every match instead of requiring exactly one",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "old",
+        "new"
+      ],
+      "type": "object"
+    }
+  }
+]
