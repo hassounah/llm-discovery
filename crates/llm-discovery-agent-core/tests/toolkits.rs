@@ -202,6 +202,23 @@ mod rows {
             );
         }
         assert!(!format!("{:?}", outcome(&events)).contains("RepeatDenied"));
+        // S16: the exchange uses the shapes 0.1.3 already had (Denied with a Policy reason, a Failed error), so
+        // a session that holds it reads back whole and strict recovery finds nothing new in it
+        for id in ["a", "b"] {
+            let exchange = finished(&events, id);
+            let json = serde_json::to_value(exchange).unwrap();
+            assert!(
+                json["decision"]["type"] == "denied"
+                    && json["decision"]["reason"]["type"] == "policy",
+                "{json}"
+            );
+            assert!(json["result"]["error"]["type"] == "failed", "{json}");
+            let back: llm_discovery_agent_core::ToolExchange =
+                serde_json::from_value(json).unwrap();
+            assert_eq!(&back, exchange);
+        }
+        let whole = serde_json::to_value(outcome(&events)).unwrap();
+        let _: llm_discovery_agent_core::RunOutcome = serde_json::from_value(whole).unwrap();
     }
 
     // L03 ------------------------------------------------------------------------------------------------

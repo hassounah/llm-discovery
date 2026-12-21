@@ -581,6 +581,30 @@ mod tests {
     mod rows {
         use super::*;
 
+        /// L14: a slot switch moves the budget for the loads that follow; nothing already loaded is unloaded.
+        #[test]
+        fn l14_a_slot_switch_changes_the_budget_and_unloads_nothing() {
+            let store = store(4, 1000, 0);
+            let first = store.reserve(Some("a"), "c1").expect("reserved");
+            store.claim("c1");
+            drop(first);
+            store.settle(|_| true);
+            // the new slot has room for what is loaded and no more
+            store.set_budget(150);
+            assert!(store.reserve(Some("b"), "c2").is_none());
+            assert_eq!(
+                store.claim("c2"),
+                Some(LoadOutcome::OverBudget {
+                    name: kit("b"),
+                    any_loaded: true
+                })
+            );
+            assert_eq!(store.loaded(), vec![kit("a")]);
+            // a bigger slot lets it through again
+            store.set_budget(1000);
+            assert!(store.reserve(Some("b"), "c3").is_some());
+        }
+
         /// L05: a step that is redone gives back what it reserved, and the same load works again.
         #[test]
         fn l05_a_redone_step_discards_its_loads() {
