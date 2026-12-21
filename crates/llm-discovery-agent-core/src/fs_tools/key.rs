@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use super::access::FsAccess;
 use super::run::refuse;
 use crate::fs_sandbox::{Access, CanonicalDir, Sandbox, Standing};
-use crate::policy::{Grant, GrantKey, GrantScope, SubjectAction};
+use crate::policy::{Grant, GrantKey, GrantScope, GrantsView, SubjectAction};
 use crate::tool::{CallAdmission, ToolError};
 
 /// The toolkit name.
@@ -456,9 +456,23 @@ pub(super) fn action_of(need: Access) -> SubjectAction {
 /// The sandbox's own refusal, `CHANGED` when no admitting grant covers the path any more, and `OWN_APPROVAL` when
 /// only a wide grant covers it and this call's own folder cannot carry one. With the store unprotected, every call
 /// is refused first.
+#[cfg(test)]
 pub(super) fn sandbox_for(
     access: &FsAccess,
     admission: &CallAdmission,
+    path: &str,
+    need: Access,
+) -> Result<Sandbox, ToolError> {
+    sandbox_with(access, admission, None, path, need)
+}
+
+/// [`sandbox_for`] with the grants that are live now, read by the tool after it got its permit. A wide grant that
+/// admitted the call must still be in `live`, else the call is refused with `CHANGED` (a revoke between admission
+/// and run). `None` (no grant state) skips that check.
+pub(super) fn sandbox_with(
+    access: &FsAccess,
+    admission: &CallAdmission,
+    live: Option<&GrantsView>,
     path: &str,
     need: Access,
 ) -> Result<Sandbox, ToolError> {
@@ -482,6 +496,11 @@ pub(super) fn sandbox_for(
             let action = action_of(need);
             let found = find_cover(&base, own.iter().copied(), &dir, action, true)
                 .ok_or_else(|| ToolError::failed(CHANGED))?;
+            if found.scope() != GrantScope::Once
+                && live.is_some_and(|view| !view.is_live(found.id(), found.key()))
+            {
+                return Err(ToolError::failed(CHANGED));
+            }
             let minted = if found.scope() == GrantScope::Once {
                 Some(checked.grant_once())
             } else {

@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
 use super::glob::Glob;
-use super::key::sandbox_for;
+use super::key::sandbox_with;
 use super::run::{Stop, blocking, in_range, refuse};
 use super::text::{
     Capped, LineMatcher, SNIFF_BYTES, cut_line, decode_lossy, echo, join_path, lines, looks_binary,
@@ -119,10 +119,13 @@ impl<C: Send + Sync + 'static> Tool<C> for SearchText {
             let args: Args = decode_arguments(&call)?;
             let access = self.access.clone();
             let admission = cx.decision().clone();
+            let live = cx.clone();
             let limits = self.access.limits().clone();
             let text = blocking(&self.access, cx.cancel(), move |stop| {
                 let path = args.path.as_deref().unwrap_or(".");
-                let sandbox = sandbox_for(&access, &admission, path, Access::Read)?;
+                let grants = live.live_grants();
+                let sandbox =
+                    sandbox_with(&access, &admission, grants.as_ref(), path, Access::Read)?;
                 run(&sandbox, &limits, &args, stop)
             })
             .await?;

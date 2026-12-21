@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
-use super::key::sandbox_for;
+use super::key::sandbox_with;
 use super::run::{Stop, blocking, in_range, refuse};
 use super::text::{Capped, decode_lossy, echo, lines, looks_binary};
 use crate::config::OutputCap;
@@ -91,9 +91,17 @@ impl<C: Send + Sync + 'static> Tool<C> for ReadFile {
             let args: Args = decode_arguments(&call)?;
             let access = self.access.clone();
             let admission = cx.decision().clone();
+            let live = cx.clone();
             let limits = self.access.limits().clone();
             let done = blocking(&self.access, cx.cancel(), move |stop| {
-                let sandbox = sandbox_for(&access, &admission, &args.path, Access::Read)?;
+                let grants = live.live_grants();
+                let sandbox = sandbox_with(
+                    &access,
+                    &admission,
+                    grants.as_ref(),
+                    &args.path,
+                    Access::Read,
+                )?;
                 run(&sandbox, &limits, &args, stop)
             })
             .await?;

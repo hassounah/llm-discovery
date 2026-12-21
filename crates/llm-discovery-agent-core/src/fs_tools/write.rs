@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
-use super::key::sandbox_for;
+use super::key::sandbox_with;
 use super::run::{Stop, blocking, refuse};
 use super::text::echo;
 use crate::config::OutputCap;
@@ -83,9 +83,17 @@ impl<C: Send + Sync + 'static> Tool<C> for WriteFile {
             let args: Args = decode_arguments(&call)?;
             let access = self.access.clone();
             let admission = cx.decision().clone();
+            let live = cx.clone();
             let limits = self.access.limits().clone();
             let text = blocking(&self.access, cx.cancel(), move |stop| {
-                let sandbox = sandbox_for(&access, &admission, &args.path, Access::ReadWrite)?;
+                let grants = live.live_grants();
+                let sandbox = sandbox_with(
+                    &access,
+                    &admission,
+                    grants.as_ref(),
+                    &args.path,
+                    Access::ReadWrite,
+                )?;
                 run(&sandbox, &limits, &args, stop)
             })
             .await?;

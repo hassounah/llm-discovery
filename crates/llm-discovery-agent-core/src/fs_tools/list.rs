@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
-use super::key::sandbox_for;
+use super::key::sandbox_with;
 use super::run::{Stop, blocking, human_size, in_range, refuse};
 use super::text::{Capped, join_path, normalize_base};
 use super::walk::{BreadthFirst, End, Flow, Item, breadth_first};
@@ -91,10 +91,13 @@ impl<C: Send + Sync + 'static> Tool<C> for ListFiles {
             let args: Args = decode_arguments(&call)?;
             let access = self.access.clone();
             let admission = cx.decision().clone();
+            let live = cx.clone();
             let limits = self.access.limits().clone();
             let text = blocking(&self.access, cx.cancel(), move |stop| {
                 let path = args.path.as_deref().unwrap_or(".");
-                let sandbox = sandbox_for(&access, &admission, path, Access::Read)?;
+                let grants = live.live_grants();
+                let sandbox =
+                    sandbox_with(&access, &admission, grants.as_ref(), path, Access::Read)?;
                 run(&sandbox, &limits, &args, stop)
             })
             .await?;

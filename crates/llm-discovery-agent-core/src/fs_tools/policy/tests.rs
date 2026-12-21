@@ -1,6 +1,7 @@
 //! Rows of the fs policy on generic grants (TRD 7.8: A01-A04, A10, A12, A13, A15, A16, A19, A23-A27).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -8,13 +9,13 @@ use tempfile::TempDir;
 
 use super::super::access::FsLimits;
 use super::super::fixture::eligible_tmp;
-use super::super::key::{KEY_DIR, KEY_OWNER, OWN_APPROVAL, sandbox_for};
+use super::super::key::{CHANGED, KEY_DIR, KEY_OWNER, OWN_APPROVAL, sandbox_for, sandbox_with};
 use super::super::read::ReadFile;
 use super::super::specs;
 use super::super::write::WriteFile;
 use super::*;
 use crate::fs_sandbox::{AllowedEntry, CanonicalDir, Sandbox};
-use crate::policy::{Decision, GrantId, GrantKey};
+use crate::policy::{Decision, GrantId, GrantKey, GrantsView};
 use crate::testing;
 use crate::tool::{CallAdmission, Tool, ToolError};
 
@@ -773,5 +774,24 @@ mod rows {
         let read_only = grant(&rig.other, SubjectAction::Read, GrantScope::Session, 7);
         let admission = CallAdmission::new(Decision::Allowed, vec![read_only]);
         assert!(sandbox_for(&rig.access, &admission, &new, Access::ReadWrite).is_err());
+    }
+
+    /// L4 (security-b4): a wide grant that admitted the call but was revoked before the tool ran is refused with
+    /// the CHANGED text; the same grant, still live, works.
+    #[test]
+    fn a28_a_wide_grant_revoked_after_admission_is_refused_by_the_tool() {
+        let rig = Rig::new(Access::ReadWrite);
+        let wide = grant(&rig.other, SubjectAction::Read, GrantScope::Session, 8);
+        let admission = CallAdmission::new(Decision::Allowed, vec![wide.clone()]);
+        let path = rig.at(&rig.other, "sub/b.txt");
+        let live = GrantsView::from_grants(Arc::from(vec![wide]));
+        let ok = sandbox_with(&rig.access, &admission, Some(&live), &path, Access::Read).unwrap();
+        assert!(ok.open_file(&path).is_ok());
+        let revoked = GrantsView::from_grants(Arc::from(Vec::new()));
+        let err =
+            sandbox_with(&rig.access, &admission, Some(&revoked), &path, Access::Read).unwrap_err();
+        assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
+        // no grant state: the check is skipped
+        assert!(sandbox_with(&rig.access, &admission, None, &path, Access::Read).is_ok());
     }
 }

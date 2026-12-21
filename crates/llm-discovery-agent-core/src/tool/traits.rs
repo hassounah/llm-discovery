@@ -284,7 +284,7 @@ impl<C> ToolContext<C> {
     /// The grants that are live right now for this call, read at the moment of the call: a tool re-checks with
     /// it that the grants that admitted it still hold (a revoke between admission and run shows here). `None`
     /// when the agent has no grant state. Crate-private (D246).
-    #[allow(dead_code)] // the fs tools read it (B4); remove this allow when they do
+    #[cfg_attr(not(feature = "fs-tools"), allow(dead_code))] // read by the fs tools
     pub(crate) fn live_grants(&self) -> Option<GrantsView> {
         self.live_grants.as_ref().map(|read| read())
     }
