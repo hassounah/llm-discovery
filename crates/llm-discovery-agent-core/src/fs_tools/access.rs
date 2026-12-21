@@ -282,9 +282,16 @@ impl FsAccess {
     /// whatever the entries and grants. Idempotent. `AgentBuilder::fs_tools` calls it for the session store (D255);
     /// an app with a custom store calls it itself.
     pub fn protect(&self, dir: &Path) -> Result<(), SandboxBuildError> {
-        // STUB(0008): B4 writes the protection. The tools refuse every call until then, so nothing is exposed.
+        // STUB(0008): B4 writes the protection. Fail closed: refuse, so a half-landed B4 never fails open (P-SEC-M2).
+        // The sandbox's own constructors for this error are private to `fs_sandbox`, so the refusal is made by
+        // building a sandbox that cannot be built: a relative protect path (`NotAbsolute`).
         let _ = dir;
-        Ok(())
+        let anchor = self.sandbox().anchor().clone();
+        match Sandbox::builder(anchor).protect("not-implemented").build() {
+            Err(error) => Err(error),
+            // Unreachable: a relative protect path is always refused. Refuse again, by an unresolvable folder.
+            Ok(_) => CanonicalDir::new(Path::new("")).map(|_| ()),
+        }
     }
 
     /// The toolkit `fs` with the six tools (`with_requires_policy(true)`). Generic over the agent's context.
@@ -347,6 +354,16 @@ mod tests {
             assert_eq!(limits.write_max_bytes, 256 * 1024);
             assert_eq!(limits.output_bytes, 11_000);
             assert_eq!(limits.with_output_bytes(5).output_bytes, 5);
+        }
+
+        #[test]
+        fn a03_protect_stub_fails_closed() {
+            let dir = std::env::temp_dir();
+            let sandbox = Sandbox::builder(CanonicalDir::new(&dir).unwrap())
+                .no_protected_dirs()
+                .build()
+                .unwrap();
+            assert!(FsAccess::new(sandbox).protect(&dir).is_err());
         }
 
         #[test]

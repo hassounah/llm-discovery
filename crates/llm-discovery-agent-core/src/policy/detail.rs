@@ -134,6 +134,23 @@ fn is_source(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// `s` in the `ToolName` charset: other characters become `_`, and it is cut at 64 bytes. The flag says it changed.
+fn tool_part(s: &str) -> (String, bool) {
+    let clean: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_SOURCE_BYTES)
+        .collect();
+    let changed = clean != s;
+    (clean, changed)
+}
+
 /// `^[a-z][a-z0-9-]{0,31}$`.
 fn is_custom_kind(s: &str) -> bool {
     let b = s.as_bytes();
@@ -287,23 +304,39 @@ impl Subject {
     }
 
     /// A tool subject for a policy's own tool families (an MCP policy). The label is `source/name`, or `name`.
-    /// A `source` outside the `ToolName` charset is dropped to `None`. The library's floor subject is built by
-    /// the library itself.
+    /// A `source` or `name` outside the `ToolName` charset `[A-Za-z0-9_-]` (up to 64 bytes) is not dropped: each
+    /// bad character becomes `_`, an empty source becomes `unknown`, and the subject is marked `truncated`, so it
+    /// is offered Once only and never reads like a built-in tool. A `/` in `name` therefore cannot imitate the
+    /// `source/name` form. The key is never touched. The library's floor subject is built by the library itself.
     #[must_use]
     pub fn tool(source: Option<&str>, name: &str, action: SubjectAction, key: GrantKey) -> Self {
-        let source = source.filter(|s| is_source(s));
-        let label = match source {
-            Some(s) => format!("{s}/{name}"),
-            None => name.to_owned(),
+        let (source, source_changed) = match source {
+            Some(s) => {
+                let (clean, changed) = tool_part(s);
+                (
+                    Some(if clean.is_empty() {
+                        "unknown".to_owned()
+                    } else {
+                        clean
+                    }),
+                    changed || s.is_empty(),
+                )
+            }
+            None => (None, false),
         };
-        Self::build(
-            SubjectKind::Tool {
-                source: source.map(str::to_owned),
-            },
-            &label,
-            action,
-            key,
-        )
+        let (name, name_changed) = tool_part(name);
+        let name = if name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            name
+        };
+        let label = match &source {
+            Some(s) => format!("{s}/{name}"),
+            None => name,
+        };
+        let mut subject = Self::build(SubjectKind::Tool { source }, &label, action, key);
+        subject.truncated |= source_changed || name_changed;
+        subject
     }
 
     /// A network subject. `host` is lowercased; characters outside the host charset become `_`, and the host is
@@ -734,10 +767,44 @@ mod tests {
                 }
             );
             let tool = Subject::tool(Some("a/b"), "t", SubjectAction::Other, key());
-            assert_eq!(tool.label(), "t");
+            assert_eq!(tool.label(), "a_b/t");
             let covered =
                 Subject::path("p", SubjectAction::Read, key()).with_covers("y".repeat(300));
             assert!(covered.truncated());
+        }
+
+        #[test]
+        fn d08_tool_subject_bad_source_is_visible_and_once_only() {
+            let bad = Subject::tool(Some("evil server"), "t", SubjectAction::Other, key());
+            assert_eq!(bad.label(), "evil_server/t");
+            assert_eq!(
+                bad.kind(),
+                &SubjectKind::Tool {
+                    source: Some("evil_server".into())
+                }
+            );
+            assert!(bad.truncated());
+            let empty = Subject::tool(Some(""), "t", SubjectAction::Other, key());
+            assert_eq!(empty.label(), "unknown/t");
+            assert!(empty.truncated());
+            let good = Subject::tool(Some("srv"), "t", SubjectAction::Other, key());
+            assert_eq!(good.label(), "srv/t");
+            assert!(!good.truncated());
+            assert!(!Subject::tool(None, "t", SubjectAction::Other, key()).truncated());
+            bad.validate().unwrap();
+        }
+
+        #[test]
+        fn d09_tool_name_with_slash_cannot_imitate_a_source() {
+            let imitation = Subject::tool(None, "srv/t", SubjectAction::Other, key());
+            assert_eq!(imitation.label(), "srv_t");
+            assert!(imitation.truncated());
+            assert_eq!(imitation.kind(), &SubjectKind::Tool { source: None });
+            // the key is never touched
+            assert_eq!(imitation.key(), &key());
+            let long = Subject::tool(None, &"n".repeat(100), SubjectAction::Other, key());
+            assert_eq!(long.label().len(), 64);
+            assert!(long.truncated());
         }
 
         #[test]
