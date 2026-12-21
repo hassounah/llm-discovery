@@ -199,3 +199,8 @@ that could write them could plant fake results or messages for the next turn. Th
 `location()`, or the app calls `FsAccess::protect` itself. With no location the library logs `fs_store_unprotected`
 once. If the folder cannot be protected, every fs call, reads included, is refused with a fixed text until a later
 turn protects it.
+
+## See also
+
+How asks, scopes, grants and seeds work in general is in [`approvals_guide`](crate::approvals_guide). The facade
+crate's `fs_tools` example wires a terminal approver and a printing grant sink around the install above.

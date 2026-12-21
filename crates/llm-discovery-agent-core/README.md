@@ -46,5 +46,12 @@ implementation can serve `Agent<()>` and `Agent<YourApp>`.
 - `fs_sandbox` (feature `fs-sandbox`): turns an untrusted path from a model into a policy-side check, an
   fd-held file or directory, or an atomic write. Links are refused, a fixed deny set is enforced, and no
   syscall runs before the deny check.
+- `toolkits_guide`: tool catalogues. A model finds and loads a group of tools when it needs them, within a schema
+  budget; what stays loaded across turns and what asks first.
+- `approvals_guide`: generic approvals and grants. A policy asks with a detail, the person answers with a scope,
+  and grants live where the app decides; seeding, revoking and the "why was I asked?" recipe.
+- `fs_tools_guide` (feature `fs-tools`): the fs toolkit. `list_files`, `find_files`, `search_text`, `read_file`,
+  `write_file` and `edit_file` inside allowed folders, the allow-list policy that asks about the rest, and the
+  session store the app must keep out of the model's reach.
 
 See the facade crate's README for the quick start, the configuration table and the security notes.

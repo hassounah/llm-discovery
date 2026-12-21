@@ -308,3 +308,47 @@ mod fs_sandbox_construct {
         assert_eq!(error.kind(), SandboxErrorKind::Changed);
     }
 }
+
+/// An app builds the detail of an ask and a grant sink from outside the crate (the approvals pages' contract).
+mod approvals_construct {
+    use std::sync::Arc;
+
+    use llm_discovery_agent_core::{
+        AskDetail, BoxFuture, Grant, GrantKey, GrantScope, GrantSink, GrantSinkError, Severity,
+        SinkContext, Subject, SubjectAction, SubjectKind,
+    };
+
+    /// A sink that keeps nothing and never fails.
+    struct NullSink;
+
+    impl GrantSink for NullSink {
+        fn save<'a>(
+            &'a self,
+            _grant: &'a Grant,
+            _cx: &'a SinkContext,
+        ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    #[test]
+    fn an_ask_detail_and_a_grant_sink_are_built_by_an_app() {
+        let key = GrantKey::new("fs", "dir", "/srv/project").unwrap();
+        let subject = Subject::path("/srv/project/notes.md", SubjectAction::Read, key.clone())
+            .with_covers("/srv/project");
+        let detail = AskDetail::single("read outside the allowed folders", subject)
+            .with_scopes(&[GrantScope::Once, GrantScope::Session])
+            .with_severity(Severity::Medium);
+        assert_eq!(detail.scopes(), [GrantScope::Once, GrantScope::Session]);
+        assert_eq!(detail.subjects().len(), 1);
+        let seed = Grant::seed(
+            key,
+            SubjectAction::Read,
+            GrantScope::Session,
+            "/srv/project",
+            SubjectKind::Path,
+        );
+        assert_eq!(seed.scope(), GrantScope::Session);
+        let _sink: Arc<dyn GrantSink> = Arc::new(NullSink);
+    }
+}

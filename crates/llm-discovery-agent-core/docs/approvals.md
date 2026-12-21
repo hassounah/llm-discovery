@@ -140,3 +140,10 @@ but never shows in `TurnContext::grants()`, so it never answers `Granted`. Each 
 
 A `Session` object holds its own grants, shared by its clones. Use the same object across the turns of one
 conversation; opening a second object for the same id starts with none.
+
+## See also
+
+The fs toolkit is the first user of all of this: its policy asks with a detail, keys its grants by folder, and
+refuses a grant it cannot honour. [`fs_tools_guide`](crate::fs_tools_guide) shows the asks it makes and how its grants
+are keyed. The facade crate's `fs_tools` example is a terminal approver that prints each ask with its scope labels,
+and a grant sink that prints what the person chose to keep.
