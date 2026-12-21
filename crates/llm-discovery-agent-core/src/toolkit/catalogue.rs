@@ -173,8 +173,8 @@ impl Catalogue {
         loaded.into_iter().chain(rest).collect()
     }
 
-    /// The toolkits section at `tier`, from validated fields (never fenced). It is ASCII except the ellipsis tier 2 writes when it cuts a list. `loader` and
-    /// `search` are the meta-tool names; `search_offered` says whether `find_tools` is offered this turn, which
+    /// The toolkits section at `tier`, from validated fields (never fenced). It is ASCII except the ellipsis
+    /// tier 2 writes when it cuts a list. `loader` and `search` are the meta-tool names; `search_offered` says whether `find_tools` is offered this turn, which
     /// adds the search wording and, in tier 1, ends the instruction with the line about skills (UX-L4). Empty
     /// when there is no toolkit.
     pub(crate) fn render(

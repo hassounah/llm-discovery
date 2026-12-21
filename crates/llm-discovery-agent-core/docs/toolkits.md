@@ -7,8 +7,6 @@ is loaded, its tools are neither offered nor callable, so a small model is not s
 A toolkit is code, so it is trusted: it has no `Serialize` or `Deserialize`, and its description and guide are not
 fenced as untrusted text.
 
-<!-- STUB(0008): the loading, budget and catalogue sections are written in A2-A4 -->
-
 ## Building a toolkit
 
 `Toolkit::named` takes the name as text and fails with a `NameError` when it is not a toolkit name: a lowercase
