@@ -67,7 +67,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// turn's counter, decides what is catalogued, loads the preloaded and restored ones, and adds `load_toolkit`
     /// when there is something to load or already loaded. An agent with no toolkit does nothing here (R01).
     pub(super) async fn setup_toolkits(&mut self) {
-        let saved = std::mem::take(&mut self.saved_toolkits);
+        let mut saved = std::mem::take(&mut self.saved_toolkits);
         let no_toolkits = self.prepared.toolkits.is_empty();
         // an agent with skills only gets `find_tools` when its app asked for it with `SearchOffer::Always` (C05)
         let skills_search = no_toolkits
@@ -80,6 +80,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     .await;
             }
             self.carry.recorded = !saved.is_empty();
+            // dropped above; the restore below must not drop (and warn about) them a second time
+            saved.clear();
             if !skills_search {
                 return;
             }
@@ -207,6 +209,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         for (name, via) in start {
             let Some(tokens) = costs.get(&name).copied() else {
+                // a restored entry with no cost is not offered: say so (a preload of it is the app's own list)
+                if matches!(via, LoadVia::Restored) {
+                    self.drop_saved(&name, ToolkitDropReason::Hidden).await;
+                }
                 continue;
             };
             if store.mark_loaded(&name, tokens) {
@@ -675,8 +681,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 if config.preload.contains(&entry.name) {
                     continue;
                 }
-                // a tie takes the latest loaded
-                if victim.is_none_or(|best| entry.idle_turns >= live[best].idle_turns) {
+                // a tie takes the earliest loaded, as the cap does (D178)
+                if victim.is_none_or(|best| entry.idle_turns > live[best].idle_turns) {
                     victim = Some(at);
                 }
             }
@@ -748,6 +754,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 });
             }
         }
+        // the record keeps at most 64 names, the live ones first
+        entries.truncate(MAX_RECORD_TOOLKITS);
         self.final_toolkits = Some(entries);
     }
 }

@@ -1682,6 +1682,64 @@ mod rows {
         assert_eq!(outcome(&events).toolkits.len(), 3);
     }
 
+    /// S17b (D178): when equal idle counts must go dormant for the budget, the earliest loaded goes first, as the
+    /// cap does.
+    #[tokio::test]
+    async fn s17b_a_budget_tie_sets_the_earliest_loaded_dormant_first() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let sid = SessionId::new("s17b").unwrap();
+        store
+            .append(
+                &sid,
+                NewRecord::turn_end(
+                    TurnId::generate(),
+                    StopReason::Completed,
+                    UsageTotals::default(),
+                )
+                .with_toolkits(vec![entry("a", 0), entry("b", 0), entry("c", 0)]),
+            )
+            .await
+            .unwrap();
+        let session = Session::open(store, sid).await.unwrap().session;
+        let (model, agent, _r) = kit_agent(
+            MockChatModel::new("m").reply(said("1")),
+            &["a", "b", "c"],
+            ToolkitConfig::new().with_schema_budget(2_200),
+        );
+        let events = drain(agent.chat(&session, "go")).await;
+        let offered = tool_names(&model.requests()[0]);
+        assert!(!offered.contains(&"a_tool".to_owned()), "{offered:?}");
+        assert!(offered.contains(&"c_tool".to_owned()), "{offered:?}");
+        assert!(warnings(&events).iter().any(|w| matches!(
+            w,
+            Warning::ToolkitDormant { name, .. } if name.as_str() == "a"
+        )));
+    }
+
+    /// S11b: an agent with skills and `SearchOffer::Always` but no toolkit drops a saved name once, not twice.
+    #[tokio::test]
+    async fn s11b_a_skills_only_agent_drops_a_saved_toolkit_once() {
+        let model = MockChatModel::new("m").reply(said("hi"));
+        let (_model, b) = builder(model);
+        let agent = b
+            .skills(skill_set(SkillTrust::Trusted, &["review"]))
+            .config(
+                AgentConfig::new()
+                    .with_toolkits(ToolkitConfig::new().with_search(SearchOffer::Always)),
+            )
+            .build()
+            .unwrap();
+        let input = TurnInput::text("go").with_toolkits(vec![entry("ghost", 2)]);
+        let events = drain(agent.run(Vec::new(), input, RunContext::default())).await;
+        let dropped = warnings(&events)
+            .iter()
+            .filter(
+                |w| matches!(w, Warning::ToolkitDropped { name, .. } if name.as_str() == "ghost"),
+            )
+            .count();
+        assert_eq!(dropped, 1, "{:?}", warnings(&events));
+    }
+
     /// S14: the store's redactor scrubs a toolkit name that is a registered secret; the entry cannot be read
     /// back as a name, so it is dropped at restore, quietly, and the turn does not fail.
     #[tokio::test]
