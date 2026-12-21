@@ -58,7 +58,7 @@ expression: specs
           "type": "string"
         },
         "type": {
-          "description": "what to return (default file)",
+          "description": "what to return (default file); links are always listed",
           "enum": [
             "file",
             "dir",

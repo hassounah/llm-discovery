@@ -62,7 +62,7 @@ pub(super) fn spec() -> ToolSpec {
                 "type": {
                     "type": "string",
                     "enum": ["file", "dir", "any"],
-                    "description": "what to return (default file)"
+                    "description": "what to return (default file); links are always listed"
                 },
                 "max_depth": {
                     "type": "integer",

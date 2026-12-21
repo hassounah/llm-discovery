@@ -47,6 +47,12 @@ It stops at `limit` entries (default 200, at most 500), at `FsLimits::list_max_v
 [stopped descending: too many folders at once; list a sub-folder, or use find_files]
 ```
 
+### `find_files`
+
+Paths that match a glob. A glob without `/` matches names at any depth; a glob with `/` matches from the folder.
+`type` is `file` (default), `dir` or `any`. A link is listed for every `type`, as `path -> (link, not followed)`,
+because it is never followed and so its target's type is unknown. A summary line ends the answer.
+
 ### `search_text`
 
 Lines that contain a text, like `grep`. The pattern is plain text unless `regex: true`. Each match is
