@@ -296,13 +296,7 @@ fn logged_identity(
 /// Drops the start of a registered secret from the end of an error text that was cut at the cap (it ends in `…`):
 /// the constructors cap before the scrub runs, so the cut half no longer matches the secret (D55, D85).
 fn trim_cut_secret(redactor: &Redactor, text: &mut String) {
-    if let Some(body) = text.strip_suffix('…') {
-        let tail = redactor.literal_tail(body);
-        if tail > 0 {
-            let kept = body.len() - tail;
-            *text = format!("{}…", &body[..kept]);
-        }
-    }
+    redactor.trim_cut_secret(text);
 }
 
 /// A call that never started: refused, with the reason as its result.
@@ -816,9 +810,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         let mut event_request = request.clone();
         if let Some(detail) = detail {
             if scrub {
-                let scrubber = |text: &str| redactor.scrub(text).into_owned();
-                request.detail = Some(detail.with_scrubbed_summary(&scrubber));
-                event_request.detail = Some(detail.scrubbed(&scrubber));
+                request.detail = Some(detail.with_scrubbed_summary(redactor));
+                event_request.detail = Some(detail.scrubbed(redactor));
             } else {
                 request.detail = Some(detail.clone());
                 event_request.detail = Some(detail.clone());

@@ -2567,6 +2567,115 @@ async fn s_l3_an_error_cut_at_the_cap_loses_the_start_of_a_secret_at_the_cut() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Y24 (OD-17, D219): the floor of an untrusted tool that the library could not pin to a definition
+
+mod unhashed_floor {
+    use super::*;
+    use crate::policy::grant::{ToolTrust, fresh_id, now_ms};
+    use crate::policy::{GrantImport, StandingGrants, SubjectAction};
+    use crate::tool::source::ToolSource;
+
+    struct Src;
+
+    impl ToolSource<()> for Src {
+        fn list(&self) -> BoxFuture<'_, Vec<ToolSpec>> {
+            Box::pin(std::future::ready(vec![spec("act")]))
+        }
+
+        fn get(&self, name: &str) -> Option<Arc<dyn Tool<()>>> {
+            (name == "act").then(|| {
+                Arc::new(text_tool(
+                    "act",
+                    ToolTraits::new().with_untrusted_output(false),
+                )) as Arc<dyn Tool<()>>
+            })
+        }
+    }
+
+    /// Holds a grant under `key` for the tool `ext__act`, for the turn.
+    fn hold(grants: &GrantState, state: &TurnState, key: &GrantKey) {
+        let subject = crate::policy::Subject::path("act", SubjectAction::Other, key.clone());
+        let grant = Grant::recorded(fresh_id(), &subject, GrantScope::Turn, "ext__act", now_ms());
+        let _ = grants.hold_turn(&state.turn_grants, grant);
+    }
+
+    /// A tool pinned to `trust`, a policy that answers `Granted` for every live grant it finds, and the grants
+    /// the test holds: the approver is asked, and no grant admits the call.
+    #[tokio::test]
+    async fn y24_unhashed_never_lifted() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let approver = ApproverFn::<()>::new(move |_request, _cx| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { ApprovalDecision::approve() }
+        });
+        let grants = Arc::new(GrantState::new(
+            None,
+            StandingGrants::default(),
+            Vec::new(),
+            GrantImport::default(),
+            Vec::new(),
+        ));
+        let dispatcher = Rig::new(ToolSet::new().with_source("ext", Src, SourceTrust::Untrusted))
+            .policy(GrantedByAnything)
+            .approver(approver)
+            .build()
+            .with_grants(Arc::clone(&grants));
+        let state = Arc::new(TurnState::new());
+        let (live, cell) = (Arc::clone(&grants), Arc::clone(&state));
+        let cx = turn_context(()).with_grants_source(Arc::new(move || {
+            live.live_view(None, Some(&cell.turn_grants))
+        }));
+        let mut prepared = dispatcher.prepare(&cx).await;
+        let entry = Arc::make_mut(&mut prepared.entries)
+            .get_mut("ext__act")
+            .expect("the source tool");
+        entry.trust = ToolTrust::UntrustedUnhashed;
+        // the plain `ext/act` form, and the `#unhashed` text the library itself would key it by
+        for value in ["ext/act", "ext/act#unhashed"] {
+            hold(&grants, &state, &GrantKey::agent("tool", value));
+        }
+        let offered = dispatcher.offer(&prepared, &ActiveSkills::default(), &cx);
+        let sink = EventSink::new(|_| {});
+        let dispatched = dispatcher
+            .dispatch(
+                vec![call("1", "ext__act", json!({}))],
+                &offered,
+                &cx,
+                &sink,
+                &state,
+            )
+            .await;
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "it asked"
+        );
+        assert_eq!(dispatched.exchanges[0].decision, Decision::Approved);
+        assert_eq!(
+            dispatched.exchanges[0].scope, None,
+            "no held grant admitted it: a Once approval is unscoped"
+        );
+    }
+
+    /// Answers `Granted` for the first live grant the view holds.
+    struct GrantedByAnything;
+
+    impl ToolPolicy<()> for GrantedByAnything {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let view = cx.grants();
+            let verdict = view.iter().next().map_or(Verdict::Allow, Verdict::granted);
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // L19 (D259): a load that was admitted and reserved but never started gives its reservation back
 
 mod load_reservations {

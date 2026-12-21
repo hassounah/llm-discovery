@@ -195,6 +195,18 @@ impl Redactor {
         }
     }
 
+    /// Drops the start of a registered secret from the end of a text that was cut at a cap (it ends in `…`): the
+    /// cap runs before or after the scrub, so the cut half no longer matches the secret (D55, D85).
+    pub(crate) fn trim_cut_secret(&self, text: &mut String) {
+        if let Some(body) = text.strip_suffix('…') {
+            let tail = self.literal_tail(body);
+            if tail > 0 {
+                let kept = body.len() - tail;
+                *text = format!("{}…", &body[..kept]);
+            }
+        }
+    }
+
     /// The length of the longest suffix of `pending` that is a prefix of a registered literal and has 4 bytes
     /// or more; 0 when there is none. A stream that dies drops such a tail instead of showing a partial secret.
     pub(crate) fn literal_tail(&self, pending: &str) -> usize {

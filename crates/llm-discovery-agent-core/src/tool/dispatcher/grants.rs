@@ -179,6 +179,13 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         }
     }
 
+    /// The grants that are live now for this call's turn and session, `None` when the agent has no grant state.
+    fn live_view(&self, env: &Env<'_, C>) -> Option<GrantsView> {
+        self.grants
+            .as_ref()
+            .map(|grants| grants.live_view(env.state.session.get(), Some(&env.state.turn_grants)))
+    }
+
     /// The grant a `Granted` verdict names, when a live one has this id and this key (D222).
     fn live_grant(view: &GrantsView, id: crate::policy::GrantId, key: &GrantKey) -> Option<Grant> {
         if view.is_live(id, key) {
@@ -199,23 +206,25 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         env: &Env<'_, C>,
     ) -> Result<Cleared, ToolExchange> {
         let cx = env.cx;
-        let view = self
-            .grants
-            .as_ref()
-            .map(|grants| grants.live_view(env.state.session.get(), Some(&env.state.turn_grants)));
         let floor = self.floor_for(entry, &call.arguments, env.state);
         // a live library grant for the floor's own key covers it, so a granted tool still runs at the limit
-        let library_grant = match (&floor, &view) {
+        let library_grant_of = |view: &Option<GrantsView>| match (&floor, view) {
             (Some(floor), Some(view)) if floor.grantable => view
                 .find(floor.subject.key(), SubjectAction::Other)
                 .cloned(),
             _ => None,
         };
-        if floor.is_some() && library_grant.is_none() && self.approval_limit_reached(env) {
+        let early = self.live_view(env);
+        if floor.is_some() && library_grant_of(&early).is_none() && self.approval_limit_reached(env)
+        {
             // a call that must be asked and cannot be: the policy's code does not run (D79)
             return Err(unrun(call.clone(), DenyReason::ApprovalLimit));
         }
         let mut verdict = self.check(call, &entry.spec, cx).await;
+        // `check` can await, and a grant can be revoked or dropped meanwhile: the verdict and the library grant
+        // are resolved against the grants that are live now, never against the view from before the check
+        let view = self.live_view(env);
+        let library_grant = library_grant_of(&view);
         let mut admitting: Vec<Grant> = Vec::new();
         let mut covered = false;
         if let Verdict::Granted { grant, key: held } = &verdict {
@@ -311,7 +320,10 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                         // the policy sees the rewritten call; an `Ask` there counts as approved (D79)
                         let rewritten =
                             ToolCall::new(call.id.clone(), call.name.clone(), arguments.clone());
-                        match self.check(&rewritten, &entry.spec, cx).await {
+                        let after = self.check(&rewritten, &entry.spec, cx).await;
+                        // read again: the check can await, and the approver took time too
+                        let view = self.live_view(env);
+                        match after {
                             Verdict::Deny { reason, .. } => {
                                 env.state.remember_denied(key.to_owned());
                                 return Err(unrun(call.clone(), DenyReason::policy(&reason)));
@@ -396,7 +408,6 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             return Vec::new();
         };
         let (scrub, redactor) = self.scrubber(env.state);
-        let scrubber = |text: &str| redactor.scrub(text).into_owned();
         let session = env.state.session.get();
         let has_session = session.is_some();
         let sink_cx = SinkContext::new(env.cx.session().cloned(), Some(env.cx.turn_id().clone()));
@@ -416,7 +427,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             if let Some(error) = &saved.error {
                 env.sink.emit(AgentEvent::Warning(Warning::grant_not_saved(
                     approval_id.clone(),
-                    &error.to_string(),
+                    &self.sink_text(env, &error.to_string()),
                 )));
             }
             let mut held = saved.grant;
@@ -438,20 +449,13 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                         let revoked = grants
                             .unsave_grant(&old, &sink_cx, &budget, Some(cancel))
                             .await;
-                        self.report_revoked(
-                            &old,
-                            RevokeReason::Cap,
-                            revoked,
-                            env,
-                            &scrub,
-                            &scrubber,
-                        );
+                        self.report_revoked(&old, RevokeReason::Cap, revoked, env);
                     }
                 }
             }
             obs::grant_recorded(held.scope(), held.key(), saved.saved);
             let shown = if scrub {
-                held.scrubbed(&scrubber)
+                held.scrubbed(redactor)
             } else {
                 held.clone()
             };
@@ -481,8 +485,6 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         };
         let prefix = &key.value()[..=slash];
         let view = grants.live_view(session, Some(&env.state.turn_grants));
-        let (scrub, redactor) = self.scrubber(env.state);
-        let scrubber = |text: &str| redactor.scrub(text).into_owned();
         let olds: Vec<Grant> = view
             .iter()
             .filter(|g| {
@@ -508,16 +510,18 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 let revoked = grants
                     .unsave_grant(&gone, sink_cx, budget, Some(env.cx.cancel()))
                     .await;
-                self.report_revoked(
-                    &gone,
-                    RevokeReason::Rekeyed,
-                    revoked,
-                    env,
-                    &scrub,
-                    &scrubber,
-                );
+                self.report_revoked(&gone, RevokeReason::Rekeyed, revoked, env);
             }
         }
+    }
+
+    /// Text the app's sink wrote (an error reason): scrubbed always, whatever `redact_content` says, because it
+    /// can hold a path or a token, and the start of a secret that the sink's 256-byte cap cut is dropped.
+    fn sink_text(&self, env: &Env<'_, C>, text: &str) -> String {
+        let redactor = self.scrubber(env.state).1;
+        let mut clean = redactor.scrub(text).into_owned();
+        trim_cut_secret(redactor, &mut clean);
+        clean
     }
 
     /// The event and the warning for a grant that left its set.
@@ -527,16 +531,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         reason: RevokeReason,
         result: Result<(), crate::policy::GrantSinkError>,
         env: &Env<'_, C>,
-        scrub: &bool,
-        scrubber: &dyn Fn(&str) -> String,
     ) {
+        let (scrub, redactor) = self.scrubber(env.state);
         let saved = result.is_ok();
         obs::grant_revoked(grant.scope(), grant.key(), reason, saved);
         if let Err(error) = &result {
             env.sink
                 .emit(AgentEvent::Warning(Warning::grant_not_revoked(
                     grant.id(),
-                    &error.to_string(),
+                    &self.sink_text(env, &error.to_string()),
                 )));
         }
         if matches!(reason, RevokeReason::Cap) {
@@ -544,8 +547,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 "the cap of its scope was reached",
             )));
         }
-        let shown = if *scrub {
-            grant.scrubbed(scrubber)
+        let shown = if scrub {
+            grant.scrubbed(redactor)
         } else {
             grant.clone()
         };

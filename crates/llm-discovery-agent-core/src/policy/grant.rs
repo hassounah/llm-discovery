@@ -16,9 +16,12 @@ use llm_discovery::CancelToken;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::detail::{DetailError, SubjectAction, SubjectKind, check_text, normalize_scopes, tidy};
+use super::detail::{
+    DetailError, SubjectAction, SubjectKind, check_text, normalize_scopes, scrub_display, tidy,
+};
 use super::{ApprovalConfig, ToolPolicy};
 use crate::ids::{BoxFuture, SessionId, Timestamp, ToolkitName, TurnId};
+use crate::redact::Redactor;
 use crate::session::Session;
 
 /// The longest sink failure reason, in bytes.
@@ -394,9 +397,9 @@ impl Grant {
 
     /// A copy for an event with the label scrubbed and tidied again. The key, the tool and the id stay: the key
     /// is never scrubbed (P-SEC-H4), and the label held in memory keeps its raw form.
-    pub(crate) fn scrubbed(&self, scrub: &dyn Fn(&str) -> String) -> Self {
+    pub(crate) fn scrubbed(&self, redactor: &Redactor) -> Self {
         let mut copy = self.clone();
-        let (label, _) = tidy(&scrub(&self.label), MAX_LABEL_BYTES);
+        let (label, _) = scrub_display(redactor, &self.label, MAX_LABEL_BYTES);
         copy.label = if label.is_empty() {
             "?".to_owned()
         } else {

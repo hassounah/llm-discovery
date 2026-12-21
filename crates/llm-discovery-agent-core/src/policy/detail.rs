@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::grant::{GrantKey, GrantScope};
+use crate::redact::Redactor;
 
 /// The longest summary, in bytes.
 const MAX_SUMMARY_BYTES: usize = 200;
@@ -105,6 +106,31 @@ fn cap(s: String, max: usize) -> (String, bool) {
 /// Escaped, then capped: the form every builder gives display text. The flag says the text was cut.
 pub(crate) fn tidy(s: &str, max: usize) -> (String, bool) {
     cap(escape(s), max)
+}
+
+/// Display text for an event: scrubbed, then escaped and capped as the builders do, then the start of a secret
+/// that the cap cut is dropped (the cut half no longer matches the secret). A trailing ` (and N more)` that
+/// `AskDetail::many` appends is set aside first, so it does not hide the `…` of the cut. The flag says the text
+/// was cut.
+pub(crate) fn scrub_display(redactor: &Redactor, text: &str, max: usize) -> (String, bool) {
+    let (body, suffix) = split_more_suffix(text);
+    let scrubbed = redactor.scrub(body).into_owned();
+    let (mut out, cut) = tidy(&scrubbed, max.saturating_sub(suffix.len()));
+    redactor.trim_cut_secret(&mut out);
+    out.push_str(suffix);
+    (out, cut)
+}
+
+/// Splits a trailing ` (and N more)` from `text`.
+fn split_more_suffix(text: &str) -> (&str, &str) {
+    if let Some(inner) = text.strip_suffix(" more)")
+        && let Some(at) = inner.rfind(" (and ")
+        && !inner[at + 6..].is_empty()
+        && inner[at + 6..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return text.split_at(at);
+    }
+    (text, "")
 }
 
 /// The strict rule for display text: 1..=`max` bytes with no hidden character.
@@ -498,9 +524,9 @@ impl Subject {
 
     /// A copy whose label and covers went through `scrub`, tidied again so the builder's escaping holds after
     /// the scrub (P-SEC-H4). The key is never scrubbed: it is what a grant matches on.
-    pub(crate) fn scrubbed(&self, scrub: &dyn Fn(&str) -> String) -> Self {
+    pub(crate) fn scrubbed(&self, redactor: &Redactor) -> Self {
         let mut copy = self.clone();
-        let (label, cut) = tidy(&scrub(&self.label), MAX_LABEL_BYTES);
+        let (label, cut) = scrub_display(redactor, &self.label, MAX_LABEL_BYTES);
         copy.label = if label.is_empty() {
             "?".to_owned()
         } else {
@@ -508,7 +534,7 @@ impl Subject {
         };
         copy.truncated |= cut;
         copy.covers = self.covers.as_deref().and_then(|covers| {
-            let (text, cut) = tidy(&scrub(covers), MAX_LABEL_BYTES);
+            let (text, cut) = scrub_display(redactor, covers, MAX_LABEL_BYTES);
             copy.truncated |= cut;
             (!text.is_empty()).then_some(text)
         });
@@ -730,19 +756,21 @@ impl AskDetail {
 
     /// A copy with the summary scrubbed (and tidied again), the labels and covers kept as they are. The approver
     /// gets this copy: it needs the raw label to decide, and never the secret in a summary (P-SEC-H4).
-    pub(crate) fn with_scrubbed_summary(&self, scrub: &dyn Fn(&str) -> String) -> Self {
+    pub(crate) fn with_scrubbed_summary(&self, redactor: &Redactor) -> Self {
         let mut copy = self.clone();
-        copy.set_summary(&scrub(&self.summary));
-        if copy.summary.is_empty() {
-            copy.summary = EMPTY_SUMMARY.to_owned();
-        }
+        let (summary, _) = scrub_display(redactor, &self.summary, MAX_SUMMARY_BYTES);
+        copy.summary = if summary.is_empty() {
+            EMPTY_SUMMARY.to_owned()
+        } else {
+            summary
+        };
         copy
     }
 
     /// A copy for an event: the summary, every label and every covers scrubbed, and tidied again.
-    pub(crate) fn scrubbed(&self, scrub: &dyn Fn(&str) -> String) -> Self {
-        let mut copy = self.with_scrubbed_summary(scrub);
-        copy.subjects = self.subjects.iter().map(|s| s.scrubbed(scrub)).collect();
+    pub(crate) fn scrubbed(&self, redactor: &Redactor) -> Self {
+        let mut copy = self.with_scrubbed_summary(redactor);
+        copy.subjects = self.subjects.iter().map(|s| s.scrubbed(redactor)).collect();
         copy
     }
 }
@@ -779,6 +807,40 @@ mod tests {
             let detail = AskDetail::many("read", subjects);
             assert_eq!(detail.subjects().len(), 8);
             assert!(detail.summary().ends_with(" (and 3 more)"));
+        }
+
+        /// A label, a covers text or a summary that the builder cut in the middle of a registered secret loses
+        /// that start in the event copies, also with the ` (and N more)` suffix after the cut.
+        #[test]
+        fn s_red_cut_secret_in_label_and_summary() {
+            let secret = "hunter2-hunter2-hunter2";
+            let redactor = Redactor::new().with_secret(secret).unwrap();
+            let long = format!("{}{secret}", "a".repeat(MAX_LABEL_BYTES - 9));
+            let subject = Subject::path(long.clone(), SubjectAction::Read, key()).with_covers(long);
+            assert!(subject.label().ends_with("hunter…"), "the builder cut it");
+            let shown = subject.scrubbed(&redactor);
+            assert!(!shown.label().contains("hunt"));
+            assert!(shown.label().ends_with('…'));
+            assert!(!shown.covers().unwrap().contains("hunt"));
+            assert!(shown.truncated());
+
+            let many: Vec<Subject> = (0..11)
+                .map(|n| Subject::path(format!("p{n}"), SubjectAction::Read, key()))
+                .collect();
+            let summary = format!("{}{secret}", "b".repeat(MAX_SUMMARY_BYTES - 22));
+            let detail = AskDetail::many(summary, many);
+            assert!(
+                detail.summary().ends_with("… (and 3 more)"),
+                "{}",
+                detail.summary()
+            );
+            for shown in [
+                detail.with_scrubbed_summary(&redactor),
+                detail.scrubbed(&redactor),
+            ] {
+                assert!(!shown.summary().contains("hunt"), "{}", shown.summary());
+                assert!(shown.summary().ends_with("… (and 3 more)"));
+            }
         }
 
         #[test]

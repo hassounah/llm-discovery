@@ -11,11 +11,11 @@ mod rows {
 
     use llm_discovery_agent_core::mock::MockChatModel;
     use llm_discovery_agent_core::{
-        AgentConfig, AgentEvent, ApprovalConfig, ApprovalDecision, ApproverFn, AskDetail,
-        BoxFuture, ChatResponse, Decision, FnTool, Grant, GrantKey, GrantScope, RunContext,
-        Session, SourceTrust, Subject, SubjectAction, SubjectKind, Tool, ToolCall, ToolOutput,
-        ToolPolicy, ToolSet, ToolSource, ToolSpec, ToolTraits, TurnContext, TurnInput, Verdict,
-        Warning,
+        Agent, AgentConfig, AgentEvent, ApprovalConfig, ApprovalDecision, ApproverFn, AskDetail,
+        BoxFuture, ChatResponse, Decision, FnTool, Grant, GrantKey, GrantScope, GrantSink,
+        GrantSinkError, RunContext, Session, SinkContext, SourceTrust, Subject, SubjectAction,
+        SubjectKind, Tool, ToolCall, ToolOutput, ToolPolicy, ToolSet, ToolSource, ToolSpec,
+        ToolTraits, TurnContext, TurnInput, Verdict, Warning,
     };
     use serde_json::{Value, json};
 
@@ -277,6 +277,122 @@ mod rows {
         assert_eq!(recorded.key().value(), "/srv/data");
     }
 
+    /// A sink that refuses every save with `reason`.
+    struct RefusingSink {
+        reason: String,
+    }
+
+    impl GrantSink for RefusingSink {
+        fn save<'a>(
+            &'a self,
+            _grant: &'a Grant,
+            _cx: &'a SinkContext,
+        ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+            let error = GrantSinkError::new(&self.reason);
+            Box::pin(std::future::ready(Err(error)))
+        }
+    }
+
+    /// Y13 (sink error text): the reason a sink gives is scrubbed always, even without `redact_content`, and the
+    /// start of a secret that the 256-byte cap cut does not survive.
+    #[tokio::test]
+    async fn y13_sink_error_redacted_even_without_redact_content() {
+        for reason in [
+            format!("store said no: {SECRET}"),
+            format!("{}{SECRET}", "a".repeat(250)),
+        ] {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (_model, builder) = builder(scripted(vec![asks(vec![act("c1")]), said("done")]));
+            let agent = builder
+                .tool(marked(&runs, GrantScope::Always))
+                .grant_sink(RefusingSink { reason })
+                .redact(SECRET)
+                .approver(ApproverFn::<()>::new(|_request, _cx| async {
+                    ApprovalDecision::approve_for(GrantScope::Session)
+                }))
+                .build()
+                .unwrap();
+            let session = Session::transient();
+            let events =
+                drain(agent.run_in(&session, TurnInput::text("go"), RunContext::default())).await;
+            let reasons: Vec<String> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::Warning(Warning::GrantNotSaved { reason, .. }) => {
+                        Some(reason.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasons.len(), 1, "one refused save is reported once");
+            assert!(!reasons[0].contains(SECRET), "{}", reasons[0]);
+            assert!(!reasons[0].contains("hunt"), "{}", reasons[0]);
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "the call still ran");
+        }
+    }
+
+    /// Y29: a grant that is revoked while the policy's `check` awaits does not admit the call: the verdict is
+    /// resolved against the grants that are live when the check returns, and the call asks again.
+    #[tokio::test]
+    async fn y29_revoke_during_check_reasks_the_approver() {
+        struct RevokesWhileChecking {
+            at: Arc<std::sync::OnceLock<(Agent, Session)>>,
+        }
+
+        impl ToolPolicy for RevokesWhileChecking {
+            fn check<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+                _spec: &'a ToolSpec,
+                cx: &'a TurnContext<()>,
+            ) -> BoxFuture<'a, Verdict> {
+                Box::pin(async move {
+                    let Some(grant) = cx.grants().iter().next().cloned() else {
+                        return Verdict::Allow;
+                    };
+                    let (agent, session) = self.at.get().expect("the agent is set");
+                    // the grant leaves while the check is still running
+                    let removed = agent.revoke_session_grant(session, grant.id()).await;
+                    assert!(matches!(removed, Ok(true)));
+                    Verdict::granted(&grant)
+                })
+            }
+        }
+
+        let at = Arc::new(std::sync::OnceLock::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, builder) = builder(scripted(vec![
+            asks(vec![act("c1")]),
+            said("1"),
+            asks(vec![act("c2")]),
+            said("2"),
+        ]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Always))
+            .policy(RevokesWhileChecking {
+                at: Arc::clone(&at),
+            })
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Session),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        let session = Session::transient();
+        at.set((agent.clone(), session.clone())).ok();
+        drain(agent.run_in(&session, TurnInput::text("a"), RunContext::default())).await;
+        let events =
+            drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            2,
+            "the revoked grant did not admit turn two"
+        );
+        assert_eq!(exchanges(&events), [Decision::Approved]);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
     /// A source with one tool `act`, whose description the test can change between turns (the digest of an
     /// untrusted tool covers it, OD-17).
     struct Drifting {
@@ -400,6 +516,7 @@ mod rows {
     /// library floor of an untrusted tool: the call still asks with the library's detail.
     #[tokio::test]
     async fn y24_floor_needs_own_key() {
+        let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
         let description = Arc::new(std::sync::Mutex::new("first".to_owned()));
         let runs = Arc::new(AtomicUsize::new(0));
         let asked = Arc::new(AtomicUsize::new(0));
@@ -422,30 +539,44 @@ mod rows {
             .policy(SameNameGrant {
                 key: GrantKey::new("app", "tool", "ext__act").unwrap(),
             })
-            .approver(approver(
-                ApprovalDecision::approve_for(GrantScope::Session),
-                &asked,
-            ))
+            .approver({
+                let (asked, reasons) = (Arc::clone(&asked), Arc::clone(&reasons));
+                ApproverFn::<()>::new(move |request, _cx| {
+                    let (asked, reasons) = (Arc::clone(&asked), Arc::clone(&reasons));
+                    async move {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        reasons
+                            .lock()
+                            .unwrap()
+                            .push((request.call.name.clone(), request.reason.clone()));
+                        ApprovalDecision::approve_for(GrantScope::Session)
+                    }
+                })
+            })
             .build()
             .unwrap();
         let session = Session::transient();
         drain(agent.run_in(&session, TurnInput::text("a"), RunContext::default())).await;
-        drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
-        // the first ask records a grant under the library floor's key and the policy's key; a second turn is
-        // covered by the library grant, not by the policy's same-name grant alone
+        let events =
+            drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
         // the policy's own grant (key `app/tool/ext__act`) is live in turn two, and the policy answers `Granted`
-        // with it; the floor of the untrusted tool is not that key, so the call asks again
+        // with it; the floor of the untrusted tool is not that key, so the approver is asked about this call
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let seen = reasons.lock().unwrap();
+        assert_eq!(seen[1].0, "ext__act");
+        assert_eq!(seen[1].1, "this tool requires approval");
+        // and the exchange was admitted by the new approval, not by the held policy grant: it carries a fresh
+        // grant of the library's key, whose scope is what the approver picked
+        let exchanges = exchanges(&events);
+        assert_eq!(exchanges, [Decision::Approved]);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
-    /// Y24 (unhashed): an untrusted tool the library could not pin (no definition digest) is asked every time
-    /// and never covered by a grant.
+    /// Y24: a Once approval of an untrusted tool covers that call only.
     #[tokio::test]
-    async fn y24_unhashed_never_lifted() {
-        // the dispatcher marks a tool `UntrustedUnhashed` only when it has no digest; a source tool always has
-        // one, so the guard is exercised at the unit level (`ToolTrust::grantable`) in policy::grant rows and
-        // here by the fact that a Once approval of an untrusted tool never records a wider grant
+    async fn y24_a_once_approval_of_an_untrusted_tool_never_widens() {
+        // (the `#unhashed` path itself is a dispatcher-level row in tool::dispatcher::tests: a source tool
+        // always has a digest, so it cannot be reached from here)
         let description = Arc::new(std::sync::Mutex::new("first".to_owned()));
         let runs = Arc::new(AtomicUsize::new(0));
         let asked = Arc::new(AtomicUsize::new(0));
