@@ -9,7 +9,7 @@ use super::access::{FsAccess, FsLimits};
 use super::glob::Glob;
 use super::run::{Stop, blocking, in_range, refuse};
 use super::text::{
-    Capped, LineMatcher, cut_line, decode_lossy, echo, join_path, lines, looks_binary,
+    Capped, LineMatcher, SNIFF_BYTES, cut_line, decode_lossy, echo, join_path, lines, looks_binary,
     normalize_base,
 };
 use super::walk::{DepthFirst, End, Flow, Item, depth_first};
@@ -200,7 +200,7 @@ impl Search<'_> {
         }
         self.files += 1;
         let max = self.limits.search_text_max_file_bytes;
-        let Ok(mut file) = item.parent.open_file(name) else {
+        let Ok(file) = item.parent.open_file(name) else {
             self.skipped += 1;
             return Flow::Continue;
         };
@@ -208,17 +208,33 @@ impl Search<'_> {
             self.skipped += 1;
             return Flow::Continue;
         }
-        let Ok(read) = file.read_capped(usize::try_from(max).unwrap_or(usize::MAX)) else {
+        // a binary file is found from its first 8 KiB and is not read further
+        let sniff = usize::try_from(max.min(SNIFF_BYTES as u64)).unwrap_or(SNIFF_BYTES);
+        let Ok(head) = file.read_range(0, sniff) else {
             self.skipped += 1;
             return Flow::Continue;
         };
-        if read.truncated || looks_binary(&read.bytes) {
+        self.charge(head.bytes.len());
+        if looks_binary(&head.bytes) {
             self.skipped += 1;
             return Flow::Continue;
         }
-        self.bytes = self
-            .bytes
-            .saturating_add(u64::try_from(read.bytes.len()).unwrap_or(u64::MAX));
+        // one read never passes the file cap or what is left of the call's total
+        let left = self
+            .limits
+            .search_text_max_total_bytes
+            .saturating_sub(self.bytes);
+        let cap = usize::try_from(max.min(left)).unwrap_or(usize::MAX);
+        let Ok(read) = file.read_range(0, cap) else {
+            self.skipped += 1;
+            return Flow::Continue;
+        };
+        // what was read counts whether or not the file is searched
+        self.charge(read.bytes.len().saturating_sub(head.bytes.len()));
+        if read.truncated {
+            self.skipped += 1;
+            return Flow::Continue;
+        }
         let path = join_path(self.base, item.shown);
         for (index, raw) in lines(&read.bytes).enumerate() {
             if index % STOP_EVERY == 0 && self.stop.is_set() {
@@ -256,6 +272,13 @@ impl Search<'_> {
             }
         }
         Flow::Continue
+    }
+
+    /// Counts `len` bytes read against the call's total.
+    fn charge(&mut self, len: usize) {
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
     }
 
     fn end(&mut self, why: Why) -> Flow {
@@ -520,6 +543,36 @@ mod tests {
                 text,
                 "text:1: needle\n[searched 3 files; 2 skipped as binary or too large]"
             );
+        }
+
+        /// Binary and over-cap files count against the call's total read budget, and one read never passes what is left.
+        #[test]
+        fn b3_search_budget_counts_skipped_files_and_caps_each_read() {
+            let tree = Tree::new();
+            for i in 0..6 {
+                tree.put(
+                    &format!("b{i}"),
+                    [b"\0", vec![b'x'; 9_999].as_slice()].concat(),
+                );
+            }
+            let mut limits = limits();
+            limits.search_text_max_total_bytes = 25_000;
+            let text = run(&tree.sandbox, &limits, &args("x"), &never()).unwrap();
+            // binaries are sniffed from their first 8 KiB: each costs 8,192 of the 25,000, so the 4th passes it and the other two are not opened
+            assert!(
+                text.contains("[stopped: read the most bytes one call reads;"),
+                "{text}"
+            );
+            assert!(text.contains("4 skipped as binary or too large"), "{text}");
+            assert!(text.contains("searched 4 files"), "{text}");
+            // a text file over the total is not read past the total
+            let tree = Tree::new();
+            tree.put("big", "line x\n".repeat(2_000));
+            let mut limits = super::limits();
+            limits.search_text_max_total_bytes = 1_000;
+            let text = run(&tree.sandbox, &limits, &args("x"), &never()).unwrap();
+            assert!(text.contains("1 skipped as binary or too large"), "{text}");
+            assert!(!text.contains("big:1"), "{text}");
         }
 
         #[test]

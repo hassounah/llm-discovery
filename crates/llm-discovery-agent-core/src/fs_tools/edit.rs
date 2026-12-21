@@ -14,6 +14,8 @@ use crate::ids::BoxFuture;
 use crate::tool::{Tool, ToolContext, ToolError, ToolTraits, decode_arguments};
 use crate::{ToolCall, ToolOutput, ToolSpec};
 
+/// The most bytes of `old` or `new`.
+const MAX_PART: usize = 65_536;
 /// The text of an edit with no match (UX-M7).
 pub(super) const NOT_FOUND: &str = "the text to replace was not found; read the file again and copy the text exactly, including spaces and line ends";
 /// The hint added when the file has `\r\n` and `old` has none.
@@ -139,6 +141,11 @@ pub(super) fn run(
     if args.old.is_empty() {
         return Err(ToolError::invalid_arguments("old must not be empty"));
     }
+    if args.old.len() > MAX_PART || args.new.len() > MAX_PART {
+        return Err(ToolError::invalid_arguments(
+            "old and new must each be at most 65536 bytes",
+        ));
+    }
     let mut file = sandbox.open_file(&args.path).map_err(refuse)?;
     let cap = usize::try_from(limits.edit_max_file_bytes).unwrap_or(usize::MAX);
     let read = file.read_capped(cap).map_err(refuse)?;
@@ -161,6 +168,17 @@ pub(super) fn run(
     }
     if count > 1 && !args.replace_all {
         return Err(ToolError::failed(ambiguous(count)));
+    }
+    // the size of the result is known before it is built: a replace_all of a short `old` by a long `new` over a big
+    // file would otherwise allocate gigabytes first and be refused after
+    let replacements = if args.replace_all { count } else { 1 };
+    let grown = text
+        .len()
+        .checked_sub(replacements.saturating_mul(args.old.len()))
+        .and_then(|rest| rest.checked_add(replacements.checked_mul(args.new.len())?));
+    if grown.is_none_or(|size| u64::try_from(size).unwrap_or(u64::MAX) > limits.edit_max_file_bytes)
+    {
+        return Err(ToolError::failed(RESULT_TOO_LARGE));
     }
     let (edited, replacements) = if args.replace_all {
         (text.replace(args.old.as_str(), &args.new), count)
@@ -388,6 +406,38 @@ mod tests {
             read_only.put("f", "abc");
             assert!(edit(&read_only, &args("f", "abc", "x", false)).is_err());
             assert_eq!(read_only.read("f"), b"abc");
+        }
+
+        /// A 1 MiB file, a 1-byte `old` and a 64 KiB `new` under replace_all would build about 64 GiB: refused from
+        /// the arithmetic, at once, with nothing allocated and nothing written.
+        #[test]
+        fn b3_edit_result_size_checked_before_alloc_for_replace_all() {
+            let tree = Tree::new();
+            tree.put("f", "a".repeat(1 << 20));
+            let started = std::time::Instant::now();
+            let result = edit(&tree, &args("f", "a", &"b".repeat(65_536), true));
+            assert_eq!(failed(result), RESULT_TOO_LARGE);
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            assert_eq!(tree.read("f").len(), 1 << 20, "nothing written");
+            // the same file with a small `new` still edits
+            edit(&tree, &args("f", "a", "b", true)).unwrap();
+        }
+
+        #[test]
+        fn b3_edit_old_and_new_are_capped_up_front() {
+            let tree = Tree::new();
+            tree.put("f", "abc");
+            for (old, new) in [
+                ("a".repeat(65_537), "x".to_owned()),
+                ("a".to_owned(), "x".repeat(65_537)),
+            ] {
+                let error = edit(&tree, &args("f", &old, &new, false)).unwrap_err();
+                assert!(
+                    matches!(error, ToolError::InvalidArguments { .. }),
+                    "{error:?}"
+                );
+            }
+            edit(&tree, &args("f", "a", &"x".repeat(65_536), false)).unwrap();
         }
 
         #[test]
