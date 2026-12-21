@@ -200,6 +200,22 @@ that could write them could plant fake results or messages for the next turn. Th
 once. If the folder cannot be protected, every fs call, reads included, is refused with a fixed text until a later
 turn protects it.
 
+## Build cost of `fs-tools`
+
+The feature adds `regex`, `regex-automata` and `regex-syntax` (minimal features) to the target build. Measured on
+2026-12-21 at commit `ceb2afc`, rustc 1.100.1, Linux x86_64, release profile without strip, each build in its own
+target dir.
+
+| What | Command | Result |
+| --- | --- | --- |
+| Binary without `fs-tools` | `cargo build --release --locked -p llm-discovery-agent --example chat --features file-store` | 14,077,624 bytes (text 10,238,186) |
+| Binary with `fs-tools` | `cargo build --release --locked -p llm-discovery-agent --example fs_tools --features fs-tools` | 15,792,040 bytes (text 11,268,800) |
+| Regex share of that binary | `nm -S -t d -C fs_tools`, summed over the `regex`, `regex_automata` and `regex_syntax` symbols | 416,097 bytes (0.40 MiB); the same sum for `chat` is 0 |
+| Cold cost of the regex crates | `cargo build --locked --timings -p llm-discovery-agent-core --features fs-tools` after a default build in the same dev target dir | `regex-syntax` 1.58 s, `regex-automata` 1.82 s, `regex` 0.40 s (3.8 s of CPU); the whole step took 12.7 s wall with `llm-discovery-agent-core` itself at 10.3 s |
+
+The two binaries are different programs, so the 1.63 MiB difference is the whole fs toolkit plus the example, not the
+regex path alone; the symbol sum is the regex path. The timing reports are in `target/`, not in the repository.
+
 ## See also
 
 How asks, scopes, grants and seeds work in general is in [`approvals_guide`](crate::approvals_guide). The facade
