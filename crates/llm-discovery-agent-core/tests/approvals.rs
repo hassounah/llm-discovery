@@ -1237,22 +1237,53 @@ mod rows {
             ))
             .build()
             .unwrap();
-        let session = Session::transient();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(&root).build().unwrap());
+        let sid = SessionId::new("y06").unwrap();
+        let session = Session::open_or_create(Arc::clone(&store), sid.clone())
+            .await
+            .unwrap()
+            .session;
         let go = |s: &Session| drain(agent.run_in(s, TurnInput::text("x"), RunContext::default()));
         go(&session).await;
         go(&session).await;
         go(&session.clone()).await;
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the object and its clone");
-        let other = Session::transient();
-        go(&other).await;
-        assert_eq!(asked.load(Ordering::SeqCst), 2, "another object asks");
         let (grant, saw) = sink.grants.lock().unwrap()[0].clone();
-        assert_eq!(saw.as_ref(), Some(session.id()));
-        let fresh = Session::transient();
-        let import = agent.seed_session_grants(&fresh, [grant.clone()]);
+        assert_eq!(saw.as_ref(), Some(&sid));
+        // every clone is dropped: the same id opened again from the store holds no grant
+        drop(session);
+        let reopened = Session::open(Arc::clone(&store), sid.clone())
+            .await
+            .unwrap()
+            .session;
+        assert!(reopened.grants().is_empty());
+        go(&reopened).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the reopened session asks");
+        // opened once more (that ask made a grant of its own, and a duplicate is refused), the app seeds it
+        // with what its sink received
+        drop(reopened);
+        let reopened = Session::open(Arc::clone(&store), sid.clone())
+            .await
+            .unwrap()
+            .session;
+        let import = agent.seed_session_grants(&reopened, [grant.clone()]);
         assert_eq!((import.accepted.len(), import.refused.len()), (1, 0));
-        assert_ne!(import.accepted[0].id(), grant.id());
-        assert_eq!(fresh.grants().len(), 1);
+        assert_ne!(import.accepted[0].id(), grant.id(), "a fresh id");
+        assert!(
+            reopened
+                .grants()
+                .iter()
+                .any(|g| g.id() == import.accepted[0].id())
+        );
+        let before = asked.load(Ordering::SeqCst);
+        go(&reopened).await;
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            before,
+            "the seeded grant covers it"
+        );
     }
 
     /// Y08i: grants handed to the builder and to `seed_session_grants` go through the owning policy.
