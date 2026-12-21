@@ -144,12 +144,22 @@ impl TryFrom<GrantKeyWire> for GrantKey {
 /// assert!(GrantKey::new("agent", "tool", "x").is_err());
 /// ```
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "GrantKeyWire")]
 pub struct GrantKey {
     owner: String,
     kind: String,
     value: String,
+}
+
+impl fmt::Debug for GrantKey {
+    /// The value (a path, a host, a tool) is left out, so a logged key does not leak it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantKey")
+            .field("owner", &self.owner)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GrantKey {
@@ -286,7 +296,7 @@ impl TryFrom<GrantWire> for Grant {
 /// One approved subject. The library never writes it anywhere (OD-18); its serde form is stable so that an app
 /// can store and seed it in a format of its choice.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "GrantWire")]
 pub struct Grant {
     id: GrantId,
@@ -297,6 +307,18 @@ pub struct Grant {
     kind: SubjectKind,
     tool: String,
     at_ms: u64,
+}
+
+impl fmt::Debug for Grant {
+    /// No key value, no label and no tool: only what says what sort of grant it is.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Grant")
+            .field("id", &self.id)
+            .field("key", &self.key)
+            .field("action", &self.action)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Grant {
@@ -427,9 +449,18 @@ impl Grant {
 
 /// A snapshot of the grants a policy may rely on in `check`: Turn, Session and Always. Never Once. A view that
 /// was already obtained does not change; read `TurnContext::grants()` again for the live set.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct GrantsView {
     grants: Arc<[Grant]>,
+}
+
+impl fmt::Debug for GrantsView {
+    /// A count only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantsView")
+            .field("grants", &self.grants.len())
+            .finish()
+    }
 }
 
 impl GrantsView {
@@ -870,41 +901,38 @@ impl GrantState {
             StandingGrants::PerSession => &[GrantScope::Session, GrantScope::Always],
             StandingGrants::Shared => &[GrantScope::Session],
         };
-        let existing = cell_snapshot(session.grants_cell());
-        let import = import_grants(
+        // The duplicate and cap checks and the insert happen under one lock per seed, so two imports at once
+        // (or an import and a turn's save) cannot both pass the same check.
+        import_grants(
             policy,
             &self.registered,
             scopes,
             &self.limits,
-            &existing,
+            Some(session.grants_cell()),
+            None,
             grants,
-        );
-        for grant in &import.accepted {
-            // the cap was checked above, so nothing is dropped here
-            cell_add(
-                session.grants_cell(),
-                grant.clone(),
-                self.limits.cap(grant.scope),
-            );
-        }
-        import
+        )
     }
 
-    /// A sessionless run's seeds (`TurnInput::with_grants`), validated like the others. Any scope is accepted,
-    /// and the caller holds the accepted grants for this run only (Owner answer 2): they are never handed to
-    /// the sink and never outlive the run.
+    /// A sessionless run's seeds (`TurnInput::with_grants`), validated like the others. The scopes Turn,
+    /// Session and Always are accepted and every accepted grant is held as **Turn**: it lives for this run only
+    /// (Owner answer 2), is never handed to the sink and never reads as a standing grant. Once is refused: a
+    /// Once grant is never in a view. The caller holds the accepted grants.
     pub(crate) fn import_turn<C>(
         &self,
         policy: &Arc<dyn ToolPolicy<C>>,
         grants: Vec<Grant>,
     ) -> GrantImport {
-        const ANY: [GrantScope; 4] = [
-            GrantScope::Once,
-            GrantScope::Turn,
-            GrantScope::Session,
-            GrantScope::Always,
-        ];
-        import_grants(policy, &self.registered, &ANY, &self.limits, &[], grants)
+        const WIDER: [GrantScope; 3] = [GrantScope::Turn, GrantScope::Session, GrantScope::Always];
+        import_grants(
+            policy,
+            &self.registered,
+            &WIDER,
+            &self.limits,
+            None,
+            Some(GrantScope::Turn),
+            grants,
+        )
     }
 
     /// Saves a Session or Always `grant` with the app's sink, and says how it must be held (D216, research 5).
@@ -950,6 +978,7 @@ impl GrantState {
                 let narrowed = match (grant.scope, has_session) {
                     (GrantScope::Always, false) => GrantScope::Turn,
                     (GrantScope::Always, true) => GrantScope::Session,
+                    (GrantScope::Session, false) => GrantScope::Turn,
                     (scope, _) => scope,
                 };
                 SaveOutcome {
@@ -1119,7 +1148,8 @@ pub(crate) fn import_standing_with<C>(
         registered,
         &[GrantScope::Always],
         limits,
-        &[],
+        None,
+        None,
         seeds,
     );
     (import.accepted.clone(), import)
@@ -1130,9 +1160,11 @@ pub(crate) fn import_standing_with<C>(
 /// 1. the scope is one of `scopes`;
 /// 2. the owner: `agent` keys are checked by the library itself (a toolkit must be registered, a tool key must
 ///    have the D219 form); every other owner by the policy's `accept_grant`;
-/// 3. the key and action are not already held (in `existing` or earlier in `seeds`);
-/// 4. the set is not past its cap.
+/// 3. the key and action are not already held, and the set is not past its cap. With a `cell` (a session's
+///    set) this check and the insert happen under one lock per seed, so concurrent imports cannot both pass
+///    it. A seed over the cap is refused; nothing already held is dropped.
 ///
+/// `hold_as` sets the scope the accepted grants are held under (a sessionless run's seeds are all `Turn`).
 /// The strict D211 rules (key, label) hold by construction: a `Grant` is built or decoded through them. Each
 /// accepted grant gets a fresh id, a time and an empty `tool`; whatever the app sent is ignored (D247).
 fn import_grants<C>(
@@ -1140,22 +1172,24 @@ fn import_grants<C>(
     registered: &[ToolkitName],
     scopes: &[GrantScope],
     limits: &GrantLimits,
-    existing: &[Grant],
+    cell: Option<&GrantCell>,
+    hold_as: Option<GrantScope>,
     seeds: Vec<Grant>,
 ) -> GrantImport {
     let mut import = GrantImport::default();
     for seed in seeds {
-        let verdict = check_seed(
-            policy,
-            registered,
-            scopes,
-            limits,
-            existing,
-            &import.accepted,
-            &seed,
-        );
-        match verdict {
-            Ok(()) => import.accepted.push(seed.into_held(fresh_id(), now_ms())),
+        let outcome = check_seed(policy, registered, scopes, &seed).and_then(|()| {
+            let mut held = seed.clone().into_held(fresh_id(), now_ms());
+            if let Some(scope) = hold_as {
+                held = held.with_scope(scope);
+            }
+            match cell {
+                Some(cell) => admit_into(cell, held, limits),
+                None => admit_local(&import.accepted, held, limits),
+            }
+        });
+        match outcome {
+            Ok(held) => import.accepted.push(held),
             Err(reason) => import.refused.push(RefusedGrant {
                 grant: seed,
                 reason,
@@ -1165,41 +1199,82 @@ fn import_grants<C>(
     import
 }
 
+/// Whether `held` repeats a key and action in `set`, or would pass the cap of its scope.
+fn conflict(set: &[Grant], held: &Grant, limits: &GrantLimits) -> Option<GrantRefusal> {
+    if set
+        .iter()
+        .any(|g| g.key == held.key && g.action == held.action)
+    {
+        return Some(GrantRefusal::Duplicate);
+    }
+    if set.iter().filter(|g| g.scope == held.scope).count() >= limits.cap(held.scope) {
+        return Some(GrantRefusal::OverCap);
+    }
+    None
+}
+
+/// The duplicate and cap check and the insert, under the cell's one lock. Only sync code runs under it.
+fn admit_into(cell: &GrantCell, held: Grant, limits: &GrantLimits) -> Result<Grant, GrantRefusal> {
+    let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(refusal) = conflict(&guard, &held, limits) {
+        return Err(refusal);
+    }
+    let mut all: Vec<Grant> = guard.to_vec();
+    all.push(held.clone());
+    *guard = Arc::from(all);
+    Ok(held)
+}
+
+/// The same check against the grants accepted so far in a local import (no shared set to lock).
+fn admit_local(
+    accepted: &[Grant],
+    held: Grant,
+    limits: &GrantLimits,
+) -> Result<Grant, GrantRefusal> {
+    match conflict(accepted, &held, limits) {
+        Some(refusal) => Err(refusal),
+        None => Ok(held),
+    }
+}
+
+/// The checks that need no set: the scope and the owner. A policy that panics in `accept_grant` refuses the
+/// seed (L4); the panic is not carried further.
 fn check_seed<C>(
     policy: &Arc<dyn ToolPolicy<C>>,
     registered: &[ToolkitName],
     scopes: &[GrantScope],
-    limits: &GrantLimits,
-    existing: &[Grant],
-    accepted: &[Grant],
     seed: &Grant,
 ) -> Result<(), GrantRefusal> {
     if !scopes.contains(&seed.scope) {
         return Err(GrantRefusal::Scope);
     }
     if seed.key.owner == AGENT_OWNER {
-        check_agent_key(&seed.key, registered)?;
-    } else if !policy.accept_grant(seed) {
-        return Err(GrantRefusal::NotEligible);
+        return check_agent_key(seed, registered);
     }
-    let held = || existing.iter().chain(accepted.iter());
-    if held().any(|g| g.key == seed.key && g.action == seed.action) {
-        return Err(GrantRefusal::Duplicate);
+    let accepted = std::panic::catch_unwind(AssertUnwindSafe(|| policy.accept_grant(seed)));
+    if accepted.unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(GrantRefusal::NotEligible)
     }
-    if held().filter(|g| g.scope == seed.scope).count() >= limits.cap(seed.scope) {
-        return Err(GrantRefusal::OverCap);
-    }
-    Ok(())
 }
 
-/// The library's own keys (S-H1, D219): `agent/toolkit/<name>` must name a registered toolkit, and
-/// `agent/tool/<value>` must have the form of [`tool_key_value`]. Any other `agent` kind is unknown.
-fn check_agent_key(key: &GrantKey, registered: &[ToolkitName]) -> Result<(), GrantRefusal> {
-    let ok = match key.kind.as_str() {
-        "toolkit" => registered.iter().any(|name| name.as_str() == key.value),
-        "tool" => is_tool_key_value(&key.value),
-        _ => false,
-    };
+/// The library's own keys (S-H1, D219): `agent/toolkit/<name>` must name a registered toolkit and be a
+/// `Toolkit` subject, and `agent/tool/<value>` must have the form of [`tool_key_value`] and be a `Tool`
+/// subject. Both have the action `Other`, as the library builds them (S-M3). Anything else is unknown.
+fn check_agent_key(seed: &Grant, registered: &[ToolkitName]) -> Result<(), GrantRefusal> {
+    let key = &seed.key;
+    let ok = seed.action == SubjectAction::Other
+        && match key.kind.as_str() {
+            "toolkit" => {
+                seed.kind == SubjectKind::Toolkit
+                    && registered.iter().any(|name| name.as_str() == key.value)
+            }
+            "tool" => {
+                matches!(seed.kind, SubjectKind::Tool { .. }) && is_tool_key_value(&key.value)
+            }
+            _ => false,
+        };
     if ok {
         Ok(())
     } else {
@@ -1427,7 +1502,11 @@ mod tests {
                     SubjectAction::Other,
                     GrantScope::Always,
                     "p",
-                    SubjectKind::Tool { source: None },
+                    if kind == "toolkit" {
+                        SubjectKind::Toolkit
+                    } else {
+                        SubjectKind::Tool { source: None }
+                    },
                 )
             };
             let digest = "0123456789abcdef0123456789abcdef";
@@ -1738,6 +1817,145 @@ mod tests {
             assert_eq!(held.len(), 1);
             assert_eq!(import.refused.len(), 1);
             assert_eq!(import.refused[0].reason, GrantRefusal::UnknownSubject);
+        }
+
+        fn plain_seed(value: &str, scope: GrantScope) -> Grant {
+            Grant::seed(
+                GrantKey::new("fs", "dir", value).unwrap(),
+                SubjectAction::Read,
+                scope,
+                "p",
+                SubjectKind::Path,
+            )
+        }
+
+        fn bare_state() -> GrantState {
+            GrantState::new(
+                None,
+                StandingGrants::default(),
+                Vec::new(),
+                GrantImport::default(),
+                Vec::new(),
+            )
+        }
+
+        #[test]
+        fn y08u_concurrent_imports_never_hold_a_duplicate() {
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let state = bare_state();
+            let session = Session::transient();
+            let accepted: usize = std::thread::scope(|s| {
+                let runs: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            state
+                                .import_session(
+                                    &policy,
+                                    &session,
+                                    vec![plain_seed("/a", GrantScope::Session)],
+                                )
+                                .accepted
+                                .len()
+                        })
+                    })
+                    .collect();
+                runs.into_iter().map(|r| r.join().unwrap()).sum()
+            });
+            assert_eq!(accepted, 1);
+            assert_eq!(session.grants().len(), 1);
+        }
+
+        #[test]
+        fn y08u_an_import_over_the_cap_is_refused_and_drops_nothing() {
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let state = bare_state().with_limits(GrantLimits {
+                session: 2,
+                ..GrantLimits::default()
+            });
+            let session = Session::transient();
+            let done = state.import_session(
+                &policy,
+                &session,
+                (0..3)
+                    .map(|n| plain_seed(&format!("/d{n}"), GrantScope::Session))
+                    .collect(),
+            );
+            assert_eq!(done.accepted.len(), 2);
+            assert_eq!(done.refused[0].reason, GrantRefusal::OverCap);
+            assert_eq!(session.grants().len(), 2);
+        }
+
+        #[test]
+        fn y08u_turn_seeds_are_held_as_turn_and_once_is_refused() {
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let done = bare_state().import_turn(
+                &policy,
+                vec![
+                    plain_seed("/a", GrantScope::Always),
+                    plain_seed("/b", GrantScope::Session),
+                    plain_seed("/c", GrantScope::Once),
+                ],
+            );
+            assert_eq!(done.accepted.len(), 2);
+            assert!(done.accepted.iter().all(|g| g.scope() == GrantScope::Turn));
+            assert_eq!(done.refused[0].reason, GrantRefusal::Scope);
+        }
+
+        #[test]
+        fn y01_agent_keys_need_the_matching_kind_and_action() {
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let shell = ToolkitName::new("shell").unwrap();
+            let key = GrantKey::toolkit(&shell);
+            let seed =
+                |kind, action| Grant::seed(key.clone(), action, GrantScope::Always, "p", kind);
+            let (held, import) = import_standing(
+                &policy,
+                std::slice::from_ref(&shell),
+                vec![
+                    seed(SubjectKind::Toolkit, SubjectAction::Other),
+                    seed(SubjectKind::Path, SubjectAction::Other),
+                    seed(SubjectKind::Toolkit, SubjectAction::Write),
+                ],
+            );
+            assert_eq!(held.len(), 1);
+            assert_eq!(import.refused.len(), 2);
+            assert!(
+                import
+                    .refused
+                    .iter()
+                    .all(|r| r.reason == GrantRefusal::UnknownSubject)
+            );
+        }
+
+        #[test]
+        fn y03_a_panicking_accept_grant_refuses_the_seed() {
+            struct Panics;
+            impl ToolPolicy<()> for Panics {
+                fn check<'a>(
+                    &'a self,
+                    _: &'a llm_discovery_client::ToolCall,
+                    _: &'a llm_discovery_client::ToolSpec,
+                    _: &'a crate::agent::TurnContext<()>,
+                ) -> BoxFuture<'a, crate::policy::Verdict> {
+                    Box::pin(async { crate::policy::Verdict::Allow })
+                }
+                fn accept_grant(&self, _: &Grant) -> bool {
+                    panic!("boom")
+                }
+            }
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(Panics);
+            let (held, import) =
+                import_standing(&policy, &[], vec![plain_seed("/a", GrantScope::Always)]);
+            assert!(held.is_empty());
+            assert_eq!(import.refused[0].reason, GrantRefusal::NotEligible);
+        }
+
+        #[test]
+        fn y13_debug_shows_no_key_value_or_label() {
+            let grant = plain_seed("/very/secret/dir", GrantScope::Session);
+            let view = GrantsView::from_grants(Arc::from(vec![grant.clone()]));
+            let shown = format!("{grant:?} {view:?} {:?}", grant.key());
+            assert!(!shown.contains("secret") && !shown.contains("\"p\""));
         }
 
         #[test]
