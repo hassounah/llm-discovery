@@ -7,6 +7,7 @@ mod common;
 
 mod rows {
     use std::num::NonZeroUsize;
+    #[cfg(feature = "file-store")]
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -15,12 +16,14 @@ mod rows {
     use llm_discovery_agent_core::mock::MockChatModel;
     use llm_discovery_agent_core::{
         Agent, AgentBuilder, AgentConfig, AgentEvent, AgentTool, ApprovalConfig, ApprovalDecision,
-        ApproverFn, AskDetail, BoxFuture, ChatResponse, Decision, FileStore, FnTool, Grant,
-        GrantKey, GrantScope, GrantSink, GrantSinkError, HistoryStore, RevokeReason, RunContext,
-        Session, SessionId, SinkContext, SourceTrust, StandingGrants, Subject, SubjectAction,
-        SubjectKind, Tool, ToolCall, ToolExecution, ToolOutput, ToolPolicy, ToolSet, ToolSource,
-        ToolSpec, ToolTraits, ToolkitName, TurnContext, TurnInput, Verdict, Warning,
+        ApproverFn, AskDetail, BoxFuture, ChatResponse, Decision, FnTool, Grant, GrantKey,
+        GrantScope, GrantSink, GrantSinkError, RevokeReason, RunContext, Session, SessionId,
+        SinkContext, SourceTrust, StandingGrants, Subject, SubjectAction, SubjectKind, Tool,
+        ToolCall, ToolExecution, ToolOutput, ToolPolicy, ToolSet, ToolSource, ToolSpec, ToolTraits,
+        ToolkitName, TurnContext, TurnInput, Verdict, Warning,
     };
+    #[cfg(feature = "file-store")]
+    use llm_discovery_agent_core::{FileStore, HistoryStore};
     use serde_json::{Value, json};
 
     use crate::common::{asks, builder, drain, said};
@@ -1083,6 +1086,7 @@ mod rows {
     }
 
     /// Every byte under `root`, lossily as text, one string per file.
+    #[cfg(feature = "file-store")]
     fn files_under(root: &Path) -> Vec<String> {
         let mut found = Vec::new();
         let mut pending = vec![root.to_path_buf()];
@@ -1100,6 +1104,7 @@ mod rows {
         found
     }
 
+    #[cfg(feature = "file-store")]
     async fn file_session(root: &Path, name: &str) -> Session {
         let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(root).build().unwrap());
         Session::open_or_create(store, SessionId::new(name).unwrap())
@@ -1311,6 +1316,7 @@ mod rows {
     /// Y06: Session scope is the `Session` object: its next turn and its clones are covered; another object
     /// with the same content is not, until the app seeds it with the grant the sink received, which gets a
     /// fresh id and shows in `Session::grants()`.
+    #[cfg(feature = "file-store")]
     #[tokio::test]
     async fn y06_session_scope_is_the_session_object() {
         let runs = Arc::new(AtomicUsize::new(0));
@@ -1409,6 +1415,7 @@ mod rows {
 
     /// Y09: no record holds a grant: after Turn, Session and Always approvals and a `reset`, a scan of every
     /// file in the store finds no key value and no label, and the grants in memory are unchanged by the reset.
+    #[cfg(feature = "file-store")]
     #[tokio::test]
     async fn y09_records_never_hold_grants() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1999,6 +2006,7 @@ mod rows {
     /// A14a: random canaries in a policy's label, summary and key value are absent from every file of the
     /// store, from `ToolFinished`, the outcome JSON and the next model request, and present in
     /// `ApprovalRequested` and `GrantRecorded` when redaction is off.
+    #[cfg(feature = "file-store")]
     #[tokio::test]
     async fn a14a_canaries_stay_in_the_events_that_show_a_person() {
         struct Canaries {

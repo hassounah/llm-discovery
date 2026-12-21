@@ -821,6 +821,7 @@ mod tests {
         list.iter().map(|e| e.name.to_string()).collect()
     }
 
+    #[cfg(feature = "file-store")]
     async fn drain_events(mut run: crate::run::AgentRun) -> Vec<AgentEvent> {
         let mut events = Vec::new();
         while let Some(event) = run.next().await {
