@@ -31,8 +31,8 @@ use super::{
 use crate::agent::TurnContext;
 use crate::config::{AgentConfig, Notices, OutputCap, ToolExecution};
 use crate::dispatch::{
-    ActiveSkills, Dispatched, Dispatcher, EventSink, Offered, Prepared, ToolEntry, ToolOrigin,
-    TurnState, stricter_limit,
+    ActiveSkills, Dispatched, Dispatcher, EventSink, Offered, Prepared, PreparedToolkit, ToolEntry,
+    ToolOrigin, TurnState, stricter_limit,
 };
 use crate::event::{AgentEvent, Warning};
 use crate::fence::strip_json;
@@ -45,6 +45,7 @@ use crate::policy::{
 use crate::redact::Redactor;
 use crate::skill::{Skill, SkillTrust, ToolGating};
 use crate::step::{guarded, scrub_value};
+use crate::toolkit::Toolkit;
 
 /// The most tools one source may list per turn (D80).
 pub(crate) const MAX_SOURCE_TOOLS: usize = 128;
@@ -120,6 +121,7 @@ pub(crate) struct ToolDispatcher<C> {
     hooks: Vec<Arc<dyn Hook<C>>>,
     redactor: Arc<Redactor>,
     config: DispatchConfig,
+    toolkits: Vec<Toolkit<C>>,
 }
 
 /// A tool a source listed but could not give (D80).
@@ -395,7 +397,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             hooks: hooks.to_vec(),
             redactor,
             config: DispatchConfig::new(config, redact_content),
+            toolkits: Vec::new(),
         }
+    }
+
+    /// Registers the toolkits whose tools `prepare` pins (§3.4). They are checked at `build()` first.
+    #[must_use]
+    pub(crate) fn with_toolkits(mut self, toolkits: Vec<Toolkit<C>>) -> Self {
+        self.toolkits = toolkits;
+        self
     }
 
     /// Whether a skill may be catalogued this turn; a panic gives `false` (D74, D90).
@@ -523,13 +533,75 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 ));
             }
         }
+        let toolkits = self.prepare_toolkits(cx, &mut entries, &mut hidden);
         Prepared {
             specs,
             entries: Arc::new(entries),
             warnings,
             hidden,
-            toolkits: Vec::new(),
+            toolkits,
         }
+    }
+
+    /// Pins the visible tools of every registered toolkit into `entries`, and not into `specs`: a toolkit tool
+    /// is never part of the base offer, so an agent with no loaded toolkit offers what 0.1.3 offers (§3.4). A
+    /// tool the policy hides goes to `hidden`, so a skill that needs it can say why it is hidden (D97).
+    fn prepare_toolkits(
+        &self,
+        cx: &TurnContext<C>,
+        entries: &mut BTreeMap<String, ToolEntry<C>>,
+        hidden: &mut Vec<String>,
+    ) -> Vec<PreparedToolkit> {
+        let mut prepared = Vec::new();
+        for kit in &self.toolkits {
+            let mut info = kit.info();
+            let mut names = Vec::new();
+            let mut specs = Vec::new();
+            for tool in kit.tools() {
+                let Some((spec, traits)) =
+                    guard_sync(ToolSeam::ToolSpec, || (tool.spec(), tool.traits()))
+                else {
+                    continue;
+                };
+                // the build refused a name used twice; a tool a source listed first keeps its name all the same
+                if entries.contains_key(&spec.name) {
+                    continue;
+                }
+                if !self.visible(&spec, cx) {
+                    hidden.push(spec.name);
+                    continue;
+                }
+                let Ok(name) = ToolName::new(spec.name.as_str()) else {
+                    continue;
+                };
+                names.push(name);
+                specs.push(spec.clone());
+                entries.insert(
+                    spec.name.clone(),
+                    ToolEntry {
+                        traits: self.pin_traits(traits, false),
+                        spec,
+                        origin: ToolOrigin::Toolkit {
+                            name: kit.name().clone(),
+                        },
+                        tool: Arc::clone(tool),
+                    },
+                );
+            }
+            if names.is_empty() {
+                continue;
+            }
+            info.tools = names;
+            let catalogued =
+                guard_sync(ToolSeam::Visible, || self.policy.toolkit_visible(&info, cx))
+                    .unwrap_or(false);
+            prepared.push(PreparedToolkit {
+                info,
+                specs,
+                catalogued,
+            });
+        }
+        prepared
     }
 
     /// Adds the skill loader after `prepare_all`: it passes `visible` like any tool, and its timeout and cap are

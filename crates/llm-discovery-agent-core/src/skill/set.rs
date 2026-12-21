@@ -118,10 +118,12 @@ impl SkillSet {
     pub(crate) fn validate_against<C>(
         &self,
         tools: &ToolSet<C>,
+        toolkit_tools: &std::collections::HashSet<String>,
     ) -> Result<(), (SkillName, ToolName)> {
         for skill in self.skills.values() {
             for tool in &skill.required_tools {
-                if !tools.provides(tool.as_str()) {
+                // a tool of a registered toolkit counts: loading the skill loads the toolkit (D185)
+                if !tools.provides(tool.as_str()) && !toolkit_tools.contains(tool.as_str()) {
                     return Err((skill.name.clone(), tool.clone()));
                 }
             }
@@ -256,13 +258,17 @@ mod tests {
             .with(needing("a-skill", &["z", "m"]))
             .unwrap();
         let only_m = ToolSet::<()>::new().with(tool("m"));
-        let (skill_name, tool_name) = set.validate_against(&only_m).unwrap_err();
+        let none = std::collections::HashSet::new();
+        let (skill_name, tool_name) = set.validate_against(&only_m, &none).unwrap_err();
         assert_eq!((skill_name.as_str(), tool_name.as_str()), ("a-skill", "z"));
         let m_and_z = ToolSet::<()>::new().with(tool("m")).with(tool("z"));
-        let (skill_name, tool_name) = set.validate_against(&m_and_z).unwrap_err();
+        let (skill_name, tool_name) = set.validate_against(&m_and_z, &none).unwrap_err();
         assert_eq!((skill_name.as_str(), tool_name.as_str()), ("b-skill", "q"));
+        // a tool of a registered toolkit counts as provided (K06)
+        let kit_tools = std::collections::HashSet::from(["q".to_owned()]);
+        assert!(set.validate_against(&m_and_z, &kit_tools).is_ok());
         let all = m_and_z.with(tool("q"));
-        assert!(set.validate_against(&all).is_ok());
+        assert!(set.validate_against(&all, &none).is_ok());
     }
 
     #[test]

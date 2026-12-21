@@ -20,6 +20,7 @@ use crate::ids::{BoxFuture, ToolkitName};
 use crate::policy::{Decision, DenyReason, Grant};
 use crate::skill::{Skill, SkillTrust};
 use crate::tool::{SourceTrust, Tool, ToolError, ToolExchange, ToolResult, ToolTraits};
+use crate::toolkit::ToolkitInfo;
 
 /// Where a tool came from.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,8 +139,21 @@ pub(crate) struct Prepared<C> {
     pub(crate) warnings: Vec<Warning>,
     /// The names of the tools the policy hid this turn, so a skill that needs one can say why it is hidden (D97).
     pub(crate) hidden: Vec<String>,
-    /// The toolkits whose tools are in `entries` this turn, in load order. Empty until A2.
-    pub(crate) toolkits: Vec<ToolkitName>,
+    /// Every registered toolkit with at least one visible tool, in registration order (§3.4). Their tools are in
+    /// `entries` and not in `specs`: a toolkit tool is offered only when its toolkit is loaded (A2).
+    pub(crate) toolkits: Vec<PreparedToolkit>,
+}
+
+/// One registered toolkit as `prepare` pinned it for the turn (§3.4).
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // A2 reads it when it builds the catalogue and the offer
+pub(crate) struct PreparedToolkit {
+    /// The metadata, listing only the visible tools.
+    pub(crate) info: ToolkitInfo,
+    /// The pinned specs of the visible tools, in registration order.
+    pub(crate) specs: Vec<ToolSpec>,
+    /// Whether the policy lets the toolkit be catalogued: `toolkit_visible` is true.
+    pub(crate) catalogued: bool,
 }
 
 impl<C> Prepared<C> {

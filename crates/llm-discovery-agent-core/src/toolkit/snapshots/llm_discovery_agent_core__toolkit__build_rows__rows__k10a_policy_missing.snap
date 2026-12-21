@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/toolkit/build_rows.rs
+expression: error.to_string()
+---
+invalid option toolkits: toolkit 'fs' needs its policy; use AgentBuilder::fs_tools(access), or wrap your policy in the toolkit's policy (for fs: fs_tools::AllowListPolicy::with_fallback)

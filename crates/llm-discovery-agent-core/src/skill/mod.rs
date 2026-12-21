@@ -263,7 +263,7 @@ impl SkillError {
 }
 
 /// True when `text` holds a `Cc`, `Cf`, `Zl` or `Zp` character, which a skill's metadata must not.
-fn has_bad_char(text: &str) -> bool {
+pub(crate) fn has_bad_char(text: &str) -> bool {
     let mut buffer = [0_u8; 4];
     text.chars()
         .any(|c| c.is_control() || sanitize_multiline(c.encode_utf8(&mut buffer)).is_empty())

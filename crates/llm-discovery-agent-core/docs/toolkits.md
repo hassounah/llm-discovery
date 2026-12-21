@@ -1,3 +1,92 @@
 # Toolkits
 
-<!-- STUB(0008): written in A1-A4 -->
+A toolkit is a named group of tools that the model loads on demand. The model sees a short catalogue of the
+toolkits, calls the loader for the one it needs, and gets that toolkit's tools from its next step. Until a toolkit
+is loaded, its tools are neither offered nor callable, so a small model is not shown forty schemas it will not use.
+
+A toolkit is code, so it is trusted: it has no `Serialize` or `Deserialize`, and its description and guide are not
+fenced as untrusted text.
+
+<!-- STUB(0008): the loading, budget and catalogue sections are written in A2-A4 -->
+
+## Building a toolkit
+
+`Toolkit::named` takes the name as text and fails with a `NameError` when it is not a toolkit name: a lowercase
+letter, then up to 31 lowercase letters, digits, `_` or `-`. Every other limit is checked by `Toolkit::validate`,
+which `AgentBuilder::build` runs for you.
+
+```rust
+use llm_discovery_agent_core::{Toolkit, ToolkitName};
+
+let kit = Toolkit::<()>::named("git", "Read the repository")?;
+assert_eq!(kit.name().as_str(), "git");
+// a name that breaks the rule is refused at once
+assert!(Toolkit::<()>::named("Git", "Read the repository").is_err());
+// `ToolkitName::new` takes a `String` or a `&str`
+assert!(ToolkitName::new("git".to_owned()).is_ok());
+# Ok::<(), llm_discovery_agent_core::NameError>(())
+```
+
+A constructor that validates and can fail takes `&str`. A builder that only stores text takes `impl Into<String>`.
+
+### The limits
+
+| Part | Limit |
+|---|---|
+| description | one line, 1 to 200 bytes, no control or format character |
+| tags | at most 8, each 1 to 32 bytes of `a-z`, `0-9` or `-` |
+| guide | at most 1024 bytes; a newline is the only control character allowed |
+| tools | 1 to 32 per toolkit |
+| toolkits | at most 64 per agent |
+
+```rust
+use llm_discovery_agent_core::{Toolkit, ToolkitError};
+
+// no tool yet: a toolkit holds 1 to 32
+let kit = Toolkit::<()>::named("git", "Read the repository")?;
+let error = kit.validate().unwrap_err();
+assert!(matches!(error, ToolkitError::ToolCount { .. }));
+// the message names the toolkit and the limit
+assert_eq!(error.to_string(), "toolkit 'git' must hold 1 to 32 tools");
+# Ok::<(), llm_discovery_agent_core::NameError>(())
+```
+
+## What `build()` checks
+
+`AgentBuilder::build` refuses the agent with a `ConfigError` on the option `toolkits` when:
+
+- a toolkit breaks a limit above;
+- two toolkits share a name;
+- a tool name is used in two places. The places are the base tools, each toolkit, a tool source (`prefix__name`)
+  and the meta tools (the skill loader, `load_toolkit` and `find_tools`, or the names you set in
+  `ToolkitConfig`). The message names both places;
+- a toolkit that needs a policy has none. `Toolkit::with_requires_policy(true)` makes `build()` fail unless the
+  agent's policy answers `serves_toolkit` for it. The fix is in the message: use `AgentBuilder::fs_tools(access)`,
+  or wrap your policy in the toolkit's own.
+
+An agent with no toolkit is checked as before: a tool may be named `load_toolkit` there.
+
+### Skills and toolkit tools
+
+A skill's `required_tools` may name a tool of a registered toolkit. The agent builds, and loading the skill loads
+the toolkit. A name that nothing provides is still a build error.
+
+Under `ToolGating::SkillScoped`, the base set may not name a toolkit tool: the error says
+`the tool 'x' belongs to toolkit 'y'; add 'y' to toolkits.preload instead`.
+
+## What a toolkit costs
+
+`Agent::toolkit_costs` reports, for each toolkit, what its tool schemas cost in tokens and how much room there is
+for them on the first model of the pool. The room is the effective schema budget less the base tools and the two
+toolkit meta tools; it is `None` when the model's window is not known. A toolkit with more tokens than room is
+never shown to the model, and `build()` logs it.
+
+```rust
+use llm_discovery_agent_core::{Agent, ModelPool};
+use llm_discovery_agent_core::mock::MockChatModel;
+
+let agent = Agent::builder(ModelPool::single(MockChatModel::new("m"))).build()?;
+// no toolkit registered: no cost
+assert!(agent.toolkit_costs().is_empty());
+# Ok::<(), llm_discovery_agent_core::AgentError>(())
+```

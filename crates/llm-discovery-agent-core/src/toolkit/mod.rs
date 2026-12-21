@@ -9,22 +9,26 @@
 use std::fmt;
 use std::sync::Arc;
 
+use llm_discovery::sanitize_multiline;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{NameError, ToolName, ToolkitName};
-use crate::skill::SkillName;
+use crate::skill::{SkillName, has_bad_char};
 use crate::tool::Tool;
 
-mod budget;
+pub(crate) mod budget;
 pub(crate) mod catalogue;
 mod config;
-mod load;
+pub(crate) mod load;
 pub(crate) mod search;
 mod store;
 
 pub use catalogue::{CatalogueHit, CatalogueItem, CatalogueKind, SearchError};
 pub use config::{SearchOffer, ToolkitConfig};
 pub use search::{CatalogueSearch, WordMatch};
+
+#[cfg(test)]
+mod build_rows;
 
 /// The most tools in one toolkit.
 pub const MAX_TOOLKIT_TOOLS: usize = 32;
@@ -177,19 +181,71 @@ impl<C: Send + Sync + 'static> Toolkit<C> {
         }
     }
 
-    /// The D173 limits. `AgentBuilder::build` runs it too.
+    /// The D173 limits: a one-line description of 1 to 200 bytes with no control or format character, at most 8
+    /// tags of 1 to 32 lowercase letters, digits or `-`, a guide of at most 1024 bytes whose only control
+    /// character is a newline, and 1 to 32 tools. `AgentBuilder::build` runs it too.
+    ///
+    /// # Errors
+    ///
+    /// The first limit broken, as a [`ToolkitError`] that names the toolkit and the field.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use llm_discovery_agent_core::{Toolkit, ToolkitError};
+    ///
+    /// // no tool yet: a toolkit holds 1 to 32
+    /// let kit = Toolkit::<()>::named("git", "Read the repository")?;
+    /// assert!(matches!(kit.validate(), Err(ToolkitError::ToolCount { .. })));
+    /// # Ok::<(), llm_discovery_agent_core::NameError>(())
+    /// ```
     pub fn validate(&self) -> Result<(), ToolkitError> {
-        // STUB(0008): A1 writes the checks. Until then every toolkit is refused, which fails closed.
-        Err(ToolkitError::ToolCount {
-            name: self.name.to_string(),
-        })
+        let name = || self.name.to_string();
+        let description = self.description.len();
+        if !(1..=MAX_TOOLKIT_DESCRIPTION_BYTES).contains(&description)
+            || has_bad_char(&self.description)
+        {
+            return Err(ToolkitError::Description { name: name() });
+        }
+        let tag_ok = |tag: &String| {
+            (1..=MAX_TAG_BYTES).contains(&tag.len())
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if self.tags.len() > MAX_TOOLKIT_TAGS || !self.tags.iter().all(tag_ok) {
+            return Err(ToolkitError::Tags { name: name() });
+        }
+        if let Some(guide) = &self.guide
+            && (guide.len() > MAX_TOOLKIT_GUIDE_BYTES || has_bad_guide_char(guide))
+        {
+            return Err(ToolkitError::Guide { name: name() });
+        }
+        if !(1..=MAX_TOOLKIT_TOOLS).contains(&self.tools.len()) {
+            return Err(ToolkitError::ToolCount { name: name() });
+        }
+        Ok(())
     }
 
     /// The tools, in registration order.
-    #[allow(dead_code)] // STUB(0008): A1 reads it in `build()`.
     pub(crate) fn tools(&self) -> &[Arc<dyn Tool<C>>] {
         &self.tools
     }
+}
+
+/// The longest tag, in bytes.
+const MAX_TAG_BYTES: usize = 32;
+
+/// True when a guide holds a control character other than a newline, or a format character.
+fn has_bad_guide_char(text: &str) -> bool {
+    text.chars()
+        .any(|c| c != '\n' && (c.is_control() || !has_visible_form(c)))
+}
+
+/// False for a character that `sanitize_multiline` removes (the format and separator classes).
+fn has_visible_form(c: char) -> bool {
+    let mut buffer = [0_u8; 4];
+    !sanitize_multiline(c.encode_utf8(&mut buffer)).is_empty()
 }
 
 /// The metadata of a toolkit, for a policy or a search.
@@ -378,6 +434,13 @@ pub struct ToolkitCost {
     pub room: Option<u64>,
 }
 
+impl ToolkitCost {
+    /// A cost.
+    pub(crate) fn new(name: ToolkitName, tokens: u64, room: Option<u64>) -> Self {
+        Self { name, tokens, room }
+    }
+}
+
 #[cfg(test)]
 mod rows {
     use super::*;
@@ -435,16 +498,6 @@ mod rows {
         assert!(info.tools.is_empty());
         assert!(format!("{kit:?}").contains("git"));
         assert_eq!(kit.clone().name(), kit.name());
-    }
-
-    #[test]
-    fn the_stub_validate_refuses_every_toolkit() {
-        // STUB(0008): A1 replaces this with the D173 table (K02).
-        let kit = Toolkit::<()>::named("git", "d").unwrap();
-        assert!(matches!(
-            kit.validate(),
-            Err(ToolkitError::ToolCount { .. })
-        ));
     }
 
     #[test]
