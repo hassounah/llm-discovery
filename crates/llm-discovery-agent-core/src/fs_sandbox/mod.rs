@@ -104,6 +104,39 @@ impl Access {
     }
 }
 
+/// `"read"` and `"read_write"` are the only names of an [`Access`] (D203).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParseAccessError;
+
+impl std::fmt::Display for ParseAccessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("expected \"read\" or \"read_write\"")
+    }
+}
+
+impl std::error::Error for ParseAccessError {}
+
+impl std::str::FromStr for Access {
+    type Err = ParseAccessError;
+
+    /// Accepts exactly `read` and `read_write`, the names of [`Access::as_str`] and of the serde form.
+    ///
+    /// ```
+    /// use llm_discovery_agent_core::fs_sandbox::Access;
+    ///
+    /// assert_eq!("read_write".parse::<Access>(), Ok(Access::ReadWrite));
+    /// assert!("Read".parse::<Access>().is_err());
+    /// ```
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "read" => Ok(Access::Read),
+            "read_write" => Ok(Access::ReadWrite),
+            _ => Err(ParseAccessError),
+        }
+    }
+}
+
 /// An allowed folder: a canonical directory and the access it gives. This is the only word for one in the API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedEntry {
@@ -138,6 +171,52 @@ struct Protected {
     canonical: Vec<String>,
     /// Whether the whole path existed at `build`.
     complete: bool,
+}
+
+/// One app dir for the protected set: the rule of [`SandboxBuilder::protect`], used by `build` and by
+/// [`Sandbox::with_protected`].
+fn protect_one(raw: &std::path::Path) -> Result<Protected, SandboxBuildError> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| SandboxBuildError::new(SandboxBuildErrorKind::NonUtf8, Some(raw)))?;
+    let lexical: Vec<String> = canonical::split_components(text)
+        .into_iter()
+        .filter(|c| *c != ".")
+        .map(str::to_owned)
+        .collect();
+    // `protect` takes an absolute path with no `..`: a `..` could name a dir that the lexical
+    // form does not.
+    if !raw.is_absolute() {
+        return Err(SandboxBuildError::new(
+            SandboxBuildErrorKind::NotAbsolute,
+            Some(raw),
+        ));
+    }
+    if lexical.iter().any(|c| c == "..") {
+        return Err(SandboxBuildError::new(
+            SandboxBuildErrorKind::ParentComponent,
+            Some(raw),
+        ));
+    }
+    // A root, or a path no prefix of which can be resolved, would protect nothing; failing the build
+    // is better than a silent hole (L1).
+    // On Windows the root of a drive is `C:` and nothing more.
+    if lexical.is_empty()
+        || (cfg!(windows) && lexical.len() == 1 && canonical::is_drive(&lexical[0]))
+    {
+        return Err(SandboxBuildError::new(
+            SandboxBuildErrorKind::ProtectRoot,
+            Some(raw),
+        ));
+    }
+    let (canonical, complete) = canonical_form(&lexical).ok_or_else(|| {
+        SandboxBuildError::new(SandboxBuildErrorKind::ProtectUnresolvable, Some(raw))
+    })?;
+    Ok(Protected {
+        lexical,
+        canonical,
+        complete,
+    })
 }
 
 /// The canonical form of the absolute path `lexical` (components): the canonical nearest existing ancestor
@@ -407,6 +486,33 @@ impl Sandbox {
         Ok(self.derived(|inner| inner.grants = Arc::from(grants)))
     }
 
+    /// A derived sandbox with one more protected dir (D255), by the rule of [`SandboxBuilder::protect`]: an
+    /// absolute path with no `..`, not a root. It keeps every earlier protection, the fixed denies, the entries and
+    /// the grants; this sandbox is unchanged. Reading, writing and listing under `dir` are then denied. The
+    /// session store's directory is protected this way after build.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `protect` at `build`: `NotAbsolute`, `ParentComponent`, `ProtectRoot`, `NonUtf8` and
+    /// `ProtectUnresolvable`.
+    pub fn with_protected(&self, dir: &std::path::Path) -> Result<Sandbox, SandboxBuildError> {
+        let added = protect_one(dir)?;
+        let mut protected = self.inner.protected.to_vec();
+        protected.push(added);
+        let set = Arc::new(
+            deny::ProtectedSet::new(
+                protected
+                    .iter()
+                    .flat_map(|p| [p.lexical.clone(), p.canonical.clone()]),
+            )
+            .with_auto_run(home_bin(self.inner.home.as_ref())),
+        );
+        Ok(self.derived(|inner| {
+            inner.protected = Arc::from(protected);
+            inner.protected_set = set;
+        }))
+    }
+
     /// A sandbox with none of the grants of this one: the end of a turn, or a "forget what I allowed".
     #[must_use]
     pub fn without_grants(&self) -> Sandbox {
@@ -417,10 +523,29 @@ impl Sandbox {
     /// or auto-run rule, any dir with unusual characters, and any dir whose shown form is cut because the path
     /// is long (a person could not tell which dir it is, UX-M2).
     pub fn always_eligible(&self, dir: &CanonicalDir) -> bool {
-        if dir.has_unusual_chars() || dir.is_elided() {
+        self.eligible_lexical(&dir.components(), dir.has_unusual_chars(), dir.is_elided())
+    }
+
+    /// [`always_eligible`](Self::always_eligible) for a canonical absolute **path**, with no I/O (D248): the
+    /// same rules (unusual characters, an elided display, the root, home and its ancestors, `~/bin`, the unknown
+    /// home rule, the protected set), applied to the text. A seeded grant has a path, not an open dir. A
+    /// relative path, a non-UTF-8 path, and a path with a `.` or `..` component give `false`, since they name
+    /// no canonical dir. The caller passes the canonical form; a path that is not canonical (a link) is judged
+    /// as written.
+    pub fn path_always_eligible(&self, dir: &std::path::Path) -> bool {
+        let Some((shown, unusual, elided)) = canonical::lexical_facts(dir) else {
+            return false;
+        };
+        self.eligible_lexical(&canonical::split_components(&shown), unusual, elided)
+    }
+
+    /// The one rule behind [`always_eligible`](Self::always_eligible) and
+    /// [`path_always_eligible`](Self::path_always_eligible), so that the two never drift.
+    fn eligible_lexical(&self, comps: &[&str], unusual: bool, elided: bool) -> bool {
+        if unusual || elided {
             return false;
         }
-        let comps = dir.components();
+        let comps = comps.to_vec();
         let home = self.inner.home.as_ref().map(CanonicalDir::components);
         if !eligible_components(&comps, home.as_deref(), cfg!(windows)) {
             return false;
@@ -549,47 +674,7 @@ impl SandboxBuilder {
         }
         let mut protected = Vec::new();
         for raw in self.protect {
-            let text = raw.to_str().ok_or_else(|| {
-                SandboxBuildError::new(SandboxBuildErrorKind::NonUtf8, Some(&raw))
-            })?;
-            let lexical: Vec<String> = canonical::split_components(text)
-                .into_iter()
-                .filter(|c| *c != ".")
-                .map(str::to_owned)
-                .collect();
-            // `protect` takes an absolute path with no `..`: a `..` could name a dir that the lexical
-            // form does not.
-            if !raw.is_absolute() {
-                return Err(SandboxBuildError::new(
-                    SandboxBuildErrorKind::NotAbsolute,
-                    Some(&raw),
-                ));
-            }
-            if lexical.iter().any(|c| c == "..") {
-                return Err(SandboxBuildError::new(
-                    SandboxBuildErrorKind::ParentComponent,
-                    Some(&raw),
-                ));
-            }
-            // A root, or a path no prefix of which can be resolved, would protect nothing; failing the build
-            // is better than a silent hole (L1).
-            // On Windows the root of a drive is `C:` and nothing more.
-            if lexical.is_empty()
-                || (cfg!(windows) && lexical.len() == 1 && canonical::is_drive(&lexical[0]))
-            {
-                return Err(SandboxBuildError::new(
-                    SandboxBuildErrorKind::ProtectRoot,
-                    Some(&raw),
-                ));
-            }
-            let (canonical, complete) = canonical_form(&lexical).ok_or_else(|| {
-                SandboxBuildError::new(SandboxBuildErrorKind::ProtectUnresolvable, Some(&raw))
-            })?;
-            protected.push(Protected {
-                lexical,
-                canonical,
-                complete,
-            });
+            protected.push(protect_one(&raw)?);
         }
         let home = match self.home {
             Some(dir) => Some(CanonicalDir::new(dir)?),
@@ -865,6 +950,21 @@ impl SandboxFile {
         self.size
     }
 
+    /// How many hard links the file has now, or `None` where the platform does not say (Windows). A read of a
+    /// file with more than one link is allowed (pnpm and other stores use them); this lets the caller tell the
+    /// user (D207).
+    pub fn link_count(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.file.metadata().ok().map(|meta| meta.nlink())
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// The stamp taken at open, for `Expect::Unchanged`.
     pub fn stamp(&self) -> FileStamp {
         self.stamp
@@ -995,8 +1095,15 @@ impl SandboxDir {
     ///
     /// # Errors
     ///
-    /// A [`SandboxError`] when `name` is refused or cannot be opened.
+    /// A [`SandboxError`] when `name` is refused or cannot be opened, and `TooManyComponents` when the child
+    /// would be deeper than [`MAX_COMPONENTS`] below the base (D205). A walker also caps its own depth.
     pub fn open_dir(&self, name: &str) -> Result<SandboxDir, SandboxError> {
+        if self.depth + 1 > MAX_COMPONENTS {
+            return Err(SandboxError::input(
+                SandboxErrorKind::TooManyComponents,
+                name,
+            ));
+        }
         match platform::open_child(self, name, How::Dir)? {
             Resolved::Dir(dir) => Ok(dir),
             _ => Err(SandboxError::path(SandboxErrorKind::Internal)),
@@ -1180,6 +1287,9 @@ pub struct WriteReport {
     /// sync is all there is to confirm, and `durable` is `true`. On Windows it means the file's `sync_all`
     /// succeeded; there is no parent sync.
     pub durable: bool,
+    /// Whether the replaced file had an execute bit, which the new file keeps (D206). `false` for a created file
+    /// and on Windows.
+    pub executable: bool,
 }
 
 /// Whether a write created the file or replaced it.

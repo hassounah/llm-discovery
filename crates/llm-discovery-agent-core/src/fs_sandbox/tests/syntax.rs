@@ -349,7 +349,9 @@ fn h65b_child_names() {
         assert_eq!(child("a/", flavor), Some(K::Alias));
         assert_eq!(child("a\0", flavor), Some(K::ControlCharacter));
         assert_eq!(child("PROGRA~1", flavor), Some(K::ShortName));
-        assert_eq!(child("~x", flavor), Some(K::Tilde));
+        // a child is never expanded, so a leading "~" is an ordinary name there (D204)
+        assert_eq!(child("~x", flavor), None);
+        assert_eq!(child("~$doc.docx", flavor), None);
         assert_eq!(child("notes.txt", flavor), None);
         assert_eq!(child("a~b", flavor), None);
     }
@@ -357,8 +359,9 @@ fn h65b_child_names() {
     assert_eq!(child("/a", WINDOWS), Some(K::RootRelative));
     assert_eq!(child("a\\b", UNIX), Some(K::Backslash));
     assert_eq!(child("a\\b", WINDOWS), Some(K::Alias));
-    assert_eq!(child("C:", WINDOWS), Some(K::DriveRelative));
-    assert_eq!(child("x:y", WINDOWS), Some(K::DriveRelative));
+    // One name cannot be drive-relative, so any colon in a child is `Colon` (D204, H84).
+    assert_eq!(child("C:", WINDOWS), Some(K::Colon));
+    assert_eq!(child("x:y", WINDOWS), Some(K::Colon));
     assert_eq!(child("xy:z", WINDOWS), Some(K::Colon));
     // An empty extension still has the shape on unix; on Windows the trailing dot is refused first.
     assert_eq!(child("a~1.", UNIX), Some(K::ShortName));

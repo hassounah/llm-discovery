@@ -137,7 +137,7 @@ Match on [`SandboxErrorKind`] to decide, never on the text.
 | `Empty` | `the path is empty. Give a file or folder path.` |
 | `TooLong`, `ComponentTooLong`, `TooManyComponents` | `the path is too long (max 4096 bytes, 255 per name, 64 parts). Use a shorter path.` |
 | `ControlCharacter` | `the path contains a control or invisible character. Retype it without them.` |
-| `Tilde` | `"~" is not expanded. Use an absolute path or one relative to the working directory.` |
+| `Tilde` | `"~" is not expanded. Use an absolute path or one relative to the working directory. For a file whose name starts with "~", write "./~name".` |
 | `ParentComponent` | `".." is not allowed. For a file outside the working directory give its absolute path; the user will be asked.` |
 | `Backslash` | `"\" is not a separator here. Use "/".` |
 | `DriveRelative`, `RootRelative` | `give a full path with a drive ("C:\…") or a relative one.` |

@@ -149,6 +149,28 @@ impl CanonicalDir {
     }
 }
 
+/// The lexical facts of an absolute path, with no I/O: its shown text (verbatim prefix stripped), whether the
+/// name holds an unusual character and whether its display would be elided. `None` for a relative path, a
+/// non-UTF-8 path, and a path with a `.` or `..` component: such a path names no canonical dir.
+pub(super) fn lexical_facts(path: &Path) -> Option<(String, bool, bool)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let text = path.to_str()?;
+    let shown = strip_verbatim(text);
+    if split_components(text)
+        .iter()
+        .any(|c| *c == "." || *c == "..")
+    {
+        return None;
+    }
+    Some((
+        shown.to_owned(),
+        display::has_unusual(shown),
+        display::is_elided(shown),
+    ))
+}
+
 /// The components of an absolute path text, without the verbatim prefix and without empty parts. On unix only
 /// `/` separates, because `\` is a legal name character there.
 pub(super) fn split_components(path: &str) -> Vec<&str> {

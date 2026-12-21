@@ -645,8 +645,10 @@ fn force_walk_is_scoped_to_its_guard() {
         let _ = resolve(&fx.base, &rest(&["f"]), How::Read).unwrap();
         assert!(counter::sites().contains(&"walk_read"));
     }
+    fx.write("d/f", b"x");
     counter::reset();
-    let _ = resolve(&fx.base, &rest(&["f"]), How::Read).unwrap();
+    // (A file at the top of the base is always a single `openat` on the pinned dir, so it is a nested one here.)
+    let _ = resolve(&fx.base, &rest(&["d", "f"]), How::Read).unwrap();
     // Off Linux the walk is the only resolver; on Linux `openat2` answers without a walk (unless it is blocked
     // by the host, in which case the walk runs in both and this still holds).
     if cfg!(any(target_os = "linux", target_os = "android"))
@@ -982,7 +984,6 @@ fn h65b_a_child_name_is_one_plain_component() {
         assert_eq!(child_kind(&dir, "..", how), K::ParentComponent);
         assert_eq!(child_kind(&dir, "a/b", how), K::Alias);
         assert_eq!(child_kind(&dir, "a\0", how), K::ControlCharacter);
-        assert_eq!(child_kind(&dir, "~", how), K::Tilde);
     }
 }
 
@@ -2070,6 +2071,104 @@ fn n1_a_small_name_limit_gets_a_short_temp_name() {
         K::Io
     );
     assert!(temps(&fx.root).is_empty());
+}
+
+// ------------------------------------------------------------------------------------------- B1 (H82 to H90)
+
+/// H82: a child whose name starts with `~` opens (D204).
+#[test]
+fn h82_a_child_named_with_a_leading_tilde_opens() {
+    let fx = Fx::new();
+    fx.write("d/~$doc.docx", b"x");
+    let dir = listing_dir(&fx, &["d"]);
+    assert!(dir.open_file("~$doc.docx").is_ok());
+}
+
+/// H85: the chain of `SandboxDir::open_dir` stops at `MAX_COMPONENTS` (D205).
+#[test]
+fn h85_open_dir_past_the_component_limit_is_refused() {
+    let fx = Fx::new();
+    let parts = vec!["a"; super::super::MAX_COMPONENTS];
+    fs::create_dir_all(fx.root.join(parts.join("/")).join("a")).unwrap();
+    let deepest = listing_dir(&fx, &parts);
+    assert_eq!(deepest.depth(), super::super::MAX_COMPONENTS);
+    assert_eq!(
+        deepest.open_dir("a").unwrap_err().kind(),
+        K::TooManyComponents
+    );
+    let shallower = listing_dir(&fx, &parts[..parts.len() - 1]);
+    assert!(shallower.open_dir("a").is_ok());
+}
+
+/// H86: replacing an executable file reports it, a plain file and a new one do not (D206).
+#[test]
+fn h86_a_write_reports_whether_the_replaced_file_was_executable() {
+    let fx = Fx::new();
+    fx.write("run.sh", b"#!/bin/sh\n");
+    fs::set_permissions(fx.root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fx.write("plain.txt", b"x");
+    fs::set_permissions(fx.root.join("plain.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    let report = put(&fx, &["run.sh"], b"new", &WriteOptions::new()).unwrap();
+    assert!(report.executable);
+    assert_eq!(mode_of(&fx.root.join("run.sh")) & 0o111, 0o111);
+    assert!(
+        !put(&fx, &["plain.txt"], b"new", &WriteOptions::new())
+            .unwrap()
+            .executable
+    );
+    assert!(
+        !put(&fx, &["fresh"], b"new", &WriteOptions::new())
+            .unwrap()
+            .executable
+    );
+}
+
+/// H87: a pipe or a socket is `NotRegular` from the look at its type, and the file is never opened (D206).
+#[test]
+fn h87_a_pipe_and_a_socket_are_refused_before_any_open() {
+    let fx = Fx::new();
+    let _listener = UnixListener::bind(fx.root.join("sock")).unwrap();
+    let made = Command::new("mkfifo").arg(fx.root.join("pipe")).status();
+    let mut targets = vec!["sock"];
+    if made.is_ok_and(|status| status.success()) {
+        targets.push("pipe");
+    }
+    let dir = listing_dir(&fx, &[]);
+    for target in targets {
+        unix::take_final_opens();
+        assert_eq!(
+            resolve(&fx.base, &rest(&[target]), How::Read)
+                .unwrap_err()
+                .kind(),
+            K::NotRegular,
+            "{target}"
+        );
+        assert_eq!(child_kind(&dir, target, How::Read), K::NotRegular);
+        assert_eq!(
+            put_kind(&fx, &[target], &WriteOptions::new()),
+            K::NotRegular
+        );
+        assert_eq!(unix::take_final_opens(), 0, "{target}");
+    }
+    // An ordinary file still opens, and is counted.
+    fx.write("f", b"x");
+    unix::take_final_opens();
+    assert!(resolve(&fx.base, &rest(&["f"]), How::Read).is_ok());
+    assert_eq!(unix::take_final_opens(), 1);
+}
+
+/// H88: `link_count` is what the file has now.
+#[test]
+fn h88_link_count_follows_hard_links() {
+    let fx = Fx::new();
+    fx.write("a", b"x");
+    let open = || match resolve(&fx.base, &rest(&["a"]), How::Read).unwrap() {
+        Resolved::File(file) => file,
+        other => panic!("not a file: {other:?}"),
+    };
+    assert_eq!(open().link_count(), Some(1));
+    fs::hard_link(fx.root.join("a"), fx.root.join("b")).unwrap();
+    assert_eq!(open().link_count(), Some(2));
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

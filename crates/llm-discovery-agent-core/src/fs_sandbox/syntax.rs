@@ -55,6 +55,12 @@ pub(super) fn parse(path: &str, flavor: Flavor) -> Result<Parsed, SandboxError> 
     if path.starts_with('~') {
         return Err(SandboxError::input(SandboxErrorKind::Tilde, path));
     }
+    parse_untilded(path, flavor)
+}
+
+/// [`parse`] without the leading-`~` refusal. A child name is one component joined to a held directory and is
+/// never expanded, so `~$doc.docx` is an ordinary name there (D204).
+fn parse_untilded(path: &str, flavor: Flavor) -> Result<Parsed, SandboxError> {
     match flavor {
         Flavor::Unix => parse_unix(path),
         Flavor::Windows => parse_windows(path),
@@ -235,9 +241,11 @@ pub(super) fn check_child(name: &str) -> Result<(), SandboxError> {
 
 /// [`check_child`] under an explicit `flavor`.
 ///
-/// The kind of a bad name follows the order of [`parse`]: `Tilde`, then `Backslash` (unix), then `Parent` and
-/// the Windows kinds, then `ShortName`. Only a name that `parse` accepts but that is not exactly one component
-/// (it holds a `/`, or on Windows a `\`, or is rooted) is `Alias`; a `.` is `Alias` too.
+/// The kind of a bad name follows the order of [`parse`]: `Backslash` (unix), then `Parent` and the Windows
+/// kinds, then `ShortName`. A leading `~` is **accepted** (D204): a child is never expanded. A Windows name
+/// with a `:` is `Colon`, never `DriveRelative`, because one name cannot be drive-relative. Only a name that
+/// `parse` accepts but that is not exactly one component (it holds a `/`, or on Windows a `\`, or is rooted) is
+/// `Alias`; a `.` is `Alias` too.
 pub(super) fn check_child_for(name: &str, flavor: Flavor) -> Result<(), SandboxError> {
     shape::check(name)?;
     if name == ".." {
@@ -246,7 +254,14 @@ pub(super) fn check_child_for(name: &str, flavor: Flavor) -> Result<(), SandboxE
     if name == "." {
         return Err(SandboxError::input(SandboxErrorKind::Alias, name));
     }
-    let parsed = parse(name, flavor)?;
+    if flavor == Flavor::Windows && name.contains(':') {
+        return Err(SandboxError::rule(
+            SandboxErrorKind::Colon,
+            name,
+            RULE_COLON,
+        ));
+    }
+    let parsed = parse_untilded(name, flavor)?;
     // `parse` drops `/` (and on Windows `\`) and empty parts, so a name that is not exactly one component, or
     // that is rooted, held a separator.
     if parsed.absolute || parsed.components.len() != 1 || parsed.components[0] != name {

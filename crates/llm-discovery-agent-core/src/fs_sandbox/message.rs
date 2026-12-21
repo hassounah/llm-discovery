@@ -62,7 +62,7 @@ impl SandboxError {
                 "the path is too long (max {MAX_PATH_BYTES} bytes, {MAX_COMPONENT_BYTES} per name, {MAX_COMPONENTS} parts). Use a shorter path."
             ),
             K::ControlCharacter => "the path contains a control or invisible character. Retype it without them.".into(),
-            K::Tilde => "\"~\" is not expanded. Use an absolute path or one relative to the working directory.".into(),
+            K::Tilde => "\"~\" is not expanded. Use an absolute path or one relative to the working directory. For a file whose name starts with \"~\", write \"./~name\".".into(),
             K::ParentComponent => "\"..\" is not allowed. For a file outside the working directory give its absolute path; the user will be asked.".into(),
             K::Backslash => "\"\\\" is not a separator here. Use \"/\".".into(),
             K::DriveRelative | K::RootRelative => "give a full path with a drive (\"C:\\…\") or a relative one.".into(),
