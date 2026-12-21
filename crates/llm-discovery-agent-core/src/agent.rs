@@ -663,7 +663,9 @@ impl<C: Send + Sync + 'static> Agent<C> {
         self.inner.grants.revoke_session_grant(session, id).await
     }
 
-    /// Removes every Session grant of `session`, and returns how many there were.
+    /// Removes every grant held in `session`'s own set, and returns how many there were: its Session grants,
+    /// and, under `StandingGrants::PerSession`, its Always grants too. Each removal is sent to
+    /// `GrantSink::revoke`.
     ///
     /// # Errors
     ///
