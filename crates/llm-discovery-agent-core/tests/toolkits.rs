@@ -2348,6 +2348,128 @@ mod rows {
         assert_eq!(failed, 1);
     }
 
+    /// C15b: a search failed in a step whose turn is then cancelled (a second call of the step never returns): the
+    /// warning is still reported, once, before the turn ends.
+    #[tokio::test(start_paused = true)]
+    async fn c15b_a_search_warning_is_reported_when_the_final_step_is_cancelled() {
+        struct Broken;
+        impl llm_discovery_agent_core::CatalogueSearch<()> for Broken {
+            fn search<'a>(
+                &'a self,
+                _query: &'a str,
+                _items: &'a [llm_discovery_agent_core::CatalogueItem],
+                _limit: usize,
+                _cx: &'a TurnContext<()>,
+            ) -> BoxFuture<'a, Result<Vec<llm_discovery_agent_core::CatalogueHit>, SearchError>>
+            {
+                Box::pin(std::future::ready(Err(SearchError::new("index offline"))))
+            }
+        }
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m").reply(asks(vec![
+            find("a", "alpha"),
+            ToolCall::new("w", "wait", json!({})),
+        ]));
+        let (_model, b) = with_kits(
+            model,
+            &["alpha"],
+            &runs,
+            roomy().with_search(SearchOffer::Always),
+        );
+        let waiting = FnTool::<()>::new(spec("wait"), |_: Value, _cx| async move {
+            std::future::pending::<()>().await;
+            Ok(ToolOutput::text("unreachable"))
+        });
+        let agent = b.catalogue_search(Broken).tool(waiting).build().unwrap();
+        let mut run = agent.ask("go");
+        let handle = run.stop_handle();
+        let mut events = Vec::new();
+        while let Some(event) = run.next().await {
+            if matches!(&event, AgentEvent::ToolFinished(exchange) if exchange.call.id == "a") {
+                handle.cancel(llm_discovery_agent_core::CancelReason::User);
+            }
+            events.push(event);
+        }
+        let failed = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    AgentEvent::Warning(Warning::CatalogueSearchFailed { .. })
+                )
+            })
+            .count();
+        assert_eq!(failed, 1, "{:?}", crate::common::labels(&events));
+        assert!(matches!(
+            outcome(&events).stop,
+            llm_discovery_agent_core::StopReason::Cancelled { .. }
+        ));
+    }
+
+    /// B1 (A4 finding 2): the loader's spec is counted with the enum it can be offered with. With 17 toolkits
+    /// registered and one too large for the budget, the offered catalogue has 16 names and the enum is present;
+    /// the largest count of the loader spec is at least the size of the spec that was offered.
+    #[tokio::test]
+    async fn c14b_the_loader_cost_covers_the_enum_it_is_offered_with() {
+        struct ByteCounter {
+            loader: Arc<std::sync::Mutex<Vec<u64>>>,
+        }
+        impl TokenCounter for ByteCounter {
+            fn count<'a>(&'a self, request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate> {
+                let bytes = serde_json::to_string(&request.tools).unwrap().len() as u64;
+                if request.messages.is_empty()
+                    && request.tools.len() == 1
+                    && request.tools[0].name == "load_toolkit"
+                {
+                    self.loader.lock().unwrap().push(bytes);
+                }
+                Box::pin(async move { TokenEstimate::new(bytes / 4, true) })
+            }
+        }
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model = MockChatModel::new("m").reply(said("done"));
+        let (model, mut b) = builder(model);
+        for i in 0..16 {
+            let name = format!("k{i:02}");
+            let light = Toolkit::named(&name, "a light toolkit")
+                .unwrap()
+                .tool(counting_with(sized_spec(&format!("{name}_tool"), 2), &runs));
+            b = b.toolkit(light);
+        }
+        let huge = Toolkit::named("zzbig", "a toolkit too large for the budget")
+            .unwrap()
+            .tool(counting_with(sized_spec("zzbig_tool", 3_000), &runs));
+        let agent = b
+            .toolkit(huge)
+            .token_counter(ByteCounter {
+                loader: Arc::clone(&counted),
+            })
+            .config(
+                AgentConfig::new().with_toolkits(ToolkitConfig::new().with_schema_budget(3_000)),
+            )
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        let request = &model.requests()[0];
+        let offered: Vec<&ToolSpec> = request
+            .tools
+            .iter()
+            .filter(|t| t.name == "load_toolkit")
+            .collect();
+        assert_eq!(offered.len(), 1);
+        let listed = offered[0].parameters["properties"]["name"]["enum"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(listed, 16, "the enum is there for 16 catalogued names");
+        let offered_bytes = serde_json::to_string(&[offered[0]]).unwrap().len() as u64;
+        let counted = counted.lock().unwrap().iter().copied().max().unwrap_or(0);
+        assert!(
+            counted >= offered_bytes,
+            "counted {counted} bytes, offered {offered_bytes}"
+        );
+    }
+
     /// L08: when the fit drops the toolkits section mid-turn, `find_tools` is appended from the next step on; the
     /// tools of the first request stay a prefix of the second's, and the system message is the rendered one.
     #[tokio::test]
