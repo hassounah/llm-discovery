@@ -7,9 +7,13 @@
 //!   `rig-derive`; the client's requirement on the core is in the same `0.x` series (D37).
 //! - The same series rule holds on the agent edges (agent-core to the core and to the client).
 //! - The agent crate's direct normal dependencies are free of rig, `rmcp`, `jsonschema`, a YAML crate and
-//!   a regex crate; the facade pins agent-core exactly; `rustix`, `crc32fast` and `unicode-normalization`
-//!   are optional and enabled only by `file-store` (`rustix`, `crc32fast`) and `fs-sandbox` (`rustix`,
-//!   `unicode-normalization`).
+//!   a regex crate, except the optional `regex` and `regex-syntax` that only `fs-tools` enables (D237; the
+//!   skill matchers stay hand-written, D113); the facade pins agent-core exactly and has no regex crate of
+//!   its own; `rustix`, `crc32fast` and `unicode-normalization` are optional and enabled only by
+//!   `file-store` (`rustix`, `crc32fast`) and `fs-sandbox` (`rustix`, `unicode-normalization`); `regex` and
+//!   `regex-syntax` are optional and enabled only by `fs-tools`.
+//! - The real graph: agent-core's normal tree has no `regex*` crate without `fs-tools`, and has `regex` with
+//!   it (DR11).
 //! - The policy-side files of `fs_sandbox` do no file-system I/O, and only `lexical.rs` mints a `Rest`.
 //! - Every `# floor:` marker in the two agent manifests and the TUI's follows D77 (numbers only).
 //! - Logging stays in one file (D105): nothing under `crates/llm-discovery-agent-core/src` except
@@ -177,23 +181,39 @@ fn is_normal(dep: &Value) -> bool {
     dep.get("kind").is_none_or(Value::is_null)
 }
 
-/// The names of a package's direct normal dependencies, from `cargo metadata`.
+/// The names of a package's direct normal dependencies, from `cargo metadata`, each with whether it is
+/// optional.
 ///
 /// # Errors
 ///
 /// Returns a message when the package is not in the document.
-pub fn direct_normal_dependencies(metadata: &Value, name: &str) -> Result<Vec<String>, String> {
+pub fn direct_normal_dependencies(
+    metadata: &Value,
+    name: &str,
+) -> Result<Vec<(String, bool)>, String> {
     let package =
         package(metadata, name).ok_or_else(|| format!("cargo metadata has no `{name}`"))?;
     Ok(dependencies(package)
         .filter(|d| is_normal(d))
-        .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|d| {
+            let optional = d.get("optional").and_then(Value::as_bool) == Some(true);
+            d.get("name")
+                .and_then(Value::as_str)
+                .map(|n| (n.to_owned(), optional))
+        })
         .collect())
 }
 
 /// Whether the agent crate may not depend on `name` directly: rig, an MCP client, a JSON-schema validator,
 /// a YAML parser or a regex engine (the skill format and the matchers are hand-written, D113).
-fn forbidden_agent_dependency(name: &str) -> bool {
+///
+/// The one exception is the optional `regex` and `regex-syntax` that only `fs-tools` enables (D237): they are
+/// allowed when `optional`. `fancy-regex`, `regex-lite` and `regex-automata` stay forbidden outright, so nobody
+/// bypasses `RegexBuilder`'s limits by building automata directly.
+fn forbidden_agent_dependency(name: &str, optional: bool) -> bool {
+    if matches!(name, "regex" | "regex-syntax") {
+        return !optional;
+    }
     name.starts_with("rig-")
         || name.starts_with("yaml-rust")
         || matches!(
@@ -203,19 +223,33 @@ fn forbidden_agent_dependency(name: &str) -> bool {
                 | "jsonschema"
                 | "serde_yaml"
                 | "serde_yml"
-                | "regex"
                 | "fancy-regex"
                 | "regex-lite"
+                | "regex-automata"
         )
 }
 
-/// Checks the direct normal dependencies of agent-core. Transitive ones are not checked: a regex crate
-/// that only a dependency of a dependency pulls in is fine.
-pub fn check_agent_tree(direct: &[String]) -> Vec<String> {
+/// Checks the direct normal dependencies of agent-core, each with its `optional` flag. Transitive ones are
+/// not checked: a regex crate that only a dependency of a dependency pulls in is fine.
+pub fn check_agent_tree(direct: &[(String, bool)]) -> Vec<String> {
     direct
         .iter()
-        .filter(|name| forbidden_agent_dependency(name))
-        .map(|name| format!("`{name}` is a direct normal dependency of {AGENT_CORE}"))
+        .filter(|(name, optional)| forbidden_agent_dependency(name, *optional))
+        .map(|(name, _)| format!("`{name}` is a direct normal dependency of {AGENT_CORE}"))
+        .collect()
+}
+
+/// Checks that the facade has no regex crate of its own: `regex`, `regex-syntax` and `regex-automata` reach
+/// it only through agent-core's `fs-tools` feature (D237).
+pub fn check_facade_tree(metadata: &Value) -> Vec<String> {
+    let Some(facade) = package(metadata, FACADE) else {
+        return vec![format!("cargo metadata has no `{FACADE}`")];
+    };
+    dependencies(facade)
+        .filter(|d| is_normal(d))
+        .filter_map(|d| d.get("name").and_then(Value::as_str))
+        .filter(|name| matches!(*name, "regex" | "regex-syntax" | "regex-automata"))
+        .map(|name| format!("`{name}` is a direct normal dependency of {FACADE}"))
         .collect()
 }
 
@@ -315,15 +349,18 @@ fn check_facade_features(facade: &Value, core: &Value) -> Vec<String> {
     problems
 }
 
-/// Checks that `rustix`, `crc32fast` and `unicode-normalization` are optional dependencies of agent-core,
-/// and that only the features listed for each enable it: `rustix` by `file-store` and `fs-sandbox`,
-/// `crc32fast` by `file-store`, `unicode-normalization` by `fs-sandbox`. Each listed feature must exist
-/// and must enable the dependency with `dep:`.
+/// Checks that `rustix`, `crc32fast`, `unicode-normalization`, `regex` and `regex-syntax` are optional
+/// dependencies of agent-core, and that only the features listed for each enable it: `rustix` by `file-store`
+/// and `fs-sandbox`, `crc32fast` by `file-store`, `unicode-normalization` by `fs-sandbox`, `regex` and
+/// `regex-syntax` by `fs-tools`. Each listed feature must exist and must enable the dependency with `dep:`.
+/// A weak entry (`regex?/std`) does not enable the dependency, so it is allowed anywhere.
 pub fn check_optional(metadata: &Value) -> Vec<String> {
     const GATED: &[(&str, &[&str])] = &[
         ("rustix", &["file-store", "fs-sandbox"]),
         ("crc32fast", &["file-store"]),
         ("unicode-normalization", &["fs-sandbox"]),
+        ("regex", &["fs-tools"]),
+        ("regex-syntax", &["fs-tools"]),
     ];
     let Some(core) = package(metadata, AGENT_CORE) else {
         return vec![format!("cargo metadata has no `{AGENT_CORE}`")];
@@ -386,12 +423,11 @@ pub fn check_optional(metadata: &Value) -> Vec<String> {
     problems
 }
 
-/// Whether a feature entry (`dep:x`, `x`, `x/f`, `x?/f`, `dep:x/f`) turns on dependency `name`.
+/// Whether a feature entry (`dep:x`, `x`, `x/f`, `dep:x/f`) turns on dependency `name`. The weak form `x?/f`
+/// only configures `x` when something else enables it, so it does not count.
 fn enables_dependency(entry: &str, name: &str) -> bool {
     let entry = entry.strip_prefix("dep:").unwrap_or(entry);
-    entry == name
-        || entry.starts_with(&format!("{name}/"))
-        || entry.starts_with(&format!("{name}?/"))
+    entry == name || entry.starts_with(&format!("{name}/"))
 }
 
 /// Checks the `# floor: X (…)` markers of one agent manifest (D77). Only the numbers count, never the text
@@ -1143,6 +1179,31 @@ fn cargo_tree(root: &Path, extra: &[&str]) -> Result<BTreeMap<String, BTreeSet<S
     Ok(parse_tree(&String::from_utf8_lossy(&output.stdout)))
 }
 
+/// The features that DR11 turns on without `fs-tools`: every public one except it.
+const REGEX_FREE_FEATURES: &str = "context,file-store,fs-sandbox,blocking,schemars";
+
+/// DR11: checks agent-core's normal tree (proc-macros left out, because `regex` reaches the graph as a build-time
+/// dependency of one) without and with `fs-tools`. Without it no crate may start with `regex`; with it `regex`
+/// must be there. Checking the crate names is more robust than `cargo tree -i regex`, which fails when `regex`
+/// is absent.
+pub fn check_regex_graph(
+    without: &BTreeMap<String, BTreeSet<String>>,
+    with: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in without.keys().filter(|n| n.starts_with("regex")) {
+        problems.push(format!(
+            "`{name}` is in {AGENT_CORE}'s normal tree without `fs-tools`; only `fs-tools` may bring a regex crate"
+        ));
+    }
+    if !with.contains_key("regex") {
+        problems.push(format!(
+            "`regex` is missing from {AGENT_CORE}'s normal tree with `fs-tools`"
+        ));
+    }
+    problems
+}
+
 /// Runs `cargo tree` over the workspace and checks the result.
 ///
 /// # Errors
@@ -1190,7 +1251,28 @@ pub fn run(root: &Path) -> Result<Vec<String>, String> {
         &metadata, AGENT_CORE,
     )?));
     problems.extend(check_facade_pin(&metadata));
+    problems.extend(check_facade_tree(&metadata));
     problems.extend(check_optional(&metadata));
+    let regex_tree = |features: &str| {
+        cargo_tree(
+            root,
+            &[
+                "-p",
+                AGENT_CORE,
+                "--edges",
+                "normal,no-proc-macro",
+                "--no-default-features",
+                "--features",
+                features,
+            ],
+        )
+    };
+    let without = regex_tree(REGEX_FREE_FEATURES)?;
+    if !without.contains_key(AGENT_CORE) {
+        return Err(format!("the cargo tree of {AGENT_CORE} does not list it"));
+    }
+    let with = regex_tree(&format!("{REGEX_FREE_FEATURES},fs-tools"))?;
+    problems.extend(check_regex_graph(&without, &with));
     let locals = marker_locals(&metadata);
     for manifest in AGENT_MANIFESTS {
         let path = root.join(manifest);
@@ -1331,6 +1413,8 @@ mod tests {
                     dep("tokio", "^1.54", Value::Null, false),
                     dep("crc32fast", "^1.5", Value::Null, true),
                     dep("unicode-normalization", "^0.1.24", Value::Null, true),
+                    dep("regex", "^1.13.2", Value::Null, true),
+                    dep("regex-syntax", "^0.8.12", Value::Null, true),
                     dep("rustix", "^1", Value::Null, true),
                     dep("insta", "^1", json!("dev"), false)
                  ],
@@ -1339,6 +1423,7 @@ mod tests {
                     "context": [],
                     "file-store": ["dep:crc32fast", "dep:rustix"],
                     "fs-sandbox": ["dep:rustix", "dep:unicode-normalization"],
+                    "fs-tools": ["fs-sandbox", "dep:regex", "dep:regex-syntax"],
                     "blocking": ["tokio/rt-multi-thread"]
                  }},
                 {"id": "facade", "name": "llm-discovery-agent", "version": "0.1.0", "publish": null,
@@ -1351,6 +1436,7 @@ mod tests {
                     "context": ["llm-discovery-agent-core/context"],
                     "file-store": ["llm-discovery-agent-core/file-store"],
                     "fs-sandbox": ["llm-discovery-agent-core/fs-sandbox"],
+                    "fs-tools": ["llm-discovery-agent-core/fs-tools"],
                     "blocking": ["llm-discovery-agent-core/blocking"]
                  }}
             ]
@@ -1381,12 +1467,14 @@ mod tests {
         assert_eq!(
             direct,
             [
-                "llm-discovery",
-                "llm-discovery-client",
-                "tokio",
-                "crc32fast",
-                "unicode-normalization",
-                "rustix"
+                ("llm-discovery".to_owned(), false),
+                ("llm-discovery-client".to_owned(), false),
+                ("tokio".to_owned(), false),
+                ("crc32fast".to_owned(), true),
+                ("unicode-normalization".to_owned(), true),
+                ("regex".to_owned(), true),
+                ("regex-syntax".to_owned(), true),
+                ("rustix".to_owned(), true),
             ]
         );
         assert!(check_agent_tree(&direct).is_empty());
@@ -1498,9 +1586,12 @@ mod tests {
         let direct = direct_normal_dependencies(&metadata, AGENT_CORE).expect("direct");
         assert!(check_agent_tree(&direct).is_empty());
         // A regex crate that only a dependency pulls in is not in the direct list at all.
-        assert!(check_agent_tree(&["serde".to_owned(), "tracing".to_owned()]).is_empty());
+        let plain = |names: &[&str]| -> Vec<(String, bool)> {
+            names.iter().map(|n| ((*n).to_owned(), false)).collect()
+        };
+        assert!(check_agent_tree(&plain(&["serde", "tracing"])).is_empty());
         // Crates that merely start with the same letters are fine.
-        assert!(check_agent_tree(&["rigid".to_owned(), "regexp-like".to_owned()]).is_empty());
+        assert!(check_agent_tree(&plain(&["rigid", "regexp-like"])).is_empty());
     }
 
     #[test]
@@ -1622,13 +1713,7 @@ mod tests {
         assert!(problems[0].contains("rustix") && problems[0].contains("optional"));
 
         // Another feature that enables one of them, in each spelling.
-        for entry in [
-            "dep:rustix",
-            "rustix",
-            "rustix/fs",
-            "rustix?/fs",
-            "dep:rustix/fs",
-        ] {
+        for entry in ["dep:rustix", "rustix", "rustix/fs", "dep:rustix/fs"] {
             let leaked = changed(AGENT_CORE, |p| p["features"]["blocking"] = json!([entry]));
             let problems = check_optional(&leaked);
             assert_eq!(problems.len(), 1, "{entry}: {problems:?}");
@@ -2459,5 +2544,234 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(result.is_err());
         assert!(check_logging_guard(Path::new("/nonexistent-root")).is_err());
+    }
+
+    /// DR01-DR11 (0008, TRD 7.7a): the regex rules of D237.
+    mod rows {
+        use super::*;
+
+        fn core_direct(metadata: &Value) -> Vec<(String, bool)> {
+            direct_normal_dependencies(metadata, AGENT_CORE).expect("direct")
+        }
+
+        fn all_checks(metadata: &Value) -> Vec<String> {
+            let mut problems = check_agent_tree(&core_direct(metadata));
+            problems.extend(check_facade_tree(metadata));
+            problems.extend(check_optional(metadata));
+            problems.extend(check_facade_pin(metadata));
+            problems
+        }
+
+        #[test]
+        fn dr01_the_real_workspace_passes() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            let metadata = check_floors::workspace_metadata(&root).expect("metadata");
+            let problems = all_checks(&metadata);
+            assert!(problems.is_empty(), "{problems:?}");
+            let direct = core_direct(&metadata);
+            for name in ["regex", "regex-syntax"] {
+                assert!(
+                    direct.iter().any(|(n, optional)| n == name && *optional),
+                    "{name} must be an optional direct dependency"
+                );
+            }
+            // the sha2 edge is unconditional and resolves to 0.11.3 in the lock
+            assert!(direct.iter().any(|(n, optional)| n == "sha2" && !*optional));
+            let lock = fs::read_to_string(root.join("Cargo.lock")).expect("lock");
+            let core = lock
+                .split("[[package]]")
+                .find(|p| p.contains("name = \"llm-discovery-agent-core\""))
+                .expect("agent-core in the lock");
+            assert!(core.contains("\"sha2 0.11.3\""), "{core}");
+        }
+
+        #[test]
+        fn dr02_a_required_regex_fails() {
+            let metadata = changed(AGENT_CORE, |p| {
+                for d in p["dependencies"].as_array_mut().expect("deps") {
+                    if d["name"] == "regex" {
+                        d["optional"] = json!(false);
+                    }
+                }
+            });
+            let problems = all_checks(&metadata);
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("`regex` is a direct normal dependency")),
+                "{problems:?}"
+            );
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("`regex` must be an optional dependency")),
+                "{problems:?}"
+            );
+        }
+
+        #[test]
+        fn dr03_fs_sandbox_enabling_regex_fails() {
+            let metadata = changed(AGENT_CORE, |p| {
+                p["features"]["fs-sandbox"] =
+                    json!(["dep:rustix", "dep:unicode-normalization", "dep:regex"]);
+            });
+            let problems = check_optional(&metadata);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("fs-sandbox") && problems[0].contains("regex"));
+        }
+
+        #[test]
+        fn dr04_the_implicit_enable_form_fails() {
+            let metadata = changed(AGENT_CORE, |p| {
+                p["features"]["context"] = json!(["regex/std"])
+            });
+            let problems = check_optional(&metadata);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("context"));
+            // the same for regex-syntax
+            let metadata = changed(AGENT_CORE, |p| {
+                p["features"]["context"] = json!(["regex-syntax/std"]);
+            });
+            assert_eq!(check_optional(&metadata).len(), 1);
+        }
+
+        #[test]
+        fn dr05_a_weak_entry_passes() {
+            let metadata = changed(AGENT_CORE, |p| {
+                p["features"]["blocking"] = json!(["regex?/std"]);
+            });
+            assert!(check_optional(&metadata).is_empty());
+        }
+
+        #[test]
+        fn dr06_the_default_set_enabling_regex_fails() {
+            let metadata = changed(AGENT_CORE, |p| {
+                p["features"]["default"] = json!(["context", "file-store", "dep:regex"]);
+            });
+            let problems = check_optional(&metadata);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("default"));
+        }
+
+        #[test]
+        fn dr07_other_regex_engines_are_forbidden_outright() {
+            for planted in ["fancy-regex", "regex-lite"] {
+                // optional, and enabled only by fs-tools, still fails
+                let metadata = changed(AGENT_CORE, |p| {
+                    p["dependencies"].as_array_mut().expect("deps").push(dep(
+                        planted,
+                        "1",
+                        Value::Null,
+                        true,
+                    ));
+                    p["features"]["fs-tools"] = json!([
+                        "fs-sandbox",
+                        "dep:regex",
+                        "dep:regex-syntax",
+                        format!("dep:{planted}")
+                    ]);
+                });
+                let problems = check_agent_tree(&core_direct(&metadata));
+                assert_eq!(problems.len(), 1, "{planted}: {problems:?}");
+                assert!(problems[0].contains(planted));
+            }
+        }
+
+        #[test]
+        fn dr08_regex_automata_is_forbidden_as_a_direct_dependency() {
+            for optional in [false, true] {
+                let metadata = changed(AGENT_CORE, |p| {
+                    p["dependencies"].as_array_mut().expect("deps").push(dep(
+                        "regex-automata",
+                        "0.4",
+                        Value::Null,
+                        optional,
+                    ));
+                });
+                let problems = check_agent_tree(&core_direct(&metadata));
+                assert_eq!(problems.len(), 1, "{problems:?}");
+                assert!(problems[0].contains("regex-automata"));
+            }
+        }
+
+        #[test]
+        fn dr09_the_facade_may_not_depend_on_a_regex_crate() {
+            assert!(check_facade_tree(&good_metadata()).is_empty());
+            for planted in ["regex", "regex-syntax", "regex-automata"] {
+                let metadata = changed(FACADE, |p| {
+                    p["dependencies"].as_array_mut().expect("deps").push(dep(
+                        planted,
+                        "1",
+                        Value::Null,
+                        false,
+                    ));
+                });
+                let problems = check_facade_tree(&metadata);
+                assert_eq!(problems.len(), 1, "{planted}: {problems:?}");
+                assert!(problems[0].contains(planted));
+            }
+            // a dev-dependency is not a normal one
+            let dev = changed(FACADE, |p| {
+                p["dependencies"].as_array_mut().expect("deps").push(dep(
+                    "regex",
+                    "1",
+                    json!("dev"),
+                    false,
+                ));
+            });
+            assert!(check_facade_tree(&dev).is_empty());
+        }
+
+        #[test]
+        fn dr10_fs_tools_must_enable_every_regex_crate_it_lists() {
+            let metadata = changed(AGENT_CORE, |p| {
+                p["features"]["fs-tools"] = json!(["fs-sandbox", "dep:regex"]);
+            });
+            let problems = check_optional(&metadata);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("fs-tools") && problems[0].contains("dep:regex-syntax"));
+            // and the feature must exist
+            let gone = changed(AGENT_CORE, |p| {
+                p["features"]
+                    .as_object_mut()
+                    .expect("features")
+                    .remove("fs-tools");
+            });
+            assert!(
+                check_optional(&gone)
+                    .iter()
+                    .any(|p| p.contains("no `fs-tools` feature"))
+            );
+        }
+
+        fn tree_of(names: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+            let text: String = names.iter().map(|n| format!("{n} v1.0.0\n")).collect();
+            parse_tree(&text)
+        }
+
+        #[test]
+        fn dr11_the_real_graph_has_regex_only_with_fs_tools() {
+            let clean = tree_of(&[AGENT_CORE, "serde"]);
+            let with = tree_of(&[AGENT_CORE, "regex", "regex-syntax", "regex-automata"]);
+            assert!(check_regex_graph(&clean, &with).is_empty());
+            // a regex crate without fs-tools, whichever one
+            for leaked in ["regex", "regex-syntax", "regex-automata", "regex-lite"] {
+                let without = tree_of(&[AGENT_CORE, leaked]);
+                let problems = check_regex_graph(&without, &with);
+                assert_eq!(problems.len(), 1, "{leaked}: {problems:?}");
+                assert!(problems[0].contains(leaked));
+            }
+            // no regex even with fs-tools: the feature does not reach it
+            let problems = check_regex_graph(&clean, &clean);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("missing"));
+        }
+
+        #[test]
+        fn dr11_on_the_real_tree() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            let problems = run(&root).expect("check-deps runs");
+            assert!(problems.is_empty(), "{problems:?}");
+        }
     }
 }
