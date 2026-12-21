@@ -231,7 +231,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// Rebuilds the leading system message from the static text and the text sections, after the skills added
     /// theirs. A manager that renders the sections itself ignores this message (D38).
-    fn refresh_system(&mut self) {
+    pub(super) fn refresh_system(&mut self) {
         let mut parts: Vec<String> = Vec::new();
         if let Some(text) = &self.agent.system {
             parts.push(text.clone());

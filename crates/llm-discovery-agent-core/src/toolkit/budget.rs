@@ -99,6 +99,25 @@ impl SpecCounter {
             .unwrap_or_else(|| spec_tokens(spec))
     }
 
+    /// The tokens of `text` as one system message, with the same chain (and the same panic fall-back) as a spec.
+    pub(crate) async fn count_text(&self, text: &str) -> u64 {
+        let request = ChatRequest::new(vec![llm_discovery_client::Message::system(text)]);
+        let real = match self {
+            Self::Custom { counter, slot, .. } => guarded(|| counter.count_for(slot, &request))
+                .await
+                .map(|estimate| estimate.tokens),
+            #[cfg(feature = "context")]
+            Self::Calibrated(calibrated) => Some(calibrated.estimate(&request).tokens),
+            Self::Plain => None,
+        };
+        real.unwrap_or_else(|| {
+            u64::try_from(text.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(115)
+                .div_ceil(300)
+        })
+    }
+
     /// The counter's own answer, `None` when it panicked: a fallback is not a result, and is never memoised.
     async fn count_real(&self, spec: &ToolSpec) -> Option<u64> {
         match self {

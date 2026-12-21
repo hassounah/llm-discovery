@@ -46,7 +46,7 @@ use crate::step::{
     is_origin_failure, scrub_call, scrub_event, scrub_exchange, until,
 };
 use crate::supervisor::AdmissionError;
-use crate::tool::{ToolError, ToolExchange, ToolResult};
+use crate::tool::{Tool, ToolError, ToolExchange, ToolResult};
 use crate::toolkit::LoadedToolkit;
 use crate::toolkit::store::LoadStore;
 
@@ -360,6 +360,12 @@ struct Turn<C> {
     carry: toolkits::Carry,
     /// The loaded set after the turn-end eviction, for the `turn_end` record and the outcome.
     final_toolkits: Option<Vec<LoadedToolkit>>,
+    /// The warnings the `find_tools` searches of this turn have raised, drained after each step.
+    find_warnings: Option<Arc<std::sync::Mutex<Vec<Warning>>>>,
+    /// `find_tools` as it would be offered, when it could be: kept for the append after a fit drop.
+    find_tool: Option<Arc<dyn Tool<C>>>,
+    /// `find_tools` is in the offered tools already.
+    find_added: bool,
     /// The snapshot the session last persisted, which a compaction record in this turn carries on.
     persisted_toolkits: Vec<LoadedToolkit>,
     /// Set by a compaction that had to leave its snapshot out (D254): the record's sequence number.
@@ -513,6 +519,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
             toolkit_override: None,
             carry: toolkits::Carry::default(),
             final_toolkits: None,
+            find_warnings: None,
+            find_tool: None,
+            find_added: false,
             persisted_toolkits: Vec::new(),
             snapshot_dropped: std::sync::atomic::AtomicU64::new(0),
             toolkit_store: None,
@@ -1368,6 +1377,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 self.fit = Some(report.clone());
             }
             self.apply_fit_to_skills(report).await;
+            self.apply_fit_to_toolkits(&report.sections_dropped);
             if report.budget.source == WindowSource::Assumed && !self.window_warned {
                 self.window_warned = true;
                 obs::window_assumed(&self.info, report.budget.window);

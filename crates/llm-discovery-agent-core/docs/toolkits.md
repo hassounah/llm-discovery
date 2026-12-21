@@ -121,6 +121,28 @@ offered, and it is written back unchanged, so a later turn with room brings it b
 returns the set after eviction, and a run with no session takes it back as a seed with
 `TurnInput::with_toolkits`.
 
+## The catalogue and search
+
+The model learns what it can load from a `toolkits` section of the system message, written once per turn at the
+first tier that fits `catalogue_budget` in tokens: the full list (names and descriptions), then the names only,
+then a count. The `toolkit-guides` section carries the guides of the toolkits that were loaded when the turn began;
+a toolkit loaded during the turn gives its guide with the load answer instead, so the system message does not
+change within a turn.
+
+`find_tools(query=...)` searches the catalogue by words. `SearchOffer::Auto` offers it when there are toolkits and
+the section is not the full list; `Always` offers it for any catalogue, skills included; `Never` never does. If the
+fit drops the `toolkits` section, `find_tools` is added to the offer from the next step. A turn runs at most
+`max_searches_per_turn` searches; past it the model gets `no more searches in this turn (limit N)`. A custom
+`CatalogueSearch` runs under a timeout and `catch_unwind`; when it fails, the built-in search answers and a
+`CatalogueSearchFailed` warning is emitted. Results never include hidden toolkits, narrowed-away toolkits or skills
+the fit dropped.
+
+The `name` argument of `load_toolkit` is an `enum` only when the section shows names (the full or names tier) and
+there are at most 16 of them; otherwise it is free text, and an unknown name gets the not-loaded answer.
+
+Catalogue names and descriptions are model-visible text, so they must not signal sensitive state: do not put
+secrets, user data, or the presence of a restricted capability in a toolkit name or description.
+
 ## The schema budget
 
 The budget is the smaller of `schema_budget` and `schema_window_percent` of the model's window. What the base

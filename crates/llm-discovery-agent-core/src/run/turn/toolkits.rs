@@ -7,19 +7,60 @@ use std::sync::Arc;
 
 use super::Turn;
 use crate::agent::{AgentInner, GrantsSource};
+use crate::context::{PromptSection, SectionPriority};
 use crate::dispatch::Offered;
 use crate::event::{AgentEvent, Warning};
 use crate::ids::ToolkitName;
 use crate::obs;
 use crate::policy::{Grant, GrantImport, GrantKey, SubjectAction};
 use crate::session::MAX_RECORD_TOOLKITS;
-use crate::skill::LoadSkillTool;
+use crate::skill::{self, LoadSkillTool, SkillRun};
 use crate::tool::{Tool, ToolExchange, ToolResult};
 use crate::toolkit::budget::{self, SpecCounter};
+use crate::toolkit::catalogue::{Catalogue, Tier};
+use crate::toolkit::load::{CatalogueSource, FindToolsTool, find_tools_spec};
 use crate::toolkit::load::{LoadToolkitTool, load_toolkit_spec};
 use crate::toolkit::store::{CatalogueEntry, Limits, LoadStore};
+use crate::toolkit::{CatalogueItem, CatalogueKind, SearchOffer};
 use crate::toolkit::{DormantReason, ToolkitDropReason, UnloadReason};
 use crate::toolkit::{LoadVia, LoadedToolkit};
+
+/// The name of the toolkits section of the prompt (D182).
+const SECTION: &str = "toolkits";
+/// The name of the section that holds the guides of the toolkits loaded at turn start.
+const GUIDES_SECTION: &str = "toolkit-guides";
+
+/// What `find_tools` and the toolkits section need of one catalogued toolkit.
+struct ToolkitMeta {
+    name: ToolkitName,
+    description: String,
+    tags: Vec<String>,
+    tools: Vec<String>,
+}
+
+/// The turn's catalogue as it is now: the catalogued toolkits with their loaded flags, then the skills that
+/// `load_skill` can still load. Hidden and narrowed toolkits and skills the fit dropped are not in it (C09).
+fn catalogue_now(metas: &[ToolkitMeta], store: &LoadStore, skills: Option<&SkillRun>) -> Catalogue {
+    let loaded = store.loaded();
+    let mut items: Vec<CatalogueItem> = metas
+        .iter()
+        .map(|meta| {
+            let mut item = CatalogueItem::new(
+                CatalogueKind::Toolkit,
+                meta.name.as_str(),
+                &meta.description,
+            );
+            item.tags.clone_from(&meta.tags);
+            item.tools.clone_from(&meta.tools);
+            item.loaded = loaded.contains(&meta.name);
+            item
+        })
+        .collect();
+    if let Some(run) = skills {
+        items.extend(run.loadable_items());
+    }
+    Catalogue::new(items)
+}
 
 impl<C: Send + Sync + 'static> Turn<C> {
     /// Sets the turn's toolkits up once, after the skills (§3.4, §3.9): costs every visible toolkit with the
@@ -27,16 +68,24 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// when there is something to load or already loaded. An agent with no toolkit does nothing here (R01).
     pub(super) async fn setup_toolkits(&mut self) {
         let saved = std::mem::take(&mut self.saved_toolkits);
-        if self.prepared.toolkits.is_empty() {
+        let no_toolkits = self.prepared.toolkits.is_empty();
+        // an agent with skills only gets `find_tools` when its app asked for it with `SearchOffer::Always` (C05)
+        let skills_search = no_toolkits
+            && self.agent.config.toolkits.search == SearchOffer::Always
+            && self.skills.as_ref().is_some_and(|run| run.has_loadable());
+        if no_toolkits {
             // nothing is registered, so whatever was saved is gone; only then is a snapshot written (R04)
             for entry in &saved {
                 self.drop_saved(&entry.name, ToolkitDropReason::Unregistered)
                     .await;
             }
             self.carry.recorded = !saved.is_empty();
-            return;
+            if !skills_search {
+                return;
+            }
+        } else {
+            self.carry.recorded = true;
         }
-        self.carry.recorded = true;
         let only = self.toolkit_override.clone();
         let allowed = |name: &ToolkitName| only.as_ref().is_none_or(|list| list.contains(name));
         let agent = Arc::clone(&self.agent);
@@ -73,6 +122,11 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 .count(&load_toolkit_spec(&config.loader_name, Some(&possible)))
                 .await,
         );
+        // `find_tools` may be offered (or appended after a fit): its spec is room no toolkit may take (UX-H5)
+        if config.search != SearchOffer::Never {
+            fixed =
+                fixed.saturating_add(counter.count(&find_tools_spec(&config.search_name)).await);
+        }
         // the skill loader that a fall-back adds later is counted from the start
         if let Some(run) = &self.skills
             && !self
@@ -169,37 +223,189 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }
         }
 
+        // what `find_tools` and the section read: the visible, catalogued toolkits and the loadable skills
+        let metas: Arc<Vec<ToolkitMeta>> = Arc::new(
+            kits.iter()
+                .filter(|kit| store.is_catalogued(kit.info.name.as_str()))
+                .map(|kit| ToolkitMeta {
+                    name: kit.info.name.clone(),
+                    description: kit.info.description.clone(),
+                    tags: kit.info.tags.clone(),
+                    tools: kit
+                        .info
+                        .tools
+                        .iter()
+                        .map(|t| t.as_str().to_owned())
+                        .collect(),
+                })
+                .collect(),
+        );
+        let source: CatalogueSource = {
+            let (metas, store, skills) =
+                (Arc::clone(&metas), Arc::clone(&store), self.skills.clone());
+            Arc::new(move || catalogue_now(&metas, &store, skills.as_deref()))
+        };
+        let cx = self
+            .cx
+            .clone()
+            .with_deadline(self.deadline)
+            .with_model(self.info.clone());
+        let finder = FindToolsTool::<C>::new(
+            config.search_name.clone(),
+            Arc::clone(&source),
+            agent.catalogue_search.clone(),
+            config.loader_name.as_str(),
+            agent.config.skills.tool_name.as_str(),
+            Arc::new(agent.config.notices.clone()),
+            config.search_results as usize,
+            config.max_searches_per_turn,
+        );
+        self.find_warnings = Some(finder.warnings());
+        let finder: Arc<dyn Tool<C>> = Arc::new(finder);
+        // the policy may hide `find_tools`, or its name may be taken: the section then never promises it
+        let find_possible = config.search != SearchOffer::Never
+            && agent
+                .dispatcher
+                .can_add_loader(&self.prepared, &finder, &cx);
+
+        // the toolkits section, once, at the first tier that fits `catalogue_budget` (§3.10)
+        let catalogue = source();
+        let search_text = config.search_name.as_str();
+        let mut tier = Tier::Full;
+        let mut section = String::new();
+        for candidate in Tier::ALL {
+            tier = candidate;
+            let wording =
+                find_possible && (config.search == SearchOffer::Always || tier != Tier::Full);
+            section = catalogue.render(tier, config.loader_name.as_str(), search_text, wording);
+            if counter.count_text(&section).await <= config.catalogue_budget {
+                break;
+            }
+        }
+        let find_offered = find_possible
+            && match config.search {
+                SearchOffer::Always => !catalogue.is_empty(),
+                _ => catalogue.has_toolkits() && tier != Tier::Full,
+            };
+
         // the loader is offered when a toolkit is catalogued and not loaded, or one is loaded (§3.7); a policy
-        // that hides it leaves nothing loadable, and the loaded toolkits stay offered
-        let enum_names = store.catalogued();
+        // that hides it leaves nothing loadable, and the loaded toolkits stay offered. The name list is an `enum`
+        // at tiers 1 and 2 only (D271).
+        let enum_names = (tier != Tier::Count).then(|| store.catalogued());
         let mut loader = LoadToolkitTool::new(
             config.loader_name.clone(),
             Arc::clone(&store),
             Arc::new(agent.config.notices.clone()),
-            Some(enum_names),
+            enum_names,
             agent.config.skills.tool_name.as_str(),
         );
+        if find_offered {
+            loader = loader.with_search_tool(config.search_name.as_str());
+        }
         if let Some(run) = &self.skills {
             // read live at the call: a skill the fit dropped later is not found, as `load_skill` says (D71)
             let run = Arc::clone(run);
             loader = loader.with_skill_lookup(Arc::new(move |name| run.is_loadable(name)));
         }
         let tool: Arc<dyn Tool<C>> = Arc::new(loader);
+        let mut loader_added = false;
         if store.has_unloaded() || store.has_loaded() {
-            let cx = self
-                .cx
-                .clone()
-                .with_deadline(self.deadline)
-                .with_model(self.info.clone());
             if agent.dispatcher.can_add_loader(&self.prepared, &tool, &cx) {
                 agent.dispatcher.add_loader(&mut self.prepared, tool, &cx);
+                loader_added = true;
             } else {
                 store.clear_catalogue();
             }
         }
+        if find_offered && (loader_added || !catalogue.has_toolkits()) {
+            agent
+                .dispatcher
+                .add_loader(&mut self.prepared, Arc::clone(&finder), &cx);
+            self.find_added = true;
+        }
+        self.find_tool = (find_possible && !catalogue.is_empty()).then_some(finder);
+
+        // the prompt: the toolkits section, then the guides of what is loaded now, before the skills section
+        let mut added = Vec::new();
+        if loader_added && !section.is_empty() {
+            added.push(PromptSection::text(
+                SECTION,
+                config.catalogue_priority,
+                section,
+            ));
+        }
+        let guides: Vec<String> = store
+            .loaded()
+            .iter()
+            .filter_map(|name| {
+                let guide = kits
+                    .iter()
+                    .find(|kit| kit.info.name == *name)?
+                    .info
+                    .guide
+                    .as_ref()?;
+                Some(format!("## Using toolkit {name}\n{guide}"))
+            })
+            .collect();
+        if !guides.is_empty() {
+            added.push(PromptSection::text(
+                GUIDES_SECTION,
+                SectionPriority::High,
+                guides.join("\n\n"),
+            ));
+        }
+        if !added.is_empty() {
+            let at = self
+                .sections
+                .iter()
+                .position(|s| s.name == skill::CATALOGUE_SECTION)
+                .unwrap_or(self.sections.len());
+            self.sections.splice(at..at, added);
+            self.refresh_system();
+        }
         // set once; a second set cannot happen, the turn sets its toolkits up once
         let _ = self.tool_state.toolkits.set(Arc::clone(&store));
         self.toolkit_store = Some(store);
+    }
+
+    /// After a fit that dropped the toolkits section, `find_tools` is offered from the next step when it was not
+    /// already: an append to the tool list, so the prompt-cache prefix holds, and the system message is the one
+    /// rendered at turn start (§3.10, BE-L4, L08).
+    pub(super) fn apply_fit_to_toolkits(&mut self, dropped: &[String]) {
+        if self.find_added || !dropped.iter().any(|name| name == SECTION) {
+            return;
+        }
+        let Some(finder) = self.find_tool.clone() else {
+            return;
+        };
+        let agent = Arc::clone(&self.agent);
+        let cx = self
+            .cx
+            .clone()
+            .with_deadline(self.deadline)
+            .with_model(self.info.clone());
+        if agent
+            .dispatcher
+            .can_add_loader(&self.prepared, &finder, &cx)
+        {
+            agent.dispatcher.add_loader(&mut self.prepared, finder, &cx);
+            self.find_added = true;
+        }
+    }
+
+    /// Reports the warnings the searches of the step that ran have raised.
+    async fn drain_search_warnings(&self) {
+        let Some(shared) = &self.find_warnings else {
+            return;
+        };
+        let taken: Vec<Warning> = std::mem::take(
+            &mut *shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for warning in taken {
+            self.warn(warning).await;
+        }
     }
 
     /// The window this turn's schema budget is measured against: the slot's own, when it reports one.
@@ -225,6 +431,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let Some(store) = self.toolkit_store.clone() else {
             return;
         };
+        self.drain_search_warnings().await;
         let settled = store.settle(|call_id| {
             exchanges.iter().any(|exchange| {
                 exchange.call.id == call_id && matches!(exchange.result, ToolResult::Output { .. })
@@ -250,10 +457,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
 /// protection of the session files. An error from it means the protection is not in place; the fs tools then
 /// refuse every write. With no hook (an agent with no fs toolkit) there is nothing to do.
 ///
-/// Fails closed: a hook that errors never lets the turn go on as if protected. B4 writes the refusal; until then
-/// the result is only reported to the caller.
+/// Fails closed: a hook that errors never lets the turn go on as if protected (the access refuses every write).
 pub(super) fn run_turn_start<C>(agent: &AgentInner<C>, location: Option<&Path>) -> bool {
-    // STUB(0008): B4 turns an error into the refusal of every write and a warning.
     agent
         .turn_start
         .as_ref()

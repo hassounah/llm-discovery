@@ -251,7 +251,6 @@ impl Session {
 
     /// The directory of the store this session writes to, when the store has one (D255). The fs toolkit
     /// protects it at turn start.
-    #[allow(dead_code)] // STUB(0008): the turn-start hook calls it (see run/turn/toolkits.rs)
     pub(crate) fn store_location(&self) -> Option<&std::path::Path> {
         self.inner.store.location()
     }

@@ -21,6 +21,7 @@ use crate::fence::fence;
 use crate::ids::{BoxFuture, ToolName};
 use crate::tool::{Tool, ToolContext, ToolError, ToolTraits};
 use crate::toolkit::store::LoadStore;
+use crate::toolkit::{CatalogueItem, CatalogueKind};
 
 /// The text for a name that cannot be loaded. The same for a skill that is hidden, dropped or not there, so the
 /// model cannot tell which skills exist (D71, outcome 13).
@@ -146,6 +147,30 @@ impl SkillRun {
     /// Lets `load_skill` answer a catalogued toolkit's name with a redirect to the toolkit loader (§3.6).
     pub(crate) fn attach_toolkits(&self, store: Arc<LoadStore>, loader: &str) {
         self.lock().toolkits = Some((store, loader.to_owned()));
+    }
+
+    /// The skills `load_skill` can load now, as catalogue rows for `find_tools`: a skill the fit dropped from the
+    /// catalogue is not in the set, so the search never shows what the model was not shown (D69). Empty when the
+    /// loader is not offered.
+    pub(crate) fn loadable_items(&self) -> Vec<CatalogueItem> {
+        let state = self.lock();
+        if state.no_loader {
+            return Vec::new();
+        }
+        state
+            .loadable
+            .values()
+            .map(|listed| {
+                let mut item = CatalogueItem::new(
+                    CatalogueKind::Skill,
+                    listed.skill.name.as_str(),
+                    &listed.skill.description,
+                );
+                item.tags.clone_from(&listed.skill.triggers);
+                item.untrusted = listed.trust == SkillTrust::Untrusted;
+                item
+            })
+            .collect()
     }
 
     /// Whether anything can be loaded: the loader is offered only then (D71).

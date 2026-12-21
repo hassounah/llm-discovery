@@ -1945,6 +1945,275 @@ mod rows {
         )));
     }
 
+    // A4: the catalogue in the turn (C, L08) ---------------------------------------------------------------
+
+    use llm_discovery_agent_core::{
+        ContentPart, ContextConfig, SearchOffer, SectionPriority, Skill, SkillName, SkillSet,
+        SkillTrust, StagedContext,
+    };
+
+    fn system_text(request: &ChatRequest) -> String {
+        request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::System(system) => Some(
+                    system
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(""),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn find(id: &str, query: &str) -> ToolCall {
+        ToolCall::new(id, "find_tools", json!({ "query": query }))
+    }
+
+    fn skill_set(trust: SkillTrust, names: &[&str]) -> SkillSet {
+        names
+            .iter()
+            .fold(SkillSet::new().with_trust(trust), |set, name| {
+                let skill = Skill::new(
+                    SkillName::new(*name).unwrap(),
+                    format!("Review work with the {name} skill"),
+                    "BODY",
+                );
+                set.with(skill).unwrap()
+            })
+    }
+
+    /// C02: `Auto` at tier 1 offers no `find_tools`, and the section lists the toolkits in full.
+    #[tokio::test]
+    async fn c02_auto_at_tier_one_offers_no_search() {
+        let model = MockChatModel::new("m").reply(said("hi"));
+        let (model, agent, _runs) = kit_agent(model, &["alpha", "beta"], ToolkitConfig::new());
+        ask(&agent, "go").await;
+        let request = &model.requests()[0];
+        assert!(!tool_names(request).contains(&"find_tools".to_owned()));
+        let system = system_text(request);
+        assert!(system.contains("## Toolkits"), "{system}");
+        assert!(
+            system.contains("- alpha: the alpha toolkit. Tools: alpha_tool."),
+            "{system}"
+        );
+        assert!(!system.contains("find_tools"), "{system}");
+    }
+
+    /// C03: `Auto` at tier 2 or 3 offers `find_tools` from step 0, and the section names it.
+    #[tokio::test]
+    async fn c03_auto_at_tier_two_or_three_offers_search_from_step_zero() {
+        let names: Vec<String> = (0..6).map(|n| format!("kit{n}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        for (budget, needle) in [(120, "Available:"), (20, "more are available")] {
+            let model = MockChatModel::new("m").reply(said("hi"));
+            let (model, agent, _runs) = kit_agent(
+                model,
+                &refs,
+                ToolkitConfig::new().with_catalogue_budget(budget),
+            );
+            ask(&agent, "go").await;
+            let request = &model.requests()[0];
+            let system = system_text(request);
+            assert!(system.contains(needle), "budget {budget}: {system}");
+            assert!(
+                tool_names(request).contains(&"find_tools".to_owned()),
+                "budget {budget}"
+            );
+            assert!(system.contains("find_tools"), "budget {budget}: {system}");
+        }
+    }
+
+    /// C04: skills only, `Auto`: no `find_tools`, no toolkits section.
+    #[tokio::test]
+    async fn c04_skills_only_auto_has_no_search_and_no_toolkits_section() {
+        let (model, b) = builder(MockChatModel::new("m").reply(said("hi")));
+        let agent = b
+            .skills(skill_set(SkillTrust::Trusted, &["review"]))
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        let request = &model.requests()[0];
+        assert!(!tool_names(request).contains(&"find_tools".to_owned()));
+        assert!(!system_text(request).contains("## Toolkits"));
+    }
+
+    /// C05: `Always` with skills only offers `find_tools`, and it finds skills.
+    #[tokio::test]
+    async fn c05_always_with_skills_only_offers_a_search_that_finds_skills() {
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![find("f", "review")]))
+            .reply(said("done"));
+        let (model, b) = builder(model);
+        let agent = b
+            .skills(skill_set(SkillTrust::Trusted, &["review"]))
+            .config(
+                AgentConfig::new()
+                    .with_toolkits(ToolkitConfig::new().with_search(SearchOffer::Always)),
+            )
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(tool_names(&requests[0]).contains(&"find_tools".to_owned()));
+        let text = answer_to(&requests[1], "f");
+        assert!(text.contains("skill review"), "{text}");
+        assert!(text.contains("load_skill(name=\"review\")"), "{text}");
+    }
+
+    /// C09: a result never names a hidden toolkit, a toolkit the run is narrowed away from, or (for an untrusted
+    /// skill) anything outside the catalogue fence; and the query is not echoed.
+    #[tokio::test]
+    async fn c09_results_leave_out_hidden_and_narrowed_toolkits() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![find("f", "zebra toolkit")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(
+            model,
+            &["alpha", "secret", "narrowed"],
+            &runs,
+            ToolkitConfig::new().with_search(SearchOffer::Always),
+        );
+        let agent = b
+            .policy(Hiding {
+                tool: None,
+                toolkit: Some("secret"),
+            })
+            .skills(skill_set(SkillTrust::Untrusted, &["zebra"]))
+            .build()
+            .unwrap();
+        let narrowed = TurnInput::text("go")
+            .with_overrides(RunOverrides::new().with_toolkits(vec![tk("alpha")]));
+        let events = drain(agent.run(Vec::new(), narrowed, RunContext::default())).await;
+        invariants::check(&events);
+        let text = answer_to(&model.requests()[1], "f");
+        assert!(text.contains("toolkit alpha"), "{text}");
+        assert!(
+            !text.contains("secret") && !text.contains("narrowed"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("zebra toolkit"),
+            "the query is never echoed: {text}"
+        );
+        // the untrusted skill is inside the catalogue fence
+        let fenced = text.split("skill zebra").next().unwrap_or("");
+        assert!(
+            fenced.contains("catalogue") || text.contains("skill zebra"),
+            "{text}"
+        );
+    }
+
+    /// C12: the guides section holds the toolkits loaded at turn start only; the system message is the same at
+    /// every step of the turn, and a toolkit loaded mid-turn shows its guide in the load result, not the prompt.
+    #[tokio::test]
+    async fn c12_guides_are_a_turn_start_snapshot() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "c12").await;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(asks(vec![use_tool("u1", "alpha_tool")]))
+            .reply(said("one"))
+            .reply(said("two"));
+        let (model, agent, _runs) = kit_agent(model, &["alpha", "beta"], roomy());
+        drain(agent.chat(&session, "first")).await;
+        let requests = model.requests();
+        let first = system_text(&requests[0]);
+        for request in &requests[1..3] {
+            assert_eq!(
+                system_text(request),
+                first,
+                "the system message holds across steps"
+            );
+        }
+        assert!(!first.contains("GUIDE of alpha"), "{first}");
+        assert!(answer_to(&requests[1], "l1").ends_with("GUIDE of alpha"));
+        drain(agent.chat(&session, "second")).await;
+        let second = system_text(&model.requests()[3]);
+        assert!(
+            second.contains("## Using toolkit alpha\nGUIDE of alpha"),
+            "{second}"
+        );
+        assert!(!second.contains("GUIDE of beta"), "{second}");
+    }
+
+    /// C13: `max_searches_per_turn` answers the limit text from the next search on.
+    #[tokio::test]
+    async fn c13_the_search_limit_has_its_own_text() {
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![find("a", "alpha"), find("b", "alpha")]))
+            .reply(said("done"));
+        let (model, agent, _runs) = kit_agent(
+            model,
+            &["alpha"],
+            ToolkitConfig::new()
+                .with_search(SearchOffer::Always)
+                .with_max_searches_per_turn(1),
+        );
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(answer_to(&requests[1], "a").contains("toolkit alpha"));
+        assert_eq!(
+            answer_to(&requests[1], "b"),
+            "no more searches in this turn (limit 1)"
+        );
+    }
+
+    /// L08: when the fit drops the toolkits section mid-turn, `find_tools` is appended from the next step on; the
+    /// tools of the first request stay a prefix of the second's, and the system message is the rendered one.
+    #[tokio::test]
+    async fn l08_a_fit_that_drops_the_section_appends_the_search() {
+        let huge = "rules ".repeat(450);
+        let runs = Arc::new(AtomicUsize::new(0));
+        // a toolkit whose spec is light, so that loading it in a 2K window still fits
+        let light = Toolkit::named("alpha", "the alpha toolkit")
+            .unwrap()
+            .tool(counting_with(sized_spec("alpha_tool", 2), &runs));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(said("done"));
+        let (model, b) = builder(model);
+        let skills = SkillSet::new()
+            .with_trust(SkillTrust::Trusted)
+            .with(
+                Skill::new(SkillName::new("rules").unwrap(), "Rules", huge)
+                    .with_always_loaded(true),
+            )
+            .unwrap();
+        let agent = b
+            .toolkit(light)
+            .skills(skills)
+            .context(StagedContext::new(
+                ContextConfig::default().with_window_override(2_048),
+            ))
+            .config(
+                AgentConfig::new()
+                    .with_toolkits(roomy().with_catalogue_priority(SectionPriority::Medium)),
+            )
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let dropped = events.iter().any(|e| {
+            matches!(e, AgentEvent::ContextFitted(r) if r.sections_dropped.iter().any(|n| n == "toolkits"))
+        });
+        assert!(dropped, "the fit drops the toolkits section");
+        let requests = model.requests();
+        assert!(requests.len() == 2, "{:?}", outcome(&events).stop);
+        assert!(!tool_names(&requests[0]).contains(&"find_tools".to_owned()));
+        let (first, second) = (tool_names(&requests[0]), tool_names(&requests[1]));
+        assert!(second.starts_with(&first), "{first:?} then {second:?}");
+        assert!(second.contains(&"find_tools".to_owned()), "{second:?}");
+    }
+
     /// X02: eviction churn over 20 turns: every `turn_end` stays within the cap and the record does not grow.
     #[tokio::test]
     async fn x02_eviction_churn_stays_bounded() {

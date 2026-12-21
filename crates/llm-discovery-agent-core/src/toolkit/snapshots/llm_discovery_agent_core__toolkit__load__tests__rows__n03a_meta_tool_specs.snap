@@ -22,12 +22,12 @@ expression: specs
   },
   {
     "name": "load_toolkit",
-    "description": "Load a toolkit. Its tools are offered from your next step and stay loaded.",
+    "description": "Load a toolkit; its tools come next step.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "A toolkit name from the toolkit catalogue.",
+          "description": "A toolkit name.",
           "enum": [
             "fs",
             "git"
@@ -43,12 +43,12 @@ expression: specs
   },
   {
     "name": "load_toolkit",
-    "description": "Load a toolkit. Its tools are offered from your next step and stay loaded.",
+    "description": "Load a toolkit; its tools come next step.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "A toolkit name from the toolkit catalogue.",
+          "description": "A toolkit name.",
           "type": "string"
         }
       },
@@ -60,12 +60,12 @@ expression: specs
   },
   {
     "name": "find_tools",
-    "description": "Search the toolkit and skill catalogue by words.",
+    "description": "Search toolkits and skills by words.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
         "query": {
-          "description": "A few words about what you need, such as \"edit files\".",
+          "description": "Words for what you need, e.g. \"edit files\".",
           "type": "string"
         }
       },

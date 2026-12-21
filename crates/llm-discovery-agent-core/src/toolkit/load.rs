@@ -1,18 +1,19 @@
 //! The two loader tools, `load_toolkit` and `find_tools` (D175, D176). Crate-private. Step 0 froze their two
 //! specs (the model-facing schemas, OD-15); A2 writes `load_toolkit`, A4 writes `find_tools`.
 
-// STUB(0008): A4 registers `find_tools`; until then only the spec tests call its builder.
-#![cfg_attr(not(test), allow(dead_code))]
-
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use llm_discovery_client::{ToolCall, ToolOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::catalogue::Catalogue;
+use super::search::{CatalogueSearch, SEARCH_TIMEOUT, query_fits, search_with_fallback};
 use super::store::{LoadOutcome, LoadStore, NotLoaded};
 use crate::config::{Notices, OutputCap};
 use crate::error::echo;
+use crate::event::Warning;
 use crate::ids::{BoxFuture, ToolName, ToolkitName};
 use crate::tool::{Tool, ToolContext, ToolError, ToolTraits, render};
 
@@ -81,6 +82,13 @@ pub(crate) struct LoadToolkitTool {
 pub(crate) type SkillLookup = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl LoadToolkitTool {
+    /// Names the search tool in the not-found text, when `find_tools` is offered this turn.
+    #[must_use]
+    pub(crate) fn with_search_tool(mut self, name: &str) -> Self {
+        self.search_tool = Some(name.to_owned());
+        self
+    }
+
     /// Gives the loader the live skill lookup of its turn.
     #[must_use]
     pub(crate) fn with_skill_lookup(mut self, lookup: SkillLookup) -> Self {
@@ -211,7 +219,7 @@ pub(crate) const MAX_ENUM_NAMES: usize = 16;
 pub(crate) fn load_toolkit_spec(name: &ToolName, catalogued: Option<&[ToolkitName]>) -> ToolSpec {
     let mut property = json!({
         "type": "string",
-        "description": "A toolkit name from the toolkit catalogue."
+        "description": "A toolkit name."
     });
     // an empty list is left out: `"enum": []` would allow no value at all
     if let Some(names) =
@@ -222,7 +230,7 @@ pub(crate) fn load_toolkit_spec(name: &ToolName, catalogued: Option<&[ToolkitNam
     }
     ToolSpec::new(
         name.as_str(),
-        "Load a toolkit. Its tools are offered from your next step and stay loaded.",
+        "Load a toolkit; its tools come next step.",
         json!({
             "type": "object",
             "properties": { "name": property },
@@ -236,19 +244,140 @@ pub(crate) fn load_toolkit_spec(name: &ToolName, catalogued: Option<&[ToolkitNam
 pub(crate) fn find_tools_spec(name: &ToolName) -> ToolSpec {
     ToolSpec::new(
         name.as_str(),
-        "Search the toolkit and skill catalogue by words.",
+        "Search toolkits and skills by words.",
         json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "A few words about what you need, such as \"edit files\"."
+                    "description": "Words for what you need, e.g. \"edit files\"."
                 }
             },
             "required": ["query"],
             "additionalProperties": false
         }),
     )
+}
+
+/// The text for arguments that are not a query. Fixed, so nothing the model sent is echoed.
+pub(crate) const INVALID_QUERY: &str =
+    "expected {\"query\": \"<words>\"} with a few words about what you need";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindArgs {
+    query: String,
+}
+
+/// Where a turn's `find_tools` finds its rows: read at the call, so the loaded flags and the skills the fit has
+/// dropped since are current.
+pub(crate) type CatalogueSource = Arc<dyn Fn() -> Catalogue + Send + Sync>;
+
+/// `find_tools` (D183, D184): searches the turn's catalogue by words and answers in a fixed format that never
+/// echoes the query. The app's own search runs under a timeout and `catch_unwind`; a failure falls back to
+/// [`WordMatch`](super::WordMatch) and is reported through `warnings`, which the turn drains after each step.
+pub(crate) struct FindToolsTool<C> {
+    name: ToolName,
+    source: CatalogueSource,
+    custom: Option<Arc<dyn CatalogueSearch<C>>>,
+    loader: String,
+    skill_tool: String,
+    notices: Arc<Notices>,
+    limit: usize,
+    max_searches: u32,
+    searches: AtomicU32,
+    warnings: Arc<Mutex<Vec<Warning>>>,
+}
+
+impl<C> FindToolsTool<C> {
+    /// The tool, with `limit` results per search and at most `max_searches` searches in the turn.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        name: ToolName,
+        source: CatalogueSource,
+        custom: Option<Arc<dyn CatalogueSearch<C>>>,
+        loader: &str,
+        skill_tool: &str,
+        notices: Arc<Notices>,
+        limit: usize,
+        max_searches: u32,
+    ) -> Self {
+        Self {
+            name,
+            source,
+            custom,
+            loader: loader.to_owned(),
+            skill_tool: skill_tool.to_owned(),
+            notices,
+            limit,
+            max_searches,
+            searches: AtomicU32::new(0),
+            warnings: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// The warnings the searches of this turn have raised so far, taken once.
+    pub(crate) fn warnings(&self) -> Arc<Mutex<Vec<Warning>>> {
+        Arc::clone(&self.warnings)
+    }
+}
+
+impl<C: Send + Sync + 'static> Tool<C> for FindToolsTool<C> {
+    fn spec(&self) -> ToolSpec {
+        find_tools_spec(&self.name)
+    }
+
+    fn traits(&self) -> ToolTraits {
+        // library-written, like the loader: the text is trusted, short and fixed in format
+        ToolTraits::new()
+            .with_untrusted_output(false)
+            .with_read_only(true)
+            .with_parallel_safe(true)
+            .with_output_cap(OutputCap::new(LOADER_OUTPUT_BYTES))
+    }
+
+    fn call(
+        &self,
+        call: ToolCall,
+        cx: ToolContext<C>,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        Box::pin(async move {
+            let args: FindArgs = serde_json::from_value(call.arguments)
+                .map_err(|_| ToolError::invalid_arguments(INVALID_QUERY))?;
+            if !query_fits(&args.query) {
+                return Err(ToolError::invalid_arguments(INVALID_QUERY));
+            }
+            // counted when the call starts, so parallel calls cannot all slip under the limit
+            if self.searches.fetch_add(1, Ordering::SeqCst) >= self.max_searches {
+                return Err(ToolError::failed(format!(
+                    "no more searches in this turn (limit {})",
+                    self.max_searches
+                )));
+            }
+            let catalogue = (self.source)();
+            let run = search_with_fallback(
+                self.custom.as_deref(),
+                &args.query,
+                catalogue.items(),
+                self.limit,
+                cx.turn(),
+                SEARCH_TIMEOUT,
+            )
+            .await;
+            if let Some(failure) = &run.failure {
+                self.warnings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Warning::catalogue_search_failed(failure.reason()));
+            }
+            Ok(ToolOutput::text(catalogue.render_results(
+                &run.hits,
+                &self.loader,
+                &self.skill_tool,
+                &self.notices,
+            )))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -441,6 +570,39 @@ mod tests {
                 );
             }
             insta::assert_json_snapshot!("n03a_meta_tool_specs", specs);
+        }
+
+        /// C14: the `load_toolkit.name` enum is there for 1 to 16 catalogued names (tiers 1 and 2), absent for
+        /// 17, absent when the tier shows only a count (no names given), lists only the names it was given
+        /// (a hidden toolkit is never among them) and is the same on every step.
+        #[test]
+        fn c14_the_name_enum_follows_the_tier_and_the_count() {
+            let name = tool("load_toolkit");
+            let enum_of = |names: Option<&[ToolkitName]>| {
+                load_toolkit_spec(&name, names).parameters["properties"]["name"]
+                    .get("enum")
+                    .cloned()
+            };
+            let two = [kit("fs"), kit("git")];
+            assert_eq!(enum_of(Some(&two)), Some(json!(["fs", "git"])));
+            let sixteen: Vec<ToolkitName> = (0..MAX_ENUM_NAMES)
+                .map(|i| kit(&format!("k{i:02}")))
+                .collect();
+            assert_eq!(
+                enum_of(Some(&sixteen)).unwrap().as_array().unwrap().len(),
+                16
+            );
+            let seventeen: Vec<ToolkitName> = (0..=MAX_ENUM_NAMES)
+                .map(|i| kit(&format!("k{i:02}")))
+                .collect();
+            assert_eq!(enum_of(Some(&seventeen)), None);
+            assert_eq!(enum_of(None), None);
+            let listed = enum_of(Some(&two)).unwrap().to_string();
+            assert!(!listed.contains("secret"), "{listed}");
+            let first = load_toolkit_spec(&name, Some(&two));
+            let second = load_toolkit_spec(&name, Some(&two));
+            assert_eq!(first.parameters, second.parameters);
+            assert_eq!(first.description, second.description);
         }
 
         #[test]

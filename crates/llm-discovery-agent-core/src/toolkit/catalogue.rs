@@ -106,6 +106,11 @@ impl SearchError {
         }
         Self { reason: clean }
     }
+
+    /// The sanitized reason, for the warning.
+    pub(crate) fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// The three renderings of the toolkits section, widest first (D182). The turn takes the first that fits.
