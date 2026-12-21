@@ -1718,6 +1718,29 @@ mod tests {
         }
 
         #[test]
+        fn x15_unregistered_toolkit_seed_is_unknown_subject() {
+            let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
+            let shell = ToolkitName::new("shell").unwrap();
+            let seed = |name: &str| {
+                Grant::seed(
+                    GrantKey::toolkit(&ToolkitName::new(name).unwrap()),
+                    SubjectAction::Other,
+                    GrantScope::Always,
+                    "p",
+                    SubjectKind::Toolkit,
+                )
+            };
+            let (held, import) = import_standing(
+                &policy,
+                std::slice::from_ref(&shell),
+                vec![seed("nope"), seed("shell")],
+            );
+            assert_eq!(held.len(), 1);
+            assert_eq!(import.refused.len(), 1);
+            assert_eq!(import.refused[0].reason, GrantRefusal::UnknownSubject);
+        }
+
+        #[test]
         fn y29u_sink_futures_are_send() {
             fn is_send<T: Send>(_: &T) {}
             let state = GrantState::new(
