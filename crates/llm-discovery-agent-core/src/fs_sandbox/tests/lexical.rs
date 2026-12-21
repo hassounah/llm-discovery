@@ -3,7 +3,11 @@
 //! outside branch (H28, H72 to H72c, H78, H79), `always_eligible` (H69b), `with_entry` (H77, H41) and `protect`
 //! (H38, H38c).
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::sync::Arc;
 
@@ -1979,8 +1983,6 @@ fn h91_trailing_slash_non_utf8_and_link_paths() {
     assert!(!sandbox.path_always_eligible(&home));
     #[cfg(unix)]
     {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let bad = fx.outside.path().join(OsStr::from_bytes(b"caf\xe9"));
         assert!(!sandbox.path_always_eligible(&bad));
         // as written: a link to home is not home, so the text alone says it is eligible

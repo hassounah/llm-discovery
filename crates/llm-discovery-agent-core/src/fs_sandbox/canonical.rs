@@ -405,7 +405,7 @@ mod tests {
     use std::collections::HashSet;
     #[cfg(all(unix, not(target_vendor = "apple")))]
     use std::ffi::OsStr;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     use std::os::unix::ffi::OsStrExt;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;

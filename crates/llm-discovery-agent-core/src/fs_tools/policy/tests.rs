@@ -9,7 +9,10 @@ use tempfile::TempDir;
 
 use super::super::access::FsLimits;
 use super::super::fixture::eligible_tmp;
-use super::super::key::{CHANGED, KEY_DIR, KEY_OWNER, OWN_APPROVAL, sandbox_for, sandbox_with};
+use super::super::key::{CHANGED, KEY_DIR, KEY_OWNER, sandbox_for, sandbox_with};
+// only the unix rows (a25) use it
+#[cfg(unix)]
+use super::super::key::OWN_APPROVAL;
 use super::super::read::ReadFile;
 use super::super::specs;
 use super::super::write::WriteFile;

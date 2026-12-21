@@ -21,13 +21,22 @@ mod rows {
     use llm_discovery_agent_core::testing::render_ask;
     use llm_discovery_agent_core::{
         Agent, AgentBuilder, AgentConfig, AgentEvent, AllowAll, ApprovalDecision, ApprovalRequest,
-        ApproverFn, BoxFuture, CancelReason, ChatRequest, ChatResponse, ContentPart, FileStore,
-        FnTool, Grant, GrantKey, GrantRefusal, GrantScope, GrantSink, GrantSinkError,
-        HeuristicCounter, HistoryStore, Message, RunContext, Session, SessionId, SinkContext,
-        SubjectAction, SubjectKind, ToolCall, ToolOutput, ToolPolicy, ToolProgress, ToolSpec,
-        ToolTraits, Toolkit, ToolkitConfig, ToolkitName, TurnContext, TurnInput, Verdict, Warning,
+        ApproverFn, BoxFuture, ChatRequest, ChatResponse, ContentPart, FileStore, FnTool, Grant,
+        GrantKey, GrantRefusal, GrantScope, GrantSink, GrantSinkError, HeuristicCounter,
+        HistoryStore, Message, RunContext, Session, SessionId, SinkContext, SubjectAction,
+        SubjectKind, ToolCall, ToolOutput, ToolPolicy, ToolSpec, ToolTraits, Toolkit,
+        ToolkitConfig, ToolkitName, TurnContext, TurnInput, Verdict, Warning,
     };
+    // used by the rows that only run where hard links and a stop handle's timing are tested
+    #[cfg(target_os = "linux")]
+    use llm_discovery_agent_core::CancelReason;
+    #[cfg(unix)]
+    use llm_discovery_agent_core::ToolProgress;
     use serde_json::{Value, json};
+    #[cfg(target_os = "linux")]
+    use std::ffi::OsStr;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
     use tempfile::TempDir;
 
     use crate::common::{asks, builder, drain, said};
@@ -614,8 +623,6 @@ mod rows {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn f60_a_non_utf8_name_prints_marked_and_its_folder_is_not_entered() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let world = World::new();
         fs::write(world.root().join(OsStr::from_bytes(b"bad\xff.txt")), "x").unwrap();
         let dir = world.root().join(OsStr::from_bytes(b"dir\xfe"));

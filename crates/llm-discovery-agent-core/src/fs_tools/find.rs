@@ -259,6 +259,10 @@ fn summary_head(matched: usize, visited: usize, state: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::ffi::OsStr;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
     use super::super::fixture::{Tree, limits, never};
@@ -553,8 +557,6 @@ mod tests {
         #[cfg(target_os = "linux")]
         #[test]
         fn f60_non_utf8_names_are_marked_and_not_entered() {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
             let tree = Tree::new();
             std::fs::write(tree.root.join(OsStr::from_bytes(b"bad\xff.txt")), "x").unwrap();
             let dir = tree.root.join(OsStr::from_bytes(b"dir\xfe"));
