@@ -382,6 +382,7 @@ kind of denial. Key on the decision, not on the text of the result.
 - `RevokeReason::Revoked`: the app or a person revoked it.
 - `RevokeReason::Cap`: the oldest grant of its scope was dropped at the cap.
 - `RevokeReason::Rekeyed`: a wider approval of a changed tool replaced it.
+- `RevokeReason::Replaced`: a new approval with the same key, action and scope replaced it. The sink is asked to revoke the old grant before it saves the new one.
 
 ## Why a skill is hidden
 
