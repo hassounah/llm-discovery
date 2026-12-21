@@ -413,15 +413,15 @@ pub(super) fn action_of(need: Access) -> SubjectAction {
 /// # Errors
 ///
 /// The sandbox's own refusal, `CHANGED` when no admitting grant covers the path any more, and `OWN_APPROVAL` when
-/// only a wide grant covers it and this call's own folder cannot carry one. With the store unprotected, a write is
-/// refused first.
+/// only a wide grant covers it and this call's own folder cannot carry one. With the store unprotected, every call
+/// is refused first.
 pub(super) fn sandbox_for(
     access: &FsAccess,
     admission: &CallAdmission,
     path: &str,
     need: Access,
 ) -> Result<Sandbox, ToolError> {
-    if need == Access::ReadWrite && access.writes_refused() {
+    if access.writes_refused() {
         return Err(ToolError::failed(super::access::STORE_UNPROTECTED));
     }
     let base = access.sandbox();

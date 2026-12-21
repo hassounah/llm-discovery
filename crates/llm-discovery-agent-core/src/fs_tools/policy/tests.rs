@@ -543,10 +543,10 @@ mod rows {
         assert!(!again.writes_refused());
     }
 
-    /// A27: when the store cannot be protected, writes refuse with the fixed text and nothing is written; reads
-    /// are not affected.
+    /// A27: when the store cannot be protected, every fs call refuses with the fixed text, reads under the store's
+    /// parent included, and nothing is written; a later successful protect lets calls through again.
     #[tokio::test]
-    async fn a27_a_store_that_cannot_be_protected_refuses_every_write() {
+    async fn a27_a_store_that_cannot_be_protected_refuses_every_call() {
         let rig = Rig::new(Access::ReadWrite);
         let store = rig.root.join("sessions");
         std::fs::create_dir(&store).unwrap();
@@ -569,13 +569,22 @@ mod rows {
             ToolError::failed(STORE_UNPROTECTED).to_string()
         );
         assert!(!target.exists());
-        let got = verdict(
-            &rig.access,
-            "read_file",
-            json!({"path": "src/a.rs"}),
-            Vec::new(),
-        )
-        .await;
+        let read = json!({"path": "src/a.rs"});
+        let got = verdict(&rig.access, "read_file", read.clone(), Vec::new()).await;
+        assert_eq!(got, Verdict::deny(STORE_UNPROTECTED));
+        let tool = ReadFile::new(rig.access.clone());
+        let cx = testing::tool_context((), "c2");
+        let failed = tool
+            .call(ToolCall::new("c2", "read_file", read.clone()), cx)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failed.to_string(),
+            ToolError::failed(STORE_UNPROTECTED).to_string()
+        );
+        rig.access.fail_protect_for_test(false);
+        assert!(hook(Some(&store)).is_ok());
+        let got = verdict(&rig.access, "read_file", read, Vec::new()).await;
         assert_eq!(got, Verdict::Allow);
     }
 

@@ -189,7 +189,7 @@ impl<P> AllowListPolicy<P> {
         call: &ToolCall,
         cx: &TurnContext<C>,
     ) -> Verdict {
-        if tool.writes() && self.access.writes_refused() {
+        if self.access.writes_refused() {
             return Verdict::deny(STORE_UNPROTECTED);
         }
         let Some(path) = tool.target(call) else {

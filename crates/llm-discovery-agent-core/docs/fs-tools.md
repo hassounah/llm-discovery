@@ -195,5 +195,5 @@ can only be the toolkit's own.
 that could write them could plant fake results or messages for the next turn. The install protects the folder that
 `HistoryStore::location()` reports (`FileStore` reports its root). A store with its own files returns that path from
 `location()`, or the app calls `FsAccess::protect` itself. With no location the library logs `fs_store_unprotected`
-once. If the folder cannot be protected, every write is refused with a fixed text until a later turn protects it.
-Reads are not affected.
+once. If the folder cannot be protected, every fs call, reads included, is refused with a fixed text until a later
+turn protects it.

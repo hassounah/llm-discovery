@@ -191,9 +191,9 @@ impl FsLimits {
     }
 }
 
-/// The text of a write refused because the session store could not be protected (A27). It names no path.
-pub(super) const STORE_UNPROTECTED: &str =
-    "refused: file writes are off because the session files could not be protected";
+/// The text of a call refused, reads included, because the session store could not be protected (A27). It names
+/// no path.
+pub(super) const STORE_UNPROTECTED: &str = "refused: the session store could not be protected";
 /// What the turn-start hook says when it cannot protect a location.
 const PROTECT_FAILED: &str = "the session store could not be protected";
 
