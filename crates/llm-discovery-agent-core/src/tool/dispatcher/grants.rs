@@ -523,6 +523,29 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                     .await;
             }
             let wanted = Grant::recorded(fresh_id(), subject, scope, &entry.spec.name, now_ms());
+            // a grant of the same key, action and scope is replaced: the sink hears the revoke of the old one
+            // first, so a store keyed by key (not id) ends with the new entry
+            let mut replaced = Vec::new();
+            if matches!(scope, GrantScope::Session | GrantScope::Always)
+                && let Some(view) = self.live_view(env)
+            {
+                let same: Vec<Grant> = view
+                    .iter()
+                    .filter(|g| {
+                        g.scope() == scope
+                            && g.key() == wanted.key()
+                            && g.action() == wanted.action()
+                    })
+                    .cloned()
+                    .collect();
+                for old in same {
+                    let revoked = grants
+                        .unsave_grant(&old, &sink_cx, &budget, Some(cancel))
+                        .await;
+                    self.report_revoked(&old, RevokeReason::Replaced, revoked, env);
+                    replaced.push(old.id());
+                }
+            }
             let saved = grants
                 .save_grant(wanted, has_session, &sink_cx, &budget, Some(cancel))
                 .await;
@@ -548,10 +571,21 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 }
                 Added::Held(dropped) => {
                     for old in dropped {
+                        if replaced.contains(&old.id()) {
+                            continue; // already revoked, before the save
+                        }
+                        let same = old.scope() == held.scope()
+                            && old.key() == held.key()
+                            && old.action() == held.action();
                         let revoked = grants
                             .unsave_grant(&old, &sink_cx, &budget, Some(cancel))
                             .await;
-                        self.report_revoked(&old, RevokeReason::Cap, revoked, env);
+                        let reason = if same {
+                            RevokeReason::Replaced
+                        } else {
+                            RevokeReason::Cap
+                        };
+                        self.report_revoked(&old, reason, revoked, env);
                     }
                 }
             }

@@ -482,6 +482,8 @@ pub enum RevokeReason {
     Cap,
     /// A wider approval of a changed tool definition replaced it (D252).
     Rekeyed,
+    /// A new approval of the same key, action and scope replaced it.
+    Replaced,
 }
 
 /// Progress of a running tool (D102).

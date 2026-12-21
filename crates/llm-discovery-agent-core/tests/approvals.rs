@@ -16,10 +16,10 @@ mod rows {
     use llm_discovery_agent_core::{
         Agent, AgentBuilder, AgentConfig, AgentEvent, AgentTool, ApprovalConfig, ApprovalDecision,
         ApproverFn, AskDetail, BoxFuture, ChatResponse, Decision, FileStore, FnTool, Grant,
-        GrantKey, GrantScope, GrantSink, GrantSinkError, HistoryStore, RunContext, Session,
-        SessionId, SinkContext, SourceTrust, StandingGrants, Subject, SubjectAction, SubjectKind,
-        Tool, ToolCall, ToolExecution, ToolOutput, ToolPolicy, ToolSet, ToolSource, ToolSpec,
-        ToolTraits, ToolkitName, TurnContext, TurnInput, Verdict, Warning,
+        GrantKey, GrantScope, GrantSink, GrantSinkError, HistoryStore, RevokeReason, RunContext,
+        Session, SessionId, SinkContext, SourceTrust, StandingGrants, Subject, SubjectAction,
+        SubjectKind, Tool, ToolCall, ToolExecution, ToolOutput, ToolPolicy, ToolSet, ToolSource,
+        ToolSpec, ToolTraits, ToolkitName, TurnContext, TurnInput, Verdict, Warning,
     };
     use serde_json::{Value, json};
 
@@ -765,6 +765,96 @@ mod rows {
                 .all(|d| matches!(d, Decision::Rewritten { .. })),
             "{decisions:?}"
         );
+    }
+
+    /// A sink that logs the order of its calls.
+    #[derive(Clone, Default)]
+    struct Ordered {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl GrantSink for Ordered {
+        fn save<'a>(
+            &'a self,
+            grant: &'a Grant,
+            _cx: &'a SinkContext,
+        ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("save {:?}", grant.id()));
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            grant: &'a Grant,
+            _cx: &'a SinkContext,
+        ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("revoke {:?}", grant.id()));
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    /// Y16 (same key): approving the same key and scope twice replaces the held grant: the sink hears the
+    /// revoke of the old one before the save of the new one, the event says `Replaced`, and nothing else is
+    /// evicted.
+    #[tokio::test]
+    async fn y16_same_key_approval_replaces_and_revokes_first() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let sink = Ordered::default();
+        let (_model, b) = builder(turns(2));
+        let agent = b
+            .tool(plain_tool(&runs))
+            .policy(Strict {
+                saw: Arc::new(AtomicBool::new(false)),
+            })
+            .grant_sink(sink.clone())
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Session),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        let session = Session::transient();
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            events.extend(
+                drain(agent.run_in(&session, TurnInput::text("x"), RunContext::default())).await,
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let made = recorded(&events);
+        assert_eq!(made.len(), 2);
+        let (old, new) = (made[0].id(), made[1].id());
+        assert_eq!(
+            *sink.log.lock().unwrap(),
+            [
+                format!("save {old:?}"),
+                format!("revoke {old:?}"),
+                format!("save {new:?}")
+            ]
+        );
+        let revoked: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::GrantRevoked { grant, reason, .. } => Some((grant.id(), *reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(revoked, [(old, RevokeReason::Replaced)]);
+        assert!(
+            !warnings(&events)
+                .iter()
+                .any(|w| matches!(w, Warning::GrantDropped { .. }))
+        );
+        let held = session.grants();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id(), new);
     }
 
     /// Y17: with every grant cap at 0 nothing is held: each call asks.

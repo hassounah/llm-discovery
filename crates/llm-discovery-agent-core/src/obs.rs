@@ -715,6 +715,7 @@ pub(crate) fn grant_revoked(scope: GrantScope, key: &GrantKey, reason: RevokeRea
         RevokeReason::Revoked => "revoked",
         RevokeReason::Cap => "cap",
         RevokeReason::Rekeyed => "rekeyed",
+        RevokeReason::Replaced => "replaced",
         #[allow(unreachable_patterns)]
         _ => "other",
     };
