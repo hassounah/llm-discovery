@@ -458,11 +458,23 @@ impl<C: Send + Sync + 'static> Turn<C> {
 /// refuse every write. With no hook (an agent with no fs toolkit) there is nothing to do.
 ///
 /// Fails closed: a hook that errors never lets the turn go on as if protected (the access refuses every write).
-pub(super) fn run_turn_start<C>(agent: &AgentInner<C>, location: Option<&Path>) -> bool {
-    agent
-        .turn_start
-        .as_ref()
-        .is_none_or(|hook| hook(location).is_ok())
+///
+/// `bound` is `None` for a run with no session: there is no store to protect, so the hook is not called (it would
+/// warn that a store is unprotected). `Some(location)` is the bound session's store location, itself `None` for a
+/// store with none.
+pub(super) fn run_turn_start<C>(agent: &AgentInner<C>, bound: Option<Option<&Path>>) -> bool {
+    call_turn_start(agent.turn_start.as_ref(), bound)
+}
+
+/// The body of [`run_turn_start`], on the hook alone.
+fn call_turn_start(
+    hook: Option<&crate::agent::TurnStartHook>,
+    bound: Option<Option<&Path>>,
+) -> bool {
+    match (hook, bound) {
+        (Some(hook), Some(location)) => hook(location).is_ok(),
+        _ => true,
+    }
 }
 
 /// Seeds the grants a sessionless run brings with `TurnInput::with_grants` (D244). They are held for this run
@@ -700,7 +712,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// Ages the loaded set and evicts to the cap, once the turn is over and before `turn_end` is written (D178).
     /// A toolkit loaded in this turn, or one of whose tools had an admitted call, is idle 0; every other live
-    /// one gets one more. The dormant entries are written after the live ones, unchanged (BE-M5).
+    /// one gets one more. The dormant entries are written after the live ones with one more idle turn each (BE-M5).
     pub(super) async fn close_toolkits(&mut self) {
         if !self.carry.recorded {
             return;
@@ -726,7 +738,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
         for dormant in &self.carry.dormant {
             // a dormant name the model loaded anyway is live now
             if entries.iter().all(|live| live.name != dormant.name) {
-                entries.push(dormant.clone());
+                // a dormant entry ages like a live one that was not used, so a toolkit set aside for many turns
+                // is the first to go when a later restore has to evict to the cap
+                entries.push(LoadedToolkit {
+                    name: dormant.name.clone(),
+                    idle_turns: dormant.idle_turns.saturating_add(1),
+                });
             }
         }
         self.final_toolkits = Some(entries);
@@ -761,6 +778,28 @@ mod tests {
 
     mod rows {
         use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        /// B4 (lead): a run with no session never calls the turn-start hook, so it cannot warn that a store is
+        /// unprotected; a bound session calls it with its location (itself `None` for a store with none).
+        #[test]
+        fn s19_a_sessionless_run_skips_the_turn_start_hook() {
+            let calls = Arc::new(AtomicU32::new(0));
+            let seen = calls.clone();
+            let hook: crate::agent::TurnStartHook = Arc::new(move |_| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
+            assert!(call_turn_start(Some(&hook), None));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(call_turn_start(Some(&hook), Some(None)));
+            assert!(call_turn_start(Some(&hook), Some(Some(Path::new("/s")))));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert!(call_turn_start(None, Some(None)));
+            let failing: crate::agent::TurnStartHook =
+                Arc::new(|_| Err(crate::agent::FsProtectError("no")));
+            assert!(!call_turn_start(Some(&failing), Some(None)));
+        }
 
         /// S09: equal `idle_turns`: the earliest loaded is evicted.
         #[test]

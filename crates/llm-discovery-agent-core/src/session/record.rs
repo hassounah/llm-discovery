@@ -191,29 +191,81 @@ fn lenient_toolkits<'de, D>(deserializer: D) -> Result<Option<Vec<LoadedToolkit>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(serde_json::Value::Array(items)) = value else {
-        return Ok(None);
-    };
-    let mut kept: Vec<LoadedToolkit> = Vec::new();
-    let any_entry = !items.is_empty();
-    for item in items {
-        if kept.len() >= MAX_RECORD_TOOLKITS {
-            break;
-        }
-        let Ok(entry) = serde_json::from_value::<LoadedToolkit>(item) else {
-            continue;
-        };
-        if kept.iter().all(|seen| seen.name != entry.name) {
-            kept.push(entry);
-        }
+    deserializer.deserialize_any(ToolkitsVisitor)
+}
+
+/// Reads the list one entry at a time and stops decoding at [`MAX_RECORD_TOOLKITS`] kept entries (the rest is
+/// skipped without being built), so a hostile list of any length costs a bounded amount of memory.
+struct ToolkitsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ToolkitsVisitor {
+    type Value = Option<Vec<LoadedToolkit>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a list of loaded toolkits")
     }
-    // a list with entries of which none could be read is damaged data, not "recorded as empty": it reads as
-    // absent, so the restore falls back to the snapshot before it instead of unloading everything
-    if any_entry && kept.is_empty() {
-        return Ok(None);
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut kept: Vec<LoadedToolkit> = Vec::new();
+        let mut any_entry = false;
+        while kept.len() < MAX_RECORD_TOOLKITS {
+            let Some(item) = seq.next_element::<serde_json::Value>()? else {
+                break;
+            };
+            any_entry = true;
+            let Ok(entry) = serde_json::from_value::<LoadedToolkit>(item) else {
+                continue;
+            };
+            if kept.iter().all(|seen| seen.name != entry.name) {
+                kept.push(entry);
+            }
+        }
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        // a list with entries of which none could be read is damaged data, not "recorded as empty": it reads as
+        // absent, so the restore falls back to the snapshot before it instead of unloading everything
+        if any_entry && kept.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(kept))
     }
-    Ok(Some(kept))
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
 }
 
 /// The `type` tags of the record kinds this version reads. A stored line with another tag is

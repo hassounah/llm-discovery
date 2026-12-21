@@ -1077,11 +1077,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
             self.write(record).await.map_err(Ending::Fail)?;
         }
         // the three frozen calls for toolkits and grants (§3.8); each is inert until A3, AP2 and B4 write it
-        let location = self
-            .binding
-            .as_ref()
-            .and_then(|b| b.session.store_location());
-        let _protected = toolkits::run_turn_start(&self.agent, location);
+        let bound = self.binding.as_ref().map(|b| b.session.store_location());
+        let _protected = toolkits::run_turn_start(&self.agent, bound);
         self.hold_run_seeds(input.grants).await;
         // a session's last snapshot, else the seed of a sessionless run; the checks run once the toolkits are set up
         self.persisted_toolkits = self

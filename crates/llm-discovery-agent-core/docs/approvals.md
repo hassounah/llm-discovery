@@ -121,6 +121,10 @@ definition is asked every time, and offered `Once` only.
 a re-key, a revocation), each with whether the sink was told (`saved`). Show a scope to a person with
 `GrantScope::label()`, which is the same text everywhere.
 
+Revoking the grant that let a gated toolkit load does not unload it in the middle of the turn: the toolkit stays
+loaded until the turn ends, its calls are still checked by the policy, and the next turn restores it only while a
+live grant for it exists.
+
 With `redact_content` on, the approver gets the raw label and covers of each subject, which it needs to decide,
 and a scrubbed summary. The copies that leave in events (`ApprovalRequested`, `GrantRecorded`, `GrantRevoked`)
 have the summary, label and covers scrubbed. A grant's **key is never scrubbed**, because it is what a grant

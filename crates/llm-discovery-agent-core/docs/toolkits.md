@@ -121,6 +121,15 @@ offered, and it is written back unchanged, so a later turn with room brings it b
 returns the set after eviction, and a run with no session takes it back as a seed with
 `TurnInput::with_toolkits`.
 
+A grant is checked when a toolkit loads and when a session restores it, not on every step. If the grant of a gated
+toolkit is revoked in the middle of a turn, the toolkit stays loaded until the turn ends; its tool calls still go
+through the policy as before, so a revoked grant never lifts a tool's own approval floor. The next turn does not
+restore it without a live grant.
+
+Toolkits set aside because the run was narrowed or the budget was smaller age like the live ones that were not
+used (one idle turn per turn), so a toolkit that stays dormant for long is among the first evicted when a later
+turn restores it with room for fewer.
+
 ## The catalogue and search
 
 The model learns what it can load from a `toolkits` section of the system message, written once per turn at the
