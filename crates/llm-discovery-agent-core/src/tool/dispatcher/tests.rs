@@ -2565,3 +2565,158 @@ async fn s_l3_an_error_cut_at_the_cap_loses_the_start_of_a_secret_at_the_cut() {
     );
     assert!(message.starts_with("xxxx"));
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// L19 (D259): a load that was admitted and reserved but never started gives its reservation back
+
+mod load_reservations {
+    use super::*;
+    use crate::ids::ToolkitName;
+    use crate::toolkit::load::LoadToolkitTool;
+    use crate::toolkit::store::{CatalogueEntry, Limits, LoadStore};
+
+    fn entry(name: &str) -> CatalogueEntry {
+        CatalogueEntry {
+            name: ToolkitName::new(name).unwrap(),
+            tokens: 100,
+            tools: vec![format!("{name}_tool")],
+            guide: None,
+            gated: false,
+        }
+    }
+
+    /// A rig whose set holds the real `load_toolkit`, and a state that holds its store.
+    fn rig(
+        configure: impl FnOnce(Rig) -> Rig,
+    ) -> (ToolDispatcher<()>, Arc<TurnState>, Arc<LoadStore>) {
+        let store = LoadStore::new(
+            Limits {
+                max_loads: 4,
+                budget: 10_000,
+            },
+            0,
+            vec![entry("a"), entry("b")],
+        );
+        let loader = LoadToolkitTool::new(
+            crate::ids::ToolName::new("load_toolkit").unwrap(),
+            Arc::clone(&store),
+            Arc::new(crate::config::Notices::default()),
+            None,
+            "load_skill",
+        );
+        // parallel execution, so the admitted loads wait in a batch while later calls are admitted
+        let dispatcher =
+            configure(Rig::new(ToolSet::new().with(loader)).config(parallel(4))).build();
+        let state = Arc::new(TurnState::new());
+        state.toolkits.set(Arc::clone(&store)).ok();
+        (dispatcher, state, store)
+    }
+
+    fn two_loads() -> Vec<ToolCall> {
+        vec![
+            call("l1", "load_toolkit", json!({"name": "a"})),
+            call("l2", "load_toolkit", json!({"name": "b"})),
+        ]
+    }
+
+    fn nothing_held(store: &LoadStore) {
+        assert_eq!(store.loads(), 0, "the limit is not used up");
+        assert_eq!(store.reserved_tokens(), 0, "the budget is not held");
+        assert!(!store.has_loaded());
+    }
+
+    /// Stops at the second `BeforeTool`, after the first load was admitted and reserved.
+    struct StopSecond(AtomicUsize);
+
+    impl Hook<()> for StopSecond {
+        fn checkpoint<'a>(
+            &'a self,
+            at: Checkpoint,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, HookAction> {
+            let action = if at == Checkpoint::BeforeTool
+                && self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                HookAction::stop("halt", "stop")
+            } else {
+                HookAction::Continue
+            };
+            Box::pin(std::future::ready(action))
+        }
+    }
+
+    #[tokio::test]
+    async fn l19_a_cancelled_turn_reserves_nothing() {
+        let (dispatcher, state, store) = rig(|rig| rig);
+        let cx = turn_context(());
+        cx.cancel().cancel();
+        run_in(
+            &dispatcher,
+            two_loads(),
+            &cx,
+            &ActiveSkills::default(),
+            &state,
+        )
+        .await;
+        nothing_held(&store);
+    }
+
+    #[tokio::test]
+    async fn l19_a_hook_stop_after_an_admitted_load_gives_the_reservation_back() {
+        let (dispatcher, state, store) = rig(|rig| rig.hook(StopSecond(AtomicUsize::new(0))));
+        let step = run_in(
+            &dispatcher,
+            two_loads(),
+            &turn_context(()),
+            &ActiveSkills::default(),
+            &state,
+        )
+        .await;
+        assert_eq!(step.dispatched.exchanges.len(), 2);
+        nothing_held(&store);
+    }
+
+    #[tokio::test]
+    async fn l19_a_load_left_unexecuted_in_a_batch_gives_the_reservation_back() {
+        // the second call asks the approver, which cancels the turn: the first load, admitted and reserved
+        // before it, never starts
+        let cx = turn_context(());
+        let token = cx.cancel().clone();
+        let approver = ApproverFn::<()>::new(move |_request, _cx| {
+            let token = token.clone();
+            async move {
+                token.cancel();
+                ApprovalDecision::approve()
+            }
+        });
+        let (dispatcher, state, store) = rig(|rig| rig.policy(AsksForSecond).approver(approver));
+        run_in(
+            &dispatcher,
+            two_loads(),
+            &cx,
+            &ActiveSkills::default(),
+            &state,
+        )
+        .await;
+        nothing_held(&store);
+    }
+
+    /// Asks about the call `l2` only.
+    struct AsksForSecond;
+
+    impl ToolPolicy<()> for AsksForSecond {
+        fn check<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let verdict = if call.id == "l2" {
+                Verdict::ask("check")
+            } else {
+                Verdict::Allow
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+}

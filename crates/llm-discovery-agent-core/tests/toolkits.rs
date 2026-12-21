@@ -581,6 +581,96 @@ mod rows {
         assert_eq!(tokens, [each, each]);
     }
 
+    /// L17: a load over the budget with nothing loaded says so with the "empty" text; with a toolkit loaded it
+    /// says to continue with the loaded tools.
+    #[tokio::test]
+    async fn l17_over_budget_with_nothing_loaded_and_with_one_loaded() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let probe = with_kits(
+            MockChatModel::new("m"),
+            &["a", "b"],
+            &runs,
+            ToolkitConfig::new(),
+        )
+        .1
+        .build()
+        .unwrap();
+        let each = cost_of(&probe, "a");
+        // room for one toolkit, not two
+        let config = ToolkitConfig::new().with_schema_budget(each + each / 2);
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l_a", "a"), load("l_b", "b")]))
+            .reply(asks(vec![load("l_b2", "b")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["a", "b"], &runs, config);
+        let agent = b.build().unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(answer_to(&requests[1], "l_a").starts_with("Loaded toolkit a."));
+        // in the same step `a` is only reserved, so nothing is loaded yet
+        assert_eq!(
+            answer_to(&requests[1], "l_b"),
+            "toolkit b does not fit the tool space of this model; tell the user it cannot be used here"
+        );
+        assert_eq!(
+            answer_to(&requests[2], "l_b2"),
+            "toolkit b does not fit the tool space left for this model in this turn; continue with the loaded tools, or tell the user what you need"
+        );
+    }
+
+    /// P09: the policy's `check` runs for every call of a toolkit's tool, and for the loader.
+    #[tokio::test]
+    async fn p09_check_runs_for_every_toolkit_tool_call() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l", "alpha")]))
+            .reply(asks(vec![
+                use_tool("u1", "alpha_tool"),
+                use_tool("u2", "alpha_tool"),
+            ]))
+            .reply(said("done"));
+        let (_model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .policy(Counting {
+                seen: Arc::clone(&seen),
+            })
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|name| name.as_str() == "alpha_tool")
+                .count(),
+            2
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|name| name.as_str() == "load_toolkit")
+                .count(),
+            1
+        );
+    }
+
+    /// A policy that records the name of every call it is asked about.
+    struct Counting {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ToolPolicy for Counting {
+        fn check<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            self.seen.lock().unwrap().push(call.name.clone());
+            Box::pin(std::future::ready(Verdict::Allow))
+        }
+    }
+
     #[tokio::test]
     async fn l11_a_toolkit_larger_than_the_room_is_not_catalogued() {
         let runs = Arc::new(AtomicUsize::new(0));

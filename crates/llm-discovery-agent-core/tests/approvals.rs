@@ -11,10 +11,11 @@ mod rows {
 
     use llm_discovery_agent_core::mock::MockChatModel;
     use llm_discovery_agent_core::{
-        AgentEvent, ApprovalDecision, ApproverFn, AskDetail, BoxFuture, ChatResponse, Decision,
-        FnTool, GrantKey, GrantScope, RunContext, Session, SourceTrust, Subject, SubjectAction,
-        Tool, ToolCall, ToolOutput, ToolPolicy, ToolSet, ToolSource, ToolSpec, ToolTraits,
-        TurnContext, TurnInput, Verdict, Warning,
+        AgentConfig, AgentEvent, ApprovalConfig, ApprovalDecision, ApproverFn, AskDetail,
+        BoxFuture, ChatResponse, Decision, FnTool, Grant, GrantKey, GrantScope, RunContext,
+        Session, SourceTrust, Subject, SubjectAction, SubjectKind, Tool, ToolCall, ToolOutput,
+        ToolPolicy, ToolSet, ToolSource, ToolSpec, ToolTraits, TurnContext, TurnInput, Verdict,
+        Warning,
     };
     use serde_json::{Value, json};
 
@@ -432,7 +433,9 @@ mod rows {
         drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
         // the first ask records a grant under the library floor's key and the policy's key; a second turn is
         // covered by the library grant, not by the policy's same-name grant alone
-        assert!(asked.load(Ordering::SeqCst) >= 1);
+        // the policy's own grant (key `app/tool/ext__act`) is live in turn two, and the policy answers `Granted`
+        // with it; the floor of the untrusted tool is not that key, so the call asks again
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
@@ -470,6 +473,193 @@ mod rows {
         drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A policy over the key `app/dir/work`: a live grant for it answers `Granted`, none asks with that subject.
+    /// With `refuse`, it declines every seeded grant.
+    struct Dirs {
+        refuse: bool,
+    }
+
+    fn work_key() -> GrantKey {
+        GrantKey::new("app", "dir", "work").unwrap()
+    }
+
+    impl ToolPolicy for Dirs {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let key = work_key();
+            let verdict = match cx.grants().find(&key, SubjectAction::Read) {
+                Some(grant) => Verdict::granted(grant),
+                None => Verdict::ask_with(
+                    "reads work",
+                    AskDetail::single("read work", Subject::path("work", SubjectAction::Read, key))
+                        .with_scopes(&[GrantScope::Once, GrantScope::Turn, GrantScope::Session]),
+                ),
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+
+        fn accept_grant(&self, _grant: &Grant) -> bool {
+            !self.refuse
+        }
+    }
+
+    fn seed(scope: GrantScope) -> Grant {
+        Grant::seed(
+            work_key(),
+            SubjectAction::Read,
+            scope,
+            "work",
+            SubjectKind::Path,
+        )
+    }
+
+    fn plain_tool(runs: &Arc<AtomicUsize>) -> FnTool<()> {
+        let runs = Arc::clone(runs);
+        FnTool::<()>::new(
+            ToolSpec::new("act", "does a thing", json!({"type": "object"})),
+            move |_: Value, _cx| {
+                let runs = Arc::clone(&runs);
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text("done"))
+                }
+            },
+        )
+        .with_traits(ToolTraits::new().with_untrusted_output(false))
+    }
+
+    /// N06: the seeds of one run take any scope, and cover that run only; the next run asks again.
+    #[tokio::test]
+    async fn n06_run_seeds_of_any_scope_cover_that_run_only() {
+        for scope in [
+            GrantScope::Once,
+            GrantScope::Turn,
+            GrantScope::Session,
+            GrantScope::Always,
+        ] {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let (_model, b) = builder(scripted(vec![
+                asks(vec![act("c1")]),
+                said("one"),
+                asks(vec![act("c2")]),
+                said("two"),
+            ]));
+            let agent = b
+                .tool(plain_tool(&runs))
+                .policy(Dirs { refuse: false })
+                .approver(approver(ApprovalDecision::approve(), &asked))
+                .build()
+                .unwrap();
+            let seeded = TurnInput::text("a").with_grants(vec![seed(scope)]);
+            let events = drain(agent.run(Vec::new(), seeded, RunContext::default())).await;
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Warning(Warning::GrantRefused { .. }))),
+                "{scope:?} was refused"
+            );
+            // a Once seed is held but never answers `Granted`: it is not in the view
+            let expected_asks = usize::from(scope == GrantScope::Once);
+            assert_eq!(asked.load(Ordering::SeqCst), expected_asks, "{scope:?}");
+            drain(agent.run(Vec::new(), TurnInput::text("b"), RunContext::default())).await;
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                expected_asks + 1,
+                "{scope:?}: the next run has no seed"
+            );
+        }
+    }
+
+    /// N06b: a policy that declines a seed gets `Warning::GrantRefused`, and the call asks.
+    #[tokio::test]
+    async fn n06b_a_refused_seed_warns_and_does_not_cover() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, b) = builder(scripted(vec![asks(vec![act("c1")]), said("one")]));
+        let agent = b
+            .tool(plain_tool(&runs))
+            .policy(Dirs { refuse: true })
+            .approver(approver(ApprovalDecision::approve(), &asked))
+            .build()
+            .unwrap();
+        let seeded = TurnInput::text("a").with_grants(vec![seed(GrantScope::Session)]);
+        let events = drain(agent.run(Vec::new(), seeded, RunContext::default())).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Warning(Warning::GrantRefused { .. })))
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// Y16: `ApproveWith` of a floor tool runs the rewritten arguments, and a policy `Ask` over the rewritten
+    /// call records Once grants only: the next call asks again, whatever the approver would have picked.
+    #[tokio::test]
+    async fn y16_approve_with_records_once_grants_only() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, b) = builder(scripted(vec![
+            asks(vec![act("c1")]),
+            asks(vec![act("c2")]),
+            said("done"),
+        ]));
+        let agent = b
+            .tool(plain_tool(&runs))
+            .policy(Dirs { refuse: false })
+            .approver(approver(
+                ApprovalDecision::approve_with(json!({"changed": true})),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        let events =
+            drain(agent.run(Vec::new(), TurnInput::text("go"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        let decisions = exchanges(&events);
+        assert!(
+            decisions
+                .iter()
+                .all(|d| matches!(d, Decision::Rewritten { .. })),
+            "{decisions:?}"
+        );
+    }
+
+    /// Y17: with every grant cap at 0 nothing is held: each call asks.
+    #[tokio::test]
+    async fn y17_caps_of_zero_hold_nothing() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, b) = builder(scripted(vec![
+            asks(vec![act("c1")]),
+            asks(vec![act("c2")]),
+            said("done"),
+        ]));
+        let config = AgentConfig::new().with_approval(
+            ApprovalConfig::default()
+                .with_max_turn_grants(0)
+                .with_max_session_grants(0)
+                .with_max_standing_grants(0),
+        );
+        let agent = b
+            .config(config)
+            .tool(plain_tool(&runs))
+            .policy(Dirs { refuse: false })
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Turn),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        drain(agent.run(Vec::new(), TurnInput::text("go"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// Y15: the approver's request for a floor carries the library's detail, with the scopes on offer.

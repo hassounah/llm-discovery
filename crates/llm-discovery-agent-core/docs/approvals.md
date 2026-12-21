@@ -79,4 +79,60 @@ cap is refused (`GrantRefusal::OverCap`); nothing already held is dropped to mak
 `StandingGrants::PerSession` an Always approval is held in the session's own set, and a run with no session is not
 offered Always at all, so one user's approval never reaches another's.
 
-<!-- STUB(0008): the second half (the approver, events, revocation, untrusted tools) is written in AP2 -->
+## What the approver is asked
+
+A tool marked `requires_approval` (and every tool of an untrusted source) is asked about even when the policy
+allows it. When your policy gives no detail, the library asks about the tool itself: one subject, offering the
+scopes the tool allows (`ToolTraits::max_grant_scope`) that the run can hold. When your policy does give a
+detail, the approver sees yours, checked again: an invalid detail, or one that uses an `agent` key, is replaced
+by a plain ask and the app gets `Warning::DetailRefused`. The library, never the policy, sets `untrusted` and
+`changed` on a subject, last.
+
+The approver answers with `ApprovalDecision`:
+
+- `approve` runs this call and holds nothing.
+- `approve_for(scope)` also records a grant for each subject of the ask. A scope that was not on offer is not
+  refused: the call is approved once and the app gets `Warning::GrantScopeRefused`.
+- `approve_with(arguments)` runs the rewritten call. Your policy sees the rewritten call again; a grant it names
+  covers it, and an ask over it records `Once` grants only, whatever the approver would have picked.
+- `deny(reason)` records nothing.
+
+A `Session` grant needs a `Session`; with none (a run over bare history) it is held for the turn. An `Always`
+grant is saved with the sink first, and held only if it can be: under `StandingGrants::PerSession` a run with no
+session cannot hold one, and the approval counts as `Once`. A cap of 0 holds nothing of that scope.
+
+## Why was I asked?
+
+Three things ask. The policy asked (`Verdict::Ask`). The tool is marked, or its source is untrusted, so the floor
+asks whatever the policy says. Or the policy named a grant that is gone: a `Granted` is checked by id and by key
+against the grants that are live now, and a stale one becomes an ask with the reason "the earlier approval is no
+longer valid". The ask carries the reason text in `ApprovalRequest::reason`.
+
+The floor of a tool is lifted only by a grant of that tool's **own** key. A grant your policy recorded under its
+own key does not lift it, even for a tool of the same name. For a tool of an untrusted source the key includes a
+digest of its definition (name, description and parameters), so an approval covers that definition only: if the
+source changes the tool, it is asked again, and the old grants of it are removed when the new one is approved
+for a wider scope (`AgentEvent::GrantRevoked` with `RevokeReason::Rekeyed`). A tool the library could not pin to a
+definition is asked every time, and offered `Once` only.
+
+## Events and labels
+
+`AgentEvent::GrantRecorded` follows every recorded grant, `GrantRevoked` every one that left a set (a cap drop,
+a re-key, a revocation), each with whether the sink was told (`saved`). Show a scope to a person with
+`GrantScope::label()`, which is the same text everywhere.
+
+With `redact_content` on, the approver gets the raw label and covers of each subject, which it needs to decide,
+and a scrubbed summary. The copies that leave in events (`ApprovalRequested`, `GrantRecorded`, `GrantRevoked`)
+have the summary, label and covers scrubbed. A grant's **key is never scrubbed**, because it is what a grant
+matches on: keep secrets out of keys. The grant held in memory keeps its raw label.
+
+## Seeds, sessions and a run
+
+`TurnInput::with_grants` seeds one run. A run seed may have any scope, `Once` included, and it covers that run
+only: it is held in the turn's own set and is never handed to the sink or to the next run. A `Once` seed is held
+but never shows in `TurnContext::grants()`, so it never answers `Granted`. Each refusal is reported as
+`Warning::GrantRefused` with a fixed text that names the field. Seeds for a session go in with
+`Agent::seed_session_grants`, and standing ones with `AgentBuilder::grants`.
+
+A `Session` object holds its own grants, shared by its clones. Use the same object across the turns of one
+conversation; opening a second object for the same id starts with none.
