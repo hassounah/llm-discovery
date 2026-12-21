@@ -606,6 +606,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
             &self.inner.pool,
             &self.inner.tools,
             &self.inner.toolkits,
+            &self.inner.skills,
             &self.inner.config,
         )
     }
@@ -1115,7 +1116,13 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                 .into());
             }
         }
-        warn_toolkits_too_large(&self.pool, &self.tools, &self.toolkits, &self.config);
+        warn_toolkits_too_large(
+            &self.pool,
+            &self.tools,
+            &self.toolkits,
+            &self.skills,
+            &self.config,
+        );
         let registered_names: Vec<ToolkitName> =
             self.toolkits.iter().map(|kit| kit.name().clone()).collect();
         let (standing, import) =
@@ -1236,6 +1243,20 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         for (name, owner) in meta {
             if let Some(first) = owners.insert(name.to_owned(), owner.to_owned()) {
                 return Err(duplicate_tool(name, &first, owner));
+            }
+            // a toolkit meta name may not look like a tool of a source either (the skill loader is checked by
+            // the tool set)
+            if name != skill_loader
+                && let Some(entry) = self.tools.sources.iter().find(|s| {
+                    name.strip_prefix(s.prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with("__"))
+                })
+            {
+                return Err(duplicate_tool(
+                    name,
+                    &format!("the source '{}'", entry.prefix),
+                    owner,
+                ));
             }
         }
         for tool in &self.tools.tools {
@@ -1495,13 +1516,18 @@ fn costs_for_default_slot<C: Send + Sync + 'static>(
     pool: &ModelPool,
     tools: &ToolSet<C>,
     toolkits: &[Toolkit<C>],
+    skills: &[SkillSet],
     config: &AgentConfig,
 ) -> Vec<ToolkitCost> {
     if toolkits.is_empty() {
         return Vec::new();
     }
     let window = pool.slots().first().and_then(budget::known_window);
-    budget::toolkit_costs(tools, toolkits, &config.toolkits, window)
+    let skill_loader = skills
+        .iter()
+        .any(|set| !set.is_empty())
+        .then(|| config.skills.tool_name.as_str());
+    budget::toolkit_costs(tools, toolkits, &config.toolkits, window, skill_loader)
 }
 
 /// Logs a toolkit whose schemas cost more than the room, when the default slot's window is known (D257).
@@ -1509,9 +1535,10 @@ fn warn_toolkits_too_large<C: Send + Sync + 'static>(
     pool: &ModelPool,
     tools: &ToolSet<C>,
     toolkits: &[Toolkit<C>],
+    skills: &[SkillSet],
     config: &AgentConfig,
 ) {
-    for cost in costs_for_default_slot(pool, tools, toolkits, config) {
+    for cost in costs_for_default_slot(pool, tools, toolkits, skills, config) {
         if let Some(room) = cost.room
             && cost.tokens > room
         {

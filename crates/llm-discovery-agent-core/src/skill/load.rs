@@ -271,23 +271,28 @@ impl LoadSkillTool {
     }
 }
 
+/// The spec of the skill loader under `name`. The schema budget counts it, so the toolkit costs use it too.
+pub(crate) fn load_skill_spec(name: &str) -> ToolSpec {
+    ToolSpec::new(
+        name,
+        "Load the full instructions of a skill from the skills catalogue.",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The name of the skill, as listed in the skills catalogue."
+                }
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 impl<C> Tool<C> for LoadSkillTool {
     fn spec(&self) -> ToolSpec {
-        ToolSpec::new(
-            self.name.as_str(),
-            "Load the full instructions of a skill from the skills catalogue.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "The name of the skill, as listed in the skills catalogue."
-                    }
-                },
-                "required": ["name"],
-                "additionalProperties": false
-            }),
-        )
+        load_skill_spec(self.name.as_str())
     }
 
     fn traits(&self) -> ToolTraits {

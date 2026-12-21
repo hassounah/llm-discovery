@@ -191,6 +191,29 @@ pub mod rows {
             vec![kit("git", &["x__log"])],
         );
         assert!(error.reason.contains("the source 'x'"), "{}", error.reason);
+        // a toolkit meta tool named like a tool of a source
+        for config in [
+            ToolkitConfig::new().with_loader_name(ToolName::new("web__load").unwrap()),
+            ToolkitConfig::new().with_search_name(ToolName::new("web__find").unwrap()),
+        ] {
+            let error = config_error(
+                Agent::builder(mock_pool())
+                    .config(AgentConfig::new().with_toolkits(config))
+                    .tools(ToolSet::new().with_source(
+                        "web",
+                        NoSource,
+                        crate::tool::SourceTrust::Trusted,
+                    ))
+                    .toolkit(kit("git", &["log"]))
+                    .build(),
+            );
+            assert_eq!(error.option, "toolkits");
+            assert!(
+                error.reason.contains("the source 'web'"),
+                "{}",
+                error.reason
+            );
+        }
         // the meta tool names
         for meta in ["load_toolkit", "find_tools", "load_skill"] {
             let error = build(ToolSet::new(), vec![kit("git", &[meta])]);

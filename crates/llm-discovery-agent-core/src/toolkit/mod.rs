@@ -144,7 +144,8 @@ impl<C: Send + Sync + 'static> Toolkit<C> {
         self
     }
 
-    /// Adds a tool.
+    /// Adds a tool. The name in its `spec()` must stay the same after `build()`: the build checks the names once,
+    /// and the catalogue and the dispatcher rely on them.
     #[must_use]
     pub fn tool(self, tool: impl Tool<C> + 'static) -> Self {
         self.tool_arc(Arc::new(tool))

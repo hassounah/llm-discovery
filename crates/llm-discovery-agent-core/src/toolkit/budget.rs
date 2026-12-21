@@ -7,6 +7,7 @@ use super::config::ToolkitConfig;
 use super::load::{find_tools_spec, load_toolkit_spec};
 use super::{Toolkit, ToolkitCost};
 use crate::pool::ModelSlot;
+use crate::skill::load_skill_spec;
 use crate::tool::{Tool, ToolSet};
 
 /// The tokens one tool spec costs, counted as a request that holds only that spec (§3.9). With the `context`
@@ -48,19 +49,22 @@ pub(crate) fn effective_budget(config: &ToolkitConfig, window: u64) -> u64 {
 }
 
 /// The schema cost of every registered toolkit, in registration order (UX-H5). `window` is the default slot's
-/// window, when known. The room is the effective budget less the base tools and the two meta tools; without a
-/// known window, the room is `None`.
+/// window, when known. The room is the effective budget less the base tools, the two toolkit meta tools and,
+/// when the agent has skills (`skill_loader` is its tool name), the skill loader; without a known window, the
+/// room is `None`.
 pub(crate) fn toolkit_costs<C: Send + Sync + 'static>(
     base: &ToolSet<C>,
     toolkits: &[Toolkit<C>],
     config: &ToolkitConfig,
     window: Option<u64>,
+    skill_loader: Option<&str>,
 ) -> Vec<ToolkitCost> {
     let fixed: u64 = base
         .tools
         .iter()
         .map(|tool| spec_tokens(&tool.spec()))
         .sum::<u64>()
+        .saturating_add(skill_loader.map_or(0, |name| spec_tokens(&load_skill_spec(name))))
         .saturating_add(spec_tokens(&load_toolkit_spec(&config.loader_name, None)))
         .saturating_add(spec_tokens(&find_tools_spec(&config.search_name)));
     let room = window.map(|window| effective_budget(config, window).saturating_sub(fixed));
@@ -137,14 +141,17 @@ mod tests {
             .tool(tool("diff", "Show a diff"));
         let config = ToolkitConfig::default();
         let base = ToolSet::<()>::new();
-        let none = toolkit_costs(&base, std::slice::from_ref(&kit), &config, None);
+        let none = toolkit_costs(&base, std::slice::from_ref(&kit), &config, None, None);
         assert_eq!(none.len(), 1);
         assert_eq!(none[0].name, ToolkitName::new("git").unwrap());
         assert_eq!(none[0].room, None);
         let expected = spec_tokens(&tool("log", "Show the log").spec())
             + spec_tokens(&tool("diff", "Show a diff").spec());
         assert_eq!(none[0].tokens, expected);
-        let known = toolkit_costs(&base, &[kit], &config, Some(4096));
+        let known = toolkit_costs(&base, std::slice::from_ref(&kit), &config, Some(4096), None);
         assert!(known[0].room.is_some_and(|room| room < 1228));
+        // the skill loader is a fixed cost too, so it takes room
+        let with_skills = toolkit_costs(&base, &[kit], &config, Some(4096), Some("load_skill"));
+        assert!(with_skills[0].room < known[0].room);
     }
 }

@@ -35,7 +35,6 @@ pub(crate) enum ToolOrigin {
         trust: SourceTrust,
     },
     /// Registered in a toolkit the model loaded (D171). It runs under the toolkit's own name for trust.
-    #[allow(dead_code)] // STUB(0008): A2 builds it in `prepare_all`
     Toolkit {
         /// The toolkit that holds the tool.
         name: ToolkitName,
