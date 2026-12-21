@@ -9,17 +9,22 @@
 mod common;
 
 mod rows {
+    use std::collections::VecDeque;
     use std::fs;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
-    use llm_discovery_agent_core::fs_tools::{FsAccess, FsLimits};
+    use llm_discovery_agent_core::fs_sandbox::{Access, AllowedEntry, CanonicalDir, Sandbox};
+    use llm_discovery_agent_core::fs_tools::{FsAccess, FsLimits, entry_of};
     use llm_discovery_agent_core::mock::MockChatModel;
     use llm_discovery_agent_core::{
-        Agent, AgentConfig, AgentEvent, BoxFuture, CancelReason, ChatRequest, Message, ToolCall,
-        ToolOutput, ToolPolicy, ToolProgress, ToolSpec, ToolkitConfig, ToolkitName, TurnContext,
-        Verdict,
+        Agent, AgentBuilder, AgentConfig, AgentEvent, AllowAll, ApprovalDecision, ApproverFn,
+        BoxFuture, CancelReason, ChatRequest, ChatResponse, FileStore, FnTool, Grant, GrantKey,
+        GrantRefusal, GrantScope, GrantSink, GrantSinkError, HistoryStore, Message, RunContext,
+        Session, SessionId, SinkContext, SubjectAction, SubjectKind, ToolCall, ToolOutput,
+        ToolPolicy, ToolProgress, ToolSpec, ToolTraits, ToolkitConfig, ToolkitName, TurnContext,
+        TurnInput, Verdict, Warning,
     };
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -665,5 +670,713 @@ mod rows {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!finished.contains("[matched"), "{finished}");
+    }
+
+    // B4: the policy, the grants and the store protection ----------------------------------------------------
+
+    /// The reply script of a model: for each turn, load the toolkit, then one reply per step, then a final word.
+    fn script(turns: Vec<Vec<Vec<ToolCall>>>) -> Vec<ChatResponse> {
+        let mut replies = Vec::new();
+        for steps in turns {
+            replies.push(asks(vec![ToolCall::new(
+                "load",
+                "load_toolkit",
+                json!({"name": "fs"}),
+            )]));
+            replies.extend(steps.into_iter().map(asks));
+            replies.push(said("done"));
+        }
+        replies
+    }
+
+    fn scripted(replies: Vec<ChatResponse>) -> MockChatModel {
+        replies
+            .into_iter()
+            .fold(MockChatModel::new("m"), |model, reply| model.reply(reply))
+    }
+
+    fn read(id: &str, path: &str) -> ToolCall {
+        ToolCall::new(id, "read_file", json!({ "path": path }))
+    }
+
+    /// An approver that answers with `decisions` in order and counts its questions.
+    fn answering(decisions: Vec<ApprovalDecision>, asked: &Arc<AtomicUsize>) -> ApproverFn<()> {
+        let queue = Arc::new(Mutex::new(VecDeque::from(decisions)));
+        let asked = Arc::clone(asked);
+        ApproverFn::<()>::new(move |_request, _cx| {
+            let queue = Arc::clone(&queue);
+            let asked = Arc::clone(&asked);
+            async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                queue
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| ApprovalDecision::deny("no more answers"))
+            }
+        })
+    }
+
+    /// A sink that keeps what it is given.
+    #[derive(Clone, Default)]
+    struct Rec(Arc<Mutex<Vec<Grant>>>);
+
+    impl Rec {
+        fn grants(&self) -> Vec<Grant> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl GrantSink for Rec {
+        fn save<'a>(
+            &'a self,
+            grant: &'a Grant,
+            _cx: &'a SinkContext,
+        ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
+            self.0.lock().unwrap().push(grant.clone());
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    /// The model-facing answer to call `id`, read from the last request.
+    fn answer(model: &MockChatModel, id: &str) -> String {
+        let requests = model.requests();
+        unfence(&answer_to(requests.last().unwrap(), id))
+    }
+
+    /// A session on a `FileStore` at `dir` (the store makes the folder itself).
+    async fn file_session_at(dir: &Path, id: &str) -> Session {
+        let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(dir).build().unwrap());
+        Session::open_or_create(store, SessionId::new(id).unwrap())
+            .await
+            .unwrap()
+            .session
+    }
+
+    async fn turn(agent: &Agent<()>, session: &Session, text: &str) -> Vec<AgentEvent> {
+        drain(agent.run_in(session, TurnInput::text(text), RunContext::default())).await
+    }
+
+    /// The text of every file under `root`.
+    fn store_text(root: &Path) -> String {
+        let mut text = String::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    text.push_str(&String::from_utf8_lossy(&fs::read(&path).unwrap()));
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    /// The first file under `dir`.
+    fn first_file(dir: &Path) -> std::path::PathBuf {
+        let mut pending = vec![dir.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    return path;
+                }
+            }
+        }
+        panic!("no file under {}", dir.display());
+    }
+
+    /// A temp tree where a wide grant is possible (under the build's own folder, not `/tmp`): a read-write `root`
+    /// with `src/a.rs`, and a folder `other` outside it, and the real install on an agent.
+    struct Real {
+        _tmp: TempDir,
+        top: std::path::PathBuf,
+        root: std::path::PathBuf,
+        other: std::path::PathBuf,
+        access: FsAccess,
+    }
+
+    impl Real {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            let top = fs::canonicalize(tmp.path()).unwrap();
+            let root = top.join("root");
+            let other = top.join("other");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(other.join("sub")).unwrap();
+            fs::write(root.join("src/a.rs"), "fn main() {}").unwrap();
+            fs::write(other.join("a.txt"), "alpha").unwrap();
+            fs::write(other.join("sub/b.txt"), "bravo").unwrap();
+            fs::write(other.join(".env"), "K=V").unwrap();
+            let access = FsAccess::new(Sandbox::for_dir(&root, Access::ReadWrite).unwrap());
+            Self {
+                _tmp: tmp,
+                top,
+                root,
+                other,
+                access,
+            }
+        }
+
+        fn other(&self, rel: &str) -> String {
+            self.other.join(rel).to_str().unwrap().to_owned()
+        }
+
+        /// The agent with the one-call install, an approver, and a sink when given.
+        fn agent(
+            &self,
+            replies: Vec<ChatResponse>,
+            approver: ApproverFn<()>,
+            sink: Option<&Rec>,
+        ) -> (Agent<()>, Arc<MockChatModel>) {
+            let (model, b) = builder(scripted(replies));
+            let mut b = b.fs_tools(self.access.clone()).approver(approver).config(
+                AgentConfig::new()
+                    .with_toolkits(ToolkitConfig::new().with_schema_budget(1_000_000)),
+            );
+            if let Some(sink) = sink {
+                b = b.grant_sink(sink.clone());
+            }
+            (b.build().unwrap(), model)
+        }
+    }
+
+    /// A10 (install): standing seeds on home and on `/` are refused by the install's policy (`NotEligible`), one on
+    /// a project folder below home is held; run seeds on `/` and on home are refused with a warning.
+    #[tokio::test]
+    async fn a10i_seeds_on_home_and_on_root_are_refused_by_the_install() {
+        let real = Real::new();
+        // home is the folder that holds root and other
+        let anchor = CanonicalDir::new(&real.root).unwrap();
+        let sandbox = Sandbox::builder(anchor.clone())
+            .entry(AllowedEntry::new(anchor, Access::ReadWrite))
+            .home(&real.top)
+            .no_protected_dirs()
+            .build()
+            .unwrap();
+        let access = FsAccess::new(sandbox);
+        let seed = |dir: &str, scope: GrantScope| {
+            Grant::seed(
+                GrantKey::new("fs", "dir", dir).unwrap(),
+                SubjectAction::Read,
+                scope,
+                "x",
+                SubjectKind::Path,
+            )
+        };
+        let home = real.top.to_str().unwrap().to_owned();
+        let project = real.other.to_str().unwrap().to_owned();
+        let (_model, b) = builder(MockChatModel::new("m").reply(said("ok")));
+        let agent = b
+            .policy(AllowAll)
+            .fs_tools(access)
+            .grants([
+                seed(&home, GrantScope::Always),
+                seed(&project, GrantScope::Always),
+            ])
+            .build()
+            .unwrap();
+        let import = agent.standing_import();
+        assert_eq!(import.accepted.len(), 1);
+        assert_eq!(import.refused.len(), 1);
+        assert_eq!(import.refused[0].reason, GrantRefusal::NotEligible);
+
+        let input = TurnInput::text("go").with_grants(vec![
+            seed("/", GrantScope::Session),
+            seed(&home, GrantScope::Turn),
+        ]);
+        let events = drain(agent.run_in(&Session::transient(), input, RunContext::default())).await;
+        let refused = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Warning(Warning::GrantRefused { .. })))
+            .count();
+        assert_eq!(refused, 2, "{events:?}");
+    }
+
+    /// A06: `approve()` reads through a Once grant, and the same read asks again.
+    #[tokio::test]
+    async fn a06_approve_once_reads_and_a_second_call_asks_again() {
+        let real = Real::new();
+        let path = real.other("a.txt");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let replies = script(vec![vec![vec![read("r1", &path)], vec![read("r2", &path)]]]);
+        let approver = answering(vec![ApprovalDecision::approve(); 2], &asked);
+        let (agent, model) = real.agent(replies, approver, None);
+        drain(agent.ask("go")).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        for id in ["r1", "r2"] {
+            assert!(answer(&model, id).contains("alpha"), "{id}");
+        }
+    }
+
+    /// A05: `ApproveWith` that moves the call to another folder asks again for that folder, and reads there only.
+    #[tokio::test]
+    async fn a05_approve_with_a_changed_path_gets_a_once_grant_for_the_new_folder_only() {
+        let real = Real::new();
+        let third = real.top.join("third");
+        fs::create_dir(&third).unwrap();
+        fs::write(third.join("c.txt"), "charlie").unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let moved = ApprovalDecision::approve_with(json!({"path": third.join("c.txt")}));
+        let approver = answering(vec![moved, ApprovalDecision::approve()], &asked);
+        let replies = script(vec![vec![vec![read("r1", &real.other("a.txt"))]]]);
+        let (agent, model) = real.agent(replies, approver, None);
+        drain(agent.ask("go")).await;
+        // the dispatcher re-checks the policy on the rewritten arguments and grants Once for that subject
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let text = answer(&model, "r1");
+        assert!(
+            text.contains("charlie") && !text.contains("alpha"),
+            "{text}"
+        );
+    }
+
+    /// A07: `approve_for(Turn)` covers a folder below, in this turn only.
+    #[tokio::test]
+    async fn a07_a_turn_grant_covers_the_folders_below_for_this_turn_only() {
+        let real = Real::new();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let replies = script(vec![
+            vec![
+                vec![ToolCall::new(
+                    "l1",
+                    "list_files",
+                    json!({"path": real.other("")}),
+                )],
+                vec![read("r1", &real.other("sub/b.txt"))],
+            ],
+            vec![vec![read("r2", &real.other("a.txt"))]],
+        ]);
+        let decisions = vec![ApprovalDecision::approve_for(GrantScope::Turn); 2];
+        let (agent, model) = real.agent(replies, answering(decisions, &asked), None);
+        let session = Session::transient();
+        turn(&agent, &session, "one").await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(answer(&model, "r1").contains("bravo"));
+        turn(&agent, &session, "two").await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(answer(&model, "r2").contains("alpha"));
+    }
+
+    /// A08: a Session grant holds in the same `Session` object, not after a reopen, and again when the sink's copy
+    /// is seeded; the session file holds no trace of it.
+    #[tokio::test]
+    async fn a08_a_session_grant_holds_until_the_session_is_reopened_and_comes_back_with_the_seed()
+    {
+        let real = Real::new();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let sink = Rec::default();
+        let a = real.other("a.txt");
+        let replies = script(vec![
+            vec![vec![read("r1", &a)]],
+            vec![vec![read("r2", &real.other("sub/b.txt"))]],
+            vec![vec![read("r3", &a)]],
+            vec![vec![read("r4", &a)]],
+        ]);
+        let decisions = vec![
+            ApprovalDecision::approve_for(GrantScope::Session),
+            ApprovalDecision::approve(),
+        ];
+        let (agent, model) = real.agent(replies, answering(decisions, &asked), Some(&sink));
+        let dir = real.top.join("sessions");
+        let session = file_session_at(&dir, "s08").await;
+        turn(&agent, &session, "one").await;
+        turn(&agent, &session, "two").await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(answer(&model, "r2").contains("bravo"));
+        assert_eq!(sink.grants().len(), 1);
+        let text = store_text(&dir);
+        assert!(text.contains("\"two\""), "the scan reads the records");
+        assert!(!text.contains("fs/dir:"), "an encoded key is in the file");
+        assert!(!text.contains("\"grants\""), "a grant field is in the file");
+
+        drop(session);
+        let reopened = file_session_at(&dir, "s08").await;
+        turn(&agent, &reopened, "three").await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "a reopened session asks");
+        let imported = agent.seed_session_grants(&reopened, sink.grants());
+        assert_eq!(imported.accepted.len(), 1);
+        assert!(imported.accepted[0].id() != sink.grants()[0].id());
+        turn(&agent, &reopened, "four").await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the seed is granted");
+        assert!(answer(&model, "r4").contains("alpha"));
+    }
+
+    /// A09: `approve_for(Always)` gives the sink one `fs/dir` grant per action, and `entry_of` reads each.
+    #[tokio::test]
+    async fn a09_an_always_grant_reaches_the_sink_and_entry_of_reads_it() {
+        let real = Real::new();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let sink = Rec::default();
+        let write = ToolCall::new(
+            "w1",
+            "write_file",
+            json!({"path": real.other("new.txt"), "content": "fresh"}),
+        );
+        let replies = script(vec![vec![
+            vec![read("r1", &real.other("a.txt"))],
+            vec![write],
+        ]]);
+        let decisions = vec![ApprovalDecision::approve_for(GrantScope::Always); 2];
+        let (agent, _model) = real.agent(replies, answering(decisions, &asked), Some(&sink));
+        drain(agent.ask("go")).await;
+        let grants = sink.grants();
+        assert_eq!(grants.len(), 2);
+        let (dir, access) = entry_of(&grants[0]).unwrap();
+        assert_eq!(
+            (dir.as_path(), access),
+            (real.other.as_path(), Access::Read)
+        );
+        let (dir, access) = entry_of(&grants[1]).unwrap();
+        assert_eq!(
+            (dir.as_path(), access),
+            (real.other.as_path(), Access::ReadWrite)
+        );
+        assert_eq!(
+            fs::read_to_string(real.other.join("new.txt")).unwrap(),
+            "fresh"
+        );
+    }
+
+    /// A13: a secret under a folder with a Session grant is refused with the sandbox's text and never asked.
+    #[tokio::test]
+    async fn a13_a_secret_under_a_granted_folder_is_refused_and_not_asked() {
+        let real = Real::new();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let env = real.other(".env");
+        let replies = script(vec![vec![
+            vec![read("r1", &real.other("a.txt"))],
+            vec![read("r2", &env)],
+        ]]);
+        let decisions = vec![ApprovalDecision::approve_for(GrantScope::Session)];
+        let (agent, model) = real.agent(replies, answering(decisions, &asked), None);
+        drain(agent.ask("go")).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let want = real
+            .access
+            .sandbox()
+            .check(&env, Access::Read)
+            .unwrap_err()
+            .to_string();
+        let text = answer(&model, "r2");
+        assert!(text.contains(&want), "{text}");
+        assert!(!text.contains("K=V"));
+    }
+
+    /// A15: a denied call carries the sandbox's own error text, with no list of the allowed folders.
+    #[tokio::test]
+    async fn a15_a_denied_call_carries_the_sandbox_text_and_no_entry_list() {
+        let real = Real::new();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let env = real.root.join(".env");
+        std::fs::write(&env, "K=V").unwrap();
+        let env = env.to_str().unwrap().to_owned();
+        let replies = script(vec![vec![vec![read("r1", &env)]]]);
+        let (agent, model) = real.agent(replies, answering(Vec::new(), &asked), None);
+        drain(agent.ask("go")).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        let want = real
+            .access
+            .sandbox()
+            .check(&env, Access::Read)
+            .unwrap_err()
+            .to_string();
+        let text = answer(&model, "r1");
+        assert!(text.contains(&want), "{text}");
+        assert!(!text.contains("K=V"));
+        let other = real.other("");
+        assert!(!text.contains(other.as_str()), "{text}");
+    }
+
+    /// F65: `find_files` outside the allowed folders asks once for the root; the walk then runs on it.
+    #[tokio::test]
+    async fn f65_find_files_outside_asks_once_for_the_root() {
+        let real = Real::new();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let find = ToolCall::new(
+            "f1",
+            "find_files",
+            json!({"path": real.other(""), "glob": "*.txt"}),
+        );
+        let replies = script(vec![vec![vec![find]]]);
+        let approver = answering(vec![ApprovalDecision::approve()], &asked);
+        let (agent, model) = real.agent(replies, approver, None);
+        drain(agent.ask("go")).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let text = answer(&model, "f1");
+        assert!(text.contains("a.txt") && text.contains("b.txt"), "{text}");
+    }
+
+    /// A14b: the target is reached through a link in the parent, so its canonical form differs from the argument;
+    /// neither that form nor the encoded key is in the records or in what the model reads next.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a14b_the_canonical_folder_and_the_key_stay_out_of_records_and_requests() {
+        let real = Real::new();
+        std::os::unix::fs::symlink(&real.other, real.top.join("alias")).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let via = real.top.join("alias").join("a.txt");
+        let replies = script(vec![vec![vec![read("r1", via.to_str().unwrap())]]]);
+        let decisions = vec![ApprovalDecision::approve_for(GrantScope::Session)];
+        let (agent, model) = real.agent(replies, answering(decisions, &asked), None);
+        let dir = real.top.join("sessions");
+        let session = file_session_at(&dir, "s14b").await;
+        turn(&agent, &session, "go").await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let canonical = real.other.to_str().unwrap();
+        let text = store_text(&dir);
+        assert!(text.contains("\"go\""), "the scan reads the records");
+        assert!(!text.contains(canonical) && !text.contains("fs/dir:"));
+        let requests = format!("{:?}", model.requests());
+        assert!(
+            !requests.contains("fs/dir:"),
+            "an encoded key reached the model"
+        );
+        assert!(
+            !requests.contains(canonical),
+            "the canonical folder reached the model"
+        );
+    }
+
+    /// A22: with the one-call install the session store is protected from the first turn; reading, writing and
+    /// editing a session file are refused. Without it (the toolkit and a policy by hand) the write succeeds,
+    /// which is why the install protects the store.
+    #[tokio::test]
+    async fn a22_the_session_store_inside_the_anchor_is_protected_by_the_install() {
+        let real = Real::new();
+        let dir = real.root.join("sessions");
+        let session = file_session_at(&dir, "s22").await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let approver = || answering(Vec::new(), &asked);
+
+        // the first turn creates the files, and is already protected
+        let replies = script(vec![vec![], vec![]]);
+        let (agent, _model) = real.agent(replies, approver(), None);
+        turn(&agent, &session, "first").await;
+        let file = first_file(&dir);
+        let rel = file
+            .strip_prefix(&real.root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let evil = "sessions/evil.txt";
+        let calls = vec![
+            ToolCall::new("w1", "write_file", json!({"path": evil, "content": "x"})),
+            ToolCall::new(
+                "e1",
+                "edit_file",
+                json!({"path": rel, "old": "{", "new": "["}),
+            ),
+            read("r1", &rel),
+        ];
+        let replies = script(vec![vec![calls.clone()]]);
+        let (agent, model) = real.agent(replies, approver(), None);
+        turn(&agent, &session, "second").await;
+        let guarded = real.access.sandbox().with_protected(&dir).unwrap();
+        for (id, need, path) in [
+            ("w1", Access::ReadWrite, evil),
+            ("e1", Access::ReadWrite, rel.as_str()),
+            ("r1", Access::Read, rel.as_str()),
+        ] {
+            let want = guarded.check(path, need).unwrap_err().to_string();
+            assert!(
+                answer(&model, id).contains(&want),
+                "{id}: {}",
+                answer(&model, id)
+            );
+        }
+        assert!(!real.root.join(evil).exists());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        // by hand, with no `protect`: the same write goes through
+        let bare = Real::new();
+        let dir = bare.root.join("sessions");
+        let session = file_session_at(&dir, "s22b").await;
+        let model = scripted(script(vec![vec![vec![ToolCall::new(
+            "w1",
+            "write_file",
+            json!({"path": evil, "content": "x"}),
+        )]]]));
+        let (model, b) = builder(model);
+        let agent = b
+            .toolkit(bare.access.toolkit::<()>())
+            .policy(Open)
+            .config(
+                AgentConfig::new()
+                    .with_toolkits(ToolkitConfig::new().with_schema_budget(1_000_000)),
+            )
+            .build()
+            .unwrap();
+        turn(&agent, &session, "go").await;
+        assert!(bare.root.join(evil).exists(), "{}", answer(&model, "w1"));
+    }
+
+    /// A26: two stores inside the anchor, on one agent: each is protected, and the second does not undo the first.
+    #[tokio::test]
+    async fn a26_two_stores_on_one_agent_are_both_protected() {
+        let real = Real::new();
+        let (one, two) = (real.root.join("s1"), real.root.join("s2"));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let calls = |id: &str| {
+            vec![
+                ToolCall::new(
+                    format!("{id}1"),
+                    "write_file",
+                    json!({"path": "s1/evil.txt", "content": "x"}),
+                ),
+                ToolCall::new(
+                    format!("{id}2"),
+                    "write_file",
+                    json!({"path": "s2/evil.txt", "content": "x"}),
+                ),
+            ]
+        };
+        // the first two turns only protect their stores; the third tries both
+        let replies = script(vec![vec![], vec![], vec![calls("c")]]);
+        let (agent, model) = real.agent(replies, answering(Vec::new(), &asked), None);
+        let session_one = file_session_at(&one, "a").await;
+        let session_two = file_session_at(&two, "b").await;
+        turn(&agent, &session_one, "a").await;
+        turn(&agent, &session_two, "b").await;
+        turn(&agent, &session_one, "c").await;
+        let requests = model.requests();
+        let last = requests.last().unwrap();
+        for (id, rel) in [("c1", "s1/evil.txt"), ("c2", "s2/evil.txt")] {
+            let text = unfence(&answer_to(last, id));
+            let want = real
+                .access
+                .sandbox()
+                .check(rel, Access::ReadWrite)
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains(&want), "{id}: {text}");
+            assert!(
+                !text.contains("created") && !text.contains("replaced"),
+                "{id}: {text}"
+            );
+        }
+        assert!(!one.join("evil.txt").exists() && !two.join("evil.txt").exists());
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "a protected path is refused, not asked"
+        );
+    }
+
+    // K rows ----------------------------------------------------------------------------------------------
+
+    /// The text of the error `b.build()` gives; the build must fail.
+    fn failure(b: AgentBuilder<()>) -> String {
+        match b.build() {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("the build should fail"),
+        }
+    }
+
+    /// K10b: `fs_tools` then `policy` replaces the wrap, and `build()` names the fix; `policy` then `fs_tools`
+    /// builds.
+    #[tokio::test]
+    async fn k10b_a_policy_set_after_the_install_is_a_build_error() {
+        let real = Real::new();
+        let (_model, b) = builder(MockChatModel::new("m"));
+        let text = failure(b.fs_tools(real.access.clone()).policy(AllowAll));
+        assert!(
+            text.contains("'fs'") && text.contains("AgentBuilder::fs_tools"),
+            "{text}"
+        );
+        let (_model, b) = builder(MockChatModel::new("m"));
+        assert!(
+            b.policy(AllowAll)
+                .fs_tools(real.access.clone())
+                .build()
+                .is_ok()
+        );
+    }
+
+    /// K11: the policy given before the install is the fallback: it sees the calls that are not fs calls.
+    #[tokio::test]
+    async fn k11_the_earlier_policy_becomes_the_fallback_and_sees_only_other_calls() {
+        struct Counting(Arc<Mutex<Vec<String>>>);
+
+        impl ToolPolicy<()> for Counting {
+            fn check<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+                spec: &'a ToolSpec,
+                _cx: &'a TurnContext<()>,
+            ) -> BoxFuture<'a, Verdict> {
+                self.0.lock().unwrap().push(spec.name.as_str().to_owned());
+                Box::pin(std::future::ready(Verdict::Allow))
+            }
+        }
+
+        let real = Real::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&runs);
+        let ping = FnTool::<()>::new(
+            ToolSpec::new("ping", "pings", json!({"type": "object"})),
+            move |_: Value, _cx| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text("pong"))
+                }
+            },
+        )
+        .with_traits(ToolTraits::new().with_untrusted_output(false));
+        let replies = script(vec![vec![vec![
+            ToolCall::new("p1", "ping", json!({})),
+            read("r1", "src/a.rs"),
+        ]]]);
+        let (model, b) = builder(scripted(replies));
+        let agent = b
+            .tool(ping)
+            .policy(Counting(Arc::clone(&seen)))
+            .fs_tools(real.access.clone())
+            .config(
+                AgentConfig::new()
+                    .with_toolkits(ToolkitConfig::new().with_schema_budget(1_000_000)),
+            )
+            .build()
+            .unwrap();
+        drain(agent.ask("go")).await;
+        assert!(answer(&model, "r1").contains("fn main"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|name| name == "ping"), "{seen:?}");
+        assert!(seen.iter().all(|name| name != "read_file"), "{seen:?}");
+    }
+
+    /// K13: installing twice is the duplicate-toolkit error, naming `fs`.
+    #[tokio::test]
+    async fn k13_installing_twice_is_a_duplicate_toolkit_error() {
+        let real = Real::new();
+        let (_model, b) = builder(MockChatModel::new("m"));
+        let text = failure(
+            b.fs_tools(real.access.clone())
+                .fs_tools(real.access.clone()),
+        );
+        assert!(text.contains("'fs'"), "{text}");
+    }
+
+    /// B4: a tool of another source that takes the name of an fs tool is a build error, so the policy's name list
+    /// can only ever name the toolkit's own tools.
+    #[tokio::test]
+    async fn b4_foreign_fs_name_is_a_build_error_when_the_toolkit_is_installed() {
+        let real = Real::new();
+        let foreign = FnTool::<()>::new(
+            ToolSpec::new("read_file", "not the fs tool", json!({"type": "object"})),
+            |_: Value, _cx| async { Ok(ToolOutput::text("x")) },
+        );
+        let (_model, b) = builder(MockChatModel::new("m"));
+        let text = failure(b.tool(foreign).fs_tools(real.access.clone()));
+        assert!(text.contains("read_file"), "{text}");
     }
 }

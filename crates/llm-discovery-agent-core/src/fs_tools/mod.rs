@@ -1,10 +1,11 @@
 //! The fs toolkit (TRD 4, D194-D210): six tools that list, find, search, read, write and edit files inside a
 //! `fs_sandbox::Sandbox`, and the policy that asks before a path outside the allowed folders.
 //!
-//! Step 0 freezes the public signatures and the six tool schemas. Every body that is not written yet is a stub
-//! at its fail-closed value (the plan's stub table): a tool answers `not implemented`, and the policy denies.
+//! The policy (`AllowListPolicy`, with the `fs/dir` grant key and the one eligibility rule) decides each call; the
+//! tools re-check their path against the grants that admitted the call; `AgentBuilder::fs_tools` installs both and
+//! protects the session store.
 
-#![allow(dead_code)] // STUB(0008): the modules below are filled in by B2, B3, B5 and B4.
+#![allow(dead_code)] // `stub_call` and `NOT_IMPLEMENTED` stay for the row that pins the stub text (n03c).
 
 use crate::ids::BoxFuture;
 use crate::tool::ToolError;

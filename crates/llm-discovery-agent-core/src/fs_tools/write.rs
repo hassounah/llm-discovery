@@ -6,10 +6,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
+use super::key::sandbox_for;
 use super::run::{Stop, blocking, refuse};
 use super::text::echo;
 use crate::config::OutputCap;
-use crate::fs_sandbox::{Sandbox, WriteOptions, WriteOutcome};
+use crate::fs_sandbox::{Access, Sandbox, WriteOptions, WriteOutcome};
 use crate::ids::BoxFuture;
 use crate::tool::{Tool, ToolContext, ToolError, ToolTraits, decode_arguments};
 use crate::{ToolCall, ToolOutput, ToolSpec};
@@ -90,9 +91,11 @@ impl<C: Send + Sync + 'static> Tool<C> for WriteFile {
     ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let args: Args = decode_arguments(&call)?;
-            let sandbox = self.access.sandbox();
+            let access = self.access.clone();
+            let admission = cx.decision().clone();
             let limits = self.access.limits().clone();
             let text = blocking(&self.access, cx.cancel(), move |stop| {
+                let sandbox = sandbox_for(&access, &admission, &args.path, Access::ReadWrite)?;
                 run(&sandbox, &limits, &args, stop)
             })
             .await?;

@@ -887,10 +887,11 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     #[cfg_attr(docsrs, doc(cfg(feature = "fs-tools")))]
     #[must_use]
     pub fn fs_tools(mut self, access: crate::fs_tools::FsAccess) -> Self {
-        // STUB(0008): B4 adds the session-store protection hook. The tools and the policy refuse until then.
         let fallback: Arc<dyn ToolPolicy<C>> =
             self.policy.take().unwrap_or_else(|| Arc::new(AllowAll));
         self.policy = Some(Arc::new(access.policy().with_fallback(fallback)));
+        // every turn protects the session store's folder before any tool runs (D255)
+        self.turn_start = Some(access.turn_start_hook());
         self.toolkit(access.toolkit())
     }
 

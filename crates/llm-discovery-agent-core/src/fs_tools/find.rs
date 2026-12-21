@@ -7,11 +7,12 @@ use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
 use super::glob::Glob;
+use super::key::sandbox_for;
 use super::run::{Stop, blocking, in_range, refuse};
 use super::text::{Capped, echo, join_path, normalize_base};
 use super::walk::{DepthFirst, End, Flow, Item, depth_first};
 use crate::config::OutputCap;
-use crate::fs_sandbox::{EntryKind, Sandbox};
+use crate::fs_sandbox::{Access, EntryKind, Sandbox};
 use crate::ids::BoxFuture;
 use crate::tool::{Tool, ToolContext, ToolError, ToolTraits, decode_arguments};
 use crate::{ToolCall, ToolOutput, ToolSpec};
@@ -115,9 +116,12 @@ impl<C: Send + Sync + 'static> Tool<C> for FindFiles {
     ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let args: Args = decode_arguments(&call)?;
-            let sandbox = self.access.sandbox();
+            let access = self.access.clone();
+            let admission = cx.decision().clone();
             let limits = self.access.limits().clone();
             let text = blocking(&self.access, cx.cancel(), move |stop| {
+                let path = args.path.as_deref().unwrap_or(".");
+                let sandbox = sandbox_for(&access, &admission, path, Access::Read)?;
                 run(&sandbox, &limits, &args, stop)
             })
             .await?;

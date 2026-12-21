@@ -1,8 +1,10 @@
 //! `FsAccess` and `FsLimits` (TRD 4.3): the shared state of the file tools. B4 writes the protection; the
 //! sandbox, the permits and the limits are plain state.
 
+use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -189,12 +191,36 @@ impl FsLimits {
     }
 }
 
+/// The text of a write refused because the session store could not be protected (A27). It names no path.
+pub(super) const STORE_UNPROTECTED: &str =
+    "refused: file writes are off because the session files could not be protected";
+/// What the turn-start hook says when it cannot protect a location.
+const PROTECT_FAILED: &str = "the session store could not be protected";
+
+/// Which session-store locations the install has dealt with.
+#[derive(Default, Clone)]
+struct Locations {
+    /// Protected already: the next turn on the same store costs one set lookup.
+    protected: HashSet<PathBuf>,
+    /// Could not be protected: every write is refused while any is left.
+    failed: HashSet<PathBuf>,
+}
+
 /// The state behind an [`FsAccess`].
 struct Inner {
     sandbox: Mutex<Sandbox>,
     limits: FsLimits,
     ask_writes: bool,
     permits: Arc<Semaphore>,
+    locations: Mutex<Locations>,
+    /// Set once the obs warning `fs_store_unprotected` was logged.
+    warned: AtomicBool,
+    /// A hook for the unit rows: `protect` fails (A27).
+    #[cfg(test)]
+    fail_protect: AtomicBool,
+    /// A hook for the unit rows: the policy's `Sandbox::check` blocks for this many milliseconds (A23).
+    #[cfg(test)]
+    stall_check_ms: std::sync::atomic::AtomicU64,
 }
 
 /// The shared state of the file tools: the sandbox, the concurrency permits and the limits. Cheap to clone; one
@@ -217,7 +243,13 @@ impl fmt::Debug for FsAccess {
 }
 
 impl FsAccess {
-    fn with_inner(sandbox: Sandbox, limits: FsLimits, ask_writes: bool) -> Self {
+    fn with_inner(
+        sandbox: Sandbox,
+        limits: FsLimits,
+        ask_writes: bool,
+        locations: Locations,
+        warned: bool,
+    ) -> Self {
         let permits = Arc::new(Semaphore::new(limits.max_concurrent.max(1)));
         Self {
             inner: Arc::new(Inner {
@@ -225,6 +257,12 @@ impl FsAccess {
                 limits,
                 ask_writes,
                 permits,
+                locations: Mutex::new(locations),
+                warned: AtomicBool::new(warned),
+                #[cfg(test)]
+                fail_protect: AtomicBool::new(false),
+                #[cfg(test)]
+                stall_check_ms: std::sync::atomic::AtomicU64::new(0),
             }),
         }
     }
@@ -232,20 +270,39 @@ impl FsAccess {
     /// `sandbox` with its grants dropped (`without_grants`).
     #[must_use]
     pub fn new(sandbox: Sandbox) -> Self {
-        Self::with_inner(sandbox.without_grants(), FsLimits::default(), false)
+        Self::with_inner(
+            sandbox.without_grants(),
+            FsLimits::default(),
+            false,
+            Locations::default(),
+            false,
+        )
     }
 
-    /// Sets the limits.
+    /// The protection state a rebuilt access keeps: the locations dealt with and whether the warning was logged.
+    fn carried(&self) -> (Locations, bool) {
+        let seen = self
+            .inner
+            .locations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (seen, self.inner.warned.load(Ordering::Relaxed))
+    }
+
+    /// Sets the limits. What was protected, and what failed, carries over.
     #[must_use]
     pub fn with_limits(self, limits: FsLimits) -> Self {
-        Self::with_inner(self.sandbox(), limits, self.inner.ask_writes)
+        let (seen, warned) = self.carried();
+        Self::with_inner(self.sandbox(), limits, self.inner.ask_writes, seen, warned)
     }
 
     /// Ask before every write, even inside `read_write` entries (D210; default false). An approval switch, so it
     /// lives here and not in `FsLimits` (UX-M8).
     #[must_use]
     pub fn with_ask_writes(self, yes: bool) -> Self {
-        Self::with_inner(self.sandbox(), self.inner.limits.clone(), yes)
+        let (seen, warned) = self.carried();
+        Self::with_inner(self.sandbox(), self.inner.limits.clone(), yes, seen, warned)
     }
 
     /// A snapshot of the current sandbox (entries as of now, no grants).
@@ -282,16 +339,121 @@ impl FsAccess {
     /// Adds `dir` to the sandbox's protected set (`SandboxBuilder::protect`): every fs tool is denied in it,
     /// whatever the entries and grants. Idempotent. `AgentBuilder::fs_tools` calls it for the session store (D255);
     /// an app with a custom store calls it itself.
+    ///
+    /// The set accumulates: the live sandbox is read, extended and put back under one lock, so two stores, or a
+    /// store and a concurrent `add_entry`, never undo each other.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `SandboxBuilder::protect`: a relative path, a `..`, a root, a path that is not UTF-8 or that
+    /// cannot be resolved.
     pub fn protect(&self, dir: &Path) -> Result<(), SandboxBuildError> {
-        // STUB(0008): B4 writes the protection. Fail closed: refuse, so a half-landed B4 never fails open (P-SEC-M2).
-        // The sandbox's own constructors for this error are private to `fs_sandbox`, so the refusal is made by
-        // building a sandbox that cannot be built: a relative protect path (`NotAbsolute`).
-        let _ = dir;
+        #[cfg(test)]
+        if self.inner.fail_protect.load(Ordering::Relaxed) {
+            return self.unprotectable();
+        }
+        let mut sandbox = self
+            .inner
+            .sandbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *sandbox = sandbox.with_protected(dir)?;
+        Ok(())
+    }
+
+    /// The refusal the `fail_protect` hook returns. The sandbox's constructors for the error are private, so it is
+    /// made by building a sandbox that cannot be built: a relative protect path (`NotAbsolute`).
+    #[cfg(test)]
+    fn unprotectable(&self) -> Result<(), SandboxBuildError> {
         let anchor = self.sandbox().anchor().clone();
-        match Sandbox::builder(anchor).protect("not-implemented").build() {
-            Err(error) => Err(error),
-            // Unreachable: a relative protect path is always refused. Refuse again, by an unresolvable folder.
-            Ok(_) => CanonicalDir::new(Path::new("")).map(|_| ()),
+        Sandbox::builder(anchor)
+            .protect("not-absolute")
+            .build()
+            .map(|_| ())
+    }
+
+    /// The turn-start hook `AgentBuilder::fs_tools` installs (D255, P-SEC-M2): protects the session store's
+    /// location, which costs one set lookup for a store seen before. With no location it logs the obs warning
+    /// `fs_store_unprotected` once. A location that cannot be protected is reported as an error, and every write
+    /// is refused until a later turn protects it (fail closed).
+    pub(crate) fn turn_start_hook(&self) -> crate::agent::TurnStartHook {
+        let access = self.clone();
+        Arc::new(move |location| access.on_turn_start(location))
+    }
+
+    /// The body of the hook.
+    fn on_turn_start(&self, location: Option<&Path>) -> Result<(), crate::agent::FsProtectError> {
+        let Some(location) = location else {
+            self.warn_unprotected();
+            return Ok(());
+        };
+        if self.seen().protected.contains(location) {
+            return Ok(());
+        }
+        // The blocking protect runs with no lock held.
+        let done = self.protect(location);
+        let mut seen = self.seen();
+        match done {
+            Ok(()) => {
+                seen.failed.remove(location);
+                seen.protected.insert(location.to_path_buf());
+                Ok(())
+            }
+            Err(_) => {
+                seen.failed.insert(location.to_path_buf());
+                drop(seen);
+                self.warn_unprotected();
+                Err(crate::agent::FsProtectError(PROTECT_FAILED))
+            }
+        }
+    }
+
+    /// The locations state, locked.
+    fn seen(&self) -> std::sync::MutexGuard<'_, Locations> {
+        self.inner
+            .locations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Logs `fs_store_unprotected` once per access.
+    fn warn_unprotected(&self) {
+        if !self.inner.warned.swap(true, Ordering::Relaxed) {
+            crate::obs::fs_store_unprotected();
+        }
+    }
+
+    /// Whether every write is refused because a session store could not be protected.
+    pub(crate) fn writes_refused(&self) -> bool {
+        !self
+            .inner
+            .locations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .failed
+            .is_empty()
+    }
+
+    /// Makes `protect` fail (or work again), for the unit rows (A27).
+    #[cfg(test)]
+    pub(crate) fn fail_protect_for_test(&self, on: bool) {
+        self.inner.fail_protect.store(on, Ordering::Relaxed);
+    }
+
+    /// Makes the policy's `Sandbox::check` block for `ms` milliseconds, for the unit rows (A23).
+    #[cfg(test)]
+    pub(crate) fn stall_check_for_test(&self, ms: u64) {
+        self.inner.stall_check_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Blocks as the A23 hook says; no-op outside the unit rows.
+    pub(super) fn stall_check_hook(&self) {
+        #[cfg(test)]
+        {
+            let ms = self.inner.stall_check_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
     }
 
@@ -349,16 +511,6 @@ mod tests {
             assert_eq!(limits.write_max_bytes, 256 * 1024);
             assert_eq!(limits.output_bytes, 11_000);
             assert_eq!(limits.with_output_bytes(5).output_bytes, 5);
-        }
-
-        #[test]
-        fn a03_protect_stub_fails_closed() {
-            let dir = std::env::temp_dir();
-            let sandbox = Sandbox::builder(CanonicalDir::new(&dir).unwrap())
-                .no_protected_dirs()
-                .build()
-                .unwrap();
-            assert!(FsAccess::new(sandbox).protect(&dir).is_err());
         }
 
         #[test]

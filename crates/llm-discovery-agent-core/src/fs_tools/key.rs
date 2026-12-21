@@ -1,10 +1,18 @@
-//! The grant key of the fs policy and the one eligibility rule (TRD 4.3, 4.8, D221, D248). B4 writes the
-//! bodies. Until then every function is at its fail-closed value.
+//! The grant key of the fs policy, the one eligibility rule, and the tool side of a grant (TRD 4.3, 4.8, D221,
+//! D248): the key is a covering dir, a wider-than-Once grant is possible only where [`wide_grant_eligible`] says
+//! so, and a tool call derives its sandbox from the grants that admitted it.
 
+#[cfg(unix)]
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use crate::fs_sandbox::{Access, CanonicalDir, Sandbox};
-use crate::policy::{Grant, GrantKey};
+use super::access::FsAccess;
+use super::run::refuse;
+use crate::fs_sandbox::{Access, CanonicalDir, Sandbox, Standing};
+use crate::policy::{Grant, GrantKey, GrantScope, SubjectAction};
+use crate::tool::{CallAdmission, ToolError};
 
 /// The toolkit name.
 pub const TOOLKIT: &str = "fs";
@@ -15,32 +23,445 @@ pub const KEY_OWNER: &str = "fs";
 /// The key kind: a covering dir, as its canonical path (non-UTF-8 bytes percent-encoded, `%` as `%25`).
 pub const KEY_DIR: &str = "dir";
 
-/// The grant key the fs policy uses for `dir` (for a `GrantSink` that writes `allowed-dirs.json`, or a UI).
+/// The text of a call whose approval no longer fits its path (A11).
+pub(super) const CHANGED: &str =
+    "refused: the path changed after it was approved. Call the tool again.";
+/// The text of a call under a wide grant whose own folder cannot carry one (S-H3, A25).
+pub(super) const OWN_APPROVAL: &str =
+    "refused: this folder needs its own approval. Call the tool again.";
+/// The text of a call the tool side cannot place at all.
+const REFUSED: &str = "refused";
+
+/// The longest key value (`GrantKey::new`).
+const MAX_VALUE: usize = 1024;
+/// The end of a key for a dir that cannot be keyed (too long): it decodes to a NUL, so no grant under it covers a
+/// call.
+const UNDECODABLE_TAIL: &str = "%00";
+/// The hex digits of an escape.
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// The dirs under which a wider-than-Once grant is never possible, as lowercase components from the root (TRD 4.8).
+const NEVER_ALWAYS_UNIX: [&[&str]; 27] = [
+    &["proc"],
+    &["sys"],
+    &["dev"],
+    &["etc"],
+    &["usr"],
+    &["var"],
+    &["bin"],
+    &["sbin"],
+    &["lib"],
+    &["lib64"],
+    &["opt"],
+    &["boot"],
+    &["srv"],
+    &["tmp"],
+    &["mnt"],
+    &["media"],
+    &["run", "media"],
+    &["nix"],
+    &["snap"],
+    &["root"],
+    &["cores"],
+    &["private", "etc"],
+    &["private", "var"],
+    &["private", "tmp"],
+    &["system"],
+    &["library"],
+    &["applications"],
+];
+
+/// The same on Windows, as lowercase components after the drive, on any drive letter.
+const NEVER_ALWAYS_WINDOWS: [&[&str]; 4] = [
+    &["windows"],
+    &["program files"],
+    &["program files (x86)"],
+    &["programdata"],
+];
+
+/// Whether `c` is shown as nothing, or as something else: encoded in a key so that the key text is plain.
+pub(super) fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// Appends `%XX` for `byte`.
+fn push_escape(out: &mut String, byte: u8) {
+    out.push('%');
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+}
+
+/// `bytes` with `%`, control and invisible characters and every byte that is not UTF-8 escaped as `%XX`; with
+/// `all_non_ascii`, every non-ASCII character too (the plain form of last resort).
+fn encode(bytes: &[u8], all_non_ascii: bool) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c == '%' || c.is_control() || is_invisible(c) || (all_non_ascii && !c.is_ascii()) {
+                let mut buf = [0u8; 4];
+                for byte in c.encode_utf8(&mut buf).bytes() {
+                    push_escape(&mut out, byte);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        for &byte in chunk.invalid() {
+            push_escape(&mut out, byte);
+        }
+    }
+    out
+}
+
+/// The key of a dir whose path is `bytes`. Lossless where the key can hold it; for a path that is too long it is a
+/// key that no grant can use, so such a dir only ever gets a Once grant, which the tool cannot match either: the
+/// call is asked again (fail closed).
+fn key_of_bytes(bytes: &[u8]) -> GrantKey {
+    for all_non_ascii in [false, true] {
+        if let Ok(key) = GrantKey::new(KEY_OWNER, KEY_DIR, &encode(bytes, all_non_ascii)) {
+            return key;
+        }
+    }
+    let full = encode(bytes, true);
+    let keep = MAX_VALUE - UNDECODABLE_TAIL.len();
+    let cut = full.get(..keep).unwrap_or(&full);
+    GrantKey::raw(KEY_OWNER, KEY_DIR, &format!("{cut}{UNDECODABLE_TAIL}"))
+}
+
+/// The grant key the fs policy uses for `dir` (for a `GrantSink` that writes `allowed-dirs.json`, or a UI): its
+/// canonical path, with `%` and control and invisible characters as `%XX`.
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::fs_sandbox::CanonicalDir;
+/// use llm_discovery_agent_core::fs_tools::{KEY_DIR, KEY_OWNER, dir_key};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = CanonicalDir::new(std::env::temp_dir())?;
+/// let key = dir_key(&dir);
+/// assert_eq!((key.owner(), key.kind()), (KEY_OWNER, KEY_DIR));
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn dir_key(dir: &CanonicalDir) -> GrantKey {
-    // STUB(0008): B4 writes the lossless percent-encoding. Fail closed: a key for the root, which
-    // `wide_grant_eligible` never accepts and no policy answer uses until B4.
-    let _ = dir;
-    GrantKey::raw(KEY_OWNER, KEY_DIR, "/")
+    key_of_bytes(&path_bytes(dir.path()))
 }
 
-/// The dir and access an `fs/dir` grant stands for; `None` for another key or an undecodable value. B3's sink
-/// turns it into an `allowed-dirs.json` entry (Read, or ReadWrite for a Write action).
+/// The bytes of a path as a key holds them: every byte on unix, the text without `\\?\` elsewhere.
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.as_os_str().as_bytes().to_vec()
+}
+
+/// The bytes of a path as a key holds them: every byte on unix, the text without `\\?\` elsewhere.
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    let text = path.to_str().unwrap_or("");
+    text.strip_prefix(r"\\?\")
+        .unwrap_or(text)
+        .as_bytes()
+        .to_vec()
+}
+
+/// The path a key value stands for: `%XX` decoded, absolute, no NUL.
+fn decode_value(value: &str) -> Option<PathBuf> {
+    let raw = value.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        if raw[at] == b'%' {
+            let pair = raw.get(at + 1..at + 3)?;
+            let high = hex_value(pair[0])?;
+            let low = hex_value(pair[1])?;
+            bytes.push(high << 4 | low);
+            at += 3;
+        } else {
+            bytes.push(raw[at]);
+            at += 1;
+        }
+    }
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    let path = path_from_bytes(bytes)?;
+    path.is_absolute().then_some(path)
+}
+
+/// The value of a hex digit.
+fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// A path from raw bytes: any bytes on unix, UTF-8 elsewhere.
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+/// A path from raw bytes: any bytes on unix, UTF-8 elsewhere.
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    String::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
+/// The dir an `fs/dir` grant is on; `None` for another key or an undecodable value.
+fn grant_dir_path(grant: &Grant) -> Option<PathBuf> {
+    let key = grant.key();
+    if key.owner() == KEY_OWNER && key.kind() == KEY_DIR {
+        decode_value(key.value())
+    } else {
+        None
+    }
+}
+
+/// The dir and access an `fs/dir` grant stands for; `None` for another key or an undecodable value. B3's sink turns
+/// it into an `allowed-dirs.json` entry (Read, or ReadWrite for a Write action).
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::fs_sandbox::CanonicalDir;
+/// use llm_discovery_agent_core::fs_tools::{dir_key, entry_of};
+/// use llm_discovery_agent_core::{Grant, GrantScope, SubjectAction, SubjectKind};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = CanonicalDir::new(std::env::temp_dir())?;
+/// let grant = Grant::seed(
+///     dir_key(&dir),
+///     SubjectAction::Read,
+///     GrantScope::Always,
+///     dir.display(),
+///     SubjectKind::Path,
+/// );
+/// let (path, _access) = entry_of(&grant).ok_or("no entry")?;
+/// assert_eq!(path, dir.path());
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn entry_of(grant: &Grant) -> Option<(PathBuf, Access)> {
-    // STUB(0008): B4 writes the decoder. Fail closed: no entry.
-    let _ = grant;
-    None
+    let path = grant_dir_path(grant)?;
+    let access = match grant.action() {
+        SubjectAction::Read => Access::Read,
+        SubjectAction::Write => Access::ReadWrite,
+        _ => return None,
+    };
+    Some((path, access))
 }
 
-/// The one rule for a wider-than-Once `fs/dir` grant (S-H3, D248): `sandbox.path_always_eligible(dir)` and not
-/// on the never-always list. Used by the offer, by `check`, by the tool's grant search and by `accept_grant`.
-/// Lexical only (no I/O), on a canonical absolute path.
+/// Whether file names on this platform compare without case (macOS, Windows), as the sandbox's own matching does.
+fn folds() -> bool {
+    cfg!(any(target_vendor = "apple", windows))
+}
+
+/// The components of an absolute path as text, with no I/O: `\\?\` stripped, split on `/` (and `\` on Windows),
+/// lowercased where names fold. `None` for a path that is not UTF-8 or has a `.` or `..` component.
+fn components_of(path: &Path) -> Option<Vec<String>> {
+    let text = path.to_str()?;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let mut parts = Vec::new();
+    for part in text.split(|c| c == '/' || (cfg!(windows) && c == '\\')) {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "." || part == ".." {
+            return None;
+        }
+        parts.push(if folds() {
+            part.to_lowercase()
+        } else {
+            part.to_owned()
+        });
+    }
+    Some(parts)
+}
+
+/// Whether `dir` is `ancestor` or below it, component by component.
+fn within(ancestor: &[String], dir: &[String]) -> bool {
+    dir.starts_with(ancestor)
+}
+
+/// Whether `comps` (any case) is, or is under, a dir on the never-always list.
+fn never_always(comps: &[String]) -> bool {
+    let lower: Vec<String> = comps.iter().map(|c| c.to_lowercase()).collect();
+    let drive = lower.first().is_some_and(|first| first.ends_with(':'));
+    let (rest, list): (&[String], &[&[&str]]) = if drive {
+        (&lower[1..], &NEVER_ALWAYS_WINDOWS)
+    } else {
+        (&lower, &NEVER_ALWAYS_UNIX)
+    };
+    list.iter().any(|entry| {
+        rest.len() >= entry.len()
+            && rest
+                .iter()
+                .zip(entry.iter())
+                .all(|(have, want)| have == want)
+    })
+}
+
+/// The one rule for a wider-than-Once `fs/dir` grant (S-H3, D248): `sandbox.path_always_eligible(dir)` and not on
+/// the never-always list (`/etc`, `/usr`, `/var`, `/tmp`, ..., `C:\Windows`, ...). Used by the offer, by `check`, by
+/// the tool's grant search and by `accept_grant`. Lexical only (no I/O), on a canonical absolute path.
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::fs_sandbox::{CanonicalDir, Sandbox};
+/// use llm_discovery_agent_core::fs_tools::wide_grant_eligible;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = std::env::temp_dir();
+/// let sandbox = Sandbox::builder(CanonicalDir::new(&dir)?).no_protected_dirs().build()?;
+/// assert!(!wide_grant_eligible(&sandbox, std::path::Path::new("/etc/ssh")));
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
-    // STUB(0008): B4 writes the rule. Fail closed: nothing is eligible.
-    let _ = (sandbox, dir);
-    false
+    sandbox.path_always_eligible(dir) && components_of(dir).is_some_and(|c| !never_always(&c))
+}
+
+/// Whether a grant on the dir `at` is one the policy may take: an `fs/dir` grant that decodes to a canonical
+/// absolute path, and, for any scope but Once, that passes [`wide_grant_eligible`] (D248).
+pub(super) fn acceptable(sandbox: &Sandbox, grant: &Grant) -> bool {
+    let Some(path) = grant_dir_path(grant) else {
+        return false;
+    };
+    if components_of(&path).is_none() {
+        return false;
+    }
+    if !matches!(grant.action(), SubjectAction::Read | SubjectAction::Write) {
+        return false;
+    }
+    grant.scope() == GrantScope::Once || wide_grant_eligible(sandbox, &path)
+}
+
+/// The components of a canonical dir, for [`find_cover`].
+pub(super) fn dir_components(dir: &CanonicalDir) -> Option<Vec<String>> {
+    components_of(dir.path())
+}
+
+/// The grant that covers a call whose covering dir is `dir` and that needs `need` (TRD 4.8 step 4): an `fs/dir`
+/// grant whose action covers the need and whose dir is `dir` or above it. A Once grant covers only `dir` itself. A
+/// wider grant counts only with `wide_ok` (this call's own dir could carry one) and only when its own dir passes
+/// [`wide_grant_eligible`], however the grant came. The newest of the widest scope wins.
+pub(super) fn find_cover<'a>(
+    sandbox: &Sandbox,
+    grants: impl IntoIterator<Item = &'a Grant>,
+    dir: &[String],
+    need: SubjectAction,
+    wide_ok: bool,
+) -> Option<&'a Grant> {
+    grants
+        .into_iter()
+        .filter(|grant| grant.action().covers(need))
+        .filter(|grant| {
+            let Some(path) = grant_dir_path(grant) else {
+                return false;
+            };
+            let Some(at) = components_of(&path) else {
+                return false;
+            };
+            if grant.scope() == GrantScope::Once {
+                at == dir
+            } else {
+                wide_ok && within(&at, dir) && wide_grant_eligible(sandbox, &path)
+            }
+        })
+        .max_by_key(|grant| (grant.scope(), grant.at_ms()))
+}
+
+/// The subject action of an access need.
+pub(super) fn action_of(need: Access) -> SubjectAction {
+    match need {
+        Access::Read => SubjectAction::Read,
+        _ => SubjectAction::Write,
+    }
+}
+
+/// The sandbox a tool call runs on (TRD 4.8, the tool side). Without an `fs/dir` grant among the grants that
+/// admitted the call it is the base sandbox, which refuses an outside path itself. With one, the tool checks its
+/// path again, inside its permit: a path inside an entry runs on the base; any other needs a grant that covers the
+/// dir this check found, and runs on a sandbox that holds the grant the check mints (never stored).
+///
+/// # Errors
+///
+/// The sandbox's own refusal, `CHANGED` when no admitting grant covers the path any more, and `OWN_APPROVAL` when
+/// only a wide grant covers it and this call's own folder cannot carry one. With the store unprotected, a write is
+/// refused first.
+pub(super) fn sandbox_for(
+    access: &FsAccess,
+    admission: &CallAdmission,
+    path: &str,
+    need: Access,
+) -> Result<Sandbox, ToolError> {
+    if need == Access::ReadWrite && access.writes_refused() {
+        return Err(ToolError::failed(super::access::STORE_UNPROTECTED));
+    }
+    let base = access.sandbox();
+    let own: Vec<&Grant> = admission
+        .grants
+        .iter()
+        .filter(|grant| grant.key().owner() == KEY_OWNER && grant.key().kind() == KEY_DIR)
+        .collect();
+    if own.is_empty() {
+        return Ok(base);
+    }
+    let checked = base.check(path, need).map_err(refuse)?;
+    match checked.standing() {
+        Standing::Allowed => Ok(base),
+        Standing::NeedsWrite | Standing::Outside => {
+            let dir = dir_components(checked.dir()).ok_or_else(|| ToolError::failed(CHANGED))?;
+            let action = action_of(need);
+            let found = find_cover(&base, own.iter().copied(), &dir, action, true)
+                .ok_or_else(|| ToolError::failed(CHANGED))?;
+            let minted = if found.scope() == GrantScope::Once {
+                Some(checked.grant_once())
+            } else {
+                checked.grant_dir()
+            };
+            let minted = match minted {
+                Some(grant) => grant,
+                // a wide grant covers it, but this folder cannot carry one: only an exact Once grant may be used
+                None => {
+                    find_cover(&base, own.iter().copied(), &dir, action, false)
+                        .ok_or_else(|| ToolError::failed(OWN_APPROVAL))?;
+                    checked.grant_once()
+                }
+            };
+            base.with_grant(&minted)
+                .map_err(|_| ToolError::failed(REFUSED))
+        }
+        // a standing added later is refused, never allowed (D161)
+        #[allow(unreachable_patterns)]
+        _ => Err(ToolError::failed(REFUSED)),
+    }
 }
 
 #[cfg(test)]
@@ -50,14 +471,224 @@ mod tests {
     mod rows {
         use super::*;
 
+        fn seed(value: &str, action: SubjectAction, scope: GrantScope) -> Grant {
+            Grant::seed(
+                GrantKey::new(KEY_OWNER, KEY_DIR, value).unwrap(),
+                action,
+                scope,
+                "x",
+                crate::policy::SubjectKind::Path,
+            )
+        }
+
         #[test]
         fn k20_constants_are_valid_key_parts() {
             assert!(GrantKey::new(KEY_OWNER, KEY_DIR, "/srv/p").is_ok());
-            assert_eq!(dir_key_stub_value(), "/");
         }
 
-        fn dir_key_stub_value() -> String {
-            GrantKey::raw(KEY_OWNER, KEY_DIR, "/").value().to_owned()
+        /// A21: a dir name that is not UTF-8 is percent-encoded losslessly and decoded again.
+        #[cfg(unix)]
+        #[test]
+        fn a21_a_non_utf8_name_round_trips_through_a_key() {
+            let raw: &[u8] = b"/srv/a\xFFb%c\n\x1b/d";
+            let key = key_of_bytes(raw);
+            assert_eq!(key.value(), "/srv/a%FFb%25c%0A%1B/d");
+            let grant = seed(key.value(), SubjectAction::Write, GrantScope::Session);
+            let (path, access) = entry_of(&grant).unwrap();
+            assert_eq!(path.as_os_str().as_bytes(), raw);
+            assert_eq!(access, Access::ReadWrite);
+        }
+
+        #[test]
+        fn a21_a_plain_name_stays_readable_and_an_invisible_one_is_escaped() {
+            assert_eq!(key_of_bytes("/srv/é日".as_bytes()).value(), "/srv/é日");
+            let key = key_of_bytes("/srv/a\u{202e}b".as_bytes());
+            assert_eq!(key.value(), "/srv/a%E2%80%AEb");
+        }
+
+        #[test]
+        fn a21_dir_key_decodes_to_the_dir() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = CanonicalDir::new(tmp.path()).unwrap();
+            let key = dir_key(&dir);
+            assert_eq!(decode_value(key.value()).unwrap(), dir.path());
+        }
+
+        #[test]
+        fn a21_a_key_that_cannot_decode_gives_no_entry() {
+            for value in ["%", "%G0/x", "%2", "rel/dir", "/a%00b", "%00"] {
+                let grant = seed(value, SubjectAction::Read, GrantScope::Once);
+                assert!(entry_of(&grant).is_none(), "{value}");
+            }
+            let other = Grant::seed(
+                GrantKey::new("mcp", KEY_DIR, "/srv/p").unwrap(),
+                SubjectAction::Read,
+                GrantScope::Once,
+                "x",
+                crate::policy::SubjectKind::Path,
+            );
+            assert!(entry_of(&other).is_none());
+            let run = seed("/srv/p", SubjectAction::Execute, GrantScope::Once);
+            assert!(entry_of(&run).is_none());
+        }
+
+        /// A path too long for a key gets a key no grant can use.
+        #[test]
+        fn a21_a_path_too_long_for_a_key_is_unusable() {
+            let long = format!("/{}", "a".repeat(2_000));
+            let key = key_of_bytes(long.as_bytes());
+            assert!(key.value().len() <= MAX_VALUE);
+            assert!(key.value().ends_with("%00"));
+            assert!(decode_value(key.value()).is_none());
+        }
+
+        #[test]
+        fn k21_the_never_always_list() {
+            let comps = |text: &str| components_of(Path::new(text)).unwrap();
+            for text in [
+                "/etc",
+                "/etc/ssh",
+                "/usr/local/x",
+                "/var/lib",
+                "/tmp",
+                "/tmp/a/b",
+                "/mnt/disk",
+                "/media/u",
+                "/run/media/u/stick",
+                "/nix/store",
+                "/snap/x",
+                "/root/p",
+                "/private/tmp/x",
+                "/System/Library",
+                "/Library/x",
+                "/Applications/X.app",
+                "/ETC/x",
+            ] {
+                assert!(never_always(&comps(text)), "{text}");
+            }
+            for text in [
+                "/home/u/p",
+                "/run/user/1000",
+                "/srv2/x",
+                "/opt2",
+                "/data/tmp",
+                "/home/etc",
+            ] {
+                assert!(!never_always(&comps(text)), "{text}");
+            }
+            // `/srv` and `/opt` themselves are on the list
+            assert!(never_always(&comps("/srv/www")));
+            assert!(never_always(&comps("/opt/x")));
+        }
+
+        #[test]
+        fn k21_the_windows_list_applies_on_any_drive() {
+            let comps = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+            assert!(never_always(&comps(&["C:", "Windows", "System32"])));
+            assert!(never_always(&comps(&["d:", "PROGRAM FILES", "x"])));
+            assert!(never_always(&comps(&["E:", "Program Files (x86)"])));
+            assert!(never_always(&comps(&["C:", "ProgramData"])));
+            assert!(!never_always(&comps(&["C:", "Users", "u", "p"])));
+            assert!(!never_always(&comps(&["C:", "work", "Windows"])));
+        }
+
+        #[test]
+        fn k21_a_path_with_a_dot_component_names_no_dir() {
+            assert!(components_of(Path::new("/a/../b")).is_none());
+            assert!(components_of(Path::new("/a/./b")).is_none());
+            assert_eq!(
+                components_of(Path::new("/a//b/")).unwrap(),
+                ["a".to_owned(), "b".to_owned()]
+            );
+        }
+
+        /// A sandbox whose home is `<tmp>/home`, and that path as text.
+        fn homed() -> (tempfile::TempDir, Sandbox, String) {
+            let tmp = crate::fs_tools::fixture::eligible_tmp();
+            let top = std::fs::canonicalize(tmp.path()).unwrap();
+            let home = top.join("home");
+            std::fs::create_dir(&home).unwrap();
+            let sandbox = Sandbox::builder(CanonicalDir::new(&top).unwrap())
+                .no_protected_dirs()
+                .home(&home)
+                .build()
+                .unwrap();
+            (tmp, sandbox, home.to_str().unwrap().to_owned())
+        }
+
+        #[test]
+        fn k22_find_cover_rules() {
+            let (_tmp, sandbox, base) = homed();
+            let dir: Vec<String> = components_of(Path::new(&format!("{base}/p/sub"))).unwrap();
+            let wide = seed(
+                &format!("{base}/p"),
+                SubjectAction::Read,
+                GrantScope::Session,
+            );
+            let once_here = seed(
+                &format!("{base}/p/sub"),
+                SubjectAction::Read,
+                GrantScope::Once,
+            );
+            let once_above = seed(&format!("{base}/p"), SubjectAction::Read, GrantScope::Once);
+            let home = seed(&base, SubjectAction::Read, GrantScope::Always);
+            let root = seed("/", SubjectAction::Read, GrantScope::Always);
+            let etc = seed("/etc", SubjectAction::Read, GrantScope::Always);
+            let need = SubjectAction::Read;
+            // a wide grant above covers; a Once one only its own dir
+            assert!(find_cover(&sandbox, [&wide], &dir, need, true).is_some());
+            assert!(find_cover(&sandbox, [&once_above], &dir, need, true).is_none());
+            assert!(find_cover(&sandbox, [&once_here], &dir, need, true).is_some());
+            // an ineligible grant never covers, whatever its scope
+            for grant in [&home, &root, &etc] {
+                assert!(find_cover(&sandbox, [grant], &dir, need, true).is_none());
+            }
+            // without wide_ok only a Once grant counts
+            assert!(find_cover(&sandbox, [&wide], &dir, need, false).is_none());
+            assert!(find_cover(&sandbox, [&wide, &once_here], &dir, need, false).is_some());
+            // the widest scope wins
+            let found = find_cover(&sandbox, [&once_here, &wide], &dir, need, true).unwrap();
+            assert_eq!(found.scope(), GrantScope::Session);
+            // the action must cover the need
+            assert!(find_cover(&sandbox, [&wide], &dir, SubjectAction::Write, true).is_none());
+            let write = seed(&format!("{base}/p"), SubjectAction::Write, GrantScope::Turn);
+            assert!(find_cover(&sandbox, [&write], &dir, need, true).is_some());
+            // a sibling with the same prefix is not below
+            let sibling = components_of(Path::new(&format!("{base}/pq"))).unwrap();
+            assert!(find_cover(&sandbox, [&wide], &sibling, need, true).is_none());
+        }
+
+        #[test]
+        fn k23_wide_grant_eligible_refuses_the_dirs_of_a10() {
+            let (_tmp, sandbox, home) = homed();
+            let parent = Path::new(&home)
+                .parent()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            for text in [
+                "/",
+                &parent,
+                &home,
+                &format!("{home}/bin"),
+                "/etc/x",
+                "/private/tmp/x",
+                "/mnt/x",
+                "/nix/x",
+                "/proc/self",
+                "/sys/kernel",
+                "/dev/shm",
+                "/tmp",
+                "relative/dir",
+                "/a/../b",
+            ] {
+                assert!(!wide_grant_eligible(&sandbox, Path::new(text)), "{text}");
+            }
+            assert!(wide_grant_eligible(
+                &sandbox,
+                Path::new(&format!("{home}/projects/p"))
+            ));
         }
     }
 }

@@ -1,26 +1,115 @@
 //! `AllowListPolicy` (TRD 4.3, 4.8): enforces the allowed folders for the fs tools; every other call goes to the
-//! fallback. B4 writes `check` and the grant rules. Until then every fs call is denied.
+//! fallback. The policy decides by the tool's name: a tool name is unique in an agent, so a second `read_file` is a
+//! build error and cannot reach this policy as a different tool.
 
 use llm_discovery_client::{ToolCall, ToolSpec};
 
-use super::NOT_IMPLEMENTED;
-use super::access::FsAccess;
+use super::access::{FsAccess, STORE_UNPROTECTED};
+use super::key::{
+    TOOLKIT, acceptable, action_of, dir_components, dir_key, find_cover, is_invisible,
+    wide_grant_eligible,
+};
+use super::{edit, find, list, read, search_text, write};
 use crate::agent::TurnContext;
+use crate::fs_sandbox::{Access, Checked, SandboxError, Standing};
 use crate::ids::{BoxFuture, ToolkitName};
-use crate::policy::{AllowAll, Grant, ToolPolicy, Verdict};
+use crate::policy::{
+    AllowAll, AskDetail, Grant, GrantScope, Severity, Subject, SubjectAction, ToolPolicy, Verdict,
+};
 use crate::skill::{Skill, SkillTrust};
-use crate::tool::ToolTraits;
+use crate::tool::{ToolTraits, decode_arguments};
 use crate::toolkit::ToolkitInfo;
 
-/// The six tool names the policy decides for.
-const FS_TOOLS: [&str; 6] = [
-    "list_files",
-    "find_files",
-    "search_text",
-    "read_file",
-    "write_file",
-    "edit_file",
-];
+/// The verdict of a check that did not finish in time (S-M7, D251). A fixed, model-safe text.
+const TIMED_OUT: &str = "the path could not be checked in time";
+/// The longest part of the model's own path that a refusal repeats.
+const ECHO_CHARS: usize = 200;
+
+/// The six tools the policy decides for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FsTool {
+    List,
+    Find,
+    Search,
+    Read,
+    Write,
+    Edit,
+}
+
+impl FsTool {
+    /// The tool called `name`, when it is one of the six.
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "list_files" => Self::List,
+            "find_files" => Self::Find,
+            "search_text" => Self::Search,
+            "read_file" => Self::Read,
+            "write_file" => Self::Write,
+            "edit_file" => Self::Edit,
+            _ => return None,
+        })
+    }
+
+    /// What the tool needs: write and edit change the file (the edit checks once with its strongest need).
+    fn need(self) -> Access {
+        match self {
+            Self::Write | Self::Edit => Access::ReadWrite,
+            _ => Access::Read,
+        }
+    }
+
+    /// Whether the tool changes a file.
+    fn writes(self) -> bool {
+        self.need() == Access::ReadWrite
+    }
+
+    /// The words of the ask: `<op> outside the allowed folders`.
+    fn op(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Find => "find",
+            Self::Search => "search",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Edit => "edit",
+        }
+    }
+
+    /// The `path` argument, decoded with the tool's own type; `None` when the arguments do not decode (the tool
+    /// then fails with its own precise text before any I/O).
+    fn target(self, call: &ToolCall) -> Option<String> {
+        const HERE: &str = ".";
+        match self {
+            Self::List => decode_arguments::<list::Args>(call)
+                .ok()
+                .map(|a| a.path.unwrap_or_else(|| HERE.to_owned())),
+            Self::Find => decode_arguments::<find::Args>(call)
+                .ok()
+                .map(|a| a.path.unwrap_or_else(|| HERE.to_owned())),
+            Self::Search => decode_arguments::<search_text::Args>(call)
+                .ok()
+                .map(|a| a.path.unwrap_or_else(|| HERE.to_owned())),
+            Self::Read => decode_arguments::<read::Args>(call).ok().map(|a| a.path),
+            Self::Write => decode_arguments::<write::Args>(call).ok().map(|a| a.path),
+            Self::Edit => decode_arguments::<edit::Args>(call).ok().map(|a| a.path),
+        }
+    }
+}
+
+/// `input` as a refusal may repeat it: capped, with control characters as `?`.
+fn echo(input: &str) -> String {
+    input
+        .chars()
+        .take(ECHO_CHARS)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 
 /// Enforces the allowed folders for the fs tools; every other call goes to `fallback`.
 ///
@@ -62,6 +151,131 @@ impl<P> AllowListPolicy<P> {
             fallback,
         }
     }
+
+    /// The sandbox check of one call, without a permit, raced against the turn's cancel and deadline and
+    /// `check_timeout` (S-M7, D251, BE, S-H5, D249). The blocking closure finishes on its own.
+    async fn checked<C: Send + Sync>(
+        &self,
+        tool: FsTool,
+        path: String,
+        cx: &TurnContext<C>,
+    ) -> Result<Result<Checked, SandboxError>, Verdict> {
+        let access = self.access.clone();
+        let sandbox = access.sandbox();
+        let need = tool.need();
+        let work = tokio::task::spawn_blocking(move || {
+            access.stall_check_hook();
+            sandbox.check(&path, need)
+        });
+        let limit = self.access.limits().check_timeout;
+        let turn_deadline = async {
+            match cx.deadline() {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            done = work => done.map_err(|_| Verdict::deny(TIMED_OUT)),
+            () = cx.cancel().cancelled() => Err(Verdict::deny(TIMED_OUT)),
+            () = turn_deadline => Err(Verdict::deny(TIMED_OUT)),
+            () = tokio::time::sleep(limit) => Err(Verdict::deny(TIMED_OUT)),
+        }
+    }
+
+    /// The verdict for one fs call (TRD 4.8).
+    async fn check_fs<C: Send + Sync>(
+        &self,
+        tool: FsTool,
+        call: &ToolCall,
+        cx: &TurnContext<C>,
+    ) -> Verdict {
+        if tool.writes() && self.access.writes_refused() {
+            return Verdict::deny(STORE_UNPROTECTED);
+        }
+        let Some(path) = tool.target(call) else {
+            return Verdict::Allow;
+        };
+        let checked = match self.checked(tool, path.clone(), cx).await {
+            Ok(result) => result,
+            Err(verdict) => return verdict,
+        };
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(error) => return Verdict::deny(error.to_string()),
+        };
+        match checked.standing() {
+            Standing::Allowed => {
+                if self.access.ask_writes() && tool.writes() {
+                    self.ask_or_grant(tool, &checked, cx, "write in an allowed folder")
+                } else {
+                    Verdict::Allow
+                }
+            }
+            Standing::NeedsWrite => {
+                self.ask_or_grant(tool, &checked, cx, "write to a read-only folder")
+            }
+            Standing::Outside => match checked.suggestion() {
+                Some(suggestion) => Verdict::deny(format!(
+                    "{}: refused, it is reached through a link; use \"{suggestion}\" instead.",
+                    echo(&path)
+                )),
+                None => self.ask_or_grant(
+                    tool,
+                    &checked,
+                    cx,
+                    &format!("{} outside the allowed folders", tool.op()),
+                ),
+            },
+            // a standing added later is refused, never allowed (D161)
+            #[allow(unreachable_patterns)]
+            _ => Verdict::deny("refused"),
+        }
+    }
+
+    /// `Granted` when a live grant covers the call, else an `Ask` with the detail (TRD 4.8 steps 4 and 6).
+    fn ask_or_grant<C: Send + Sync>(
+        &self,
+        tool: FsTool,
+        checked: &Checked,
+        cx: &TurnContext<C>,
+        summary: &str,
+    ) -> Verdict {
+        let sandbox = self.access.sandbox();
+        let action = action_of(tool.need());
+        let wide_ok = checked.grant_dir().is_some();
+        let grants = cx.grants();
+        if let Some(dir) = dir_components(checked.dir())
+            && let Some(grant) = find_cover(&sandbox, grants.iter(), &dir, action, wide_ok)
+        {
+            return Verdict::granted(grant);
+        }
+        let subject = Subject::path(checked.display(), action, dir_key(checked.dir()));
+        let subject = if checked.dir().display() == checked.display() {
+            subject
+        } else {
+            subject.with_covers(checked.dir().display())
+        };
+        let eligible = wide_ok && wide_grant_eligible(&sandbox, checked.dir().path());
+        let scopes: &[GrantScope] = if eligible {
+            &[
+                GrantScope::Once,
+                GrantScope::Turn,
+                GrantScope::Session,
+                GrantScope::Always,
+            ]
+        } else {
+            &[GrantScope::Once]
+        };
+        let severity = if action == SubjectAction::Write {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let detail = AskDetail::single(summary, subject)
+            .with_scopes(scopes)
+            .with_severity(severity);
+        Verdict::ask_with(format!("{} {}", tool.op(), checked.display()), detail)
+    }
 }
 
 impl<C: Send + Sync, P: ToolPolicy<C>> ToolPolicy<C> for AllowListPolicy<P> {
@@ -75,12 +289,10 @@ impl<C: Send + Sync, P: ToolPolicy<C>> ToolPolicy<C> for AllowListPolicy<P> {
         spec: &'a ToolSpec,
         cx: &'a TurnContext<C>,
     ) -> BoxFuture<'a, Verdict> {
-        if FS_TOOLS.contains(&spec.name.as_str()) {
-            // STUB(0008): B4 writes the check. Fail closed: every fs call is denied.
-            let _ = (&self.access, call, cx);
-            return Box::pin(async { Verdict::deny(NOT_IMPLEMENTED) });
+        match FsTool::of(spec.name.as_str()) {
+            Some(tool) => Box::pin(self.check_fs(tool, call, cx)),
+            None => self.fallback.check(call, spec, cx),
         }
-        self.fallback.check(call, spec, cx)
     }
 
     fn skill_visible(&self, skill: &Skill, trust: SkillTrust, cx: &TurnContext<C>) -> bool {
@@ -114,15 +326,16 @@ impl<C: Send + Sync, P: ToolPolicy<C>> ToolPolicy<C> for AllowListPolicy<P> {
     }
 
     fn serves_toolkit(&self, name: &ToolkitName) -> bool {
-        // STUB(0008): B4 answers true for "fs". Fail closed: false, so `PolicyMissing` fires.
-        self.fallback.serves_toolkit(name)
+        name.as_str() == TOOLKIT || self.fallback.serves_toolkit(name)
     }
 
     fn accept_grant(&self, grant: &Grant) -> bool {
-        // STUB(0008): B4 writes the D248 rule for owner "fs". Fail closed: an fs grant is refused.
         if grant.key().owner() == super::KEY_OWNER {
-            return false;
+            return acceptable(&self.access.sandbox(), grant);
         }
         self.fallback.accept_grant(grant)
     }
 }
+
+#[cfg(test)]
+mod tests;

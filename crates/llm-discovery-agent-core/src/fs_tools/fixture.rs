@@ -62,6 +62,18 @@ impl Tree {
     }
 }
 
+/// A temp folder where a wider-than-Once grant is possible: under the build's own folder, not under `/tmp`, which
+/// is on the never-always list.
+pub(super) fn eligible_tmp() -> TempDir {
+    let exe =
+        std::env::current_exe().expect("the test binary's own path is needed for a temp folder");
+    let base = exe
+        .ancestors()
+        .nth(2)
+        .expect("the test binary is expected under target/<profile>/deps");
+    tempfile::tempdir_in(base).expect("could not make a temp folder next to the build output")
+}
+
 /// The default limits.
 pub(super) fn limits() -> FsLimits {
     FsLimits::new()

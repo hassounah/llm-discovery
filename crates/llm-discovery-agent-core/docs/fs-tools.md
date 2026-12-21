@@ -126,3 +126,74 @@ fn b() {}
 The file and the result may be up to 2 MiB (`FsLimits::edit_max_file_bytes`). The failure texts are fixed and never
 repeat what the model sent: the text was not found (with a hint when the file uses `\r\n` line ends), or it appears
 N times.
+
+## Approvals
+
+`AllowListPolicy` decides each call of the six tools from the sandbox's own check; every other call goes to its
+fallback.
+
+| Where the path is | Verdict |
+|---|---|
+| inside an entry that covers the need | allowed, nothing asked (with `FsAccess::with_ask_writes(true)`, a write is asked) |
+| a write inside a read-only entry, or any path in no entry | asked, unless a live grant covers it |
+| in no entry, and a link leads into an entry | refused with the entry-relative name to use instead; never asked |
+| a secret, a start-up file, this app's settings, the session store | refused with the sandbox's own text; no grant lifts it |
+
+The ask names the folder that a grant would cover: the target itself when it is a folder, else its parent. It
+offers `Once` always, and `Turn`, `Session` and `Always` only where `wide_grant_eligible` holds. That is false for
+`/`, home and its parents, `~/bin`, protected and system folders, a name with unusual characters, a path too long to
+show whole, and anything under `/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/boot`, `/srv`,
+`/tmp`, `/mnt`, `/media`, `/run/media`, `/nix`, `/snap`, `/root`, `/cores`, `/private/{etc,var,tmp}`, `/System`,
+`/Library`, `/Applications`, or `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`. One
+function decides the offer, the check, the tool's own search and the seeds, so a wider grant on such a folder never
+covers a call, however it arrived, and a seed of one is refused with `GrantRefusal::NotEligible`.
+
+A grant is an `fs/dir` key: the folder's canonical path, with `%`, control characters and bytes that are not UTF-8
+written as `%XX`. `dir_key` builds one and `entry_of` reads one back, as the folder and `Access::Read` (or
+`ReadWrite` for a Write grant), for a `GrantSink` that keeps `allowed-dirs.json`.
+
+```
+use llm_discovery_agent_core::fs_sandbox::CanonicalDir;
+use llm_discovery_agent_core::fs_tools::{dir_key, entry_of};
+use llm_discovery_agent_core::{Grant, GrantScope, SubjectAction, SubjectKind};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = CanonicalDir::new(std::env::temp_dir())?;
+let key = dir_key(&dir);
+let grant = Grant::seed(key, SubjectAction::Write, GrantScope::Always, dir.display(), SubjectKind::Path);
+let (path, _access) = entry_of(&grant).ok_or("not an fs grant")?;
+assert_eq!(path, dir.path());
+# Ok(())
+# }
+```
+
+The tool checks its path again when it runs, so a folder swapped for a link after the approval is refused, and a
+grant covers only the folder it was approved for (a `Once` grant, only that one). A call under a wide grant whose
+own folder cannot carry one is refused with "this folder needs its own approval" and asked again. A wide grant
+covers a path only when it is written below the folder: a path that goes through a link in its parent needs `Once`.
+The ask and the grant never reach the model or the session files.
+
+## Install and the session store
+
+```
+use llm_discovery_agent_core::AgentBuilder;
+use llm_discovery_agent_core::fs_tools::FsAccess;
+
+fn install(builder: AgentBuilder<()>, access: FsAccess) -> AgentBuilder<()> {
+    // after `policy(..)`: the policy set so far becomes the fallback
+    builder.fs_tools(access)
+}
+```
+
+`AgentBuilder::fs_tools(access)` registers the toolkit, wraps the policy set so far as the fallback of
+`AllowListPolicy`, and protects the session store at the start of every turn. A `policy(..)` call after it replaces
+the wrap, and `build()` then fails with `ToolkitError::PolicyMissing`. Installing twice is the duplicate-toolkit
+error. A tool of any other source that is named like an fs tool is a duplicate-tool error, so the policy's names
+can only be the toolkit's own.
+
+**A harness MUST keep the session store out of the model's reach.** The records hold the conversation, and a model
+that could write them could plant fake results or messages for the next turn. The install protects the folder that
+`HistoryStore::location()` reports (`FileStore` reports its root). A store with its own files returns that path from
+`location()`, or the app calls `FsAccess::protect` itself. With no location the library logs `fs_store_unprotected`
+once. If the folder cannot be protected, every write is refused with a fixed text until a later turn protects it.
+Reads are not affected.
