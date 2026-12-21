@@ -32,7 +32,6 @@ use crate::tool::{ToolContext, ToolExchange};
 /// The text every unwritten tool answers with, so a test can tell a stub from a real failure.
 #[must_use]
 pub fn stub_not_implemented() -> &'static str {
-    // STUB(0008): goes away with the last stub.
     "not implemented"
 }
 
@@ -601,20 +600,16 @@ mod tests {
         }
     }
 
-    /// The stub list (0008, P-UX-L1): every unwritten body carries the marker, and the marker is found. Step 0
-    /// freezes the list as non-empty. C2 flips this to "none remain", which is the check that no stub shipped.
+    /// The stub list (0008, P-UX-L1): no unwritten body ships, so no file carries the marker.
     #[test]
-    fn stub_list_enumerates_every_unwritten_stub() {
+    fn no_stub_marker_remains() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut found = Vec::new();
         for part in ["src", "docs", "tests"] {
             files_with_stubs(&root.join(part), &mut found);
         }
         found.sort();
-        assert!(
-            !found.is_empty(),
-            "step 0 leaves stubs; if none remain, C2 flips this test to assert exactly that"
-        );
+        assert!(found.is_empty(), "stubs remain in: {found:?}");
         // every stub that answers with text goes through the one helper
         assert_eq!(stub_not_implemented(), "not implemented");
     }

@@ -2141,4 +2141,102 @@ mod rows {
             &[GrantScope::Once, GrantScope::Turn, GrantScope::Session]
         );
     }
+
+    /// A policy that asks about `search` with a Tool subject from a server it does not trust, and about `edit`
+    /// with a hand-built detail; every other call (the loader included) is allowed.
+    struct ThreeFamilies;
+
+    impl ToolPolicy<()> for ThreeFamilies {
+        fn check<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let key = |kind: &str, value: &str| GrantKey::new("app", kind, value).unwrap();
+            let verdict = match call.name.as_str() {
+                "search" => Verdict::ask_with(
+                    "a tool of an outside server",
+                    AskDetail::single(
+                        "Run search on the docs server",
+                        Subject::tool(
+                            Some("docs-server"),
+                            "search",
+                            SubjectAction::Other,
+                            key("tool", "docs-server/search"),
+                        ),
+                    )
+                    .with_scopes(&[GrantScope::Once, GrantScope::Session]),
+                ),
+                "edit" => Verdict::ask_with(
+                    "an edit outside the project",
+                    AskDetail::single(
+                        "Edit notes.txt",
+                        Subject::path(
+                            "/home/u/notes.txt",
+                            SubjectAction::Write,
+                            key("dir", "/home/u"),
+                        ),
+                    )
+                    .with_scopes(&[GrantScope::Once, GrantScope::Turn]),
+                ),
+                _ => Verdict::Allow,
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+
+    /// A tool `name` that does nothing.
+    fn quiet(name: &str) -> FnTool<()> {
+        FnTool::<()>::new(
+            ToolSpec::new(name, "does a thing", json!({"type": "object"})),
+            |_: Value, _cx| async move { Ok(ToolOutput::text("done")) },
+        )
+        .with_traits(ToolTraits::new().with_untrusted_output(false))
+    }
+
+    /// Y27a: one renderer over a toolkit load ask, a Tool-subject ask from an untrusted server and a hand-built
+    /// detail, each with the labels of its own scopes: three snapshots from the same code path (the B3 contract).
+    #[tokio::test]
+    async fn y27a_one_renderer_reads_three_families_of_ask() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let model = scripted(vec![
+            asks(vec![
+                ToolCall::new("l", "load_toolkit", json!({"name": "shell"})),
+                ToolCall::new("s", "search", json!({})),
+                ToolCall::new("e", "edit", json!({})),
+            ]),
+            said("done"),
+        ]);
+        let (_model, b) = builder(model);
+        let agent = b
+            .toolkit(
+                llm_discovery_agent_core::Toolkit::named("shell", "run commands")
+                    .unwrap()
+                    .with_load_approval(true)
+                    .tool(quiet("run")),
+            )
+            .tool(quiet("search"))
+            .tool(quiet("edit"))
+            .policy(ThreeFamilies)
+            .approver(ApproverFn::<()>::new(move |request, _cx| {
+                let log = Arc::clone(&log);
+                async move {
+                    let text = llm_discovery_agent_core::testing::render_ask(&request);
+                    log.lock().unwrap().push((request.call.name.clone(), text));
+                    ApprovalDecision::deny("no")
+                }
+            }))
+            .build()
+            .unwrap();
+        drain(agent.ask("go")).await;
+        let mut texts = seen.lock().unwrap().clone();
+        texts.sort();
+        let names: Vec<&str> = texts.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["edit", "load_toolkit", "search"]);
+        insta::assert_snapshot!("y27a_edit", &texts[0].1);
+        insta::assert_snapshot!("y27a_load_toolkit", &texts[1].1);
+        insta::assert_snapshot!("y27a_search", &texts[2].1);
+    }
 }

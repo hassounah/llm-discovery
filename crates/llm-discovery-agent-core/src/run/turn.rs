@@ -1225,6 +1225,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .with_remaining(self.remaining(index))
             .with_deadline(self.deadline)
             .with_active_skills(self.active_skill_pairs())
+            .with_loaded_toolkits(
+                self.toolkit_store
+                    .as_ref()
+                    .map(|store| store.loaded())
+                    .unwrap_or_default(),
+            )
             .with_grants_source(self.grants_source());
         let config = self.agent.config.clone();
 

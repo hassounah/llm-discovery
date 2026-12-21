@@ -2516,6 +2516,256 @@ mod rows {
         assert!(second.contains(&"find_tools".to_owned()), "{second:?}");
     }
 
+    /// X01: "load everything": 20 loads in one step, over 5 turns, load at most 4 a turn and keep at most 3
+    /// between turns.
+    #[tokio::test]
+    async fn x01_load_everything_is_bounded_per_turn_and_between_turns() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "x01").await;
+        let names: Vec<String> = (0..20).map(|n| format!("kit{n:02}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut model = MockChatModel::new("m");
+        for turn in 0..5 {
+            let calls = names
+                .iter()
+                .enumerate()
+                .map(|(n, name)| load(&format!("t{turn}l{n}"), name))
+                .collect();
+            model = model.reply(asks(calls)).reply(said("ok"));
+        }
+        let (_m, agent, _runs) = kit_agent(model, &refs, roomy());
+        for turn in 0..5 {
+            let events = drain(agent.chat(&session, format!("t{turn}"))).await;
+            invariants::check(&events);
+            assert!(loaded_events(&events).len() <= 4, "turn {turn}");
+            assert!(outcome(&events).toolkits.len() <= 3, "turn {turn}");
+        }
+        let ends = recorded(&session).await;
+        assert_eq!(ends.len(), 5);
+        assert!(
+            ends.iter()
+                .all(|e| e.as_ref().is_some_and(|l| l.len() <= 3))
+        );
+    }
+
+    /// A policy that records `TurnContext::loaded_toolkits` at every check.
+    struct SeesLoaded {
+        seen: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl ToolPolicy for SeesLoaded {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            self.seen.lock().unwrap().push(
+                cx.loaded_toolkits()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            );
+            Box::pin(std::future::ready(Verdict::Allow))
+        }
+    }
+
+    /// `TurnContext::loaded_toolkits` lists the toolkits loaded at the step, in load order: empty at the load
+    /// step, the loaded one at the next.
+    #[tokio::test]
+    async fn flow_the_turn_context_lists_the_loaded_toolkits() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(asks(vec![use_tool("u1", "alpha_tool")]))
+            .reply(said("done"));
+        let (_m, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .policy(SeesLoaded {
+                seen: Arc::clone(&seen),
+            })
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(*seen, [Vec::<String>::new(), vec!["alpha".to_owned()]]);
+    }
+
+    /// §4.9.1: the first file read in a new session. One toolkit is catalogued in full (no `find_tools`), the model
+    /// loads it, its tools appear in the next step, and the turn end records it with `idle_turns` 0.
+    #[tokio::test]
+    async fn flow_first_read_in_a_new_session() {
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(asks(vec![use_tool("u1", "alpha_tool")]))
+            .reply(said("done"));
+        let (model, agent, runs) = kit_agent(model, &["alpha"], ToolkitConfig::new());
+        let session = Session::transient();
+        let events = drain(agent.chat(&session, "go")).await;
+        invariants::check(&events);
+        let requests = model.requests();
+        assert!(!tool_names(&requests[0]).contains(&"find_tools".to_owned()));
+        assert!(tool_names(&requests[0]).contains(&"load_toolkit".to_owned()));
+        assert!(!tool_names(&requests[0]).contains(&"alpha_tool".to_owned()));
+        assert!(answer_to(&requests[1], "l1").starts_with("Loaded toolkit alpha."));
+        assert!(tool_names(&requests[1]).contains(&"alpha_tool".to_owned()));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let loads = loaded_events(&events);
+        assert_eq!(loads.len(), 1);
+        assert!(matches!(loads[0].2, LoadVia::Model));
+        assert_eq!(snapshot_of(outcome(&events)), vec![("alpha".to_owned(), 0)]);
+    }
+
+    /// §4.9.3c: a gated toolkit across turns. Turn 1 loads it with a one-call approval; turn 2 drops it from the
+    /// snapshot (`NeedsApproval`, no live grant) while it stays in the catalogue, and the next load asks again.
+    #[tokio::test]
+    async fn flow_a_gated_toolkit_asks_again_on_reload() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "shell")]))
+            .reply(said("one"))
+            .reply(asks(vec![load("l2", "shell")]))
+            .reply(said("two"));
+        let (_m, b) = builder(model);
+        let agent = b
+            .toolkit(kit("shell", &runs).with_load_approval(true))
+            .config(AgentConfig::new().with_toolkits(roomy()))
+            .approver(ApproverFn::<()>::new(move |_request, _cx| {
+                let count = Arc::clone(&count);
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    ApprovalDecision::approve()
+                }
+            }))
+            .build()
+            .unwrap();
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "flow-gated").await;
+        let first = drain(agent.chat(&session, "one")).await;
+        invariants::check(&first);
+        assert_eq!(loaded_events(&first).len(), 1);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let second = drain(agent.chat(&session, "two")).await;
+        invariants::check(&second);
+        assert!(
+            warnings(&second).iter().any(|w| matches!(
+                w,
+                Warning::ToolkitDropped { name, .. } if name.as_str() == "shell"
+            )),
+            "{:?}",
+            warnings(&second)
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the reload asks again");
+        assert_eq!(loaded_events(&second).len(), 1);
+    }
+
+    /// §4.9.4: a skill that needs a toolkit. The skill load brings the toolkit with `via: Skill`; both settle, and
+    /// the toolkit's tool runs in the next step and is in the turn's snapshot.
+    #[tokio::test]
+    async fn flow_a_skill_that_needs_a_toolkit() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load_skill("s1", "review")]))
+            .reply(asks(vec![use_tool("u1", "alpha_tool")]))
+            .reply(said("done"));
+        let (_model, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .skills(needing(SkillTrust::Trusted, &["alpha_tool"]))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let loads = loaded_events(&events);
+        assert_eq!(loads.len(), 1);
+        assert!(matches!(loads[0].2, LoadVia::Skill { .. }));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(snapshot_of(outcome(&events)), vec![("alpha".to_owned(), 0)]);
+    }
+
+    /// §4.9.5: hallucinated and evicted names, and a load with a use in one message.
+    #[tokio::test]
+    async fn flow_hallucinated_and_evicted_names() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "flow-names").await;
+        let model = MockChatModel::new("m")
+            // turn 1: a name nothing provides, and a load with a use in the same message
+            .reply(asks(vec![
+                use_tool("g1", "grep_files"),
+                load("l1", "a"),
+                use_tool("u1", "a_tool"),
+            ]))
+            .reply(said("one"))
+            // turn 2: b is loaded, which evicts a at the cap of one
+            .reply(asks(vec![load("l2", "b")]))
+            .reply(said("two"))
+            // turn 3: a is called after it was evicted
+            .reply(asks(vec![use_tool("u2", "a_tool")]))
+            .reply(said("three"));
+        let (model, agent, _runs) = kit_agent(model, &["a", "b"], roomy().with_max_loaded(1));
+        for turn in ["one", "two", "three"] {
+            invariants::check(&drain(agent.chat(&session, turn)).await);
+        }
+        let requests = model.requests();
+        let unknown = answer_to(&requests[1], "g1");
+        assert!(unknown.contains("unknown tool 'grep_files'"), "{unknown}");
+        assert!(unknown.contains("available:"), "{unknown}");
+        let same_step = answer_to(&requests[1], "u1");
+        assert!(
+            same_step.contains("became available just now"),
+            "{same_step}"
+        );
+        let evicted = answer_to(requests.last().unwrap(), "u2");
+        assert!(
+            evicted.contains("is not loaded") && evicted.contains("load_toolkit(name=\"a\")"),
+            "{evicted}"
+        );
+    }
+
+    /// Perf: 64 toolkits add at most 2 ms at turn start (median of 50 turns against a no-toolkit baseline); the CI
+    /// bound is 10 ms, which a debug build on a busy machine stays within.
+    #[tokio::test]
+    async fn perf_turnstart_64_toolkits_add_little() {
+        async fn median_ms(names: &[String]) -> f64 {
+            let mut model = MockChatModel::new("m");
+            for _ in 0..50 {
+                model = model.reply(said("ok"));
+            }
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (_m, mut b) = builder(model);
+            for name in names {
+                // a small tool, as a real toolkit's: the cost of the turn start is what is measured
+                b = b.toolkit(
+                    Toolkit::named(name.as_str(), format!("the {name} toolkit"))
+                        .unwrap()
+                        .tool(counting_with(sized_spec(&format!("{name}_tool"), 8), &runs)),
+                );
+            }
+            let agent = b
+                .config(AgentConfig::new().with_toolkits(ToolkitConfig::new()))
+                .build()
+                .unwrap();
+            let mut times = Vec::new();
+            for _ in 0..50 {
+                let started = std::time::Instant::now();
+                drain(agent.ask("go")).await;
+                times.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            times[25]
+        }
+        let names: Vec<String> = (0..64).map(|n| format!("kit{n:02}")).collect();
+        let baseline = median_ms(&[]).await;
+        let with = median_ms(&names).await;
+        eprintln!("turn start with 64 toolkits: median {with:.3} ms, baseline {baseline:.3} ms");
+        assert!(
+            with - baseline <= 10.0,
+            "64 toolkits added {:.2} ms (baseline {baseline:.2} ms)",
+            with - baseline
+        );
+    }
+
     /// X02: eviction churn over 20 turns: every `turn_end` stays within the cap and the record does not grow.
     #[tokio::test]
     async fn x02_eviction_churn_stays_bounded() {

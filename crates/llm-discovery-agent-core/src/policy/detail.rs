@@ -4,8 +4,6 @@
 //! never touch a key); the strict constructors refuse instead. A detail that is read from a wire form is
 //! validated by the strict rules, so a hand-written one cannot carry what a builder would have cut.
 
-#![allow(dead_code)] // STUB(0008): AP1 and AP2 use the crate-private setters.
-
 use serde::{Deserialize, Serialize};
 
 use super::grant::{GrantKey, GrantScope};
@@ -759,11 +757,6 @@ impl AskDetail {
     /// Replaces the scopes with the library's normalised list.
     pub(crate) fn set_scopes(&mut self, scopes: Vec<GrantScope>) {
         self.scopes = scopes;
-    }
-
-    /// Replaces the summary with text the library wrote.
-    pub(crate) fn set_summary(&mut self, summary: &str) {
-        self.summary = tidy(summary, MAX_SUMMARY_BYTES).0;
     }
 
     /// A copy with the summary scrubbed (and tidied again), the labels and covers kept as they are. The approver

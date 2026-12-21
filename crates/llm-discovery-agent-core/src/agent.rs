@@ -310,7 +310,6 @@ impl<C> TurnContext<C> {
 
     /// Sets the loaded toolkits.
     #[must_use]
-    #[allow(dead_code)] // STUB(0008): A2 calls it when the loop builds the turn context
     pub(crate) fn with_loaded_toolkits(self, names: Vec<ToolkitName>) -> Self {
         self.edit(|i| i.loaded_toolkits = names)
     }

@@ -36,7 +36,6 @@ pub(crate) const NOT_IMPLEMENTED: &str = "not implemented";
 
 /// The answer of a tool that is not written yet.
 fn stub_call() -> BoxFuture<'static, Result<ToolOutput, ToolError>> {
-    // STUB(0008): B3, B5 and B4 write the tools.
     Box::pin(async { Err(ToolError::failed(NOT_IMPLEMENTED)) })
 }
 

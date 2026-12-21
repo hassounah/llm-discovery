@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery-agent-core/tests/approvals.rs
+expression: "&texts[0].1"
+---
+edit: an edit outside the project
+  Edit notes.txt
+  - /home/u/notes.txt (Write)
+  allow: This call, Rest of this turn

@@ -63,7 +63,6 @@ struct Inner {
     /// The Session-scope grants of this object, in memory only (OD-18, D246). An `Arc<[Grant]>` swap cell: a
     /// reader clones the `Arc` under the lock and reads without it. `session/grants.rs` and `policy::grant`
     /// own every mutation.
-    #[allow(dead_code)] // STUB(0008): AP1 reads it
     grants: Mutex<Arc<[Grant]>>,
 }
 
