@@ -489,6 +489,72 @@ mod tests {
         serde_json::to_string(output).unwrap()
     }
 
+    /// P03b: two parallel loads of one skill in a step. Call 1 reserves the toolkit and does not end as output (so
+    /// its reservation is given back at settle); call 2 is delivered. Call 2 must carry the hint line, else the
+    /// model has neither the toolkit nor the hint.
+    #[test]
+    fn p03b_a_toolkit_held_by_an_undelivered_call_gets_the_hint_in_the_delivered_one() {
+        use crate::toolkit::store::{CatalogueEntry, Limits};
+
+        let kit = ToolkitName::new("alpha").unwrap();
+        let store = LoadStore::new(
+            Limits {
+                max_loads: 4,
+                budget: 1_000,
+            },
+            0,
+            vec![CatalogueEntry {
+                name: kit.clone(),
+                tokens: 10,
+                tools: vec!["alpha_tool".to_owned()],
+                guide: None,
+                gated: false,
+            }],
+        );
+        let info = ToolkitInfo {
+            name: kit.clone(),
+            description: "the alpha toolkit".to_owned(),
+            tags: Vec::new(),
+            tools: vec![ToolName::new("alpha_tool").unwrap()],
+            guide: None,
+            load_approval: false,
+            requires_policy: false,
+        };
+        let owners = HashMap::from([("alpha_tool".to_owned(), info)]);
+        let gate: SkillLoadGate = Arc::new(|_, _, _| true);
+        let name = SkillName::new("s").unwrap();
+        let skill = Arc::new(
+            Skill::new(name.clone(), "d", "BODY")
+                .with_required_tools(vec![ToolName::new("alpha_tool").unwrap()]),
+        );
+        let run = SkillRun::new(
+            vec![ListedSkill::trusted(skill)],
+            Vec::new(),
+            BTreeSet::new(),
+            Arc::new(Notices::default()),
+        );
+        run.attach_toolkits(ToolkitLink::new(
+            Arc::clone(&store),
+            "load_toolkit",
+            owners,
+            gate,
+        ));
+        // call 1 hands out the body and reserves the toolkit: no hint, the toolkit comes with the skill
+        run.load(&name, "c1").unwrap();
+        let (skill, trust) = run.pending_skill("c1").unwrap();
+        assert!(run.toolkit_text(&skill, trust, "c1").is_empty());
+        assert!(store.is_reserved(&kit));
+        // call 2 finds the toolkit held by another call: it gets the hint
+        run.load(&name, "c2").unwrap();
+        let (skill, trust) = run.pending_skill("c2").unwrap();
+        let hint = run.toolkit_text(&skill, trust, "c2");
+        assert!(hint.contains("toolkit alpha. Call load_toolkit"), "{hint}");
+        // only call 2 ended as output: the skill unlocks with it and the held toolkit is given back
+        assert_eq!(run.settle(|id| id == "c2").len(), 1);
+        assert!(store.settle(|id| id == "c2").is_empty());
+        assert!(!store.is_reserved(&kit));
+    }
+
     /// A load in a step that is run again (a fall-back or a re-fit) unlocks nothing, and a later load returns the
     /// body and unlocks (S-M1).
     #[test]
