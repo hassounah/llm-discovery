@@ -333,8 +333,10 @@ impl<'a> Walker<'a> {
         config: &BreadthFirst,
         queue: &mut VecDeque<Pending>,
     ) -> bool {
-        // This folder is held, with every folder that waits.
-        self.sum.peak_open = self.sum.peak_open.max(queue.len() + 1);
+        // Held now: the root (the caller keeps it open for the whole walk), this folder when it is not the root,
+        // and every folder that waits.
+        let base = if depth == 0 { 1 } else { 2 };
+        self.sum.peak_open = self.sum.peak_open.max(queue.len() + base);
         let Some(listing) = self.list(dir) else {
             return true;
         };
@@ -347,8 +349,8 @@ impl<'a> Walker<'a> {
                         self.sum.depth_capped += 1;
                         continue;
                     }
-                    // The folder being read, those that wait, and the one to open.
-                    if queue.len() + 2 > config.max_open_dirs {
+                    // Those held now, and the one to open.
+                    if queue.len() + base + 1 > config.max_open_dirs {
                         self.sum.too_many_open = true;
                         continue;
                     }
@@ -363,7 +365,7 @@ impl<'a> Walker<'a> {
                                 shown: child_shown,
                                 depth: depth + 1,
                             });
-                            self.sum.peak_open = self.sum.peak_open.max(queue.len() + 1);
+                            self.sum.peak_open = self.sum.peak_open.max(queue.len() + base);
                         }
                         Err(_) => self.sum.unreadable += 1,
                     }
@@ -417,8 +419,13 @@ pub(super) mod hooks {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    #[cfg(unix)]
+    use std::ffi::OsStr;
     use std::fs;
-    use std::path::Path;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use tempfile::TempDir;
 
@@ -581,8 +588,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_name_that_is_not_utf8_is_shown_lossy_counted_and_not_opened() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let tree = Tree::new();
         let odd = tree.root.join(OsStr::from_bytes(b"d\xff"));
         fs::create_dir(&odd).unwrap();
@@ -739,6 +744,29 @@ mod tests {
     }
 
     #[test]
+    fn the_handle_cap_counts_the_root_and_the_folder_being_read_in_a_nested_tree() {
+        let tree = Tree::new();
+        for i in 0..6 {
+            tree.file(&format!("a/b{i}/f"));
+        }
+        let root = tree.open();
+        let (seen, summary) = collect(|on| breadth_first(&root, &bfs(8, 1000, 4), &live, on));
+        // The root, `a` being read, and two of its children waiting make four; the third child is shown only.
+        assert_eq!(summary.peak_open, 4);
+        assert!(summary.too_many_open);
+        assert_eq!(
+            seen.iter()
+                .filter(|rel| rel.matches('/').count() == 2)
+                .count(),
+            2
+        );
+        for cap in 3..=6 {
+            let (_, summary) = collect(|on| breadth_first(&root, &bfs(8, 1000, cap), &live, on));
+            assert!(summary.peak_open <= cap, "{cap}: {}", summary.peak_open);
+        }
+    }
+
+    #[test]
     fn the_breadth_first_depth_is_the_folder_levels_shown() {
         let tree = Tree::new();
         tree.file("a/b/c/f");
@@ -751,7 +779,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unreadable_folder_is_counted_and_skipped() {
-        use std::os::unix::fs::PermissionsExt;
         let tree = Tree::new();
         tree.file("locked/f");
         tree.file("open/f");
@@ -776,6 +803,5 @@ mod tests {
         let (seen, summary) = collect(|on| depth_first(&tree.open(), &dfs(8, 0), &live, on));
         assert!(seen.is_empty());
         assert_eq!(summary.end, End::Complete);
-        let _ = Path::new("");
     }
 }

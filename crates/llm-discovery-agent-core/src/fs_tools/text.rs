@@ -184,9 +184,10 @@ impl LineMatcher {
 
     /// Whether `line` (no terminator) matches. A regex over a line longer than [`REGEX_WINDOW`] is searched in
     /// windows that overlap by [`REGEX_OVERLAP`], and `stop` is asked before each one (cancel, the time budget).
-    /// A match that spans an edge and is longer than the overlap may be missed. In a window after the first, `^`
-    /// and `$` see the window's edge, so a pattern anchored to the start of a line may match inside a line over
-    /// 64 KiB; `in_parts` in the answer says that this happened to be possible.
+    /// A match that spans an edge and is longer than the overlap may be missed. Anchors and word boundaries
+    /// (`^`, `$`, `\b`, `\B`) see the real line: a window searches from its start inside the text before it, and
+    /// a match that ends at a window's right edge is accepted only by the window that reaches the line's end or
+    /// goes past it. `in_parts` in the answer says the line was searched in parts.
     pub(super) fn find(&self, line: &str, stop: &mut dyn FnMut() -> bool) -> Scan {
         match self {
             LineMatcher::Literal { needle, fold } => Scan {
@@ -218,7 +219,13 @@ impl LineMatcher {
                     while !line.is_char_boundary(end) {
                         end -= 1;
                     }
-                    if regex.is_match(&line[start..end]) {
+                    // The haystack starts at the line's start and the search at `start`, so `^` and `\b` at the
+                    // left edge see the real text before it. A match that ends exactly at a window's right edge
+                    // is not trusted (`$` and `\b` would see the edge, not the line): the next window finds it.
+                    if regex
+                        .find_at(&line[..end], start)
+                        .is_some_and(|found| end == line.len() || found.end() < end)
+                    {
                         scan.matched = true;
                         return scan;
                     }
@@ -551,6 +558,43 @@ mod tests {
         // A multibyte line over a window is cut on char boundaries (no panic).
         let wide = "日".repeat(REGEX_WINDOW);
         assert!(!far.find(&wide, &mut || false).matched);
+    }
+
+    #[test]
+    fn anchors_and_word_boundaries_see_the_real_line_at_a_window_edge() {
+        let second_start = REGEX_WINDOW - REGEX_OVERLAP;
+        let find = |pattern: &str, line: &str| {
+            LineMatcher::regex(pattern, false)
+                .unwrap()
+                .find(line, &mut || false)
+                .matched
+        };
+        // `^b` must not match where the second window begins, though a `b` is there.
+        let mut line = "a".repeat(second_start);
+        line.push('b');
+        line.push_str(&"a".repeat(REGEX_WINDOW));
+        assert!(!find("^b", &line));
+        assert!(find("^a", &line));
+        // `\bneedle` must not match when a word character sits just before the second window.
+        let mut word = "x".repeat(second_start);
+        word.push_str("needle ");
+        word.push_str(&"a".repeat(REGEX_WINDOW));
+        assert!(!find("\\bneedle", &word));
+        assert!(find("\\Bneedle", &word));
+        // `needle$` must not match at the first window's right edge when the line goes on.
+        let mut tail = "a".repeat(REGEX_WINDOW - 6);
+        tail.push_str("needle");
+        tail.push_str(&"a".repeat(REGEX_WINDOW));
+        assert!(!find("needle$", &tail));
+        assert!(!find("needle\\b", &tail));
+        // And it matches at the true end of a line.
+        let mut end = "a".repeat(REGEX_WINDOW * 2);
+        end.push_str("needle");
+        assert!(find("needle$", &end));
+        // A line that ends on the first window's edge is one window.
+        let mut exact = "a".repeat(REGEX_WINDOW - 6);
+        exact.push_str("needle");
+        assert!(find("needle$", &exact));
     }
 
     #[test]

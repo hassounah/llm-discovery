@@ -434,26 +434,40 @@ fn fold_tokens(tokens: Vec<Token>) -> Vec<Token> {
             _ => c,
         }
     };
-    tokens
-        .into_iter()
-        .flat_map(|token| match token {
-            Token::Lit(c) => fold_name(&c.to_string())
-                .chars()
-                .map(Token::Lit)
-                .collect::<Vec<_>>(),
-            Token::Class { negated, ranges } => vec![Token::Class {
-                negated,
-                ranges: ranges
-                    .into_iter()
-                    .map(|(lo, hi)| {
-                        let (lo, hi) = (one(lo), one(hi));
-                        (lo.min(hi), lo.max(hi))
-                    })
-                    .collect(),
-            }],
-            other => vec![other],
-        })
-        .collect()
+    // A run of literals is folded as one string, the way a path is (`is_match`), so a decomposed `e` + accent in
+    // the glob composes and meets the composed name.
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut Vec<Token>| {
+        if !run.is_empty() {
+            out.extend(fold_name(run).chars().map(Token::Lit));
+            run.clear();
+        }
+    };
+    for token in tokens {
+        match token {
+            Token::Lit(c) => run.push(c),
+            Token::Class { negated, ranges } => {
+                flush(&mut run, &mut out);
+                out.push(Token::Class {
+                    negated,
+                    ranges: ranges
+                        .into_iter()
+                        .map(|(lo, hi)| {
+                            let (lo, hi) = (one(lo), one(hi));
+                            (lo.min(hi), lo.max(hi))
+                        })
+                        .collect(),
+                });
+            }
+            other => {
+                flush(&mut run, &mut out);
+                out.push(other);
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -607,15 +621,9 @@ mod tests {
             let pattern = format!("{}b", "*a".repeat(31));
             let glob = Glob::parse_with(&pattern, false).unwrap();
             let path = "a".repeat(4000);
-            let started = Instant::now();
-            let mut rounds = 0u32;
-            while started.elapsed() < Duration::from_millis(300) {
-                assert!(!glob.is_match(&path));
-                rounds += 1;
-            }
-            // A backtracker would not finish the first round; one linear round is a few milliseconds even in a
-            // debug build.
-            assert!(rounds >= 20, "only {rounds} rounds in 300 ms");
+            // A backtracker would not finish this; the timing is in `perf_g05_*`.
+            assert!(!glob.is_match(&path));
+            assert!(glob.is_match(&format!("{path}b")));
             // And 32 `**` parts over a deep path.
             let deep = Glob::parse_with(&format!("{}x", "**/".repeat(31)), false).unwrap();
             let long_path = vec!["d"; 2000].join("/");
@@ -623,20 +631,62 @@ mod tests {
             assert!(deep.is_match(&format!("{long_path}/x")));
         }
 
+        /// G05 (TRD 7.6): 20,000 rounds of a 63-token pattern over a 4,000-byte path in under a second.
         #[test]
-        fn g05b_time_grows_with_the_path_not_with_the_pattern() {
+        #[ignore = "perf: run in release, alone"]
+        fn perf_g05_linear_time_over_20000_rounds() {
             let glob = Glob::parse_with(&format!("{}b", "*a".repeat(31)), false).unwrap();
-            let time = |len: usize| {
+            let path = "a".repeat(4000);
+            let started = Instant::now();
+            for _ in 0..20_000 {
+                assert!(!glob.is_match(&path));
+            }
+            let took = started.elapsed();
+            println!("perf_g05 20,000 rounds: {took:?}");
+            assert!(took < Duration::from_secs(1), "{took:?}");
+        }
+
+        /// Time follows the path length and not the pattern: best of five, so a busy moment does not decide it.
+        #[test]
+        #[ignore = "perf: run in release, alone"]
+        fn perf_g05b_time_follows_the_path_not_the_pattern() {
+            let best = |pairs: usize, len: usize| {
+                let glob = Glob::parse_with(&format!("{}b", "*a".repeat(pairs)), false).unwrap();
                 let path = "a".repeat(len);
-                let started = Instant::now();
-                for _ in 0..30 {
-                    assert!(!glob.is_match(&path));
-                }
-                started.elapsed()
+                (0..5)
+                    .map(|_| {
+                        let started = Instant::now();
+                        for _ in 0..200 {
+                            assert!(!glob.is_match(&path));
+                        }
+                        started.elapsed()
+                    })
+                    .min()
+                    .unwrap_or_default()
             };
-            let short = time(1000).max(Duration::from_micros(50));
-            let long = time(4000);
-            assert!(long < short * 16, "{short:?} then {long:?}");
+            let (short, long) = (best(31, 1000), best(31, 4000));
+            println!("perf_g05b path 1000: {short:?}, path 4000: {long:?}");
+            assert!(
+                long < short.max(Duration::from_micros(50)) * 6,
+                "{short:?} {long:?}"
+            );
+            let (few, many) = (best(4, 4000), best(31, 4000));
+            println!("perf_g05b 4 pairs: {few:?}, 31 pairs: {many:?}");
+            assert!(
+                many < few.max(Duration::from_micros(50)) * 4,
+                "{few:?} {many:?}"
+            );
+        }
+
+        #[test]
+        fn a_decomposed_literal_meets_the_composed_name_when_names_fold() {
+            // `e` + combining acute in the glob, the one-char `é` in the path: the same NFC fold of both.
+            let glob = Glob::parse_with("caf\u{65}\u{301}*", true).unwrap();
+            assert!(glob.is_match("caf\u{e9}.txt"));
+            assert!(glob.is_match("CAF\u{c9}.txt"));
+            assert!(!glob.is_match("cafe.txt"));
+            let exact = Glob::parse_with("caf\u{65}\u{301}*", false).unwrap();
+            assert!(!exact.is_match("caf\u{e9}.txt"));
         }
 
         #[test]

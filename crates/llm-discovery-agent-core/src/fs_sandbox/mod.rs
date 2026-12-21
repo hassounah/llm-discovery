@@ -2,6 +2,8 @@
 #![warn(missing_docs)]
 
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1006,7 +1008,6 @@ impl SandboxFile {
     pub fn link_count(&self) -> Option<u64> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
             self.file.metadata().ok().map(|meta| meta.nlink())
         }
         #[cfg(not(unix))]

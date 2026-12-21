@@ -392,6 +392,19 @@ impl Grant {
         self
     }
 
+    /// A copy for an event with the label scrubbed and tidied again. The key, the tool and the id stay: the key
+    /// is never scrubbed (P-SEC-H4), and the label held in memory keeps its raw form.
+    pub(crate) fn scrubbed(&self, scrub: &dyn Fn(&str) -> String) -> Self {
+        let mut copy = self.clone();
+        let (label, _) = tidy(&scrub(&self.label), MAX_LABEL_BYTES);
+        copy.label = if label.is_empty() {
+            "?".to_owned()
+        } else {
+            label
+        };
+        copy
+    }
+
     /// The same grant under another scope (the Always to Session fallback of D216).
     pub(crate) fn with_scope(mut self, scope: GrantScope) -> Self {
         self.scope = scope;
@@ -840,7 +853,7 @@ pub(crate) fn fresh_id() -> GrantId {
 }
 
 /// The time to stamp on a held grant.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     Timestamp::now().as_millis()
 }
 
@@ -883,6 +896,11 @@ impl GrantState {
     /// The caps and the sink budget.
     pub(crate) fn limits(&self) -> GrantLimits {
         self.limits
+    }
+
+    /// Removes one standing grant from memory at once and returns it; the caller tells the sink (a re-key).
+    pub(crate) fn remove_standing_now(&self, id: GrantId) -> Option<Grant> {
+        cell_remove(&self.standing, id)
     }
 
     /// The live standing grants, oldest first.
@@ -2517,29 +2535,32 @@ mod tests {
 
         #[test]
         fn y31u_scopes_are_normalised() {
-            use GrantScope::{Always, Once, Session, Turn};
+            const ONCE: GrantScope = GrantScope::Once;
+            const TURN: GrantScope = GrantScope::Turn;
+            const SESSION: GrantScope = GrantScope::Session;
+            const ALWAYS: GrantScope = GrantScope::Always;
             let n = |offered: &[GrantScope], truncated, max, usable: [bool; 3]| {
                 normalize_scopes(offered, truncated, max, |s| match s {
-                    Once => true,
-                    Turn => usable[0],
-                    Session => usable[1],
-                    Always => usable[2],
+                    GrantScope::Once => true,
+                    GrantScope::Turn => usable[0],
+                    GrantScope::Session => usable[1],
+                    GrantScope::Always => usable[2],
                 })
             };
-            let all = [Always, Session, Turn];
+            let all = [ALWAYS, SESSION, TURN];
             let yes = [true; 3];
-            assert_eq!(n(&all, false, Always, yes), [Once, Turn, Session, Always]);
+            assert_eq!(n(&all, false, ALWAYS, yes), [ONCE, TURN, SESSION, ALWAYS]);
             assert_eq!(
-                n(&all, false, Always, [true, false, true]),
-                [Once, Turn, Always]
+                n(&all, false, ALWAYS, [true, false, true]),
+                [ONCE, TURN, ALWAYS]
             );
             assert_eq!(
-                n(&all, false, Always, [true, true, false]),
-                [Once, Turn, Session]
+                n(&all, false, ALWAYS, [true, true, false]),
+                [ONCE, TURN, SESSION]
             );
-            assert_eq!(n(&all, false, Turn, yes), [Once, Turn]);
-            assert_eq!(n(&all, true, Always, yes), [Once]);
-            assert_eq!(n(&[], false, Always, yes), [Once]);
+            assert_eq!(n(&all, false, TURN, yes), [ONCE, TURN]);
+            assert_eq!(n(&all, true, ALWAYS, yes), [ONCE]);
+            assert_eq!(n(&[], false, ALWAYS, yes), [ONCE]);
         }
 
         #[test]

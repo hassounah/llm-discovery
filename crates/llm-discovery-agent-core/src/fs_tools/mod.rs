@@ -53,6 +53,8 @@ mod tests {
     use super::*;
 
     mod rows {
+        use super::super::glob::GlobError;
+        use super::super::text::RegexRefusal;
         use super::*;
 
         #[test]
@@ -85,9 +87,6 @@ mod tests {
         /// texts (`edit_file`, the `[truncated: ...]` and `[stopped: ...]` lines, the `/` hint, the summary line).
         #[test]
         fn n05a_fs_fixed_texts() {
-            use super::super::glob::GlobError;
-            use super::super::text::RegexRefusal;
-
             let mut lines = vec!["# glob refusals".to_owned()];
             lines.extend(
                 GlobError::ALL
