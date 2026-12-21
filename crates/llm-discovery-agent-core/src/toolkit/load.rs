@@ -1,13 +1,183 @@
-//! The two loader tools, `load_toolkit` and `find_tools` (D175, D176). Crate-private. Step 0 freezes their two
-//! specs (the model-facing schemas, OD-15); A2 writes the tools that answer.
+//! The two loader tools, `load_toolkit` and `find_tools` (D175, D176). Crate-private. Step 0 froze their two
+//! specs (the model-facing schemas, OD-15); A2 writes `load_toolkit`, A4 writes `find_tools`.
 
-// STUB(0008): A2 registers the tools; until then only the spec tests call the builders.
+// STUB(0008): A4 registers `find_tools`; until then only the spec tests call its builder.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use llm_discovery_client::ToolSpec;
+use std::sync::Arc;
+
+use llm_discovery_client::{ToolCall, ToolOutput, ToolSpec};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ids::{ToolName, ToolkitName};
+use super::store::{LoadOutcome, LoadStore, NotLoaded};
+use crate::config::{Notices, OutputCap};
+use crate::error::echo;
+use crate::ids::{BoxFuture, ToolName, ToolkitName};
+use crate::tool::{Tool, ToolContext, ToolError, ToolTraits, render};
+
+/// The room a loader's text gets: a confirmation, the tool list and a guide of at most 1 KiB.
+const LOADER_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// The text for arguments that are not a toolkit name. Fixed, so nothing the model sent is echoed.
+pub(crate) const INVALID_NAME: &str =
+    "expected {\"name\": \"<toolkit>\"} with a name from the toolkit catalogue";
+
+/// The text of a call to a tool whose toolkit is not loaded (D181, §3.10). `loader` is the loader's name and
+/// `tool` the name the model called, echoed through `echo`.
+pub(crate) fn not_loaded_text(
+    notices: &Notices,
+    loader: &str,
+    tool: &str,
+    not_loaded: &NotLoaded,
+) -> String {
+    let name = echo(tool);
+    if not_loaded.same_step {
+        render(&notices.not_loaded_same_step, &[("name", &name)])
+    } else {
+        render(
+            &notices.not_loaded,
+            &[
+                ("name", &name),
+                ("loader", loader),
+                ("toolkit", not_loaded.toolkit.as_str()),
+            ],
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoadArgs {
+    name: String,
+}
+
+/// The name a `load_toolkit` call asks for, or `None` when the arguments are not exactly `{"name": <string>}`
+/// (X10). The dispatcher calls it at admission, so it sees the arguments the call will run with.
+pub(crate) fn requested_name(arguments: &Value) -> Option<String> {
+    serde_json::from_value::<LoadArgs>(arguments.clone())
+        .ok()
+        .map(|args| args.name)
+}
+
+/// The tool the model calls to load a toolkit (D175). The check and the reservation happened at admission; this
+/// turns what admission found into the model's text.
+pub(crate) struct LoadToolkitTool {
+    name: ToolName,
+    store: Arc<LoadStore>,
+    notices: Arc<Notices>,
+    /// The enum of the `name` argument (OD-15), fixed for the turn.
+    enum_names: Option<Vec<ToolkitName>>,
+    /// The skill loader's name, for the redirect.
+    skill_tool: String,
+    /// `find_tools`, when it is offered this turn: the not-found text then points to it (A4).
+    search_tool: Option<String>,
+}
+
+impl LoadToolkitTool {
+    pub(crate) fn new(
+        name: ToolName,
+        store: Arc<LoadStore>,
+        notices: Arc<Notices>,
+        enum_names: Option<Vec<ToolkitName>>,
+        skill_tool: &str,
+    ) -> Self {
+        Self {
+            name,
+            store,
+            notices,
+            enum_names,
+            skill_tool: skill_tool.to_owned(),
+            search_tool: None,
+        }
+    }
+
+    /// The text for what admission found.
+    pub(crate) fn text_for(
+        &self,
+        requested: &str,
+        outcome: LoadOutcome,
+    ) -> Result<ToolOutput, ToolError> {
+        match outcome {
+            LoadOutcome::Reserved { name, tools, guide } => {
+                let mut text = format!(
+                    "Loaded toolkit {name}. Its tools ({}) are offered from your next step.",
+                    tools.join(", ")
+                );
+                if let Some(guide) = guide {
+                    text.push_str("\n\n");
+                    text.push_str(&guide);
+                }
+                Ok(ToolOutput::text(text))
+            }
+            LoadOutcome::AlreadyLoaded(name) => Ok(ToolOutput::text(format!(
+                "Toolkit {name} is already loaded; call its tools directly."
+            ))),
+            LoadOutcome::NotFound => {
+                let mut text = format!(
+                    "toolkit '{}' not found; check the toolkit catalogue",
+                    echo(requested)
+                );
+                if let Some(search) = &self.search_tool {
+                    text.push_str(&format!(", or search with {search}"));
+                }
+                Err(ToolError::failed(text))
+            }
+            LoadOutcome::Skill(skill) => Err(ToolError::failed(format!(
+                "'{}' is a skill; call {}(name=\"{}\")",
+                echo(&skill),
+                self.skill_tool,
+                echo(&skill)
+            ))),
+            LoadOutcome::LimitReached { limit } => Err(ToolError::failed(format!(
+                "no more toolkits can be loaded in this turn (limit {limit}); continue with the loaded tools"
+            ))),
+            LoadOutcome::OverBudget { name, any_loaded } => {
+                let template = if any_loaded {
+                    &self.notices.toolkit_over_budget
+                } else {
+                    &self.notices.toolkit_over_budget_empty
+                };
+                Err(ToolError::failed(render(
+                    template,
+                    &[("name", name.as_str())],
+                )))
+            }
+            LoadOutcome::Invalid => Err(ToolError::invalid_arguments(INVALID_NAME)),
+        }
+    }
+}
+
+impl<C> Tool<C> for LoadToolkitTool {
+    fn spec(&self) -> ToolSpec {
+        load_toolkit_spec(&self.name, self.enum_names.as_deref())
+    }
+
+    fn traits(&self) -> ToolTraits {
+        // library-written: the ceilings do not apply (D53, D80); the text is trusted and short
+        ToolTraits::new()
+            .with_untrusted_output(false)
+            .with_read_only(true)
+            .with_parallel_safe(true)
+            .with_output_cap(OutputCap::new(LOADER_OUTPUT_BYTES))
+    }
+
+    fn call(
+        &self,
+        call: ToolCall,
+        cx: ToolContext<C>,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        // admission decided; a call that was never admitted has no outcome and fails closed
+        let result = match self.store.claim(cx.call_id()) {
+            Some(outcome) => {
+                let requested = requested_name(&call.arguments).unwrap_or_default();
+                self.text_for(&requested, outcome)
+            }
+            None => self.text_for("", LoadOutcome::NotFound),
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
 
 /// The most names the `load_toolkit` argument lists as an `enum` (OD-15, D271). More than this and the name is
 /// free text.
@@ -76,6 +246,121 @@ mod tests {
 
     mod rows {
         use super::*;
+        use crate::toolkit::store::{CatalogueEntry, Limits};
+
+        /// N05b: every fixed text of the loading loop, so a wording change shows in review.
+        #[test]
+        fn n05b_the_loader_texts() {
+            let store = LoadStore::new(
+                Limits {
+                    max_loads: 4,
+                    budget: 100,
+                },
+                0,
+                vec![CatalogueEntry {
+                    name: kit("fs"),
+                    tokens: 10,
+                    tools: vec!["read_file".to_owned(), "write_file".to_owned()],
+                    guide: Some("Use read_file first.".to_owned()),
+                }],
+            );
+            let loader = LoadToolkitTool::new(
+                tool("load_toolkit"),
+                store,
+                Arc::new(Notices::default()),
+                None,
+                "load_skill",
+            );
+            let with_search = LoadToolkitTool {
+                search_tool: Some("find_tools".to_owned()),
+                ..LoadToolkitTool::new(
+                    tool("load_toolkit"),
+                    loader.store.clone(),
+                    Arc::new(Notices::default()),
+                    None,
+                    "load_skill",
+                )
+            };
+            let shown = |result: Result<ToolOutput, ToolError>| match result {
+                Ok(ToolOutput::Text { text, .. }) => format!("ok: {text}"),
+                Ok(other) => format!("ok: {other:?}"),
+                Err(error) => format!("error: {error:?}"),
+            };
+            let reserved = LoadOutcome::Reserved {
+                name: kit("fs"),
+                tools: vec!["read_file".to_owned(), "write_file".to_owned()],
+                guide: Some("Use read_file first.".to_owned()),
+            };
+            let texts = vec![
+                ("loaded", shown(loader.text_for("fs", reserved))),
+                (
+                    "already_loaded",
+                    shown(loader.text_for("fs", LoadOutcome::AlreadyLoaded(kit("fs")))),
+                ),
+                (
+                    "not_found",
+                    shown(loader.text_for("nope", LoadOutcome::NotFound)),
+                ),
+                (
+                    "not_found_with_search",
+                    shown(with_search.text_for("nope", LoadOutcome::NotFound)),
+                ),
+                (
+                    "skill_redirect",
+                    shown(loader.text_for("review", LoadOutcome::Skill("review".to_owned()))),
+                ),
+                (
+                    "limit",
+                    shown(loader.text_for("fs", LoadOutcome::LimitReached { limit: 4 })),
+                ),
+                (
+                    "over_budget_loaded",
+                    shown(loader.text_for(
+                        "fs",
+                        LoadOutcome::OverBudget {
+                            name: kit("fs"),
+                            any_loaded: true,
+                        },
+                    )),
+                ),
+                (
+                    "over_budget_empty",
+                    shown(loader.text_for(
+                        "fs",
+                        LoadOutcome::OverBudget {
+                            name: kit("fs"),
+                            any_loaded: false,
+                        },
+                    )),
+                ),
+                ("invalid", shown(loader.text_for("", LoadOutcome::Invalid))),
+                (
+                    "not_loaded",
+                    not_loaded_text(
+                        &Notices::default(),
+                        "load_toolkit",
+                        "read_file",
+                        &NotLoaded {
+                            toolkit: kit("fs"),
+                            same_step: false,
+                        },
+                    ),
+                ),
+                (
+                    "not_loaded_same_step",
+                    not_loaded_text(
+                        &Notices::default(),
+                        "load_toolkit",
+                        "read_file",
+                        &NotLoaded {
+                            toolkit: kit("fs"),
+                            same_step: true,
+                        },
+                    ),
+                ),
+            ];
+            insta::assert_json_snapshot!("n05b_the_loader_texts", texts);
+        }
 
         /// N03a: the specs of the three meta tools (names, argument names, types, enums and
         /// `additionalProperties: false`).

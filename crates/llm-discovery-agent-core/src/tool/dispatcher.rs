@@ -46,6 +46,8 @@ use crate::redact::Redactor;
 use crate::skill::{Skill, SkillTrust, ToolGating};
 use crate::step::{guarded, scrub_value};
 use crate::toolkit::Toolkit;
+use crate::toolkit::load::{not_loaded_text, requested_name};
+use crate::toolkit::store::{NotLoaded, ReservationGuard};
 
 /// The most tools one source may list per turn (D80).
 pub(crate) const MAX_SOURCE_TOOLS: usize = 128;
@@ -81,6 +83,8 @@ pub(crate) struct DispatchConfig {
     max_output_cap: OutputCap,
     approval: ApprovalConfig,
     loader: String,
+    /// The toolkit loader's name (`ToolkitConfig::loader_name`).
+    toolkit_loader: String,
     gating: ToolGating,
     notices: Arc<Notices>,
     redact_content: bool,
@@ -98,6 +102,7 @@ impl DispatchConfig {
             max_output_cap: config.max_tool_output_cap,
             approval: config.approval.clone(),
             loader: config.skills.tool_name.as_str().to_owned(),
+            toolkit_loader: config.toolkits.loader_name.as_str().to_owned(),
             gating: config.skills.gating.clone(),
             notices: Arc::new(config.notices.clone()),
             redact_content,
@@ -341,17 +346,12 @@ struct Job<'a, C> {
     decision: Decision,
     /// How the call was admitted, and the grants that admitted it, for the tool's `ToolContext` (G1, D217).
     admission: CallAdmission,
-    /// Releases a load reservation when the job is dropped unless `call()` consumed it (P-BE-H4). A2 and AP2
-    /// write it; it is empty until then.
-    #[allow(dead_code)] // STUB(0008): A2 sets it at `Admission::Run` construction
+    /// Releases a load reservation when the job is dropped unless `call()` consumed it (P-BE-H4). Set at
+    /// `Admission::Run` construction for a `load_toolkit` call.
+    #[allow(dead_code)] // held for its `Drop`
     reservation: Option<ReservationGuard>,
     entry: &'a ToolEntry<C>,
 }
-
-/// The guard of a toolkit load reservation (D259, P-BE-H4): it gives the reserved schema room back on drop.
-/// STUB(0008): A2 writes it.
-#[allow(dead_code)]
-pub(crate) struct ReservationGuard;
 
 enum Admission<'a, C> {
     /// Finished without running.
@@ -645,6 +645,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             ToolGating::SkillScoped { base } => {
                 let mut allowed: HashSet<&str> = base.iter().map(ToolName::as_str).collect();
                 allowed.insert(self.config.loader.as_str());
+                allowed.insert(self.config.toolkit_loader.as_str());
                 for loaded in &active.skills {
                     for required in &loaded.skill.required_tools {
                         let Some(entry) = prepared.entries.get(required.as_str()) else {
@@ -679,6 +680,23 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             // `Open`, and any gating a later version adds: everything visible
             _ => prepared.specs.clone(),
         };
+        let mut specs = specs;
+        // the tools of every loaded toolkit, in load order, each in registration order (D179). A toolkit's tools
+        // are never part of the base list, so an agent with no loaded toolkit offers what 0.1.3 offers.
+        for loaded in &active.toolkits {
+            let Some(kit) = prepared
+                .toolkits
+                .iter()
+                .find(|kit| kit.info.name == *loaded)
+            else {
+                continue;
+            };
+            for spec in &kit.specs {
+                if !specs.iter().any(|offered| offered.name == spec.name) {
+                    specs.push(spec.clone());
+                }
+            }
+        }
         Offered {
             specs,
             entries: Arc::clone(&prepared.entries),
@@ -809,6 +827,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             return Admission::Done(unrun(call, DenyReason::policy(CANCELLED)));
         }
         let Some(entry) = env.offered.entry(&call.name) else {
+            // a visible tool of a catalogued toolkit that is not loaded gets its own text, and never runs (D181)
+            if let Some(not_loaded) = env
+                .state
+                .toolkit_store()
+                .and_then(|store| store.not_loaded(&call.name))
+            {
+                return Admission::Done(self.not_loaded_exchange(call, &not_loaded));
+            }
             // unknown, hidden and gated-out tools get one text, listing what is offered (D26)
             let names: Vec<&str> = env.offered.specs.iter().map(|s| s.name.as_str()).collect();
             return Admission::Done(ToolExchange::new(
@@ -901,15 +927,59 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             return Admission::Done(unrun(call, DenyReason::policy(CANCELLED)));
         }
         let admission = CallAdmission::new(decision.clone(), Vec::new());
+        // the last act of admission (D259): the load is checked and reserved in call order
+        let reservation = self.reserve_load(entry, &run_arguments, &call.id, env.state);
+        if let ToolOrigin::Toolkit { name } = &entry.origin
+            && let Some(store) = env.state.toolkit_store()
+        {
+            store.mark_used(name);
+        }
         Admission::Run(Job {
             index,
             call,
             run_arguments,
             decision,
             admission,
-            reservation: None,
+            reservation,
             entry,
         })
+    }
+
+    /// Checks and reserves a `load_toolkit` call against the turn's limit and schema budget. `None` for any other
+    /// call, and for a load that was refused (its text comes from the loader's `call`).
+    fn reserve_load(
+        &self,
+        entry: &ToolEntry<C>,
+        arguments: &serde_json::Value,
+        call_id: &str,
+        state: &TurnState,
+    ) -> Option<ReservationGuard> {
+        if !matches!(entry.origin, ToolOrigin::Local)
+            || entry.spec.name != self.config.toolkit_loader
+        {
+            return None;
+        }
+        let store = state.toolkit_store()?;
+        store.reserve(requested_name(arguments).as_deref(), call_id)
+    }
+
+    /// The exchange of a call to a tool of a toolkit that is not loaded: `Denied { Policy }` in the record, the
+    /// text alone as a failure to the model (Δ2, C1). The call does not enter `RepeatDenied`, so it works after
+    /// the load.
+    fn not_loaded_exchange(&self, call: ToolCall, not_loaded: &NotLoaded) -> ToolExchange {
+        obs::toolkit_not_loaded(not_loaded.same_step);
+        let text = not_loaded_text(
+            &self.config.notices,
+            &self.config.toolkit_loader,
+            &call.name,
+            not_loaded,
+        );
+        ToolExchange::new(
+            call,
+            Decision::denied(DenyReason::policy(&text)),
+            ToolResult::error(ToolError::failed(&text)),
+            Duration::ZERO,
+        )
     }
 
     /// Runs the tool under its timeout and the cancel grace (D53). A future dropped here is `Cancelled` (D84).

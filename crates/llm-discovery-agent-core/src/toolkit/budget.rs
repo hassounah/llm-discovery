@@ -1,13 +1,19 @@
 //! The schema budget (D180, D262). Crate-private. A1 writes the per-toolkit cost and `toolkit_costs`; A2 adds the
 //! per-turn counter chain and the load refusals.
 
-use llm_discovery_client::ToolSpec;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use llm_discovery_client::{ChatRequest, ToolSpec};
 
 use super::config::ToolkitConfig;
 use super::load::{find_tools_spec, load_toolkit_spec};
 use super::{Toolkit, ToolkitCost};
+use crate::context::{ContextManager, TokenCounter};
+use crate::ids::ToolkitName;
 use crate::pool::ModelSlot;
 use crate::skill::load_skill_spec;
+use crate::step::guarded;
 use crate::tool::{Tool, ToolSet};
 
 /// The tokens one tool spec costs, counted as a request that holds only that spec (§3.9). With the `context`
@@ -30,6 +36,116 @@ pub(crate) fn spec_tokens(spec: &ToolSpec) -> u64 {
             .unwrap_or(u64::MAX)
             .saturating_mul(115)
             .div_ceil(300)
+    }
+}
+
+/// The counter a turn costs specs with: the first available of the app's `token_counter`, the manager's
+/// calibrated counter, the heuristic and, without the `context` feature, the bytes estimate (§3.9, L13).
+pub(crate) enum SpecCounter {
+    /// The app's counter, asked for the turn's slot. `key` names the slot for the memo.
+    Custom {
+        counter: Arc<dyn TokenCounter>,
+        slot: Box<ModelSlot>,
+        key: String,
+    },
+    /// What servers reported calibrated the heuristic to. It moves between turns, so it is never memoised.
+    #[cfg(feature = "context")]
+    Calibrated(crate::context::HeuristicCounter),
+    /// The heuristic, or the bytes estimate without `context`.
+    Plain,
+}
+
+impl SpecCounter {
+    /// The chain for a turn on `slot` (`slot_key` identifies it for the memo).
+    pub(crate) fn for_turn(
+        custom: Option<&Arc<dyn TokenCounter>>,
+        #[cfg_attr(not(feature = "context"), allow(unused_variables))] manager: Option<
+            &Arc<dyn ContextManager>,
+        >,
+        slot: &ModelSlot,
+        slot_key: String,
+    ) -> Self {
+        if let Some(counter) = custom {
+            return Self::Custom {
+                counter: Arc::clone(counter),
+                slot: Box::new(slot.clone()),
+                key: slot_key,
+            };
+        }
+        #[cfg(feature = "context")]
+        if let Some(calibrated) = manager.and_then(|m| m.calibrated_counter(slot)) {
+            return Self::Calibrated(calibrated);
+        }
+        Self::Plain
+    }
+
+    /// The memo key of this counter, `None` when its answers are not memoised.
+    fn memo_key(&self) -> Option<String> {
+        match self {
+            Self::Custom { key, .. } => Some(format!("custom:{key}")),
+            #[cfg(feature = "context")]
+            Self::Calibrated(_) => None,
+            Self::Plain => Some("plain".to_owned()),
+        }
+    }
+
+    /// The tokens of one spec, as a request that holds only it. A counter that panics gives the plain count
+    /// for that spec (D90).
+    pub(crate) async fn count(&self, spec: &ToolSpec) -> u64 {
+        match self {
+            Self::Custom { counter, slot, .. } => {
+                let mut request = ChatRequest::new(Vec::new());
+                request.tools = vec![spec.clone()];
+                guarded(|| counter.count_for(slot, &request))
+                    .await
+                    .map_or_else(|| spec_tokens(spec), |estimate| estimate.tokens)
+            }
+            #[cfg(feature = "context")]
+            Self::Calibrated(calibrated) => {
+                let mut request = ChatRequest::new(Vec::new());
+                request.tools = vec![spec.clone()];
+                calibrated.estimate(&request).tokens
+            }
+            Self::Plain => spec_tokens(spec),
+        }
+    }
+}
+
+/// What each toolkit's specs cost per counter, so a counter is asked once per (toolkit, counter) (L18, D262).
+#[derive(Debug, Default)]
+pub(crate) struct CostMemo {
+    costs: Mutex<HashMap<(ToolkitName, String), u64>>,
+}
+
+impl CostMemo {
+    /// The schema cost of `specs`, counted with `counter` unless this agent counted `name` with it already.
+    pub(crate) async fn cost(
+        &self,
+        name: &ToolkitName,
+        specs: &[ToolSpec],
+        counter: &SpecCounter,
+    ) -> u64 {
+        let key = counter.memo_key().map(|key| (name.clone(), key));
+        if let Some(key) = &key
+            && let Some(known) = self
+                .costs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+        {
+            return *known;
+        }
+        let mut total = 0_u64;
+        for spec in specs {
+            total = total.saturating_add(counter.count(spec).await);
+        }
+        if let Some(key) = key {
+            self.costs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, total);
+        }
+        total
     }
 }
 

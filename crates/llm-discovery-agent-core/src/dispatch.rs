@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use llm_discovery_client::{ToolCall, ToolSpec};
@@ -21,6 +21,7 @@ use crate::policy::{Decision, DenyReason, Grant};
 use crate::skill::{Skill, SkillTrust};
 use crate::tool::{SourceTrust, Tool, ToolError, ToolExchange, ToolResult, ToolTraits};
 use crate::toolkit::ToolkitInfo;
+use crate::toolkit::store::LoadStore;
 
 /// Where a tool came from.
 #[derive(Debug, Clone, PartialEq)]
@@ -222,11 +223,42 @@ pub(crate) struct ActiveSkill {
     pub(crate) trust: SkillTrust,
 }
 
+/// The names a turn has offered, in the order they first were (D179). Each step's list is the set the dispatcher
+/// computed, in this order, so within a turn the list of step `n` is a prefix of the list of step `n + 1` as long
+/// as the set only grows. That keeps the model's prompt cache valid for the tool block.
+#[derive(Debug, Default)]
+pub(crate) struct OfferLog {
+    order: Vec<String>,
+}
+
+impl OfferLog {
+    /// Appends the names of `specs` that the log has not seen, in their order, and returns `specs` in the log's
+    /// order. A name that left the set is skipped, and keeps its place for when it returns.
+    pub(crate) fn apply(&mut self, specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        for spec in &specs {
+            if !self.order.contains(&spec.name) {
+                self.order.push(spec.name.clone());
+            }
+        }
+        let mut by_name: BTreeMap<String, ToolSpec> = specs
+            .into_iter()
+            .map(|spec| (spec.name.clone(), spec))
+            .collect();
+        self.order
+            .iter()
+            .filter_map(|name| by_name.remove(name))
+            .collect()
+    }
+}
+
 /// The skills loaded so far in the turn (D72, D95).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ActiveSkills {
     /// In load order.
     pub(crate) skills: Vec<ActiveSkill>,
+    /// The toolkits that are loaded for this step, in load order: their tools are offered after the base and meta
+    /// tools (D179). Loaded at turn start, or settled from an earlier step.
+    pub(crate) toolkits: Vec<ToolkitName>,
 }
 
 /// State that lives as long as one turn and is shared by its tool calls: the loop creates it, dispatch and the
@@ -262,6 +294,8 @@ pub(crate) struct TurnState {
     /// child (D247). AP1 and AP2 write it.
     #[allow(dead_code)] // STUB(0008): AP1 reads it
     pub(crate) turn_grants: Mutex<Arc<[Grant]>>,
+    /// The turn's loaded set, set once when the toolkits are set up (A2). A child turn has its own, or none.
+    pub(crate) toolkits: OnceLock<Arc<LoadStore>>,
 }
 
 /// The stricter of two limits: the smaller one, where `None` is no limit.
@@ -318,6 +352,11 @@ impl TurnState {
             auto_deny: self.auto_deny,
             ..Self::default()
         }
+    }
+
+    /// The turn's loaded set, once the toolkits are set up.
+    pub(crate) fn toolkit_store(&self) -> Option<&Arc<LoadStore>> {
+        self.toolkits.get()
     }
 
     /// Counts one sub-agent call; false when it is over the limit.
@@ -613,6 +652,7 @@ mod tests {
                 skill: Arc::clone(&skill),
                 trust: SkillTrust::Trusted,
             }],
+            toolkits: Vec::new(),
         };
         assert_eq!(active.skills[0].skill.name.as_str(), "review");
         assert_eq!(active.skills[0].trust, SkillTrust::Trusted);

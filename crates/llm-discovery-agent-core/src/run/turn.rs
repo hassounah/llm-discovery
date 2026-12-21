@@ -19,10 +19,12 @@ use crate::context::{
     ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SummaryEnv,
     SummaryOutcome, View, ViewItem, WindowSource,
 };
-use crate::dispatch::{Dispatched, EventSink, Offered, Prepared, TurnState, stricter_limit};
+use crate::dispatch::{
+    Dispatched, EventSink, OfferLog, Offered, Prepared, TurnState, stricter_limit,
+};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, ResetReason, Warning};
-use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
+use crate::ids::{BoxFuture, Seq, ToolName, ToolkitName, TurnId};
 use crate::obs::{self, HookPoint, Recount};
 use crate::outcome::{
     BudgetKind, CancelReason, InputRejection, ModelFailure, RunOutcome, Seam, Step, StopReason,
@@ -45,6 +47,7 @@ use crate::step::{
 };
 use crate::supervisor::AdmissionError;
 use crate::tool::{ToolError, ToolExchange, ToolResult};
+use crate::toolkit::store::LoadStore;
 
 mod skills;
 mod toolkits;
@@ -330,6 +333,15 @@ struct Turn<C> {
     loaded_calls: Vec<(String, SkillName)>,
     /// `CatalogueTrimmed` was emitted in this turn.
     catalogue_warned: bool,
+    // toolkits (A2)
+    /// The toolkits the session or the input had loaded, restored at setup (A3 fills it).
+    restored_toolkits: Vec<ToolkitName>,
+    /// The turn's loaded set, once the toolkits are set up (the same one `tool_state` holds).
+    toolkit_store: Option<Arc<LoadStore>>,
+    /// The effective schema budget of this turn, for `ToolkitLoaded` events.
+    toolkit_budget: u64,
+    /// The names offered so far, in the order they first were: the offer only ever appends (D179).
+    offer_log: OfferLog,
 }
 
 impl<C: Send + Sync + 'static> Turn<C> {
@@ -465,6 +477,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
             skill_input: None,
             loaded_calls: Vec::new(),
             catalogue_warned: false,
+            restored_toolkits: Vec::new(),
+            toolkit_store: None,
+            toolkit_budget: 0,
+            offer_log: OfferLog::default(),
         })
     }
 
@@ -489,6 +505,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
         // a load of the attempt that is void unlocks nothing
         if let Some(run) = &self.skills {
             run.discard_pending();
+        }
+        if let Some(store) = &self.toolkit_store {
+            store.discard_pending();
         }
     }
 
@@ -567,6 +586,16 @@ impl<C: Send + Sync + 'static> Turn<C> {
         self.window_warned = false;
         self.reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
         self.limit = Self::limit_for(&self.agent, &slot);
+        if let Some(store) = &self.toolkit_store {
+            // the loads that follow are checked against the new slot's window; nothing is unloaded
+            let config = &self.agent.config.toolkits;
+            let budget = crate::toolkit::budget::known_window(&slot)
+                .map_or(config.schema_budget, |window| {
+                    crate::toolkit::budget::effective_budget(config, window)
+                });
+            self.toolkit_budget = budget;
+            store.set_budget(budget);
+        }
         self.info = slot.info();
         self.slot = slot;
         self.slot_ref = to;
@@ -1010,7 +1039,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .as_ref()
             .map(|b| b.state.loaded_toolkits())
             .unwrap_or_default();
-        let _loaded = toolkits::restore_toolkits(&self.agent, snapshot, input.toolkits);
+        self.restored_toolkits = toolkits::restore_toolkits(&self.agent, snapshot, input.toolkits);
         let notices = &self.agent.config.notices;
         let content = fenced_content(human.content, &provenance, notices);
         let history: Vec<ViewItem> = match &self.binding {
@@ -1077,6 +1106,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             self.warn(warning).await;
         }
         self.select_skills().await;
+        self.setup_toolkits().await;
         let mut index = 0;
         while index < self.max_steps {
             if let Some(ending) = self.step(index).await {
@@ -1174,9 +1204,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let offered = if tools_off {
             Offered::default()
         } else {
-            self.agent
-                .dispatcher
-                .offer(&self.prepared, &self.active_skills(), &cx)
+            self.offer_step(&cx)
         };
         self.debug_check_loader_offered(&offered, tools_off);
         // a step that offers tools needs a slot that may call them (D31)
@@ -1773,6 +1801,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         self.view
             .push(ViewItem::new(Message::Ai(kept), origin.clone()));
         self.loaded_calls = self.record_loads(&exchanges).await;
+        self.record_toolkit_loads(&exchanges).await;
         for exchange in &exchanges {
             let message = exchange
                 .result

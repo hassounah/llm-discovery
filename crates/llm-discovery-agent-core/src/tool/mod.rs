@@ -13,9 +13,9 @@ mod typed;
 pub use fn_tool::FnTool;
 pub use set::ToolSet;
 pub use source::{SourceTrust, ToolSource};
-pub(crate) use traits::decode_arguments;
 pub use traits::{
     CallAdmission, Tool, ToolContext, ToolError, ToolExchange, ToolResult, ToolTraits,
 };
+pub(crate) use traits::{decode_arguments, render};
 #[cfg(feature = "schemars")]
 pub use typed::{Typed, TypedTool};

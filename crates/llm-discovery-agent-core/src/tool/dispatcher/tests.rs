@@ -1816,6 +1816,7 @@ fn trusted_skill_needing(tool: &str) -> ActiveSkills {
             skill: Arc::new(skill_needing(tool)),
             trust: SkillTrust::Trusted,
         }],
+        ..ActiveSkills::default()
     }
 }
 
@@ -1825,6 +1826,7 @@ fn untrusted_skill_needing(tool: &str) -> ActiveSkills {
             skill: Arc::new(skill_needing(tool)),
             trust: SkillTrust::Untrusted,
         }],
+        ..ActiveSkills::default()
     }
 }
 

@@ -90,3 +90,37 @@ let agent = Agent::builder(ModelPool::single(MockChatModel::new("m"))).build()?;
 assert!(agent.toolkit_costs().is_empty());
 # Ok::<(), llm_discovery_agent_core::AgentError>(())
 ```
+
+## Loading
+
+The model loads a toolkit with `load_toolkit(name="<toolkit>")`. The tools of the toolkit are offered from the
+next step on, after the answer that carries the toolkit's guide. A tool of a toolkit that is not loaded never
+runs: the model gets a text that names the loader, and the call is not counted as a refused one.
+
+The offer only grows within a turn. A toolkit that is loaded adds its tools after the ones already offered, so the
+tool block of a request keeps the start of the previous request's and the model's prompt cache stays valid.
+
+Each turn can load `max_loads_per_turn` toolkits (default 4), and the loaded toolkits' schemas must fit the
+schema budget. The loads of one step are checked in the order of the calls: the first that does not fit is refused
+with its own text, and later calls that still fit are loaded.
+
+## The schema budget
+
+The budget is the smaller of `schema_budget` and `schema_window_percent` of the model's window. What the base
+tools and the two toolkit meta tools cost is taken from it first. Two recipes:
+
+- A 4K-token budget with a few small toolkits: set `with_schema_budget(4_000)`. A toolkit larger than the room is
+  never offered; `Warning::ToolkitTooLarge` names it.
+- An 8K-token budget on a model with a large window: set `with_schema_budget(8_000)` and keep the default
+  `schema_window_percent`; the budget stays 8K until the window is small enough to make the percentage smaller.
+
+A custom `token_counter` on the builder is asked for each toolkit once per agent and slot; without one, the
+calibrated counter of the context manager is used when there is one, then the heuristic.
+
+```rust
+use llm_discovery_agent_core::ToolkitConfig;
+
+let four_k = ToolkitConfig::new().with_schema_budget(4_000);
+let eight_k = ToolkitConfig::new().with_schema_budget(8_000);
+assert_ne!(format!("{four_k:?}"), format!("{eight_k:?}"));
+```

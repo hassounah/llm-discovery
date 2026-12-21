@@ -460,7 +460,7 @@ impl ToolResult {
 }
 
 /// Fills `{name}` placeholders of a notice text; unknown placeholders stay as written.
-fn render(template: &str, values: &[(&str, &str)]) -> String {
+pub(crate) fn render(template: &str, values: &[(&str, &str)]) -> String {
     let mut text = template.to_owned();
     for (key, value) in values {
         text = text.replace(&format!("{{{key}}}"), value);

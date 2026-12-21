@@ -20,6 +20,7 @@ use crate::error::echo;
 use crate::fence::fence;
 use crate::ids::{BoxFuture, ToolName};
 use crate::tool::{Tool, ToolContext, ToolError, ToolTraits};
+use crate::toolkit::store::LoadStore;
 
 /// The text for a name that cannot be loaded. The same for a skill that is hidden, dropped or not there, so the
 /// model cannot tell which skills exist (D71, outcome 13).
@@ -66,6 +67,8 @@ struct State {
     no_loader: bool,
     /// The loader tool has been added to the turn's tools.
     loader_added: bool,
+    /// The turn's toolkits, and the toolkit loader's name, for the redirect on a toolkit's name.
+    toolkits: Option<(Arc<LoadStore>, String)>,
 }
 
 /// What one run knows about its skills. Shared between the loop and the loader tool.
@@ -132,6 +135,20 @@ impl SkillRun {
         !self.lock().no_loader
     }
 
+    /// The names `load_skill` can load now, for the toolkit loader's redirect.
+    pub(crate) fn loadable_names(&self) -> Vec<String> {
+        self.lock()
+            .loadable
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .collect()
+    }
+
+    /// Lets `load_skill` answer a catalogued toolkit's name with a redirect to the toolkit loader (§3.6).
+    pub(crate) fn attach_toolkits(&self, store: Arc<LoadStore>, loader: &str) {
+        self.lock().toolkits = Some((store, loader.to_owned()));
+    }
+
     /// Whether anything can be loaded: the loader is offered only then (D71).
     pub(crate) fn has_loadable(&self) -> bool {
         !self.lock().loadable.is_empty()
@@ -141,6 +158,7 @@ impl SkillRun {
     pub(crate) fn active(&self) -> ActiveSkills {
         ActiveSkills {
             skills: self.lock().active.clone(),
+            ..ActiveSkills::default()
         }
     }
 
@@ -216,6 +234,15 @@ impl SkillRun {
     fn load(&self, name: &SkillName, call_id: &str) -> Result<ToolOutput, ToolError> {
         let mut state = self.lock();
         let Some(listed) = state.loadable.get(name).cloned() else {
+            // a catalogued toolkit's name gets a pointer to the other loader; nothing else is revealed (§3.6)
+            if let Some((store, loader)) = &state.toolkits
+                && store.is_catalogued(name.as_str())
+            {
+                return Err(ToolError::failed(format!(
+                    "'{0}' is a toolkit; call {loader}(name=\"{0}\")",
+                    echo(name.as_str())
+                )));
+            }
             return Err(ToolError::failed(not_found(name.as_str())));
         };
         if state.loaded.contains(name) {

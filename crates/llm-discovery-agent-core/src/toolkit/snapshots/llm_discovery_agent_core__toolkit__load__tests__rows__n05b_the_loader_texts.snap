@@ -1,0 +1,50 @@
+---
+source: crates/llm-discovery-agent-core/src/toolkit/load.rs
+expression: texts
+---
+[
+  [
+    "loaded",
+    "ok: Loaded toolkit fs. Its tools (read_file, write_file) are offered from your next step.\n\nUse read_file first."
+  ],
+  [
+    "already_loaded",
+    "ok: Toolkit fs is already loaded; call its tools directly."
+  ],
+  [
+    "not_found",
+    "error: Failed { message: \"toolkit 'nope' not found; check the toolkit catalogue\" }"
+  ],
+  [
+    "not_found_with_search",
+    "error: Failed { message: \"toolkit 'nope' not found; check the toolkit catalogue, or search with find_tools\" }"
+  ],
+  [
+    "skill_redirect",
+    "error: Failed { message: \"'review' is a skill; call load_skill(name=\\\"review\\\")\" }"
+  ],
+  [
+    "limit",
+    "error: Failed { message: \"no more toolkits can be loaded in this turn (limit 4); continue with the loaded tools\" }"
+  ],
+  [
+    "over_budget_loaded",
+    "error: Failed { message: \"toolkit fs does not fit the tool space left for this model in this turn; continue with the loaded tools, or tell the user what you need\" }"
+  ],
+  [
+    "over_budget_empty",
+    "error: Failed { message: \"toolkit fs does not fit the tool space of this model; tell the user it cannot be used here\" }"
+  ],
+  [
+    "invalid",
+    "error: InvalidArguments { reason: \"expected {\\\"name\\\": \\\"<toolkit>\\\"} with a name from the toolkit catalogue\" }"
+  ],
+  [
+    "not_loaded",
+    "tool 'read_file' is not loaded; call load_toolkit(name=\"fs\") first, then call it in your next step"
+  ],
+  [
+    "not_loaded_same_step",
+    "tool 'read_file' became available just now; call it again in your next step"
+  ]
+]

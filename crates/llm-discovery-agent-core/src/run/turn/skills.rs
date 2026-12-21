@@ -48,10 +48,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// The active skills for this step's offered set (D72).
     pub(super) fn active_skills(&self) -> ActiveSkills {
-        self.skills
+        let mut active = self
+            .skills
             .as_ref()
             .map(|run| run.active())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(store) = &self.toolkit_store {
+            active.toolkits = store.loaded();
+        }
+        active
     }
 
     /// The active skills with their trust, for `TurnContext::active_skills` (D95).

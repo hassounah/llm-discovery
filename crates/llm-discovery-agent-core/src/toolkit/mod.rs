@@ -21,7 +21,7 @@ pub(crate) mod catalogue;
 mod config;
 pub(crate) mod load;
 pub(crate) mod search;
-mod store;
+pub(crate) mod store;
 
 pub use catalogue::{CatalogueHit, CatalogueItem, CatalogueKind, SearchError};
 pub use config::{SearchOffer, ToolkitConfig};

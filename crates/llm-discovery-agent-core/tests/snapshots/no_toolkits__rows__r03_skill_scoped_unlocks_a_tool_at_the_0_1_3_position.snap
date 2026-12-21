@@ -15,18 +15,18 @@ expression: offered(&requests)
     "system": "## Available skills\nUse load_skill(name=\"<skill-name>\") to load full instructions.\n- s: The s skill",
     "tools": [
       "alpha",
-      "gated",
       "omega",
-      "load_skill"
+      "load_skill",
+      "gated"
     ]
   },
   {
     "system": "## Available skills\nUse load_skill(name=\"<skill-name>\") to load full instructions.\n- s: The s skill",
     "tools": [
       "alpha",
-      "gated",
       "omega",
-      "load_skill"
+      "load_skill",
+      "gated"
     ]
   }
 ]

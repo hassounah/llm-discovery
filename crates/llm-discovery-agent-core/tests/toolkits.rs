@@ -1,7 +1,511 @@
-//! Toolkit rows (0008, TRD 7: K, L, S, C, P, X). Step 0 only creates the file; A1 to A5 and C1a fill `rows`.
+//! Toolkit rows (0008, TRD 7: K, L, S, C, P, X). A2 fills the loading rows: the loader, the offer, the
+//! not-loaded exchange and the schema budget.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-mod rows {}
+mod rows {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use llm_discovery_agent_core::mock::MockChatModel;
+    use llm_discovery_agent_core::{
+        Agent, AgentBuilder, AgentConfig, AgentEvent, BoxFuture, ChatRequest, Decision, DenyReason,
+        FnTool, LoadVia, Message, TokenCounter, TokenEstimate, ToolCall, ToolError, ToolName,
+        ToolOutput, ToolResult, ToolSpec, ToolTraits, Toolkit, ToolkitConfig, Warning,
+    };
+    use serde_json::{Value, json};
+
+    use crate::common::{asks, builder, drain, invariants, outcome, said};
+
+    /// A spec that weighs a few thousand tokens, so a toolkit dwarfs the loader's own spec in budget rows.
+    fn spec(tool: &str) -> ToolSpec {
+        ToolSpec::new(tool, "a tool ".repeat(600), json!({"type": "object"}))
+    }
+
+    fn counting(tool: &str, runs: &Arc<AtomicUsize>) -> FnTool<()> {
+        let runs = Arc::clone(runs);
+        FnTool::<()>::new(spec(tool), move |_: Value, _cx| {
+            let runs = Arc::clone(&runs);
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::text("ran"))
+            }
+        })
+        .with_traits(ToolTraits::new().with_untrusted_output(false))
+    }
+
+    /// A toolkit `name` with one tool `<name>_tool`, counted in `runs`.
+    fn kit(name: &str, runs: &Arc<AtomicUsize>) -> Toolkit<()> {
+        Toolkit::named(name, format!("the {name} toolkit"))
+            .unwrap()
+            .with_guide(format!("GUIDE of {name}"))
+            .tool(counting(&format!("{name}_tool"), runs))
+    }
+
+    /// A schema budget no row of these toolkits comes near.
+    fn roomy() -> ToolkitConfig {
+        ToolkitConfig::new().with_schema_budget(1_000_000)
+    }
+
+    fn load(id: &str, name: &str) -> ToolCall {
+        ToolCall::new(id, "load_toolkit", json!({ "name": name }))
+    }
+
+    fn use_tool(id: &str, tool: &str) -> ToolCall {
+        ToolCall::new(id, tool, json!({}))
+    }
+
+    fn tool_names(request: &ChatRequest) -> Vec<String> {
+        request.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    fn answer_to(request: &ChatRequest, id: &str) -> String {
+        request
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                Message::Tool(tool) if tool.tool_call_id == id => Some(match &tool.result {
+                    ToolOutput::Text { text, .. } => text.clone(),
+                    other => format!("{other:?}"),
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no answer to {id}"))
+    }
+
+    async fn ask(agent: &Agent<()>, text: &str) -> Vec<AgentEvent> {
+        let events = drain(agent.ask(text)).await;
+        invariants::check(&events);
+        events
+    }
+
+    fn finished<'a>(
+        events: &'a [AgentEvent],
+        id: &str,
+    ) -> &'a llm_discovery_agent_core::ToolExchange {
+        events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolFinished(exchange) if exchange.call.id == id => Some(exchange),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no ToolFinished for {id}"))
+    }
+
+    fn with_kits(
+        model: MockChatModel,
+        names: &[&str],
+        runs: &Arc<AtomicUsize>,
+        config: ToolkitConfig,
+    ) -> (Arc<MockChatModel>, AgentBuilder<()>) {
+        let (model, mut b) = builder(model);
+        for name in names {
+            b = b.toolkit(kit(name, runs));
+        }
+        let b = b.config(AgentConfig::new().with_toolkits(config));
+        (model, b)
+    }
+
+    fn loaded_events(events: &[AgentEvent]) -> Vec<(String, Option<String>, LoadVia)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolkitLoaded {
+                    name, call_id, via, ..
+                } => Some((name.to_string(), call_id.clone(), via.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // L01 ------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn l01_a_toolkit_loaded_in_one_step_is_called_in_the_next() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(asks(vec![use_tool("u1", "alpha_tool")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(tool_names(&requests[0]).contains(&"load_toolkit".to_owned()));
+        assert!(!tool_names(&requests[0]).contains(&"alpha_tool".to_owned()));
+        assert!(tool_names(&requests[1]).contains(&"alpha_tool".to_owned()));
+        let text = answer_to(&requests[1], "l1");
+        assert!(text.starts_with(
+            "Loaded toolkit alpha. Its tools (alpha_tool) are offered from your next step."
+        ));
+        assert!(text.ends_with("GUIDE of alpha"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let loaded = loaded_events(&events);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.as_deref(), Some("l1"));
+        assert!(matches!(loaded[0].2, LoadVia::Model));
+    }
+
+    // L02 ------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn l02_a_call_to_an_unloaded_toolkit_tool_never_runs() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![use_tool("a", "alpha_tool")]))
+            .reply(asks(vec![load("l", "alpha"), use_tool("b", "alpha_tool")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "no tool ran");
+        let requests = model.requests();
+        let first = answer_to(&requests[1], "a");
+        assert_eq!(
+            first,
+            "tool 'alpha_tool' is not loaded; call load_toolkit(name=\"alpha\") first, then call it in your next step"
+        );
+        let second = answer_to(&requests[2], "b");
+        assert_eq!(
+            second,
+            "tool 'alpha_tool' became available just now; call it again in your next step"
+        );
+        for (id, text) in [("a", &first), ("b", &second)] {
+            assert!(!text.starts_with("this call was not allowed"));
+            let exchange = finished(&events, id);
+            assert!(
+                matches!(
+                    &exchange.decision,
+                    Decision::Denied { reason, .. } if matches!(reason, DenyReason::Policy { .. })
+                ),
+                "{:?}",
+                exchange.decision
+            );
+            assert!(
+                matches!(
+                    &exchange.result,
+                    ToolResult::Error { error, .. } if matches!(error, ToolError::Failed { .. })
+                ),
+                "{:?}",
+                exchange.result
+            );
+        }
+        assert!(!format!("{:?}", outcome(&events)).contains("RepeatDenied"));
+    }
+
+    // L03 ------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn l03_two_loads_of_one_name_in_a_step_load_it_once() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha"), load("l2", "alpha")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(answer_to(&requests[1], "l1").starts_with("Loaded toolkit alpha."));
+        assert_eq!(
+            answer_to(&requests[1], "l2"),
+            "Toolkit alpha is already loaded; call its tools directly."
+        );
+        assert_eq!(loaded_events(&events).len(), 1);
+    }
+
+    // L04 ------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn l04_a_load_that_fails_does_not_load() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![ToolCall::new(
+                "l1",
+                "load_toolkit",
+                json!({"name": "ghost"}),
+            )]))
+            .reply(asks(vec![use_tool("u", "alpha_tool")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(loaded_events(&events).is_empty());
+        assert!(!tool_names(&model.requests()[1]).contains(&"alpha_tool".to_owned()));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    // L06 ------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn l06_the_offer_only_grows_at_the_end() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "beta")]))
+            .reply(asks(vec![load("l2", "alpha")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha", "beta"], &runs, roomy());
+        let agent = b.build().unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        let names: Vec<Vec<String>> = requests.iter().map(tool_names).collect();
+        assert_eq!(names[0], ["load_toolkit"]);
+        assert_eq!(names[1], ["load_toolkit", "beta_tool"]);
+        assert_eq!(names[2], ["load_toolkit", "beta_tool", "alpha_tool"]);
+    }
+
+    // L09 ------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn l09_the_load_limit_refuses_the_next_load() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(
+                ["a", "b", "c"]
+                    .iter()
+                    .map(|n| load(&format!("l_{n}"), n))
+                    .collect(),
+            ))
+            .reply(said("done"));
+        let config = roomy().with_max_loads_per_turn(2);
+        let (model, b) = with_kits(model, &["a", "b", "c"], &runs, config);
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(answer_to(&requests[1], "l_a").starts_with("Loaded toolkit a."));
+        assert!(answer_to(&requests[1], "l_b").starts_with("Loaded toolkit b."));
+        assert_eq!(
+            answer_to(&requests[1], "l_c"),
+            "no more toolkits can be loaded in this turn (limit 2); continue with the loaded tools"
+        );
+        assert_eq!(loaded_events(&events).len(), 2);
+    }
+
+    // L10 / L11 / L16 / L17 -----------------------------------------------------------------------------
+
+    fn cost_of(agent: &Agent<()>, name: &str) -> u64 {
+        agent
+            .toolkit_costs()
+            .iter()
+            .find(|cost| cost.name.as_str() == name)
+            .unwrap_or_else(|| panic!("no cost for {name}"))
+            .tokens
+    }
+
+    #[tokio::test]
+    async fn l10_a_load_that_crosses_the_budget_is_refused_in_call_order() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let probe = with_kits(
+            MockChatModel::new("m"),
+            &["a", "b", "c"],
+            &runs,
+            ToolkitConfig::new(),
+        )
+        .1
+        .build()
+        .unwrap();
+        let each = cost_of(&probe, "a");
+        // room for two toolkits, not three: a toolkit weighs far more than the loader's own spec
+        let budget = each * 2 + each / 2;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![
+                load("l_a", "a"),
+                load("l_b", "b"),
+                load("l_c", "c"),
+            ]))
+            .reply(said("done"));
+        let config = ToolkitConfig::new().with_schema_budget(budget);
+        let (model, b) = with_kits(model, &["a", "b", "c"], &runs, config);
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        let requests = model.requests();
+        assert!(answer_to(&requests[1], "l_a").starts_with("Loaded toolkit a."));
+        assert!(answer_to(&requests[1], "l_b").starts_with("Loaded toolkit b."));
+        let refused = answer_to(&requests[1], "l_c");
+        assert!(refused.contains("toolkit c does not fit"), "{refused}");
+        assert_eq!(loaded_events(&events).len(), 2);
+        let tokens: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolkitLoaded { tokens, budget, .. } => {
+                    assert!(*budget > 0);
+                    Some(*tokens)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, [each, each]);
+    }
+
+    #[tokio::test]
+    async fn l11_a_toolkit_larger_than_the_room_is_not_catalogued() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let probe = with_kits(MockChatModel::new("m"), &["a"], &runs, ToolkitConfig::new())
+            .1
+            .build()
+            .unwrap();
+        let each = cost_of(&probe, "a");
+        let budget = each - 1;
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "a")]))
+            .reply(said("done"));
+        let config = ToolkitConfig::new().with_schema_budget(budget);
+        let (model, b) = with_kits(model, &["a"], &runs, config);
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Warning(Warning::ToolkitTooLarge { name, .. }) if name.as_str() == "a"
+        )));
+        let requests = model.requests();
+        assert!(!tool_names(&requests[0]).contains(&"load_toolkit".to_owned()));
+        let _ = requests;
+    }
+
+    // X10 -------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn x10_bad_arguments_get_one_fixed_text() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![
+                ToolCall::new("e1", "load_toolkit", json!({"name": "alpha", "extra": 1})),
+                ToolCall::new("e2", "load_toolkit", json!({"name": ["alpha"]})),
+            ]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        let requests = model.requests();
+        let want = "invalid arguments: expected {\"name\": \"<toolkit>\"} with a name from the toolkit catalogue";
+        assert_eq!(answer_to(&requests[1], "e1"), want);
+        assert_eq!(answer_to(&requests[1], "e2"), want);
+        assert!(loaded_events(&events).is_empty());
+    }
+
+    // X03 / X04 / X08 -------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn x04_every_cause_of_not_found_gives_the_same_text() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("n1", "ghost"), load("n2", "ghosts")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        let one = answer_to(&requests[1], "n1");
+        let two = answer_to(&requests[1], "n2");
+        assert_eq!(
+            one,
+            "toolkit 'ghost' not found; check the toolkit catalogue"
+        );
+        assert_eq!(two.replace("ghosts", "ghost"), one);
+    }
+
+    #[tokio::test]
+    async fn x08_hallucinated_names_run_nothing() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let names = ["read", "readFile", "fs.read_file", "fs__read_file"];
+        let model = MockChatModel::new("m")
+            .reply(asks(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(n, name)| use_tool(&format!("h{n}"), name))
+                    .collect(),
+            ))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        for (n, name) in names.iter().enumerate() {
+            let text = answer_to(&requests[1], &format!("h{n}"));
+            assert!(text.contains(name), "{text}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let _ = ToolName::new("x");
+    }
+
+    // L13 / L18 -------------------------------------------------------------------------------------------
+
+    /// A counter that weighs a request holding one toolkit tool at `weight` tokens, and counts those asks.
+    struct Weigher {
+        weight: u64,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl TokenCounter for Weigher {
+        fn count<'a>(&'a self, request: &'a ChatRequest) -> BoxFuture<'a, TokenEstimate> {
+            let is_kit = request.messages.is_empty()
+                && request.tools.len() == 1
+                && request.tools[0].name.ends_with("_tool");
+            if is_kit {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+            }
+            let tokens = if is_kit { self.weight } else { 1 };
+            Box::pin(async move { TokenEstimate::new(tokens, true) })
+        }
+    }
+
+    #[tokio::test]
+    async fn l13_the_apps_counter_costs_the_toolkits() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(said("done"));
+        // the counter says 1000 tokens, which the default (heuristic) count of this spec is not
+        let (_, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .token_counter(Weigher {
+                weight: 1000,
+                asked: Arc::clone(&asked),
+            })
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        let tokens: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolkitLoaded { tokens, .. } => Some(*tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, [1000]);
+    }
+
+    #[tokio::test]
+    async fn l18_a_counter_is_asked_once_per_toolkit_across_turns() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(said("one"))
+            .reply(asks(vec![load("l2", "alpha")]))
+            .reply(said("two"));
+        let (_, b) = with_kits(model, &["alpha"], &runs, roomy());
+        let agent = b
+            .token_counter(Weigher {
+                weight: 7,
+                asked: Arc::clone(&asked),
+            })
+            .build()
+            .unwrap();
+        let build_asks = asked.load(Ordering::SeqCst);
+        let first = ask(&agent, "go").await;
+        let second = ask(&agent, "again").await;
+        assert_eq!(
+            loaded_events(&first).len() + loaded_events(&second).len(),
+            2
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst) - build_asks,
+            1,
+            "one count for the toolkit, however many turns load it"
+        );
+    }
+}

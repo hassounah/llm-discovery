@@ -434,6 +434,8 @@ pub(crate) struct AgentInner<C> {
     pub(crate) grants: Arc<GrantState>,
     /// Runs at every turn start with the session store's location; fails closed (P-SEC-M2).
     pub(crate) turn_start: Option<TurnStartHook>,
+    /// What each toolkit's schemas cost per counter, counted once per (toolkit, counter) (§3.9, D262).
+    pub(crate) cost_memo: budget::CostMemo,
 }
 
 /// What the turn-start hook reports when it cannot protect a location. The fs toolkit then refuses every write
@@ -1176,6 +1178,7 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                 catalogue_search: self.catalogue_search,
                 grants,
                 turn_start: self.turn_start,
+                cost_memo: budget::CostMemo::default(),
             }),
         })
     }
