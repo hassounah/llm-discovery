@@ -42,6 +42,11 @@ const MIN_PREFIX: usize = 3;
 
 /// Searches the catalogue for `find_tools` (D184). Return indices into `items`; the library keeps only valid,
 /// distinct ones, in order, at most `limit`. Relevance, not authorization: `items` holds only what may be shown.
+///
+/// The library runs a search under a 10 s timeout, the turn's cancel token and `catch_unwind`, and falls back to
+/// [`WordMatch`] when it fails. Two limits of that: a search that blocks its thread without ever yielding cannot
+/// be timed out, so do blocking work with `spawn_blocking`; and a panic is caught, but the process panic hook
+/// still runs and may print the message.
 pub trait CatalogueSearch<C = ()>: Send + Sync {
     /// The hits for `query`, best first.
     fn search<'a>(
@@ -95,6 +100,7 @@ pub(crate) fn query_fits(query: &str) -> bool {
     query.len() <= MAX_QUERY_BYTES
 }
 
+/// A heuristic, not a stemmer: `databases` and `database` meet only through the prefix rule (half weight).
 /// Folds a plural or a participle: `ies` to `y`, then `ing` (over 5 letters), `ed` (over 4), `es` after a
 /// sibilant (over 3), or a plain `s` (over 3). `files` and `file` meet at `file`, `boxes` and `box` at `box`.
 fn fold(word: &str) -> String {
