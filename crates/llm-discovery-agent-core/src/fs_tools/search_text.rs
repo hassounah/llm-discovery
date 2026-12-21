@@ -68,30 +68,16 @@ pub(super) fn spec() -> ToolSpec {
                     "maxLength": 256,
                     "description": "text to find inside files"
                 },
-                "regex": {
-                    "type": "boolean",
-                    "description": "Treat pattern as a regular expression. Default false: plain text, every character literal."
-                },
-                "path": {
-                    "type": "string",
-                    "description": "folder, relative or absolute"
-                },
+                "regex": {"type": "boolean", "description": "pattern is a regex (default: plain text)"},
+                "path": {"type": "string"},
                 "glob": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 256,
-                    "description": "name or path glob such as \"*.rs\" (no \"/\": names at any depth); not the text to find"
+                    "description": "file name glob such as \"*.rs\"; not the text to find"
                 },
-                "case_insensitive": {
-                    "type": "boolean",
-                    "description": "ignore case"
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 200,
-                    "description": "matching lines to return"
-                }
+                "case_insensitive": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
             },
             "required": ["pattern"],
             "additionalProperties": false

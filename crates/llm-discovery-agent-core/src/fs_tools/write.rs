@@ -39,19 +39,9 @@ pub(super) fn spec() -> ToolSpec {
         json!({
             "type": "object",
             "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "file, relative or absolute"
-                },
-                "content": {
-                    "type": "string",
-                    "maxLength": 262_144,
-                    "description": "the whole new content"
-                },
-                "create_dirs": {
-                    "type": "boolean",
-                    "description": "create missing folders"
-                }
+                "path": {"type": "string"},
+                "content": {"type": "string", "maxLength": 262_144},
+                "create_dirs": {"type": "boolean", "description": "create missing folders"}
             },
             "required": ["path", "content"],
             "additionalProperties": false

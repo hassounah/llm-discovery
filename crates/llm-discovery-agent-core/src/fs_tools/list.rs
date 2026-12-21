@@ -48,22 +48,9 @@ pub(super) fn spec() -> ToolSpec {
         json!({
             "type": "object",
             "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "folder, relative or absolute"
-                },
-                "max_depth": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 8,
-                    "description": "folder levels to show"
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 500,
-                    "description": "entries to show"
-                }
+                "path": {"type": "string"},
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 8},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500}
             },
             "additionalProperties": false
         }),

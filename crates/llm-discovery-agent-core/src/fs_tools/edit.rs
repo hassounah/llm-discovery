@@ -55,25 +55,15 @@ pub(super) fn spec() -> ToolSpec {
         json!({
             "type": "object",
             "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "file, relative or absolute"
-                },
+                "path": {"type": "string"},
                 "old": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 65_536,
-                    "description": "exact text to replace, copied from the file"
+                    "description": "exact text, copied from the file"
                 },
-                "new": {
-                    "type": "string",
-                    "maxLength": 65_536,
-                    "description": "replacement text"
-                },
-                "replace_all": {
-                    "type": "boolean",
-                    "description": "replace every match, not just a unique one"
-                }
+                "new": {"type": "string", "maxLength": 65_536},
+                "replace_all": {"type": "boolean", "description": "every match, not just a unique one"}
             },
             "required": ["path", "old", "new"],
             "additionalProperties": false

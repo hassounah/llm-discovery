@@ -46,7 +46,7 @@ pub(super) fn spec() -> ToolSpec {
     ToolSpec::new(
         "find_files",
         "Find files by name or path glob under a folder: \"*.rs\" matches at any depth, \"src/*.rs\" from the \
-         folder. Paths only. To find text inside files, use search_text.",
+         folder. To find text inside files, use search_text.",
         json!({
             "type": "object",
             "properties": {
@@ -54,29 +54,16 @@ pub(super) fn spec() -> ToolSpec {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 256,
-                    "description": "name or path glob such as \"*.rs\" (no \"/\": names at any depth)"
+                    "description": "glob such as \"*.rs\""
                 },
-                "path": {
-                    "type": "string",
-                    "description": "folder, relative or absolute"
-                },
+                "path": {"type": "string"},
                 "type": {
                     "type": "string",
                     "enum": ["file", "dir", "any"],
                     "description": "what to return (default file); links are always listed"
                 },
-                "max_depth": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 32,
-                    "description": "folder levels to search"
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 1000,
-                    "description": "paths to return"
-                }
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 32},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
             },
             "required": ["glob"],
             "additionalProperties": false

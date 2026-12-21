@@ -101,7 +101,6 @@ mod tests {
         /// F40a: the six specs, counted per spec as the budget counts them (BE-M8): at most 1,000 tokens and
         /// 2,900 bytes, and with the meta tools (a `load_toolkit` enum of 16 names of 8 bytes) at most 1,228.
         #[test]
-        #[ignore = "pending owner decision F40a: spec budget"]
         fn f40a_the_six_specs_fit_the_schema_budget() {
             let meta: u64 = {
                 let loader = crate::ids::ToolName::new("load_toolkit").unwrap();

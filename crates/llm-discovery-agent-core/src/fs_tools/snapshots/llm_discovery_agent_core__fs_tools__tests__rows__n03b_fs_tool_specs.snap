@@ -10,19 +10,16 @@ expression: specs
       "additionalProperties": false,
       "properties": {
         "limit": {
-          "description": "entries to show",
           "maximum": 500,
           "minimum": 1,
           "type": "integer"
         },
         "max_depth": {
-          "description": "folder levels to show",
           "maximum": 8,
           "minimum": 1,
           "type": "integer"
         },
         "path": {
-          "description": "folder, relative or absolute",
           "type": "string"
         }
       },
@@ -31,30 +28,27 @@ expression: specs
   },
   {
     "name": "find_files",
-    "description": "Find files by name or path glob under a folder: \"*.rs\" matches at any depth, \"src/*.rs\" from the folder. Paths only. To find text inside files, use search_text.",
+    "description": "Find files by name or path glob under a folder: \"*.rs\" matches at any depth, \"src/*.rs\" from the folder. To find text inside files, use search_text.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
         "glob": {
-          "description": "name or path glob such as \"*.rs\" (no \"/\": names at any depth)",
+          "description": "glob such as \"*.rs\"",
           "maxLength": 256,
           "minLength": 1,
           "type": "string"
         },
         "limit": {
-          "description": "paths to return",
           "maximum": 1000,
           "minimum": 1,
           "type": "integer"
         },
         "max_depth": {
-          "description": "folder levels to search",
           "maximum": 32,
           "minimum": 1,
           "type": "integer"
         },
         "path": {
-          "description": "folder, relative or absolute",
           "type": "string"
         },
         "type": {
@@ -80,23 +74,20 @@ expression: specs
       "additionalProperties": false,
       "properties": {
         "case_insensitive": {
-          "description": "ignore case",
           "type": "boolean"
         },
         "glob": {
-          "description": "name or path glob such as \"*.rs\" (no \"/\": names at any depth); not the text to find",
+          "description": "file name glob such as \"*.rs\"; not the text to find",
           "maxLength": 256,
           "minLength": 1,
           "type": "string"
         },
         "limit": {
-          "description": "matching lines to return",
           "maximum": 200,
           "minimum": 1,
           "type": "integer"
         },
         "path": {
-          "description": "folder, relative or absolute",
           "type": "string"
         },
         "pattern": {
@@ -106,7 +97,7 @@ expression: specs
           "type": "string"
         },
         "regex": {
-          "description": "Treat pattern as a regular expression. Default false: plain text, every character literal.",
+          "description": "pattern is a regex (default: plain text)",
           "type": "boolean"
         }
       },
@@ -123,18 +114,16 @@ expression: specs
       "additionalProperties": false,
       "properties": {
         "limit": {
-          "description": "lines to show",
           "maximum": 2000,
           "minimum": 1,
           "type": "integer"
         },
         "offset": {
-          "description": "first line to show",
+          "description": "first line",
           "minimum": 1,
           "type": "integer"
         },
         "path": {
-          "description": "file, relative or absolute",
           "type": "string"
         }
       },
@@ -151,7 +140,6 @@ expression: specs
       "additionalProperties": false,
       "properties": {
         "content": {
-          "description": "the whole new content",
           "maxLength": 262144,
           "type": "string"
         },
@@ -160,7 +148,6 @@ expression: specs
           "type": "boolean"
         },
         "path": {
-          "description": "file, relative or absolute",
           "type": "string"
         }
       },
@@ -178,22 +165,20 @@ expression: specs
       "additionalProperties": false,
       "properties": {
         "new": {
-          "description": "replacement text",
           "maxLength": 65536,
           "type": "string"
         },
         "old": {
-          "description": "exact text to replace, copied from the file",
+          "description": "exact text, copied from the file",
           "maxLength": 65536,
           "minLength": 1,
           "type": "string"
         },
         "path": {
-          "description": "file, relative or absolute",
           "type": "string"
         },
         "replace_all": {
-          "description": "replace every match, not just a unique one",
+          "description": "every match, not just a unique one",
           "type": "boolean"
         }
       },

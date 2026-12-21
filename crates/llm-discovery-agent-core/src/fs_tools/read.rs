@@ -47,21 +47,9 @@ pub(super) fn spec() -> ToolSpec {
         json!({
             "type": "object",
             "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "file, relative or absolute"
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "first line to show"
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 2000,
-                    "description": "lines to show"
-                }
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 1, "description": "first line"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
             },
             "required": ["path"],
             "additionalProperties": false
