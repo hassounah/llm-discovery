@@ -10,11 +10,12 @@ mod rows {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use llm_discovery_agent_core::mock::MockChatModel;
+    use llm_discovery_agent_core::session::file::Recovery;
     use llm_discovery_agent_core::{
         Agent, AgentBuilder, AgentConfig, AgentEvent, BoxFuture, ChatRequest, Decision, DenyReason,
-        FnTool, LoadVia, Message, TokenCounter, TokenEstimate, ToolCall, ToolError, ToolName,
-        ToolOutput, ToolPolicy, ToolResult, ToolSpec, ToolTraits, Toolkit, ToolkitConfig,
-        ToolkitInfo, TurnContext, Verdict, Warning,
+        FileStore, FnTool, HistoryStore, LoadVia, Message, Session, SessionId, TokenCounter,
+        TokenEstimate, ToolCall, ToolError, ToolName, ToolOutput, ToolPolicy, ToolResult, ToolSpec,
+        ToolTraits, Toolkit, ToolkitConfig, ToolkitInfo, TurnContext, Verdict, Warning,
     };
     use serde_json::{Value, json};
 
@@ -219,6 +220,112 @@ mod rows {
         }
         let whole = serde_json::to_value(outcome(&events)).unwrap();
         let _: llm_discovery_agent_core::RunOutcome = serde_json::from_value(whole).unwrap();
+    }
+
+    // S16 ------------------------------------------------------------------------------------------------
+
+    /// The `Decision` of 0.1.3 as a fixture type: only the tag and the reason's tag are read.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Decision013 {
+        Denied {
+            reason: Reason013,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    /// The `DenyReason` of 0.1.3: `policy` was there already.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Reason013 {
+        Policy {
+            message: String,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    /// The `ToolError` of 0.1.3: `failed` was there already.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Error013 {
+        Failed {
+            message: String,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Result013 {
+        error: Error013,
+    }
+
+    /// The `ToolExchange` of 0.1.3: no `scope`, and it ignores what it does not know.
+    #[derive(Debug, serde::Deserialize)]
+    struct Exchange013 {
+        decision: Decision013,
+        result: Result013,
+    }
+
+    fn assert_reads_as_013(json: &Value) {
+        let old: Exchange013 = serde_json::from_value(json.clone()).unwrap();
+        assert!(
+            matches!(
+                &old.decision,
+                Decision013::Denied {
+                    reason: Reason013::Policy { message }
+                } if message.contains("not loaded")
+            ),
+            "{json}"
+        );
+        assert!(
+            matches!(&old.result.error, Error013::Failed { message } if message.contains("not loaded")),
+            "{json}"
+        );
+    }
+
+    /// S16: a not-loaded exchange, in the `ToolFinished` event and in the `RunOutcome`, decodes with the 0.1.3
+    /// shapes, and a session file that holds it reads back under `Recovery::Strict` with nothing skipped.
+    #[tokio::test]
+    async fn s16_a_not_loaded_exchange_reads_with_the_013_shapes_and_strict_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let store: Arc<dyn HistoryStore> = Arc::new(FileStore::builder(&root).build().unwrap());
+        let sid = SessionId::new("s16").unwrap();
+        let session = Session::open_or_create(store, sid.clone())
+            .await
+            .unwrap()
+            .session;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![use_tool("a", "alpha_tool")]))
+            .reply(said("done"));
+        let (_model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b.build().unwrap();
+        let events = drain(agent.chat(&session, "go")).await;
+        invariants::check(&events);
+
+        let event_json = serde_json::to_value(finished(&events, "a")).unwrap();
+        assert_reads_as_013(&event_json);
+        let outcome_json = serde_json::to_value(outcome(&events)).unwrap();
+        let in_outcome = outcome_json["steps"][0]["tools"][0].clone();
+        assert_reads_as_013(&in_outcome);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let strict = FileStore::builder(&root)
+            .recovery(Recovery::Strict)
+            .build()
+            .unwrap();
+        let (state, report) = strict.load(&sid).await.unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        let held = state.records.iter().any(|record| {
+            serde_json::to_string(record)
+                .unwrap()
+                .contains("is not loaded")
+        });
+        assert!(held, "the tool message is in the session");
     }
 
     // L03 ------------------------------------------------------------------------------------------------
