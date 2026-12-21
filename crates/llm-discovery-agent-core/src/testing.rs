@@ -29,12 +29,6 @@ use crate::run::AgentRun;
 use crate::skill::{Skill, SkillName, SkillTrust};
 use crate::tool::{ToolContext, ToolExchange};
 
-/// The text every unwritten tool answers with, so a test can tell a stub from a real failure.
-#[must_use]
-pub fn stub_not_implemented() -> &'static str {
-    "not implemented"
-}
-
 /// A turn context around `app`, at step 0 and depth 0, with a fresh cancel token and the model `test-model`.
 #[must_use]
 pub fn turn_context<C>(app: C) -> TurnContext<C> {
@@ -610,8 +604,6 @@ mod tests {
         }
         found.sort();
         assert!(found.is_empty(), "stubs remain in: {found:?}");
-        // every stub that answers with text goes through the one helper
-        assert_eq!(stub_not_implemented(), "not implemented");
     }
 
     #[tokio::test]

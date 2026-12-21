@@ -5,11 +5,10 @@
 //! tools re-check their path against the grants that admitted the call; `AgentBuilder::fs_tools` installs both and
 //! protects the session store.
 
-#![allow(dead_code)] // `stub_call` and `NOT_IMPLEMENTED` stay for the row that pins the stub text (n03c).
+// Items that only the tests use (`specs`, `GlobError::ALL`, `Text::lines`, ...) stay; dev-2 may prune them.
+#![allow(dead_code)]
 
-use crate::ids::BoxFuture;
-use crate::tool::ToolError;
-use crate::{ToolOutput, ToolSpec};
+use crate::ToolSpec;
 
 mod access;
 mod edit;
@@ -30,14 +29,6 @@ mod write;
 pub use access::{FsAccess, FsLimits};
 pub use key::{KEY_DIR, KEY_OWNER, TOOLKIT, dir_key, entry_of, wide_grant_eligible};
 pub use policy::AllowListPolicy;
-
-/// The text of every stub answer (the crate-private twin of `testing::stub_not_implemented`).
-pub(crate) const NOT_IMPLEMENTED: &str = "not implemented";
-
-/// The answer of a tool that is not written yet.
-fn stub_call() -> BoxFuture<'static, Result<ToolOutput, ToolError>> {
-    Box::pin(async { Err(ToolError::failed(NOT_IMPLEMENTED)) })
-}
 
 /// The toolkit's guide (TRD 4.4, D268): what the descriptions cannot say. `anchor` is the working folder as the
 /// sandbox displays it, at most 256 bytes.
@@ -221,12 +212,6 @@ mod tests {
                     .map(|(name, text)| format!("{name}: {text}")),
             );
             insta::assert_snapshot!("n05a_fs_fixed_texts", lines.join("\n"));
-        }
-
-        #[test]
-        fn n03c_stub_tools_fail_closed() {
-            let result = futures_util::FutureExt::now_or_never(stub_call());
-            assert!(matches!(result, Some(Err(_))));
         }
     }
 }
