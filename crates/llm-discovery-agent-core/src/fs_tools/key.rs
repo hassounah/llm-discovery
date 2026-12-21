@@ -330,22 +330,24 @@ fn never_entry(comps: &[String]) -> Option<&'static [&'static str]> {
     })
 }
 
-/// Top components a home can never be under for the home exemption of [`wide_grant_eligible`].
-const NO_HOME_EXEMPTION: [&str; 6] = ["tmp", "proc", "sys", "dev", "etc", "run"];
+/// Whether `home` is one of the two canonical forms of a home that lives under `/var` (Silverblue and ostree:
+/// `/home` is a link to `/var/home`): `/var/home/<user>` or `/var/roothome`. Nothing else excuses the list.
+fn is_var_home(home: &[String]) -> bool {
+    match home {
+        [var, dir, _user] => var == "var" && dir == "home",
+        [var, root] => var == "var" && root == "roothome",
+        _ => false,
+    }
+}
 
-/// Whether `comps` is on the never-always list and not excused: the one entry a canonical home itself sits under
-/// (`/var` for `/var/home/u`) is skipped for a dir below that home. Only a home two components deep or more,
-/// whose top component is not a root that is always refused, excuses anything.
+/// Whether `comps` is on the never-always list and not excused. The list is skipped only for a dir below a home
+/// that [`is_var_home`]; every other home gets the whole list for every path.
 fn never_always_for(comps: &[String], home: Option<&[String]>) -> bool {
-    let Some(entry) = never_entry(comps) else {
+    if never_entry(comps).is_none() {
         return false;
-    };
+    }
     let excused = home.is_some_and(|home| {
-        home.len() >= 2
-            && !NO_HOME_EXEMPTION.contains(&home[0].to_lowercase().as_str())
-            && comps.len() > home.len()
-            && comps.starts_with(home)
-            && never_entry(home) == Some(entry)
+        is_var_home(home) && comps.len() > home.len() && comps.starts_with(home)
     });
     !excused
 }
@@ -719,6 +721,10 @@ mod tests {
             assert!(refused("/etc/u/x", Some("/etc/u")));
             assert!(refused("/tmp/x", Some("/")));
             assert!(refused("/var/x", Some("/var")));
+            assert!(!refused("/var/roothome/p", Some("/var/roothome")));
+            assert!(refused("/var/lib/x", Some("/var/roothome")));
+            assert!(refused("/var/srv/u/x", Some("/var/srv/u")));
+            assert!(refused("/var/home/u/x", Some("/var/home/u/deep")));
             assert!(refused("/tmp/x", Some("/tmp")));
         }
 
