@@ -567,7 +567,18 @@ mod rows {
         assert!(answer.contains("visited 5;"), "{answer}");
     }
 
-    /// The tmpfs mount of F59 needs a privileged job.
+    /// F59: a tmpfs mounted inside the tree is printed with ` (other file system)` and is not entered.
+    ///
+    /// The row mounts a tmpfs itself, so it needs `mount` and root. To run it by hand on Linux, as root (or in a
+    /// container started with `--cap-add SYS_ADMIN`), from the repository root:
+    ///
+    /// ```text
+    /// CARGO_TARGET_DIR=target/dev-2 cargo test -p llm-discovery-agent-core --all-features --locked \
+    ///     --test fs_tools -- --ignored rows::f59_
+    /// ```
+    ///
+    /// It unmounts the tmpfs at the end (`umount`), and the temp folder goes with the test. Without privileges the
+    /// row fails at the `mount` step, which is why it is ignored by default.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "needs a privileged CI job: mounts a tmpfs inside the tree"]
