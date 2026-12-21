@@ -799,9 +799,11 @@ impl Added {
     }
 }
 
-/// Adds `grant`. When the cell already holds `cap` grants of the same scope, the oldest of that scope goes first
-/// (D211); the dropped grants are returned, so the caller can tell the sink and the event stream. A `cap` of 0
-/// holds nothing.
+/// Adds `grant`. A grant of the same key, action and scope that the cell already holds is **replaced** (it leaves
+/// first, so the cell keeps one grant per key in a scope and a repeated approval does not push other grants out);
+/// then, when the cell holds `cap` grants of the scope, the oldest of that scope goes (D211). The grants that left
+/// are returned, replaced ones first, so the caller can tell the sink and the event stream. A `cap` of 0 holds
+/// nothing.
 pub(crate) fn cell_add(cell: &GrantCell, grant: Grant, cap: usize) -> Added {
     if cap == 0 {
         return Added::NotHeld;
@@ -809,6 +811,11 @@ pub(crate) fn cell_add(cell: &GrantCell, grant: Grant, cap: usize) -> Added {
     let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
     let mut all: Vec<Grant> = guard.to_vec();
     let mut dropped = Vec::new();
+    let (same, rest): (Vec<Grant>, Vec<Grant>) = all.into_iter().partition(|held| {
+        held.scope == grant.scope && held.key == grant.key && held.action == grant.action
+    });
+    dropped.extend(same);
+    all = rest;
     while all.iter().filter(|g| g.scope == grant.scope).count() >= cap {
         match all.iter().position(|g| g.scope == grant.scope) {
             Some(oldest) => dropped.push(all.remove(oldest)),
@@ -1822,6 +1829,55 @@ mod tests {
             assert!(cell_remove(&cell, GrantId::new(2)).is_none());
             assert_eq!(cell_take_scope(&cell, GrantScope::Session).len(), 1);
             assert!(cell_snapshot(&cell).is_empty());
+        }
+
+        /// A grant of the same key, action and scope replaces the held one: one grant per key, the older id goes
+        /// back to the caller, and nothing else is evicted for it.
+        #[test]
+        fn ap1_cell_add_replaces_same_key_and_evicts_nothing_else() {
+            let cell: GrantCell = Mutex::new(Arc::from(Vec::new()));
+            let make = |n: u64, dir: &str, scope: GrantScope, action: SubjectAction| {
+                Grant::seed(
+                    GrantKey::new("fs", "dir", dir).unwrap(),
+                    action,
+                    scope,
+                    "p",
+                    SubjectKind::Path,
+                )
+                .into_held(GrantId::new(n), 1)
+            };
+            let session = GrantScope::Session;
+            let read = SubjectAction::Read;
+            assert!(
+                cell_add(&cell, make(1, "/a", session, read), 2)
+                    .dropped()
+                    .is_empty()
+            );
+            assert!(
+                cell_add(&cell, make(2, "/b", session, read), 2)
+                    .dropped()
+                    .is_empty()
+            );
+            // the same key again, with the cell at its cap: /a is replaced, /b stays, no eviction
+            let again = cell_add(&cell, make(3, "/a", session, read), 2).dropped();
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0].id(), GrantId::new(1));
+            let ids: Vec<u64> = cell_snapshot(&cell).iter().map(|g| g.id().get()).collect();
+            assert_eq!(
+                ids,
+                [2, 3],
+                "one grant per key; the fresh one is the newest"
+            );
+            // another action, another scope: not the same grant
+            let other_action = cell_add(&cell, make(4, "/a", session, SubjectAction::Write), 5);
+            assert!(other_action.dropped().is_empty());
+            let other_scope = cell_add(&cell, make(5, "/a", GrantScope::Always, read), 5);
+            assert!(other_scope.dropped().is_empty());
+            assert_eq!(cell_snapshot(&cell).len(), 4);
+            // and the cap still evicts the oldest when the key is new
+            let evicted = cell_add(&cell, make(6, "/c", session, read), 3).dropped();
+            assert_eq!(evicted.len(), 1);
+            assert_eq!(evicted[0].id(), GrantId::new(2));
         }
 
         #[test]
