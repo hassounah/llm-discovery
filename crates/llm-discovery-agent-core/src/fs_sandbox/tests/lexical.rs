@@ -2045,3 +2045,37 @@ fn h92_with_protected_adds_one_dir_and_keeps_the_rest() {
         SandboxBuildErrorKind::ProtectRoot
     );
 }
+
+#[cfg(unix)]
+mod rows {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    /// H90 (D208): L5 is unchanged. A link outside the entries that leads into `.ssh` is `Denied`; the error
+    /// carries the input the model gave and nothing of the canonical path, in its fields or in its text.
+    #[test]
+    fn h90_a_link_into_ssh_outside_the_entries_is_denied_with_the_input_only() {
+        let fx = Fx::new();
+        let ssh = fx.outside.path().join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        fs::write(ssh.join("id_rsa"), b"k").unwrap();
+        symlink(&ssh, fx.base.join("l")).unwrap();
+        let sandbox = fx.sandbox(Access::Read);
+        let input = fx.base.join("l").join("id_rsa");
+        let input = input.to_str().unwrap();
+        for result in [
+            sandbox.check(input, Access::Read).map(|_| ()),
+            sandbox.open_file(input).map(|_| ()),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+            assert_eq!(error.input.as_ref().map(|s| s.as_str()), Some(input));
+            let text = error.to_string();
+            let canonical = ssh.to_str().unwrap();
+            assert!(!text.contains(canonical), "{text}");
+            assert!(!format!("{error:?}").contains(canonical), "{error:?}");
+            assert!(text.contains("l/id_rsa"), "{text}");
+        }
+    }
+}

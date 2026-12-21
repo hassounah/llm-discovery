@@ -370,3 +370,20 @@ fn h65b_child_names() {
     assert_eq!(child("C:", UNIX), None);
     assert_eq!(child("nul", UNIX), None);
 }
+
+mod rows {
+    use super::*;
+
+    /// H84 (D204): one name cannot be drive-relative, so a child with a colon is `Colon` on Windows, whether it
+    /// is `x:y`, `C:` or a stream name. On unix a colon is an ordinary character.
+    #[test]
+    fn h84_a_child_with_a_colon_is_colon_not_drive_relative() {
+        for name in ["x:y", "C:", "C:x", "xy:z", "a:b:c", "file.txt:stream"] {
+            assert_eq!(child(name, WINDOWS), Some(K::Colon), "{name}");
+            assert_eq!(child(name, UNIX), None, "{name}");
+        }
+        // The path form still says drive-relative: only a child is different.
+        assert_eq!(kind("C:x", WINDOWS), Some(K::DriveRelative));
+        assert_eq!(kind("x:y", WINDOWS), Some(K::DriveRelative));
+    }
+}
