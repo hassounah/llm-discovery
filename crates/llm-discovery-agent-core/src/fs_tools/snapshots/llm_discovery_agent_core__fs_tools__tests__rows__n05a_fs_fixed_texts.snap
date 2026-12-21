@@ -1,0 +1,21 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_tools/mod.rs
+expression: "lines.join(\"\\n\")"
+---
+# glob refusals
+braces: the glob is not valid: braces such as {a,b} are not supported; call the tool once per alternative, for example "*.rs" then "*.toml"
+backslash: the glob is not valid: "\" is not supported; use "/" between folders, and [*] or [?] for a literal * or ?
+not_relative: the glob is not valid: it must be relative to path, without ".." or a leading "/"; put the folder in path instead
+too_long: the glob is not valid: it is too long or has too many parts; use a shorter glob or a narrower path
+bad_class: the glob is not valid: a [...] class is not closed or is malformed; use [*] for a literal *
+unsupported: the glob is not valid: use *, **, ? and [abc] with "/" between folders
+
+# regex refusals
+look_around: invalid regex: lookaround and backreferences are not supported; use plain text (regex: false) or simpler syntax
+nested: invalid regex: it is nested too deeply (at most 32 levels); use simpler syntax
+repetition: invalid regex: a repetition such as {2,5}, *, + or ? is malformed
+bracket: invalid regex: a bracket or parenthesis is not closed or is malformed; to search for these characters as text, set regex: false
+escape: invalid regex: an escape such as \x is not valid; to search for a backslash as text, set regex: false
+unicode_class: invalid regex: Unicode classes such as \p{...} are not supported; use \w, \d, \s or [a-z] style classes
+too_big: invalid regex: the pattern is too large once compiled; use fewer or smaller repetitions
+other: invalid regex: the syntax is not supported; use plain text (regex: false) or simpler syntax

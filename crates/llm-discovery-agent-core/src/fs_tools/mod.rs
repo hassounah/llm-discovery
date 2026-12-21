@@ -81,6 +81,29 @@ mod tests {
             insta::assert_json_snapshot!("n03b_fs_tool_specs", specs);
         }
 
+        /// N05a: the fixed texts of the fs tools. B2 writes the glob and regex refusals; B3 and B5 append the tool
+        /// texts (`edit_file`, the `[truncated: ...]` and `[stopped: ...]` lines, the `/` hint, the summary line).
+        #[test]
+        fn n05a_fs_fixed_texts() {
+            use super::super::glob::GlobError;
+            use super::super::text::RegexRefusal;
+
+            let mut lines = vec!["# glob refusals".to_owned()];
+            lines.extend(
+                GlobError::ALL
+                    .iter()
+                    .map(|class| format!("{}: {}", class.name(), class.text())),
+            );
+            lines.push(String::new());
+            lines.push("# regex refusals".to_owned());
+            lines.extend(
+                RegexRefusal::ALL
+                    .iter()
+                    .map(|class| format!("{}: {}", class.name(), class.text())),
+            );
+            insta::assert_snapshot!("n05a_fs_fixed_texts", lines.join("\n"));
+        }
+
         #[test]
         fn n03c_stub_tools_fail_closed() {
             let result = futures_util::FutureExt::now_or_never(stub_call());

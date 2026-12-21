@@ -54,6 +54,56 @@ pub use grant::{Grant, GrantScope};
 use error::Op;
 use lexical::Want;
 
+/// The comparison form of a name (D138), for the glob of the fs tools: the same fold as the sandbox's own.
+#[cfg(feature = "fs-tools")]
+pub(crate) fn fold_name(name: &str) -> String {
+    fold::fold(name)
+}
+
+/// Whether names are compared folded on this platform (macOS and Windows), as the sandbox does for entries.
+#[cfg(feature = "fs-tools")]
+pub(crate) fn names_fold() -> bool {
+    fold::allow_side()
+}
+
+/// Whether `text` holds a control, format, separator or invisible character: what the sandbox escapes.
+#[cfg(feature = "fs-tools")]
+pub(crate) fn has_hidden_char(text: &str) -> bool {
+    text.chars().any(display::is_hidden)
+}
+
+/// Test hooks for the walkers of `fs_tools` (P-SEC-M4): what the resolver entered and how often `open_dir` ran,
+/// on this thread.
+#[cfg(all(test, feature = "fs-tools"))]
+pub(crate) mod hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OPEN_DIRS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts one `SandboxDir::open_dir` call.
+    pub(super) fn note_open_dir() {
+        OPEN_DIRS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The `SandboxDir::open_dir` calls of this thread since [`reset`].
+    pub(crate) fn open_dir_calls() -> usize {
+        OPEN_DIRS.with(Cell::get)
+    }
+
+    /// The resolver entries of this thread since [`reset`], by site: `resolve` is a path open (D196).
+    pub(crate) fn resolver_sites() -> Vec<&'static str> {
+        super::canonical::counter::sites()
+    }
+
+    /// Zeroes both counters.
+    pub(crate) fn reset() {
+        OPEN_DIRS.with(|count| count.set(0));
+        super::canonical::counter::reset();
+    }
+}
+
 /// The longest path a model may give, in bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
 /// The longest single component, in bytes.
@@ -1098,6 +1148,8 @@ impl SandboxDir {
     /// A [`SandboxError`] when `name` is refused or cannot be opened, and `TooManyComponents` when the child
     /// would be deeper than [`MAX_COMPONENTS`] below the base (D205). A walker also caps its own depth.
     pub fn open_dir(&self, name: &str) -> Result<SandboxDir, SandboxError> {
+        #[cfg(all(test, feature = "fs-tools"))]
+        hooks::note_open_dir();
         if self.depth + 1 > MAX_COMPONENTS {
             return Err(SandboxError::input(
                 SandboxErrorKind::TooManyComponents,
