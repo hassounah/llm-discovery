@@ -720,7 +720,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// Ages the loaded set and evicts to the cap, once the turn is over and before `turn_end` is written (D178).
     /// A toolkit loaded in this turn, or one of whose tools had an admitted call, is idle 0; every other live
-    /// one gets one more. The dormant entries are written after the live ones with one more idle turn each (BE-M5).
+    /// one gets one more. The dormant entries are written after the live ones unchanged (BE-M5, D261).
     pub(super) async fn close_toolkits(&mut self) {
         if !self.carry.recorded {
             return;
@@ -746,12 +746,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
         for dormant in &self.carry.dormant {
             // a dormant name the model loaded anyway is live now
             if entries.iter().all(|live| live.name != dormant.name) {
-                // a dormant entry ages like a live one that was not used, so a toolkit set aside for many turns
-                // is the first to go when a later restore has to evict to the cap
-                entries.push(LoadedToolkit {
-                    name: dormant.name.clone(),
-                    idle_turns: dormant.idle_turns.saturating_add(1),
-                });
+                // a dormant entry is written back unchanged and does not age (D261)
+                entries.push(dormant.clone());
             }
         }
         // the record keeps at most 64 names, the live ones first

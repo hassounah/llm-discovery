@@ -1527,7 +1527,7 @@ mod rows {
     }
 
     /// S12: `RunOverrides.toolkits` narrows; the narrowed one is dormant, written back after the live ones with
-    /// one more idle turn, and restored by the next turn without an override.
+    /// its idle count unchanged, and restored by the next turn without an override.
     #[tokio::test]
     async fn s12_a_narrowed_toolkit_stays_dormant_and_comes_back() {
         let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
@@ -1562,8 +1562,8 @@ mod rows {
         );
         assert_eq!(
             snapshot_of(outcome(&events)),
-            vec![("a".to_owned(), 3), ("b".to_owned(), 6)],
-            "the dormant entry ages like an unused live one (L2)"
+            vec![("a".to_owned(), 3), ("b".to_owned(), 5)],
+            "the dormant entry is written back unchanged (D261)"
         );
         let events = run_with(&agent, &session, TurnInput::text("next")).await;
         // the cap is 1: the restore evicts the idlest live entry, so only a comes back

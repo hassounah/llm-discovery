@@ -129,9 +129,10 @@ toolkit is revoked in the middle of a turn, the toolkit stays loaded until the t
 through the policy as before, so a revoked grant never lifts a tool's own approval floor. The next turn does not
 restore it without a live grant.
 
-Toolkits set aside because the run was narrowed or the budget was smaller age like the live ones that were not
-used (one idle turn per turn), so a toolkit that stays dormant for long is among the first evicted when a later
-turn restores it with room for fewer.
+Toolkits set aside because the run was narrowed or the budget was smaller do not age: they are written back
+unchanged, so a turn with a smaller model or a narrowed run does not lose the set. They are bounded (a record keeps
+at most 64 names) and checked again on every restore, where a name that is gone or hidden is dropped and one that
+needs a grant it no longer has is dropped too.
 
 ## The catalogue and search
 
