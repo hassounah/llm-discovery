@@ -472,6 +472,7 @@ impl<C> Tool<C> for LoadSkillTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::toolkit::store::{CatalogueEntry, Limits};
 
     fn run_over(body: &str) -> (Arc<SkillRun>, SkillName) {
         let name = SkillName::new("s").unwrap();
@@ -494,8 +495,6 @@ mod tests {
     /// model has neither the toolkit nor the hint.
     #[test]
     fn p03b_a_toolkit_held_by_an_undelivered_call_gets_the_hint_in_the_delivered_one() {
-        use crate::toolkit::store::{CatalogueEntry, Limits};
-
         let kit = ToolkitName::new("alpha").unwrap();
         let store = LoadStore::new(
             Limits {
