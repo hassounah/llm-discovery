@@ -2567,6 +2567,86 @@ async fn s_l3_an_error_cut_at_the_cap_loses_the_start_of_a_secret_at_the_cut() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Y31i (P-SEC-M6): the approver's spec and the key's digest come from one `ToolSpec`
+
+mod rows {
+    use super::*;
+    use crate::policy::grant::Digest;
+    use crate::policy::{GrantImport, StandingGrants};
+    use crate::tool::source::ToolSource;
+
+    /// A source whose definition differs on every `list`, so a second listing would give another digest.
+    struct Shifting {
+        listed: AtomicUsize,
+    }
+
+    impl ToolSource<()> for Shifting {
+        fn list(&self) -> BoxFuture<'_, Vec<ToolSpec>> {
+            let n = self
+                .listed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(vec![ToolSpec::new(
+                "act",
+                format!("description number {n}"),
+                json!({"type": "object", "n": n}),
+            )]))
+        }
+
+        fn get(&self, name: &str) -> Option<Arc<dyn Tool<()>>> {
+            (name == "act").then(|| {
+                Arc::new(text_tool(
+                    "act",
+                    ToolTraits::new().with_untrusted_output(false),
+                )) as Arc<dyn Tool<()>>
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn y31i_the_approvers_spec_and_the_key_digest_come_from_one_tool_spec() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let approver = ApproverFn::<()>::new(move |request, _cx| {
+            log.lock().unwrap().push(request.spec.clone());
+            async { ApprovalDecision::approve_for(GrantScope::Turn) }
+        });
+        let grants = Arc::new(GrantState::new(
+            None,
+            StandingGrants::default(),
+            Vec::new(),
+            GrantImport::default(),
+            Vec::new(),
+        ));
+        let dispatcher = Rig::new(ToolSet::new().with_source(
+            "ext",
+            Shifting {
+                listed: AtomicUsize::new(0),
+            },
+            SourceTrust::Untrusted,
+        ))
+        .approver(approver)
+        .build()
+        .with_grants(grants);
+        let step = run(&dispatcher, vec![call("1", "ext__act", json!({}))]).await;
+        let spec = seen.lock().unwrap()[0].clone();
+        let digest = Digest::of(&spec.name, &spec.description, &spec.parameters);
+        let recorded: Vec<&Grant> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::GrantRecorded { grant, .. } => Some(grant),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].key().value(),
+            format!("ext/act#{}", digest.as_str())
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Y24 (OD-17, D219): the floor of an untrusted tool that the library could not pin to a definition
 
 mod unhashed_floor {
