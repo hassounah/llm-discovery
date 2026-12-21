@@ -1002,28 +1002,23 @@ impl GrantState {
         policy: &Arc<dyn ToolPolicy<C>>,
         grants: Vec<Grant>,
     ) -> GrantImport {
-        // OWNER OPEN QUESTION (Once seeds): flip this constant to accept a `Once` seed (held as Turn) as well.
-        const REFUSE_ONCE_SEEDS: bool = true;
-        const WIDER: [GrantScope; 4] = [
+        // Owner decision: a run's seeds may have ANY scope, Once included, and keep it as given. Nothing is
+        // filtered by scope; eligibility and the other checks still apply.
+        const ANY: [GrantScope; 4] = [
             GrantScope::Once,
             GrantScope::Turn,
             GrantScope::Session,
             GrantScope::Always,
         ];
-        let scopes = if REFUSE_ONCE_SEEDS {
-            &WIDER[1..]
-        } else {
-            &WIDER[..]
-        };
         // The accepted grants are for this run only: the caller keeps them in the run's own cell, never in the
         // standing or a session set, and they are never handed to the sink.
         import_grants(
             policy,
             &self.registered,
-            scopes,
+            &ANY,
             &self.limits,
             None,
-            Some(GrantScope::Turn),
+            None,
             grants,
         )
     }
@@ -1434,13 +1429,22 @@ pub(crate) fn is_tool_key_value(value: &str) -> bool {
 
 /// The key value of a tool (D219, D252): `<tool>` for a local tool, `<prefix>/<tool>` for a trusted
 /// `ToolSource`, and `<source>/<tool>#<digest>` for an untrusted one, whose [`Digest`] is required by type.
+///
+/// An untrusted tool that has no digest, or no source, gets a value ending `#unhashed`. `is_tool_key_value`
+/// refuses that form, so no held or seeded grant can ever equal it: it can never match the trusted or the local
+/// grant of the same name, and the subject that carries it is offered Once only (see [`ToolTrust::grantable`]).
 pub(crate) fn tool_key_value(source: Option<&str>, tool: &str, trust: &ToolTrust) -> String {
     match (source, trust) {
+        (Some(source), ToolTrust::Trusted) => format!("{source}/{tool}"),
+        (None, ToolTrust::Trusted) => tool.to_owned(),
         (Some(source), ToolTrust::Untrusted(digest)) => {
             format!("{source}/{tool}#{}", digest.as_str())
         }
-        (Some(source), _) => format!("{source}/{tool}"),
-        (None, _) => tool.to_owned(),
+        (Some(source), ToolTrust::UntrustedUnhashed) => format!("{source}/{tool}#unhashed"),
+        // an untrusted tool with no source has nowhere to be pinned: unhashed, never the local form
+        (None, ToolTrust::Untrusted(_) | ToolTrust::UntrustedUnhashed) => {
+            format!("{tool}#unhashed")
+        }
     }
 }
 
@@ -1455,6 +1459,18 @@ pub(crate) enum ToolTrust {
     /// An untrusted source whose definition could not be hashed. The subject is offered **Once only**: no key
     /// of this form is ever saved, so one approval cannot cover a later, different definition.
     UntrustedUnhashed,
+}
+
+impl ToolTrust {
+    /// Whether a grant may cover this tool at all. `false` for an unhashed untrusted tool, and for an untrusted
+    /// tool with no source: the floor lookup skips every grant for them, and the ask offers Once only.
+    pub(crate) fn grantable(&self, source: Option<&str>) -> bool {
+        match self {
+            Self::Trusted => true,
+            Self::Untrusted(_) => source.is_some(),
+            Self::UntrustedUnhashed => false,
+        }
+    }
 }
 
 /// The first 128 bits of the SHA-256 of an untrusted tool's definition, as 32 lowercase hex characters. A
@@ -1491,7 +1507,7 @@ pub(crate) fn floor_subject(
     let key = GrantKey::agent("tool", &tool_key_value(source, tool, trust));
     let mut subject = super::detail::Subject::tool(source, tool, SubjectAction::Other, key);
     subject.set_untrusted(*trust != ToolTrust::Trusted);
-    if *trust == ToolTrust::UntrustedUnhashed {
+    if !trust.grantable(source) {
         subject.set_truncated();
     }
     subject
@@ -1813,7 +1829,7 @@ mod tests {
         fn y31u_no_digest_is_offered_once_only_and_shares_no_key() {
             let subject = floor_subject(Some("s"), "t", &ToolTrust::UntrustedUnhashed);
             assert!(subject.untrusted() && subject.truncated());
-            assert_eq!(subject.key().value(), "s/t");
+            assert_eq!(subject.key().value(), "s/t#unhashed");
             // the all-zero stand-in is gone: a key with it is not a valid tool key, and not a Digest
             assert!(Digest::parse(&"0".repeat(32)).is_none());
             assert!(!is_tool_key_value(&format!("s/t#{}", "0".repeat(32))));
@@ -1825,6 +1841,57 @@ mod tests {
                 |_| true,
             );
             assert_eq!(kept, [GrantScope::Once]);
+        }
+
+        #[test]
+        fn y22_unhashed_no_match() {
+            let trusted = floor_subject(Some("s"), "t", &ToolTrust::Trusted);
+            let unhashed = floor_subject(Some("s"), "t", &ToolTrust::UntrustedUnhashed);
+            assert_ne!(trusted.key(), unhashed.key());
+            // grants held for the trusted `s/t`, in every scope, never admit the unhashed tool
+            let held: Vec<Grant> = [GrantScope::Turn, GrantScope::Session, GrantScope::Always]
+                .into_iter()
+                .enumerate()
+                .map(|(n, scope)| {
+                    Grant::seed(
+                        trusted.key().clone(),
+                        SubjectAction::Other,
+                        scope,
+                        "p",
+                        SubjectKind::Tool {
+                            source: Some("s".into()),
+                        },
+                    )
+                    .into_held(GrantId::new(n as u64 + 1), 1)
+                })
+                .collect();
+            let view = GrantsView::from_grants(Arc::from(held));
+            assert!(
+                view.find(trusted.key(), SubjectAction::Other).is_some(),
+                "the trusted tool is covered"
+            );
+            assert!(view.find(unhashed.key(), SubjectAction::Other).is_none());
+            assert!(!ToolTrust::UntrustedUnhashed.grantable(Some("s")));
+            // and no seed can carry the unhashed key
+            assert!(!is_tool_key_value(unhashed.key().value()));
+        }
+
+        #[test]
+        fn y22_untrusted_no_source() {
+            let local = floor_subject(None, "t", &ToolTrust::Trusted);
+            assert_eq!(local.key().value(), "t");
+            let digest = Digest::of("t", "d", &serde_json::Value::Null);
+            for trust in [ToolTrust::Untrusted(digest), ToolTrust::UntrustedUnhashed] {
+                let subject = floor_subject(None, "t", &trust);
+                assert_ne!(subject.key(), local.key());
+                assert_eq!(subject.key().value(), "t#unhashed");
+                assert!(subject.untrusted() && subject.truncated());
+                assert!(!trust.grantable(None));
+                assert!(!is_tool_key_value(subject.key().value()));
+            }
+            let held = plain_seed("/x", GrantScope::Always); // unrelated key: the view finds nothing
+            let view = GrantsView::from_grants(Arc::from(vec![held]));
+            assert!(view.find(local.key(), SubjectAction::Other).is_none());
         }
 
         #[test]
@@ -2162,19 +2229,39 @@ mod tests {
         }
 
         #[test]
-        fn y08u_turn_seeds_are_held_as_turn_and_once_is_refused() {
+        fn y13_once_seed_held_for_run_only() {
             let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
-            let done = bare_state().import_turn(
+            let state = bare_state();
+            let done = state.import_turn(
                 &policy,
                 vec![
                     plain_seed("/a", GrantScope::Always),
                     plain_seed("/b", GrantScope::Session),
                     plain_seed("/c", GrantScope::Once),
+                    plain_seed("/d", GrantScope::Turn),
                 ],
             );
-            assert_eq!(done.accepted.len(), 2);
-            assert!(done.accepted.iter().all(|g| g.scope() == GrantScope::Turn));
-            assert_eq!(done.refused[0].reason, GrantRefusal::Scope);
+            // every scope is accepted and kept as given
+            let scopes: Vec<GrantScope> = done.accepted.iter().map(Grant::scope).collect();
+            assert_eq!(
+                scopes,
+                [
+                    GrantScope::Always,
+                    GrantScope::Session,
+                    GrantScope::Once,
+                    GrantScope::Turn
+                ]
+            );
+            assert!(done.refused.is_empty());
+            // the run holds them in its own cell; no other set sees them
+            let run_cell: GrantCell = Mutex::new(Arc::from(done.accepted.clone()));
+            let session = Session::transient();
+            assert!(state.standing_grants().is_empty() && session.grants().is_empty());
+            assert_eq!(cell_snapshot(&run_cell).len(), 4);
+            // gone after the run: the cell is dropped, and a fresh import starts from nothing
+            drop(run_cell);
+            let again = state.import_turn(&policy, vec![plain_seed("/c", GrantScope::Once)]);
+            assert_eq!(again.accepted.len(), 1);
         }
 
         #[test]
