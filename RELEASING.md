@@ -121,8 +121,13 @@ matches, so change these together:
 4. For the agent group only, the facade's exact `=` pin on `llm-discovery-agent-core`, which moves with the
    group.
 
-Alternatively, change only item 1 and run `release-plz update`, which rewrites items 2 to 4 and
-adds the changelog entry. Do not use `release-plz set-version`: with the inherited version it
+Do not edit the changelogs in that pull request. When the bumped version is not on crates.io,
+release-plz only writes its changelog entry, so it opens a release PR only if that entry is missing.
+Merging the release PR is what creates the tags. A pull request that adds the entry leaves no release
+PR and no tags.
+
+Alternatively, change only item 1 and run `release-plz update`, which rewrites items 2 to 4. It also
+adds changelog entries: revert those before you commit. Do not use `release-plz set-version`: with the inherited version it
 writes a literal version into one crate's manifest and leaves the workspace version and the other
 crate behind.
 
@@ -190,7 +195,7 @@ publish, and never re-tag a published version.
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| Publish rejected, or `verify` or `digest` fails after the tag exists (for example a new advisory). | The tag and GitHub release are created before any `release.yml` gate, so a late failure leaves a tag for an unpublished version, and `release-pr` skips for good. | Keep the tag. Fix the cause on `main`. Hand-bump to the next patch in a normal `fix:` pull request, with the four edits under "Breaking changes". Then `gh release delete <tag>` (without `--cleanup-tag`; the tag is `vX.Y.Z`, `llm-discovery-client-vX.Y.Z` or `llm-discovery-agent-vX.Y.Z`) or mark the release as a pre-release. |
+| Publish rejected, or `verify` or `digest` fails after the tag exists (for example a new advisory). | The tag and GitHub release are created before any `release.yml` gate, so a late failure leaves a tag for an unpublished version, and `release-pr` skips for good. | Keep the tag. Fix the cause on `main`. Hand-bump to the next patch in a normal `fix:` pull request, with the four edits under "Breaking changes" and no changelog edits. After it merges, release-plz opens the release PR, and merging that creates the new tags. Then `gh release delete <tag>` (without `--cleanup-tag`; the tag is `vX.Y.Z`, `llm-discovery-client-vX.Y.Z` or `llm-discovery-agent-vX.Y.Z`) or mark the release as a pre-release. |
 | `verify` or `digest` fails and the publish waits for approval. | A real problem in the tagged commit or a dependency. | Do not approve. Reject the deployment, read the log, then follow the row above. |
 | The release PR was merged but there is no tag or GitHub release. | The Release-plz run for the merge commit was cancelled by a later push (the workflow keeps one pending run). | Re-run the cancelled run (Actions, Release-plz). Otherwise an admin tags the merge commit: `git tag -a vX.Y.Z -m vX.Y.Z <commit>`, `git push origin vX.Y.Z`, then `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <entry>`. |
 | The `release` job is red. | Usually the App token: the `RELEASE_PLZ_CLIENT_ID` variable, the `RELEASE_PLZ_PRIVATE_KEY` secret, the App installation, or the environment not allowing `main`. | Fix the setting and re-run failed jobs. Then check that the tag exists. |
