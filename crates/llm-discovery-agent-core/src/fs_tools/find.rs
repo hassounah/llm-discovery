@@ -402,19 +402,25 @@ mod tests {
             assert!(hooks::visits() > 100);
         }
 
-        /// F56: a pathological glob over long names ends quickly (the 50,000-name version is `perf_f56b_`).
+        /// F56 (correctness): a pathological glob over long names gives the right answer. The wall-clock half, over
+        /// 50,000 names, is `perf_f56_`: a timing assertion is not stable in a debug build under load.
         #[test]
-        fn f56_a_pathological_glob_stays_fast() {
+        fn f56_a_pathological_glob_gives_the_right_answer() {
             let tree = Tree::new();
-            for i in 0..2_000 {
+            for i in 0..500 {
                 tree.file(&format!("{i:06}{}", "a".repeat(249)));
             }
             for glob in pathological() {
-                let started = Instant::now();
                 let text = find(&tree, &args(&glob));
-                assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
                 assert!(text.starts_with("no files match"), "{text}");
+                assert!(text.ends_with("visited 500; complete]"), "{text}");
             }
+            // the same shape without the final `b` matches every name
+            let all = format!("**/{}", "*a".repeat(31));
+            let text = find(&tree, &args(&all));
+            assert!(paths(&text)[0].starts_with("000000a"), "{text}");
+            assert!(text.contains("[truncated: showed "), "{text}");
+            assert!(text.ends_with("limit reached]"), "{text}");
         }
 
         /// F62: the output limit comes before `limit`: a clean line boundary, a note, then the summary.
@@ -631,7 +637,7 @@ mod tests {
     /// F56 at its full size, in release: 50,000 names, and the time follows the tree.
     #[test]
     #[ignore = "perf: run in release, alone"]
-    fn perf_f56b_pathological_globs_over_50000_names() {
+    fn perf_f56_pathological_globs_over_50000_names() {
         for glob in pathological() {
             let mut times = Vec::new();
             for count in [25_000, 50_000] {
