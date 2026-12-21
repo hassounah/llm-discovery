@@ -2602,6 +2602,121 @@ mod rows {
         }
     }
 
+    /// A policy that asks about every call with a detail of its own.
+    struct OwnDetail;
+
+    impl ToolPolicy<()> for OwnDetail {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let subject = crate::policy::Subject::path(
+                "p",
+                crate::policy::SubjectAction::Read,
+                GrantKey::new("app", "dir", "x").unwrap(),
+            );
+            let detail = AskDetail::single("own", subject)
+                .with_scopes(&[GrantScope::Once, GrantScope::Turn]);
+            Box::pin(std::future::ready(Verdict::ask_with("own", detail)))
+        }
+    }
+
+    fn state() -> Arc<GrantState> {
+        Arc::new(GrantState::new(
+            None,
+            StandingGrants::default(),
+            Vec::new(),
+            GrantImport::default(),
+            Vec::new(),
+        ))
+    }
+
+    /// L1: a policy's own detail for an untrusted tool keeps the library's floor subject, so an approval also
+    /// records the floor key.
+    #[tokio::test]
+    async fn y31_policy_detail_keeps_floor_key_beside_its_own() {
+        let approver = ApproverFn::<()>::new(|_request, _cx| async {
+            ApprovalDecision::approve_for(GrantScope::Turn)
+        });
+        let dispatcher = Rig::new(ToolSet::new().with_source(
+            "ext",
+            Shifting {
+                listed: AtomicUsize::new(0),
+            },
+            SourceTrust::Untrusted,
+        ))
+        .policy(OwnDetail)
+        .approver(approver)
+        .build()
+        .with_grants(state());
+        let step = run(&dispatcher, vec![call("1", "ext__act", json!({}))]).await;
+        let keys: Vec<String> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::GrantRecorded { grant, .. } => Some(format!(
+                    "{}/{}/{}",
+                    grant.key().owner(),
+                    grant.key().kind(),
+                    grant.key().value()
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(keys.iter().any(|k| k == "app/dir/x"));
+        assert!(
+            keys.iter().any(|k| k.starts_with("agent/tool/ext/act#")),
+            "{keys:?}"
+        );
+    }
+
+    /// M2: a floor the library could not pin is asked Once only, whether the detail is the library's or the
+    /// policy's.
+    #[tokio::test]
+    async fn y24_ungrantable_offers_once_only_for_both_kinds_of_detail() {
+        for own in [false, true] {
+            let scopes = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&scopes);
+            let approver = ApproverFn::<()>::new(move |request, _cx| {
+                log.lock()
+                    .unwrap()
+                    .push(request.detail.expect("a detail").scopes().to_vec());
+                async { ApprovalDecision::approve_for(GrantScope::Turn) }
+            });
+            let rig = Rig::new(ToolSet::new().with_source(
+                "ext",
+                Shifting {
+                    listed: AtomicUsize::new(0),
+                },
+                SourceTrust::Untrusted,
+            ));
+            let rig = if own { rig.policy(OwnDetail) } else { rig };
+            let dispatcher = rig.approver(approver).build().with_grants(state());
+            let cx = turn_context(());
+            let mut prepared = dispatcher.prepare(&cx).await;
+            Arc::make_mut(&mut prepared.entries)
+                .get_mut("ext__act")
+                .expect("the source tool")
+                .trust = crate::policy::ToolTrust::UntrustedUnhashed;
+            let offered = dispatcher.offer(&prepared, &ActiveSkills::default(), &cx);
+            let sink = EventSink::new(|_| {});
+            let st = Arc::new(TurnState::new());
+            dispatcher
+                .dispatch(
+                    vec![call("1", "ext__act", json!({}))],
+                    &offered,
+                    &cx,
+                    &sink,
+                    &st,
+                )
+                .await;
+            assert_eq!(*scopes.lock().unwrap(), [[GrantScope::Once]], "own={own}");
+        }
+    }
+
     #[tokio::test]
     async fn y31i_the_approvers_spec_and_the_key_digest_come_from_one_tool_spec() {
         let seen = Arc::new(Mutex::new(Vec::new()));

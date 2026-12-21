@@ -1099,7 +1099,8 @@ mod rows {
                         if log.len() == 1 || second_rewrites {
                             ApprovalDecision::approve_with(json!({"name": "gated"}))
                         } else {
-                            ApprovalDecision::approve()
+                            // a wider answer on the re-ask is narrowed to Once, with a warning
+                            ApprovalDecision::approve_for(GrantScope::Turn)
                         }
                     }
                 }))
@@ -1119,6 +1120,13 @@ mod rows {
             } else {
                 assert_eq!(loaded.len(), 1);
                 assert_eq!(loaded[0].0, "gated");
+                assert!(
+                    events.iter().any(|e| matches!(
+                        e,
+                        AgentEvent::Warning(Warning::GrantScopeRefused { .. })
+                    )),
+                    "L2: the narrowing is reported"
+                );
             }
         }
     }

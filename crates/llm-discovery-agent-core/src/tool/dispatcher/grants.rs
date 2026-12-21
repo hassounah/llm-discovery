@@ -139,7 +139,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         };
         let untrusted = entry.untrusted_source();
         for subject in detail.subjects_mut() {
-            if !library {
+            // a subject of the library's own (an `agent` key, added from the floor) keeps what the library set
+            if !library && subject.key().owner() != "agent" {
                 subject.set_untrusted(untrusted);
                 subject.set_changed(false);
             }
@@ -166,9 +167,18 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
     ) -> Option<AskDetail> {
         self.grants.as_ref()?;
         let has_session = env.state.session.get().is_some();
-        match (detail, floor) {
-            (Some(detail), _) => Self::accept_detail(detail, env)
-                .map(|detail| self.normalised(detail, false, entry, has_session)),
+        let mut asked = match (detail, floor) {
+            (Some(detail), _) => Self::accept_detail(detail, env).map(|mut detail| {
+                // the library's floor subject (its key and its `changed` marker) rides along with the policy's
+                // subjects, so an approval also records the floor key and the next call is covered by it
+                if let Some(floor) = floor.filter(|floor| floor.grantable) {
+                    let library = Self::library_detail(floor, entry, view);
+                    if let Some(subject) = library.subjects().first() {
+                        detail.push_library_subject(subject.clone());
+                    }
+                }
+                self.normalised(detail, false, entry, has_session)
+            }),
             (None, Some(floor)) => Some(self.normalised(
                 Self::library_detail(floor, entry, view),
                 true,
@@ -176,7 +186,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 has_session,
             )),
             (None, None) => None,
+        };
+        // a floor no grant can ever lift is asked Once only: a wider grant would only fill the caps
+        if let (Some(detail), Some(floor)) = (asked.as_mut(), floor)
+            && !floor.grantable
+        {
+            detail.set_scopes(vec![GrantScope::Once]);
         }
+        asked
     }
 
     /// The grants that are live now for this call's turn and session, `None` when the agent has no grant state.
@@ -407,6 +424,18 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                                 match second {
                                     ApprovalDecision::Approve
                                     | ApprovalDecision::ApproveFor { .. } => {
+                                        // a wider answer is narrowed to Once, and says so as the first ask does
+                                        if let ApprovalDecision::ApproveFor { scope } = &second
+                                            && *scope != GrantScope::Once
+                                        {
+                                            obs::grant_scope_refused(*scope);
+                                            env.sink.emit(AgentEvent::Warning(
+                                                Warning::grant_scope_refused(
+                                                    second_id.clone(),
+                                                    *scope,
+                                                ),
+                                            ));
+                                        }
                                         admitting = self
                                             .record(
                                                 again.as_ref(),

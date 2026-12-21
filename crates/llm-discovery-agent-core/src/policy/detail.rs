@@ -744,6 +744,18 @@ impl AskDetail {
         &mut self.subjects
     }
 
+    /// Adds a subject the library built, when there is room and no subject of that key yet. Returns whether it
+    /// was added.
+    pub(crate) fn push_library_subject(&mut self, subject: Subject) -> bool {
+        if self.subjects.len() >= MAX_SUBJECTS
+            || self.subjects.iter().any(|s| s.key() == subject.key())
+        {
+            return false;
+        }
+        self.subjects.push(subject);
+        true
+    }
+
     /// Replaces the scopes with the library's normalised list.
     pub(crate) fn set_scopes(&mut self, scopes: Vec<GrantScope>) {
         self.scopes = scopes;
