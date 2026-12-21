@@ -135,13 +135,12 @@ impl SkillRun {
         !self.lock().no_loader
     }
 
-    /// The names `load_skill` can load now, for the toolkit loader's redirect.
-    pub(crate) fn loadable_names(&self) -> Vec<String> {
+    /// Whether `load_skill` can load `name` now, for the toolkit loader's redirect.
+    pub(crate) fn is_loadable(&self, name: &str) -> bool {
         self.lock()
             .loadable
             .keys()
-            .map(|name| name.as_str().to_owned())
-            .collect()
+            .any(|skill| skill.as_str() == name)
     }
 
     /// Lets `load_skill` answer a catalogued toolkit's name with a redirect to the toolkit loader (§3.6).

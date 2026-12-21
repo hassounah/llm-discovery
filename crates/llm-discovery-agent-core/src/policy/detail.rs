@@ -496,6 +496,25 @@ impl Subject {
         self.changed = yes;
     }
 
+    /// A copy whose label and covers went through `scrub`, tidied again so the builder's escaping holds after
+    /// the scrub (P-SEC-H4). The key is never scrubbed: it is what a grant matches on.
+    pub(crate) fn scrubbed(&self, scrub: &dyn Fn(&str) -> String) -> Self {
+        let mut copy = self.clone();
+        let (label, cut) = tidy(&scrub(&self.label), MAX_LABEL_BYTES);
+        copy.label = if label.is_empty() {
+            "?".to_owned()
+        } else {
+            label
+        };
+        copy.truncated |= cut;
+        copy.covers = self.covers.as_deref().and_then(|covers| {
+            let (text, cut) = tidy(&scrub(covers), MAX_LABEL_BYTES);
+            copy.truncated |= cut;
+            (!text.is_empty()).then_some(text)
+        });
+        copy
+    }
+
     /// A subject the library builds itself (the D219 floor and toolkit loads). Display text is tidied the same way.
     pub(crate) fn library(
         kind: SubjectKind,
@@ -707,6 +726,24 @@ impl AskDetail {
     /// Replaces the summary with text the library wrote.
     pub(crate) fn set_summary(&mut self, summary: &str) {
         self.summary = tidy(summary, MAX_SUMMARY_BYTES).0;
+    }
+
+    /// A copy with the summary scrubbed (and tidied again), the labels and covers kept as they are. The approver
+    /// gets this copy: it needs the raw label to decide, and never the secret in a summary (P-SEC-H4).
+    pub(crate) fn with_scrubbed_summary(&self, scrub: &dyn Fn(&str) -> String) -> Self {
+        let mut copy = self.clone();
+        copy.set_summary(&scrub(&self.summary));
+        if copy.summary.is_empty() {
+            copy.summary = EMPTY_SUMMARY.to_owned();
+        }
+        copy
+    }
+
+    /// A copy for an event: the summary, every label and every covers scrubbed, and tidied again.
+    pub(crate) fn scrubbed(&self, scrub: &dyn Fn(&str) -> String) -> Self {
+        let mut copy = self.with_scrubbed_summary(scrub);
+        copy.subjects = self.subjects.iter().map(|s| s.scrubbed(scrub)).collect();
+        copy
     }
 }
 

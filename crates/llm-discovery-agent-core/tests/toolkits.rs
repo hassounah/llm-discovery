@@ -12,10 +12,11 @@ mod rows {
     use llm_discovery_agent_core::mock::MockChatModel;
     use llm_discovery_agent_core::session::file::Recovery;
     use llm_discovery_agent_core::{
-        Agent, AgentBuilder, AgentConfig, AgentEvent, BoxFuture, ChatRequest, Decision, DenyReason,
-        FileStore, FnTool, HistoryStore, LoadVia, Message, Session, SessionId, TokenCounter,
-        TokenEstimate, ToolCall, ToolError, ToolName, ToolOutput, ToolPolicy, ToolResult, ToolSpec,
-        ToolTraits, Toolkit, ToolkitConfig, ToolkitInfo, TurnContext, Verdict, Warning,
+        Agent, AgentBuilder, AgentConfig, AgentEvent, ApprovalConfig, ApprovalDecision, ApproverFn,
+        BoxFuture, ChatRequest, Decision, DenyReason, FileStore, FnTool, GrantScope, HistoryStore,
+        LoadVia, Message, RepeatDenied, Session, SessionId, TokenCounter, TokenEstimate, ToolCall,
+        ToolError, ToolName, ToolOutput, ToolPolicy, ToolResult, ToolSpec, ToolTraits, Toolkit,
+        ToolkitConfig, ToolkitInfo, TurnContext, Verdict, Warning,
     };
     use serde_json::{Value, json};
 
@@ -202,7 +203,18 @@ mod rows {
                 exchange.result
             );
         }
-        assert!(!format!("{:?}", outcome(&events)).contains("RepeatDenied"));
+        for id in ["a", "b"] {
+            assert!(
+                !matches!(
+                    finished(&events, id).decision,
+                    Decision::Denied {
+                        reason: DenyReason::RepeatDenied,
+                        ..
+                    }
+                ),
+                "a not-loaded call is never a repeat denial"
+            );
+        }
         // S16: the exchange uses the shapes 0.1.3 already had (Denied with a Policy reason, a Failed error), so
         // a session that holds it reads back whole and strict recovery finds nothing new in it
         for id in ["a", "b"] {
@@ -220,6 +232,104 @@ mod rows {
         }
         let whole = serde_json::to_value(outcome(&events)).unwrap();
         let _: llm_discovery_agent_core::RunOutcome = serde_json::from_value(whole).unwrap();
+    }
+
+    /// L02b: under `AutoDeny`, the same call that was not loaded works once the toolkit is loaded: the
+    /// not-loaded denial is never remembered as a repeat.
+    #[tokio::test]
+    async fn l02b_an_auto_deny_agent_runs_the_call_after_the_load() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![use_tool("a", "alpha_tool")]))
+            .reply(asks(vec![use_tool("b", "alpha_tool")]))
+            .reply(asks(vec![load("l", "alpha")]))
+            .reply(asks(vec![use_tool("c", "alpha_tool")]))
+            .reply(said("done"));
+        let (_model, b) = with_kits(model, &["alpha"], &runs, ToolkitConfig::new());
+        let agent = b
+            .config(
+                AgentConfig::new()
+                    .with_toolkits(ToolkitConfig::new())
+                    .with_approval(
+                        ApprovalConfig::default().with_repeat_denied(RepeatDenied::AutoDeny),
+                    ),
+            )
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        for id in ["a", "b"] {
+            assert!(
+                !matches!(
+                    finished(&events, id).decision,
+                    Decision::Denied {
+                        reason: DenyReason::RepeatDenied,
+                        ..
+                    }
+                ),
+                "{id}"
+            );
+        }
+        assert_eq!(finished(&events, "c").decision, Decision::Allowed);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// L02c: two loads that arrive under one call id never overwrite each other.
+    #[tokio::test]
+    async fn l02c_a_duplicate_call_id_never_overwrites_the_first_load() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("same", "alpha"), load("same", "beta")]))
+            .reply(said("done"));
+        let (_model, b) = with_kits(model, &["alpha", "beta"], &runs, roomy());
+        let agent = b.build().unwrap();
+        let events = ask(&agent, "go").await;
+        // the turn gives the second call its own id before dispatch, so neither load overwrites the other: both
+        // settle, each under its own call id (the store's own refusal of a repeated id is defence in depth)
+        let loaded = loaded_events(&events);
+        let names: Vec<&str> = loaded.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta"], "{loaded:?}");
+        assert_ne!(loaded[0].1, loaded[1].1);
+    }
+
+    /// N05b: the loader's texts, as a real run produces them (the unit snapshot builds them directly).
+    #[tokio::test]
+    async fn n05b_the_loader_texts_come_out_of_a_real_run() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![
+                load("ok", "alpha"),
+                load("nf", "nope"),
+                ToolCall::new("bad", "load_toolkit", json!({"name": 1})),
+            ]))
+            .reply(asks(vec![
+                load("again", "alpha"),
+                use_tool("nl", "beta_tool"),
+            ]))
+            .reply(said("done"));
+        let (model, b) = with_kits(model, &["alpha", "beta"], &runs, roomy());
+        let agent = b.build().unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        assert_eq!(
+            answer_to(&requests[1], "ok"),
+            "Loaded toolkit alpha. Its tools (alpha_tool) are offered from your next step.\n\nGUIDE of alpha"
+        );
+        assert_eq!(
+            answer_to(&requests[1], "nf"),
+            "toolkit 'nope' not found; check the toolkit catalogue"
+        );
+        assert_eq!(
+            answer_to(&requests[1], "bad"),
+            "invalid arguments: expected {\"name\": \"<toolkit>\"} with a name from the toolkit catalogue"
+        );
+        assert_eq!(
+            answer_to(&requests[2], "again"),
+            "Toolkit alpha is already loaded; call its tools directly."
+        );
+        assert_eq!(
+            answer_to(&requests[2], "nl"),
+            "tool 'beta_tool' is not loaded; call load_toolkit(name=\"beta\") first, then call it in your next step"
+        );
     }
 
     // S16 ------------------------------------------------------------------------------------------------
@@ -767,5 +877,45 @@ mod rows {
             missing_tool
         );
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// P06: the load of a gated toolkit asks first, with the toolkit as its subject, and a Turn grant covers a
+    /// second load in the same turn without a second question.
+    #[tokio::test]
+    async fn p06_a_gated_toolkit_load_asks_and_a_grant_covers_the_next_load() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let subjects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (log, count) = (Arc::clone(&subjects), Arc::clone(&asked));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(asks(vec![load("l2", "alpha")]))
+            .reply(said("done"));
+        let (_model, b) = builder(model);
+        let agent = b
+            .toolkit(kit("alpha", &runs).with_load_approval(true))
+            .config(AgentConfig::new().with_toolkits(roomy()))
+            .approver(ApproverFn::<()>::new(move |request, _cx| {
+                let (log, count) = (Arc::clone(&log), Arc::clone(&count));
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let detail = request.detail.expect("the library's detail");
+                    let key = detail.subjects()[0].key();
+                    log.lock().unwrap().push(format!(
+                        "{}/{}/{}",
+                        key.owner(),
+                        key.kind(),
+                        key.value()
+                    ));
+                    ApprovalDecision::approve_for(GrantScope::Turn)
+                }
+            }))
+            .build()
+            .unwrap();
+        let events = ask(&agent, "go").await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(subjects.lock().unwrap().len(), 1);
+        assert!(subjects.lock().unwrap()[0].contains("toolkit"));
+        assert!(!loaded_events(&events).is_empty());
     }
 }

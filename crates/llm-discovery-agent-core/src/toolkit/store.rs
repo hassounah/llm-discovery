@@ -26,6 +26,8 @@ pub(crate) struct CatalogueEntry {
     pub(crate) tools: Vec<String>,
     /// The guide, shown with a model load.
     pub(crate) guide: Option<String>,
+    /// Loading asks the approver first (`Toolkit::with_load_approval`): the load floor of §3.14.
+    pub(crate) gated: bool,
 }
 
 /// The limits a turn's loads are checked against.
@@ -108,8 +110,6 @@ struct State {
     loads: u32,
     /// Toolkits one of whose tools was called in this turn (an admitted call), for the idle counter (D178).
     used: Vec<ToolkitName>,
-    /// The skills the skill loader lists, for the redirect.
-    skills: Vec<String>,
     /// The effective schema budget. A slot switch mid-turn changes it for the loads that follow (§3.9).
     budget: u64,
 }
@@ -139,7 +139,6 @@ impl LoadStore {
                 reserved_tokens: 0,
                 loads: 0,
                 used: Vec::new(),
-                skills: Vec::new(),
                 budget: limits.budget,
             }),
             limits,
@@ -161,11 +160,6 @@ impl LoadStore {
         self.lock().catalogue.clear();
     }
 
-    /// Records the skills the skill loader lists, so a load of one of them is answered with a redirect.
-    pub(crate) fn set_skills(&self, names: Vec<String>) {
-        self.lock().skills = names;
-    }
-
     /// The catalogued toolkits, in catalogue order.
     pub(crate) fn catalogued(&self) -> Vec<ToolkitName> {
         self.lock()
@@ -173,6 +167,15 @@ impl LoadStore {
             .iter()
             .map(|entry| entry.name.clone())
             .collect()
+    }
+
+    /// The toolkit named `name`, when it is catalogued and its load asks the approver first.
+    pub(crate) fn gated(&self, name: &str) -> Option<ToolkitName> {
+        self.lock()
+            .catalogue
+            .iter()
+            .find(|entry| entry.name.as_str() == name && entry.gated)
+            .map(|entry| entry.name.clone())
     }
 
     /// Whether `name` is catalogued.
@@ -244,6 +247,10 @@ impl LoadStore {
         call_id: &str,
     ) -> Option<ReservationGuard> {
         let mut state = self.lock();
+        if state.outcomes.contains_key(call_id) {
+            // a second load under a call id already seen in this step never overwrites the first
+            return None;
+        }
         let outcome = self.check(&mut state, requested, call_id);
         let reserved = matches!(outcome, LoadOutcome::Reserved { .. });
         state.outcomes.insert(call_id.to_owned(), outcome);
@@ -263,9 +270,8 @@ impl LoadStore {
             .find(|entry| entry.name.as_str() == requested)
             .cloned()
         else {
-            if state.skills.iter().any(|skill| skill == requested) {
-                return LoadOutcome::Skill(requested.to_owned());
-            }
+            // the loader's `call` turns a name that is a skill right now into the redirect; the store does not
+            // know the skills, whose lock comes before its own
             return LoadOutcome::NotFound;
         };
         let loaded = state.loaded.iter().any(|l| l.name == entry.name);
@@ -301,6 +307,13 @@ impl LoadStore {
             tools: entry.tools,
             guide: entry.guide,
         }
+    }
+
+    /// Whether a load under `call_id` is already admitted in this step (its outcome waits, or its reservation
+    /// is pending). A second one under the same id is refused, never allowed to overwrite the first.
+    pub(crate) fn is_known(&self, call_id: &str) -> bool {
+        let state = self.lock();
+        state.outcomes.contains_key(call_id) || state.pending.iter().any(|p| p.call_id == call_id)
     }
 
     /// Takes the outcome of the admitted load `call_id`, and marks its reservation as used by the call.
@@ -432,6 +445,7 @@ mod tests {
             tokens,
             tools: vec![format!("{name}_run")],
             guide: None,
+            gated: false,
         }
     }
 
@@ -519,17 +533,26 @@ mod tests {
         assert_eq!(store.loads(), 1);
     }
 
+    /// A second load under an id the step already holds reserves nothing and leaves the first outcome alone.
+    #[test]
+    fn a_repeated_call_id_never_overwrites_the_first() {
+        let store = store(4, 1000, 0);
+        let first = store.reserve(Some("a"), "c1");
+        assert!(first.is_some());
+        assert!(store.is_known("c1"));
+        assert!(store.reserve(Some("b"), "c1").is_none());
+        assert!(matches!(
+            store.claim("c1"),
+            Some(LoadOutcome::Reserved { .. })
+        ));
+        assert_eq!(store.loads(), 1);
+    }
+
     #[test]
     fn unknown_names_and_bad_arguments_reserve_nothing() {
         let store = store(4, 1000, 0);
-        store.set_skills(vec!["review".to_owned()]);
         assert!(store.reserve(Some("nope"), "c1").is_none());
         assert_eq!(store.claim("c1"), Some(LoadOutcome::NotFound));
-        assert!(store.reserve(Some("review"), "c2").is_none());
-        assert_eq!(
-            store.claim("c2"),
-            Some(LoadOutcome::Skill("review".to_owned()))
-        );
         assert!(store.reserve(None, "c3").is_none());
         assert_eq!(store.claim("c3"), Some(LoadOutcome::Invalid));
         assert_eq!(store.loads(), 0);

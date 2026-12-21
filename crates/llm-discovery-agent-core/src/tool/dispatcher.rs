@@ -36,17 +36,18 @@ use crate::dispatch::{
 };
 use crate::event::{AgentEvent, Warning};
 use crate::fence::strip_json;
-use crate::ids::{BoxFuture, CallId, ToolName};
+use crate::ids::{ApprovalId, BoxFuture, CallId, ToolName};
 use crate::obs::{self, HookPoint, ToolSeam};
 use crate::policy::{
-    ApprovalConfig, ApprovalDecision, ApprovalRequest, Approver, Checkpoint, Decision, DenyReason,
-    Hook, HookAction, RepeatDenied, ToolPolicy, Verdict,
+    Added, ApprovalConfig, ApprovalDecision, ApprovalRequest, Approver, AskDetail, Checkpoint,
+    Decision, DenyReason, Grant, GrantKey, GrantScope, GrantState, Hook, HookAction, RepeatDenied,
+    SinkBudget, Subject, SubjectAction, ToolPolicy, Verdict,
 };
 use crate::redact::Redactor;
 use crate::skill::{Skill, SkillTrust, ToolGating};
 use crate::step::{guarded, scrub_value};
 use crate::toolkit::Toolkit;
-use crate::toolkit::load::{not_loaded_text, requested_name};
+use crate::toolkit::load::{INVALID_NAME, not_loaded_text, requested_name};
 use crate::toolkit::store::{NotLoaded, ReservationGuard};
 
 /// The most tools one source may list per turn (D80).
@@ -127,6 +128,8 @@ pub(crate) struct ToolDispatcher<C> {
     redactor: Arc<Redactor>,
     config: DispatchConfig,
     toolkits: Vec<Toolkit<C>>,
+    /// The agent's grants; `None` for a dispatcher built without them (unit tests).
+    grants: Option<Arc<GrantState>>,
 }
 
 /// A tool a source listed but could not give (D80).
@@ -398,7 +401,16 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             redactor,
             config: DispatchConfig::new(config, redact_content),
             toolkits: Vec::new(),
+            grants: None,
         }
+    }
+
+    /// Gives admission the agent's grant state (§5): the live sets, the sink and the caps. Without it a
+    /// `Granted` verdict asks and an `ApproveFor` answer approves this call only, as on 0.1.3.
+    #[must_use]
+    pub(crate) fn with_grants(mut self, grants: Arc<GrantState>) -> Self {
+        self.grants = Some(grants);
+        self
     }
 
     /// Registers the toolkits whose tools `prepare` pins (§3.4). They are checked at `build()` first.
@@ -466,12 +478,12 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             specs.push(spec.clone());
             entries.insert(
                 spec.name.clone(),
-                ToolEntry {
-                    traits: self.pin_traits(traits, exempt),
+                ToolEntry::new(
                     spec,
-                    origin: ToolOrigin::Local,
-                    tool: Arc::clone(tool),
-                },
+                    self.pin_traits(traits, exempt),
+                    ToolOrigin::Local,
+                    Arc::clone(tool),
+                ),
             );
         }
         for binding in &self.sources {
@@ -515,15 +527,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 specs.push(spec.clone());
                 entries.insert(
                     name,
-                    ToolEntry {
+                    ToolEntry::new(
                         spec,
                         traits,
-                        origin: ToolOrigin::Source {
+                        ToolOrigin::Source {
                             prefix: binding.prefix.clone(),
                             trust: binding.trust.clone(),
                         },
                         tool,
-                    },
+                    ),
                 );
             }
             if dropped > 0 {
@@ -578,14 +590,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 specs.push(spec.clone());
                 entries.insert(
                     spec.name.clone(),
-                    ToolEntry {
-                        traits: self.pin_traits(traits, false),
+                    ToolEntry::new(
                         spec,
-                        origin: ToolOrigin::Toolkit {
+                        self.pin_traits(traits, false),
+                        ToolOrigin::Toolkit {
                             name: kit.name().clone(),
                         },
-                        tool: Arc::clone(tool),
-                    },
+                        Arc::clone(tool),
+                    ),
                 );
             }
             if names.is_empty() {
@@ -623,12 +635,12 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             prepared.hidden.push(spec.name);
             return;
         }
-        let entry = ToolEntry {
-            traits: self.pin_traits(traits, true),
-            spec: spec.clone(),
-            origin: ToolOrigin::Local,
+        let entry = ToolEntry::new(
+            spec.clone(),
+            self.pin_traits(traits, true),
+            ToolOrigin::Local,
             tool,
-        };
+        );
         // Mid-turn (a fall-back after a fit) the step's `Offered` still holds the map, so it is copied then; the
         // step in flight keeps its own, and the next one offers the loader.
         Arc::make_mut(&mut prepared.entries).insert(spec.name.clone(), entry);
@@ -771,9 +783,10 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         approver: &Arc<dyn Approver<C>>,
         call: &ToolCall,
         reason: &str,
+        detail: Option<&AskDetail>,
         entry: &ToolEntry<C>,
         env: &Env<'_, C>,
-    ) -> Result<ApprovalDecision, ToolExchange> {
+    ) -> Result<(ApprovalDecision, ApprovalId), ToolExchange> {
         let approval = &self.config.approval;
         // check and count in one step: the counter is shared with the sub-agents, which ask in parallel
         if !env.state.try_count_approval(self.approval_max(env)) {
@@ -792,14 +805,27 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         } else {
             (call.clone(), reason.to_owned())
         };
-        let request = ApprovalRequest::new(
+        let mut request = ApprovalRequest::new(
             env.cx.turn_id().clone(),
             shown_call,
             entry.spec.clone(),
             &shown_reason,
         );
-        env.sink
-            .emit(AgentEvent::ApprovalRequested(request.clone()));
+        // the approver sees the raw label and covers, which it needs to decide, and a scrubbed summary; the
+        // event is the copy with all three scrubbed (P-SEC-H4)
+        let mut event_request = request.clone();
+        if let Some(detail) = detail {
+            if scrub {
+                let scrubber = |text: &str| redactor.scrub(text).into_owned();
+                request.detail = Some(detail.with_scrubbed_summary(&scrubber));
+                event_request.detail = Some(detail.scrubbed(&scrubber));
+            } else {
+                request.detail = Some(detail.clone());
+                event_request.detail = Some(detail.clone());
+            }
+        }
+        let approval_id = request.approval_id.clone();
+        env.sink.emit(AgentEvent::ApprovalRequested(event_request));
         let wait = shorter(approval.timeout, time_left(env.cx));
         let cancel = env.cx.cancel();
         let raced = tokio::select! {
@@ -808,7 +834,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             () = cancel.cancelled() => Raced::Cancelled,
         };
         match raced {
-            Raced::Done(Some(answer)) => Ok(answer),
+            Raced::Done(Some(answer)) => Ok((answer, approval_id)),
             Raced::Done(None) => Err(unrun(call.clone(), DenyReason::ApproverFailed)),
             // the wait is already bounded by the remaining deadline, so a deadline is a timeout here
             Raced::TimedOut | Raced::Deadline => {
@@ -854,70 +880,16 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             return Admission::Done(unrun(call, DenyReason::RepeatDenied));
         }
 
-        // D78: the policy decides, and a marked tool is asked at least. With `trust_tool_hints(false)` a tool's
-        // own mark is not trusted, but the D80 floor of an untrusted source stays.
-        let floor = entry.traits.requires_approval
-            && (approval.trust_tool_hints || entry.untrusted_source());
-        if floor && self.approval_limit_reached(env) {
-            // a call that must be asked and cannot be: the policy's code does not run (D79)
-            return Admission::Done(unrun(call, DenyReason::ApprovalLimit));
-        }
-        let mut verdict = self.check(&call, &entry.spec, cx).await;
-        if matches!(verdict, Verdict::Granted { .. }) {
-            // STUB(0008): AP2 resolves a `Granted` by id and key against the live sets. Until then it is not
-            // trusted: it asks, as an `Ask` with no detail does.
-            verdict = Verdict::ask(STALE_GRANT_REASON);
-        }
-        if floor {
-            verdict = verdict.at_least(Verdict::ask(FLOOR_REASON));
-        }
-        let mut decision = Decision::Allowed;
-        let mut run_arguments = call.arguments.clone();
-        match verdict {
-            Verdict::Deny { reason, .. } => {
-                env.state.remember_denied(key);
-                return Admission::Done(unrun(call, DenyReason::policy(&reason)));
-            }
-            Verdict::Ask { reason, .. } => {
-                // a child turn that inherits its parent's approver asks it first (D107)
-                let Some(approver) = env.cx.inherited_approver().or(self.approver.as_ref()) else {
-                    obs::no_approver();
-                    return Admission::Done(unrun(call, DenyReason::NoApprover));
-                };
-                match self.ask(approver, &call, &reason, entry, env).await {
-                    Err(finished) => return Admission::Done(finished),
-                    // STUB(0008): AP2 records the grants of `ApproveFor`. Until then it approves this call only.
-                    Ok(ApprovalDecision::Approve | ApprovalDecision::ApproveFor { .. }) => {
-                        decision = Decision::Approved;
-                    }
-                    Ok(ApprovalDecision::ApproveWith { arguments, .. }) => {
-                        // the policy sees the rewritten call; an `Ask` there counts as approved (D79)
-                        let rewritten =
-                            ToolCall::new(call.id.clone(), call.name.clone(), arguments.clone());
-                        if let Verdict::Deny { reason, .. } =
-                            self.check(&rewritten, &entry.spec, cx).await
-                        {
-                            env.state.remember_denied(key);
-                            return Admission::Done(unrun(call, DenyReason::policy(&reason)));
-                        }
-                        decision = Decision::rewritten(arguments.clone());
-                        run_arguments = arguments;
-                    }
-                    Ok(ApprovalDecision::Deny { reason, .. }) => {
-                        env.state.remember_denied(key);
-                        return Admission::Done(unrun(call, DenyReason::approver(&reason)));
-                    }
-                }
-            }
-            Verdict::Allow => {}
-            // a verdict a later version adds is not known to be safe: refuse it. Unreachable while the enum
-            // is this one.
-            #[allow(unreachable_patterns)]
-            _ => {
-                env.state.remember_denied(key);
-                return Admission::Done(unrun(call, DenyReason::policy("the policy failed")));
-            }
-        }
+        // §5 items 2-6: the floor (D78, D80), `check` with the live grants, `Granted`, the ask and what an
+        // approval records
+        let Cleared {
+            decision,
+            run_arguments,
+            grants: admitting,
+        } = match self.approve(&call, entry, &key, env).await {
+            Ok(cleared) => cleared,
+            Err(finished) => return Admission::Done(finished),
+        };
 
         if let Some((code, message)) = self.checkpoint(env).await {
             env.stop_with(&code, &message);
@@ -926,7 +898,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         if cx.cancel().is_cancelled() {
             return Admission::Done(unrun(call, DenyReason::policy(CANCELLED)));
         }
-        let admission = CallAdmission::new(decision.clone(), Vec::new());
+        if self.is_duplicate_load(entry, &call.id, env.state) {
+            return Admission::Done(ToolExchange::new(
+                call,
+                decision,
+                ToolResult::error(ToolError::invalid_arguments(INVALID_NAME)),
+                Duration::ZERO,
+            ));
+        }
+        let admission = CallAdmission::new(decision.clone(), admitting);
         // the last act of admission (D259): the load is checked and reserved in call order
         let reservation = self.reserve_load(entry, &run_arguments, &call.id, env.state);
         if let ToolOrigin::Toolkit { name } = &entry.origin
@@ -943,6 +923,15 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             reservation,
             entry,
         })
+    }
+
+    /// Whether this is a `load_toolkit` call whose id another load of this step already holds.
+    fn is_duplicate_load(&self, entry: &ToolEntry<C>, call_id: &str, state: &TurnState) -> bool {
+        matches!(entry.origin, ToolOrigin::Local)
+            && entry.spec.name == self.config.toolkit_loader
+            && state
+                .toolkit_store()
+                .is_some_and(|store| store.is_known(call_id))
     }
 
     /// Checks and reserves a `load_toolkit` call against the turn's limit and schema budget. `None` for any other
@@ -1179,6 +1168,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             reservation: _reservation,
             entry,
         } = job;
+        // the widest scope among the grants that admitted the call: display data for the history (D243). A Once
+        // grant is just this approval, so a plain approval stays unscoped (R04).
+        let admitted_scope = admission
+            .grants
+            .iter()
+            .map(Grant::scope)
+            .filter(|scope| *scope != GrantScope::Once)
+            .max();
         let cancel = env.cx.cancel();
         // a job queued in a parallel batch may have waited through a later call's approval: a cancel or a hook
         // stop in the meantime means it never starts
@@ -1244,6 +1241,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         };
         let mut exchange = ToolExchange::new(call, decision, result, elapsed);
         exchange.usage = reported;
+        exchange.scope = admitted_scope;
         (index, self.finalize(exchange, env).await)
     }
 
@@ -1337,6 +1335,9 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         }
     }
 }
+
+mod grants;
+use grants::Cleared;
 
 #[cfg(test)]
 mod tests;

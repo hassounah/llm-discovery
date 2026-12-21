@@ -20,8 +20,8 @@ use crate::error::{AgentError, ConfigError};
 use crate::ids::{NameError, NameKind, SessionId, ToolName, ToolkitName, TurnId};
 use crate::obs::{self, Unbounded};
 use crate::policy::{
-    AllowAll, Approver, Grant, GrantId, GrantImport, GrantSink, GrantSinkError, GrantState,
-    GrantsView, Hook, StandingGrants, ToolPolicy,
+    AllowAll, Approver, Grant, GrantId, GrantImport, GrantLimits, GrantSink, GrantSinkError,
+    GrantState, GrantsView, Hook, StandingGrants, ToolPolicy,
 };
 use crate::pool::{ModelPool, ModelRequirements};
 use crate::redact::Redactor;
@@ -304,7 +304,6 @@ impl<C> TurnContext<C> {
 
     /// Sets where the live grants are read from (D246).
     #[must_use]
-    #[allow(dead_code)] // STUB(0008): AP2 calls it when the loop builds the turn context
     pub(crate) fn with_grants_source(self, source: GrantsSource) -> Self {
         self.edit(|i| i.grants = Some(source))
     }
@@ -1129,15 +1128,24 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         );
         let registered_names: Vec<ToolkitName> =
             self.toolkits.iter().map(|kit| kit.name().clone()).collect();
-        let (standing, import) =
-            crate::policy::grant::import_standing(&policy, &registered_names, self.grant_seeds);
-        let grants = Arc::new(GrantState::new(
-            self.grant_sink,
-            self.standing_mode,
-            standing,
-            import,
-            registered_names,
-        ));
+        // the caps and the sink budget of `ApprovalConfig` apply to the seeds and to every later grant (F1)
+        let grant_limits = GrantLimits::from_config(&self.config.approval);
+        let (standing, import) = crate::policy::grant::import_standing_with(
+            &policy,
+            &registered_names,
+            self.grant_seeds,
+            &grant_limits,
+        );
+        let grants = Arc::new(
+            GrantState::new(
+                self.grant_sink,
+                self.standing_mode,
+                standing,
+                import,
+                registered_names,
+            )
+            .with_limits(grant_limits),
+        );
         let context = default_context(self.context, self.without_context);
         #[cfg(feature = "context")]
         check_windows(&self.pool, context.as_ref())?;
@@ -1153,7 +1161,8 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                 Arc::clone(&redactor),
                 self.redact_content,
             )
-            .with_toolkits(self.toolkits.clone()),
+            .with_toolkits(self.toolkits.clone())
+            .with_grants(Arc::clone(&grants)),
         );
         Ok(Agent {
             inner: Arc::new(AgentInner {

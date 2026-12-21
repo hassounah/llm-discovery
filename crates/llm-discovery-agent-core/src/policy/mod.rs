@@ -13,7 +13,7 @@ pub use approval::{
     RepeatDenied,
 };
 pub use detail::{AskDetail, DetailError, Severity, Subject, SubjectAction, SubjectKind};
-pub(crate) use grant::GrantState;
+pub(crate) use grant::{Added, GrantLimits, GrantState, SinkBudget, ToolTrust};
 pub use grant::{
     Grant, GrantId, GrantImport, GrantKey, GrantRefusal, GrantScope, GrantSink, GrantSinkError,
     GrantsView, RefusedGrant, SinkContext, StandingGrants,

@@ -6,12 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::Turn;
-use crate::agent::AgentInner;
+use crate::agent::{AgentInner, GrantsSource};
 use crate::dispatch::Offered;
 use crate::event::{AgentEvent, Warning};
 use crate::ids::ToolkitName;
 use crate::obs;
 use crate::policy::{Grant, GrantImport};
+use crate::skill::LoadSkillTool;
 use crate::tool::{Tool, ToolExchange, ToolResult};
 use crate::toolkit::budget::{self, SpecCounter};
 use crate::toolkit::load::{LoadToolkitTool, load_toolkit_spec};
@@ -46,11 +47,32 @@ impl<C: Send + Sync + 'static> Turn<C> {
         for spec in &self.prepared.specs {
             fixed = fixed.saturating_add(counter.count(spec).await);
         }
+        // the loader as it will be offered, with its enum: the names of every toolkit the policy lets through
+        // are the most it can list, so the cost is never short
+        let possible: Vec<ToolkitName> = self
+            .prepared
+            .toolkits
+            .iter()
+            .filter(|kit| kit.catalogued)
+            .map(|kit| kit.info.name.clone())
+            .collect();
         fixed = fixed.saturating_add(
             counter
-                .count(&load_toolkit_spec(&config.loader_name, None))
+                .count(&load_toolkit_spec(&config.loader_name, Some(&possible)))
                 .await,
         );
+        // the skill loader that a fall-back adds later is counted from the start
+        if let Some(run) = &self.skills
+            && !self
+                .prepared
+                .specs
+                .iter()
+                .any(|spec| spec.name == agent.config.skills.tool_name.as_str())
+        {
+            let skill_loader =
+                LoadSkillTool::new(agent.config.skills.tool_name.clone(), Arc::clone(run));
+            fixed = fixed.saturating_add(counter.count(&Tool::<C>::spec(&skill_loader)).await);
+        }
         let over = fixed > budget;
         if over {
             self.warn(Warning::tool_budget_exceeded(fixed, budget))
@@ -86,6 +108,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     .map(|t| t.as_str().to_owned())
                     .collect(),
                 guide: kit.info.guide.clone(),
+                gated: kit.info.load_approval,
             });
         }
 
@@ -98,7 +121,6 @@ impl<C: Send + Sync + 'static> Turn<C> {
             catalogue,
         );
         if let Some(run) = &self.skills {
-            store.set_skills(run.loadable_names());
             run.attach_toolkits(Arc::clone(&store), config.loader_name.as_str());
         }
 
@@ -135,13 +157,19 @@ impl<C: Send + Sync + 'static> Turn<C> {
         // the loader is offered when a toolkit is catalogued and not loaded, or one is loaded (§3.7); a policy
         // that hides it leaves nothing loadable, and the loaded toolkits stay offered
         let enum_names = store.catalogued();
-        let tool: Arc<dyn Tool<C>> = Arc::new(LoadToolkitTool::new(
+        let mut loader = LoadToolkitTool::new(
             config.loader_name.clone(),
             Arc::clone(&store),
             Arc::new(agent.config.notices.clone()),
             Some(enum_names),
             agent.config.skills.tool_name.as_str(),
-        ));
+        );
+        if let Some(run) = &self.skills {
+            // read live at the call: a skill the fit dropped later is not found, as `load_skill` says (D71)
+            let run = Arc::clone(run);
+            loader = loader.with_skill_lookup(Arc::new(move |name| run.is_loadable(name)));
+        }
+        let tool: Arc<dyn Tool<C>> = Arc::new(loader);
         if store.has_unloaded() || store.has_loaded() {
             let cx = self
                 .cx
@@ -220,8 +248,42 @@ pub(super) fn run_turn_start<C>(agent: &AgentInner<C>, location: Option<&Path>) 
 /// Seeds the grants a sessionless run brings with `TurnInput::with_grants` (D244). They are held for this run
 /// only and go through the same strict rules as every seed.
 pub(super) fn import_run_grants<C>(agent: &AgentInner<C>, grants: Vec<Grant>) -> GrantImport {
-    // STUB(0008): AP2 emits `Warning::GrantRefused` per refusal. Fail closed: every seed is refused.
     agent.grants.import_turn(&agent.policy, grants)
+}
+
+impl<C: Send + Sync + 'static> Turn<C> {
+    /// What `TurnContext::grants()` reads: the live grants of this turn, the session and the agent, read again at
+    /// every call, so a grant recorded earlier in the step is seen by the next policy check (D222).
+    pub(super) fn grants_source(&self) -> GrantsSource {
+        let agent = Arc::clone(&self.agent);
+        let state = Arc::clone(&self.tool_state);
+        Arc::new(move || {
+            agent
+                .grants
+                .live_view(state.session.get(), Some(&state.turn_grants))
+        })
+    }
+
+    /// Holds the seeds of this run in the turn's own cell, whatever their scope (Once too; a Once seed never
+    /// shows in the `GrantsView`), and warns once per refusal. The warning names the field, never the key.
+    pub(super) async fn hold_run_seeds(&self, grants: Vec<Grant>) {
+        if grants.is_empty() {
+            return;
+        }
+        let imported = import_run_grants(&self.agent, grants);
+        obs::grant_imported(imported.accepted.len(), imported.refused.len());
+        for refused in &imported.refused {
+            self.warn(Warning::grant_refused(&refused.reason.to_string()))
+                .await;
+        }
+        for grant in imported.accepted {
+            // the import already enforced the caps, so nothing is dropped here
+            let _ = self
+                .agent
+                .grants
+                .hold_turn(&self.tool_state.turn_grants, grant);
+        }
+    }
 }
 
 /// Restores the toolkits that were loaded when the session last ended a turn, and those the input names (§3.8,

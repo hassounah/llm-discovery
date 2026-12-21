@@ -94,21 +94,28 @@ impl SpecCounter {
     /// The tokens of one spec, as a request that holds only it. A counter that panics gives the plain count
     /// for that spec (D90).
     pub(crate) async fn count(&self, spec: &ToolSpec) -> u64 {
+        self.count_real(spec)
+            .await
+            .unwrap_or_else(|| spec_tokens(spec))
+    }
+
+    /// The counter's own answer, `None` when it panicked: a fallback is not a result, and is never memoised.
+    async fn count_real(&self, spec: &ToolSpec) -> Option<u64> {
         match self {
             Self::Custom { counter, slot, .. } => {
                 let mut request = ChatRequest::new(Vec::new());
                 request.tools = vec![spec.clone()];
                 guarded(|| counter.count_for(slot, &request))
                     .await
-                    .map_or_else(|| spec_tokens(spec), |estimate| estimate.tokens)
+                    .map(|estimate| estimate.tokens)
             }
             #[cfg(feature = "context")]
             Self::Calibrated(calibrated) => {
                 let mut request = ChatRequest::new(Vec::new());
                 request.tools = vec![spec.clone()];
-                calibrated.estimate(&request).tokens
+                Some(calibrated.estimate(&request).tokens)
             }
-            Self::Plain => spec_tokens(spec),
+            Self::Plain => Some(spec_tokens(spec)),
         }
     }
 }
@@ -151,10 +158,17 @@ impl CostMemo {
             return *known;
         }
         let mut total = 0_u64;
+        let mut all_real = true;
         for spec in specs {
-            total = total.saturating_add(counter.count(spec).await);
+            match counter.count_real(spec).await {
+                Some(tokens) => total = total.saturating_add(tokens),
+                None => {
+                    all_real = false;
+                    total = total.saturating_add(spec_tokens(spec));
+                }
+            }
         }
-        if let Some(key) = key {
+        if all_real && let Some(key) = key {
             self.costs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -239,6 +253,37 @@ mod tests {
         assert_eq!(subset, spec_tokens(&small));
         // and the first answer is still memoised per subset
         assert_eq!(memo.cost(&name, &both, &counter).await, full);
+    }
+
+    /// A counter that panics.
+    struct Panics;
+
+    impl TokenCounter for Panics {
+        fn count<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> crate::ids::BoxFuture<'a, crate::TokenEstimate> {
+            panic!("the counter failed");
+        }
+    }
+
+    /// A counter that panicked gave the plain count for this turn only: the fallback is not memoised, so a
+    /// later turn with a working counter is asked again.
+    #[tokio::test]
+    async fn a2_budget_memo_never_keeps_a_panic_fallback() {
+        let memo = CostMemo::default();
+        let counter = SpecCounter::Custom {
+            counter: Arc::new(Panics),
+            slot: Box::new(crate::testing::mock_slot()),
+            key: "k".to_owned(),
+        };
+        let name = ToolkitName::new("fs").unwrap();
+        let spec = ToolSpec::new("a", "short", serde_json::json!({"type": "object"}));
+        let cost = memo
+            .cost(&name, std::slice::from_ref(&spec), &counter)
+            .await;
+        assert_eq!(cost, spec_tokens(&spec), "the plain count stands in");
+        assert!(memo.costs.lock().unwrap().is_empty());
     }
 
     fn tool(name: &str, description: &str) -> FnTool<()> {

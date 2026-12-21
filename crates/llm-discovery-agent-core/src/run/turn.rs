@@ -414,6 +414,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
             stricter_limit(own_approval.max_approvals_per_turn, tool_state.approval_max);
         let auto_deny =
             own_approval.repeat_denied == RepeatDenied::AutoDeny || tool_state.auto_deny;
+        if let Some(binding) = &binding {
+            // admission holds Session grants in the session's own set
+            let _ = tool_state.session.set(binding.session.clone());
+        }
         let tool_state = tool_state
             .with_redaction(Arc::clone(&redactor), redact_content)
             .with_approval_rules(approval_max, auto_deny);
@@ -1033,7 +1037,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .as_ref()
             .and_then(|b| b.session.store_location());
         let _protected = toolkits::run_turn_start(&self.agent, location);
-        let _imported = toolkits::import_run_grants(&self.agent, input.grants);
+        self.hold_run_seeds(input.grants).await;
         let snapshot = self
             .binding
             .as_ref()
@@ -1171,7 +1175,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .with_model(self.info.clone())
             .with_remaining(self.remaining(index))
             .with_deadline(self.deadline)
-            .with_active_skills(self.active_skill_pairs());
+            .with_active_skills(self.active_skill_pairs())
+            .with_grants_source(self.grants_source());
         let config = self.agent.config.clone();
 
         // 3.1 checkpoint, cancel, budget

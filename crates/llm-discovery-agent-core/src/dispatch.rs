@@ -17,7 +17,9 @@ use llm_discovery_client::{ToolCall, ToolSpec};
 use crate::agent::TurnContext;
 use crate::event::{AgentEvent, Warning};
 use crate::ids::{BoxFuture, ToolkitName};
-use crate::policy::{Decision, DenyReason, Grant};
+use crate::policy::grant::Digest;
+use crate::policy::{Decision, DenyReason, Grant, ToolTrust};
+use crate::session::Session;
 use crate::skill::{Skill, SkillTrust};
 use crate::tool::{SourceTrust, Tool, ToolError, ToolExchange, ToolResult, ToolTraits};
 use crate::toolkit::ToolkitInfo;
@@ -53,6 +55,52 @@ pub(crate) struct ToolEntry<C> {
     pub(crate) origin: ToolOrigin,
     /// The tool to call.
     pub(crate) tool: Arc<dyn Tool<C>>,
+    /// How far the tool's source is trusted, with the definition digest of an untrusted one. Computed once, when
+    /// the entry is pinned, from this entry's own `spec`, so the key of a grant and the spec the approver sees
+    /// come from the same definition (OD-17, D252, Y31i).
+    pub(crate) trust: ToolTrust,
+}
+
+impl<C> ToolEntry<C> {
+    /// A pinned tool; its trust and digest are worked out here, once.
+    pub(crate) fn new(
+        spec: ToolSpec,
+        traits: ToolTraits,
+        origin: ToolOrigin,
+        tool: Arc<dyn Tool<C>>,
+    ) -> Self {
+        let trust = match &origin {
+            ToolOrigin::Source {
+                trust: SourceTrust::Untrusted,
+                ..
+            } => ToolTrust::Untrusted(Digest::of(&spec.name, &spec.description, &spec.parameters)),
+            _ => ToolTrust::Trusted,
+        };
+        Self {
+            spec,
+            traits,
+            origin,
+            tool,
+            trust,
+        }
+    }
+
+    /// The source prefix and the bare tool name that a grant key is built from (D219, D252): a source's tools
+    /// are listed under `prefix__name`, and the key holds `prefix` and `name` apart.
+    pub(crate) fn key_parts(&self) -> (Option<&str>, &str) {
+        match &self.origin {
+            ToolOrigin::Source { prefix, .. } => {
+                let bare = self
+                    .spec
+                    .name
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.strip_prefix("__"))
+                    .unwrap_or(&self.spec.name);
+                (Some(prefix.as_str()), bare)
+            }
+            ToolOrigin::Local | ToolOrigin::Toolkit { .. } => (None, &self.spec.name),
+        }
+    }
 }
 
 impl<C> Clone for ToolEntry<C> {
@@ -62,6 +110,7 @@ impl<C> Clone for ToolEntry<C> {
             traits: self.traits.clone(),
             origin: self.origin.clone(),
             tool: Arc::clone(&self.tool),
+            trust: self.trust.clone(),
         }
     }
 }
@@ -292,8 +341,10 @@ pub(crate) struct TurnState {
     /// The Turn-scope grants of this turn (D246): a swap cell, so a reader clones the `Arc` under the lock and
     /// reads without it. A fresh empty cell by default. A child turn gets its own: a grant never crosses into a
     /// child (D247). AP1 and AP2 write it.
-    #[allow(dead_code)] // STUB(0008): AP1 reads it
     pub(crate) turn_grants: Mutex<Arc<[Grant]>>,
+    /// The `Session` object this turn runs in, when it has one: Session grants are held in its set (D246). Set
+    /// once at turn start. A child turn has none, so it never sees or writes the parent's.
+    pub(crate) session: OnceLock<Session>,
     /// The turn's loaded set, set once when the toolkits are set up (A2). A child turn has its own, or none.
     pub(crate) toolkits: OnceLock<Arc<LoadStore>>,
 }
@@ -603,12 +654,12 @@ mod tests {
         for name in ["a", "hidden"] {
             map.insert(
                 name.to_owned(),
-                ToolEntry {
-                    spec: spec.clone(),
-                    traits: ToolTraits::new(),
-                    origin: ToolOrigin::Local,
-                    tool: Arc::clone(&tool),
-                },
+                ToolEntry::new(
+                    spec.clone(),
+                    ToolTraits::new(),
+                    ToolOrigin::Local,
+                    Arc::clone(&tool),
+                ),
             );
         }
         let offered = Offered {

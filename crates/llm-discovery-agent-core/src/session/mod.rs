@@ -256,7 +256,6 @@ impl Session {
     }
 
     /// The Session-scope grant cell (D246). Crate-private: only `policy::grant` and `session/grants.rs` write it.
-    #[allow(dead_code)] // STUB(0008): AP1 uses it
     pub(crate) fn grants_cell(&self) -> &Mutex<Arc<[Grant]>> {
         &self.inner.grants
     }

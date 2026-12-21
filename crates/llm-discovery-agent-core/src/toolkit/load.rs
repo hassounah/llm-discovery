@@ -72,9 +72,22 @@ pub(crate) struct LoadToolkitTool {
     skill_tool: String,
     /// `find_tools`, when it is offered this turn: the not-found text then points to it (A4).
     search_tool: Option<String>,
+    /// Whether `load_skill` can load a name right now, read live at the call: a skill the fit dropped later is
+    /// not a skill any more, so the answer matches the skill loader's own (D71).
+    skill_lookup: Option<SkillLookup>,
 }
 
+/// A live answer to "can the skill loader load this name".
+pub(crate) type SkillLookup = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 impl LoadToolkitTool {
+    /// Gives the loader the live skill lookup of its turn.
+    #[must_use]
+    pub(crate) fn with_skill_lookup(mut self, lookup: SkillLookup) -> Self {
+        self.skill_lookup = Some(lookup);
+        self
+    }
+
     pub(crate) fn new(
         name: ToolName,
         store: Arc<LoadStore>,
@@ -89,6 +102,7 @@ impl LoadToolkitTool {
             enum_names,
             skill_tool: skill_tool.to_owned(),
             search_tool: None,
+            skill_lookup: None,
         }
     }
 
@@ -171,6 +185,14 @@ impl<C> Tool<C> for LoadToolkitTool {
         let result = match self.store.claim(cx.call_id()) {
             Some(outcome) => {
                 let requested = requested_name(&call.arguments).unwrap_or_default();
+                let outcome = match outcome {
+                    LoadOutcome::NotFound
+                        if self.skill_lookup.as_ref().is_some_and(|f| f(&requested)) =>
+                    {
+                        LoadOutcome::Skill(requested.clone())
+                    }
+                    other => other,
+                };
                 self.text_for(&requested, outcome)
             }
             None => self.text_for("", LoadOutcome::NotFound),
@@ -191,7 +213,10 @@ pub(crate) fn load_toolkit_spec(name: &ToolName, catalogued: Option<&[ToolkitNam
         "type": "string",
         "description": "A toolkit name from the toolkit catalogue."
     });
-    if let Some(names) = catalogued.filter(|names| names.len() <= MAX_ENUM_NAMES) {
+    // an empty list is left out: `"enum": []` would allow no value at all
+    if let Some(names) =
+        catalogued.filter(|names| !names.is_empty() && names.len() <= MAX_ENUM_NAMES)
+    {
         let listed: Vec<Value> = names.iter().map(|n| Value::from(n.as_str())).collect();
         property["enum"] = Value::Array(listed);
     }
@@ -244,6 +269,19 @@ mod tests {
         ToolkitName::new(name).unwrap()
     }
 
+    /// D271: an empty catalogue never sends `"enum": []`; a catalogue that fits does send its names.
+    #[test]
+    fn d271_an_empty_enum_is_left_out() {
+        let name = tool("load_toolkit");
+        let none = load_toolkit_spec(&name, Some(&[]));
+        assert!(none.parameters["properties"]["name"].get("enum").is_none());
+        let some = load_toolkit_spec(&name, Some(&[kit("fs")]));
+        assert_eq!(
+            some.parameters["properties"]["name"]["enum"],
+            serde_json::json!(["fs"])
+        );
+    }
+
     mod rows {
         use super::*;
         use crate::toolkit::store::{CatalogueEntry, Limits};
@@ -262,6 +300,7 @@ mod tests {
                     tokens: 10,
                     tools: vec!["read_file".to_owned(), "write_file".to_owned()],
                     guide: Some("Use read_file first.".to_owned()),
+                    gated: false,
                 }],
             );
             let loader = LoadToolkitTool::new(
@@ -273,6 +312,7 @@ mod tests {
             );
             let with_search = LoadToolkitTool {
                 search_tool: Some("find_tools".to_owned()),
+                skill_lookup: None,
                 ..LoadToolkitTool::new(
                     tool("load_toolkit"),
                     loader.store.clone(),

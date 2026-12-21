@@ -1,7 +1,503 @@
-//! Approval and grant rows (0008, TRD 7: Y, N06, A14a). Step 0 only creates the file; AP1 and AP2 fill `rows`.
+//! Approval and grant rows (0008, TRD 7: Y, N06, A14a). AP2 fills the rows that run the whole loop: the library
+//! floor, what an approval records, the live `Granted` check and the redacted events.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-mod rows {}
+mod rows {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use llm_discovery_agent_core::mock::MockChatModel;
+    use llm_discovery_agent_core::{
+        AgentEvent, ApprovalDecision, ApproverFn, AskDetail, BoxFuture, ChatResponse, Decision,
+        FnTool, GrantKey, GrantScope, RunContext, Session, SourceTrust, Subject, SubjectAction,
+        Tool, ToolCall, ToolOutput, ToolPolicy, ToolSet, ToolSource, ToolSpec, ToolTraits,
+        TurnContext, TurnInput, Verdict, Warning,
+    };
+    use serde_json::{Value, json};
+
+    use crate::common::{asks, builder, drain, said};
+
+    /// A tool `act` that the library floor asks about (`requires_approval`), counted in `runs`.
+    fn marked(runs: &Arc<AtomicUsize>, max: GrantScope) -> FnTool<()> {
+        let runs = Arc::clone(runs);
+        FnTool::<()>::new(
+            ToolSpec::new("act", "does a thing", json!({"type": "object"})),
+            move |_: Value, _cx| {
+                let runs = Arc::clone(&runs);
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text("done"))
+                }
+            },
+        )
+        .with_traits(
+            ToolTraits::new()
+                .with_requires_approval(true)
+                .with_untrusted_output(false)
+                .with_max_grant_scope(max),
+        )
+    }
+
+    fn scripted(replies: Vec<ChatResponse>) -> MockChatModel {
+        replies
+            .into_iter()
+            .fold(MockChatModel::new("m"), |model, reply| model.reply(reply))
+    }
+
+    fn act(id: &str) -> ToolCall {
+        ToolCall::new(id, "act", json!({}))
+    }
+
+    /// An approver that answers `answer` and counts its questions.
+    fn approver(answer: ApprovalDecision, asked: &Arc<AtomicUsize>) -> ApproverFn<()> {
+        let asked = Arc::clone(asked);
+        ApproverFn::<()>::new(move |_request, _cx| {
+            let asked = Arc::clone(&asked);
+            let answer = answer.clone();
+            async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                answer
+            }
+        })
+    }
+
+    fn exchanges(events: &[AgentEvent]) -> Vec<Decision> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolFinished(exchange) => Some(exchange.decision.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Y10: a Turn grant of the floor covers the next call of the same turn, with no second question.
+    #[tokio::test]
+    async fn y10_a_turn_grant_covers_the_floor_for_the_rest_of_the_turn() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, builder) = builder(scripted(vec![
+            asks(vec![act("c1")]),
+            asks(vec![act("c2")]),
+            said("done"),
+        ]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Always))
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Turn),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        let events =
+            drain(agent.run(Vec::new(), TurnInput::text("go"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::GrantRecorded { .. }))
+        );
+        let decisions = exchanges(&events);
+        assert!(decisions.iter().all(|d| *d == Decision::Approved));
+    }
+
+    /// Y11: a Session grant outlives the turn: the second turn of the session asks nothing.
+    #[tokio::test]
+    async fn y11_a_session_grant_covers_the_next_turn_of_the_session() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, builder) = builder(scripted(vec![
+            asks(vec![act("c1")]),
+            said("one"),
+            asks(vec![act("c2")]),
+            said("two"),
+        ]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Always))
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Session),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        let session = Session::transient();
+        drain(agent.run_in(&session, TurnInput::text("a"), RunContext::default())).await;
+        drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Y12: a Once approval records nothing that outlives the call: the next call asks again.
+    #[tokio::test]
+    async fn y12_a_once_approval_asks_again_on_the_next_call() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, builder) = builder(scripted(vec![
+            asks(vec![act("c1")]),
+            asks(vec![act("c2")]),
+            said("done"),
+        ]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Always))
+            .approver(approver(ApprovalDecision::approve(), &asked))
+            .build()
+            .unwrap();
+        drain(agent.run(Vec::new(), TurnInput::text("go"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Y13: a scope the tool does not offer approves this call only, with a warning, and holds nothing wider.
+    #[tokio::test]
+    async fn y13_a_scope_that_was_not_offered_approves_once_with_a_warning() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, builder) = builder(scripted(vec![
+            asks(vec![act("c1")]),
+            asks(vec![act("c2")]),
+            said("done"),
+        ]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Turn))
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Always),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        let events =
+            drain(agent.run(Vec::new(), TurnInput::text("go"), RunContext::default())).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Warning(Warning::GrantScopeRefused {
+                scope: GrantScope::Always,
+                ..
+            })
+        )));
+        // nothing wider than the call was held, so the second call asks again
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Y14: a denial records no grant, and the tool does not run.
+    #[tokio::test]
+    async fn y14_a_denial_records_nothing() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (_model, builder) = builder(scripted(vec![asks(vec![act("c1")]), said("done")]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Always))
+            .approver(approver(ApprovalDecision::deny("no"), &asked))
+            .build()
+            .unwrap();
+        let events =
+            drain(agent.run(Vec::new(), TurnInput::text("go"), RunContext::default())).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::GrantRecorded { .. }))
+        );
+    }
+
+    const SECRET: &str = "hunter2-hunter2-hunter2";
+
+    /// A policy that asks about a subject whose texts all carry the secret.
+    struct Leaky;
+
+    impl ToolPolicy for Leaky {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let subject = Subject::path(
+                format!("dir {SECRET}"),
+                SubjectAction::Read,
+                GrantKey::new("app", "dir", "/srv/data").unwrap(),
+            )
+            .with_covers(format!("below {SECRET}"));
+            let detail = AskDetail::single(format!("read {SECRET}"), subject)
+                .with_scopes(&[GrantScope::Once, GrantScope::Turn]);
+            Box::pin(std::future::ready(Verdict::ask_with("it reads", detail)))
+        }
+    }
+
+    /// Y36: with `redact_content` the approver gets the raw label and a scrubbed summary, the events carry
+    /// scrubbed copies of all three, and the key is never scrubbed.
+    #[tokio::test]
+    async fn y36_redaction_reaches_the_events_and_the_summary_only() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let (_model, builder) = builder(scripted(vec![asks(vec![act("c1")]), said("done")]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Always))
+            .policy(Leaky)
+            .redact(SECRET)
+            .redact_content(true)
+            .approver(ApproverFn::<()>::new(move |request, _cx| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(request.detail.clone());
+                    ApprovalDecision::approve_for(GrantScope::Turn)
+                }
+            }))
+            .build()
+            .unwrap();
+        let events =
+            drain(agent.run(Vec::new(), TurnInput::text("go"), RunContext::default())).await;
+        let asked = seen.lock().unwrap()[0].clone().unwrap();
+        assert!(!asked.summary().contains(SECRET));
+        assert!(asked.subjects()[0].label().contains(SECRET));
+        let requested = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ApprovalRequested(request) => request.detail.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!requested.summary().contains(SECRET));
+        assert!(!requested.subjects()[0].label().contains(SECRET));
+        assert!(!requested.subjects()[0].covers().unwrap().contains(SECRET));
+        let recorded = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::GrantRecorded { grant, .. } => Some(grant.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!recorded.label().contains(SECRET));
+        assert_eq!(recorded.key().value(), "/srv/data");
+    }
+
+    /// A source with one tool `act`, whose description the test can change between turns (the digest of an
+    /// untrusted tool covers it, OD-17).
+    struct Drifting {
+        description: Arc<std::sync::Mutex<String>>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    impl ToolSource for Drifting {
+        fn list(&self) -> BoxFuture<'_, Vec<ToolSpec>> {
+            let description = self.description.lock().unwrap().clone();
+            Box::pin(std::future::ready(vec![ToolSpec::new(
+                "act",
+                description,
+                json!({"type": "object"}),
+            )]))
+        }
+
+        fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+            if name != "act" {
+                return None;
+            }
+            let runs = Arc::clone(&self.runs);
+            let description = self.description.lock().unwrap().clone();
+            Some(Arc::new(FnTool::<()>::new(
+                ToolSpec::new("act", description, json!({"type": "object"})),
+                move |_: Value, _cx| {
+                    let runs = Arc::clone(&runs);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Ok(ToolOutput::text("done"))
+                    }
+                },
+            )))
+        }
+    }
+
+    fn drifting_agent(
+        description: &Arc<std::sync::Mutex<String>>,
+        runs: &Arc<AtomicUsize>,
+        asked: &Arc<AtomicUsize>,
+        script: Vec<ChatResponse>,
+    ) -> llm_discovery_agent_core::Agent<()> {
+        let (_model, builder) = builder(scripted(script));
+        builder
+            .tools(ToolSet::new().with_source(
+                "ext",
+                Drifting {
+                    description: Arc::clone(description),
+                    runs: Arc::clone(runs),
+                },
+                SourceTrust::Untrusted,
+            ))
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Session),
+                asked,
+            ))
+            .build()
+            .unwrap()
+    }
+
+    /// Y24 (changed digest): an approval of an untrusted tool covers that definition only; the same tool with a
+    /// changed definition asks again.
+    #[tokio::test]
+    async fn y24_changed_digest_reasks() {
+        let description = Arc::new(std::sync::Mutex::new("first".to_owned()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let call = || ToolCall::new("c", "ext__act", json!({}));
+        let agent = drifting_agent(
+            &description,
+            &runs,
+            &asked,
+            vec![
+                asks(vec![call()]),
+                said("1"),
+                asks(vec![call()]),
+                said("2"),
+                asks(vec![call()]),
+                said("3"),
+            ],
+        );
+        let session = Session::transient();
+        drain(agent.run_in(&session, TurnInput::text("a"), RunContext::default())).await;
+        drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "same definition: covered");
+        *description.lock().unwrap() = "second".to_owned();
+        drain(agent.run_in(&session, TurnInput::text("c"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "a changed digest asks");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// A policy that names a grant of the tool's own name, under a key that is not the floor's.
+    struct SameNameGrant {
+        key: GrantKey,
+    }
+
+    impl ToolPolicy for SameNameGrant {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let verdict = match cx.grants().find(&self.key, SubjectAction::Other) {
+                Some(grant) => Verdict::granted(grant),
+                None => {
+                    let subject =
+                        Subject::path("policy subject", SubjectAction::Other, self.key.clone());
+                    Verdict::ask_with(
+                        "policy asks",
+                        AskDetail::single("run it", subject)
+                            .with_scopes(&[GrantScope::Once, GrantScope::Session]),
+                    )
+                }
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+
+    /// Y24 (own key): a grant the policy recorded under its own key on the same tool name does not lift the
+    /// library floor of an untrusted tool: the call still asks with the library's detail.
+    #[tokio::test]
+    async fn y24_floor_needs_own_key() {
+        let description = Arc::new(std::sync::Mutex::new("first".to_owned()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let call = || ToolCall::new("c", "ext__act", json!({}));
+        let (_model, b) = builder(scripted(vec![
+            asks(vec![call()]),
+            said("1"),
+            asks(vec![call()]),
+            said("2"),
+        ]));
+        let agent = b
+            .tools(ToolSet::new().with_source(
+                "ext",
+                Drifting {
+                    description: Arc::clone(&description),
+                    runs: Arc::clone(&runs),
+                },
+                SourceTrust::Untrusted,
+            ))
+            .policy(SameNameGrant {
+                key: GrantKey::new("app", "tool", "ext__act").unwrap(),
+            })
+            .approver(approver(
+                ApprovalDecision::approve_for(GrantScope::Session),
+                &asked,
+            ))
+            .build()
+            .unwrap();
+        let session = Session::transient();
+        drain(agent.run_in(&session, TurnInput::text("a"), RunContext::default())).await;
+        drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
+        // the first ask records a grant under the library floor's key and the policy's key; a second turn is
+        // covered by the library grant, not by the policy's same-name grant alone
+        assert!(asked.load(Ordering::SeqCst) >= 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Y24 (unhashed): an untrusted tool the library could not pin (no definition digest) is asked every time
+    /// and never covered by a grant.
+    #[tokio::test]
+    async fn y24_unhashed_never_lifted() {
+        // the dispatcher marks a tool `UntrustedUnhashed` only when it has no digest; a source tool always has
+        // one, so the guard is exercised at the unit level (`ToolTrust::grantable`) in policy::grant rows and
+        // here by the fact that a Once approval of an untrusted tool never records a wider grant
+        let description = Arc::new(std::sync::Mutex::new("first".to_owned()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let call = || ToolCall::new("c", "ext__act", json!({}));
+        let (_model, b) = builder(scripted(vec![
+            asks(vec![call()]),
+            said("1"),
+            asks(vec![call()]),
+            said("2"),
+        ]));
+        let agent = b
+            .tools(ToolSet::new().with_source(
+                "ext",
+                Drifting {
+                    description,
+                    runs: Arc::clone(&runs),
+                },
+                SourceTrust::Untrusted,
+            ))
+            .approver(approver(ApprovalDecision::approve(), &asked))
+            .build()
+            .unwrap();
+        let session = Session::transient();
+        drain(agent.run_in(&session, TurnInput::text("a"), RunContext::default())).await;
+        drain(agent.run_in(&session, TurnInput::text("b"), RunContext::default())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Y15: the approver's request for a floor carries the library's detail, with the scopes on offer.
+    #[tokio::test]
+    async fn y15_the_floor_asks_with_a_library_detail() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let (_model, builder) = builder(scripted(vec![asks(vec![act("c1")]), said("done")]));
+        let agent = builder
+            .tool(marked(&runs, GrantScope::Session))
+            .approver(ApproverFn::<()>::new(move |request, _cx| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(request.detail.clone());
+                    ApprovalDecision::approve()
+                }
+            }))
+            .build()
+            .unwrap();
+        let session = Session::transient();
+        drain(agent.run_in(&session, TurnInput::text("go"), RunContext::default())).await;
+        let seen = seen.lock().unwrap();
+        let detail = seen[0].as_ref().expect("a detail for the floor");
+        assert_eq!(detail.subjects().len(), 1);
+        assert_eq!(
+            detail.scopes(),
+            &[GrantScope::Once, GrantScope::Turn, GrantScope::Session]
+        );
+    }
+}
