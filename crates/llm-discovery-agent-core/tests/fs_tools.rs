@@ -17,8 +17,9 @@ mod rows {
     use llm_discovery_agent_core::fs_tools::{FsAccess, FsLimits};
     use llm_discovery_agent_core::mock::MockChatModel;
     use llm_discovery_agent_core::{
-        Agent, AgentConfig, AgentEvent, BoxFuture, ChatRequest, Message, ToolCall, ToolOutput,
-        ToolPolicy, ToolProgress, ToolSpec, ToolkitConfig, ToolkitName, TurnContext, Verdict,
+        Agent, AgentConfig, AgentEvent, BoxFuture, CancelReason, ChatRequest, Message, ToolCall,
+        ToolOutput, ToolPolicy, ToolProgress, ToolSpec, ToolkitConfig, ToolkitName, TurnContext,
+        Verdict,
     };
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -128,6 +129,7 @@ mod rows {
             let (agent, model) = self.agent(calls);
             let events = drain(agent.ask("go")).await;
             let requests = model.requests();
+            assert!(requests.len() >= 3, "the run ended early: {events:?}");
             let answers = (0..count)
                 .map(|i| unfence(&answer_to(&requests[2], &format!("c{i}"))))
                 .collect();
@@ -389,5 +391,268 @@ mod rows {
         for (i, answer) in answers.iter().enumerate() {
             assert_eq!(answer, &format!("[f{i}: lines 1-1 of 1]\ncontent {i}"));
         }
+    }
+
+    // F50 - F61: find_files ------------------------------------------------------------------------------
+
+    /// The path lines of a `find_files` answer, without the notes and the summary.
+    fn found(answer: &str) -> Vec<&str> {
+        answer.lines().filter(|l| !l.starts_with('[')).collect()
+    }
+
+    #[tokio::test]
+    async fn f50_find_files_matches_names_and_paths_and_each_path_reads_back() {
+        let world = World::new();
+        world.put("a.rs", "fn a() {}\n");
+        world.put("src/b.rs", "fn b() {}\n");
+        world.put("src/deep/mod.rs", "mod x;\n");
+        world.put("docs/x.md", "x\n");
+        let answer = world.call("find_files", json!({"glob": "*.rs"})).await;
+        assert_eq!(
+            found(&answer),
+            ["a.rs", "src/b.rs", "src/deep/mod.rs"],
+            "{answer}"
+        );
+        let answer = world
+            .call("find_files", json!({"glob": "src/**/mod.rs"}))
+            .await;
+        assert_eq!(found(&answer), ["src/deep/mod.rs"], "{answer}");
+        let answer = world
+            .call("find_files", json!({"glob": "*", "type": "dir"}))
+            .await;
+        assert_eq!(found(&answer), ["docs/", "src/", "src/deep/"], "{answer}");
+        // an absolute path prints absolute paths, and each opens with read_file unchanged
+        let root = world.root().display().to_string();
+        let answer = world
+            .call("find_files", json!({"glob": "mod.rs", "path": root}))
+            .await;
+        let line = found(&answer)[0].to_owned();
+        assert_eq!(line, format!("{root}/src/deep/mod.rs"));
+        let read = world.call("read_file", json!({"path": line})).await;
+        assert!(read.contains("mod x;"), "{read}");
+        // the old name of the parameter is not one
+        let answer = world.call("find_files", json!({"pattern": "*.rs"})).await;
+        assert!(answer.contains("arguments do not match"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn f51_find_files_gives_the_same_answer_whatever_the_creation_order() {
+        let names = ["z/1", "a/2", "m/n/3", "a/b/4", "b"];
+        let (one, two) = (World::new(), World::new());
+        for name in names {
+            one.put(name, "x");
+        }
+        for name in names.iter().rev() {
+            two.put(name, "x");
+        }
+        let a = one.call("find_files", json!({"glob": "*"})).await;
+        let b = two.call("find_files", json!({"glob": "*"})).await;
+        assert_eq!(a, b);
+        assert_eq!(found(&a), ["a/2", "a/b/4", "b", "m/n/3", "z/1"], "{a}");
+    }
+
+    #[tokio::test]
+    async fn f52i_find_files_says_where_the_depth_cap_stopped() {
+        let world = World::new();
+        let chain: Vec<String> = (0..40).map(|i| format!("d{i}")).collect();
+        world.put(&format!("{}/leaf.txt", chain.join("/")), "x");
+        let answer = world
+            .call(
+                "find_files",
+                json!({"glob": "*", "type": "any", "max_depth": 16}),
+            )
+            .await;
+        assert_eq!(found(&answer).len(), 16, "{answer}");
+        assert!(
+            answer.ends_with("; depth cap reached in 1 folders]"),
+            "{answer}"
+        );
+        let answer = world
+            .call("find_files", json!({"glob": "leaf.txt", "max_depth": 32}))
+            .await;
+        assert!(answer.starts_with("no files match"), "{answer}");
+        let answer = world
+            .call("find_files", json!({"glob": "*", "max_depth": 33}))
+            .await;
+        assert!(
+            answer.contains("max_depth must be between 1 and 32"),
+            "{answer}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f54_links_and_loops_print_once_and_the_walk_ends() {
+        let world = World::new();
+        world.put("a/inner.txt", "x");
+        std::os::unix::fs::symlink("a", world.root().join("b")).unwrap();
+        std::os::unix::fs::symlink("b", world.root().join("c")).unwrap();
+        std::os::unix::fs::symlink(".", world.root().join("a/loop")).unwrap();
+        let answer = world
+            .call("find_files", json!({"glob": "*", "type": "any"}))
+            .await;
+        assert_eq!(
+            found(&answer),
+            [
+                "a/",
+                "a/inner.txt",
+                "a/loop -> (link, not followed)",
+                "b -> (link, not followed)",
+                "c -> (link, not followed)"
+            ],
+            "{answer}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f55_a_matching_link_prints_for_every_type() {
+        let world = World::new();
+        world.put("real/x", "x");
+        std::os::unix::fs::symlink("real", world.root().join("shortcut")).unwrap();
+        for kind in ["file", "dir", "any"] {
+            let answer = world
+                .call("find_files", json!({"glob": "shortcut", "type": kind}))
+                .await;
+            assert_eq!(
+                found(&answer),
+                ["shortcut -> (link, not followed)"],
+                "{kind}: {answer}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn f57_a_huge_folder_stops_at_the_visit_cap_within_the_timeout() {
+        let world = World::new();
+        build_huge(&world);
+        let started = std::time::Instant::now();
+        let answer = world.call("find_files", json!({"glob": "*.zzz"})).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(
+            answer.ends_with("visited 50000; visit cap reached]"),
+            "{answer}"
+        );
+    }
+
+    /// 200,000 empty files in one folder.
+    #[cfg(target_os = "linux")]
+    fn build_huge(world: &World) {
+        let dir = world.root().join("big");
+        fs::create_dir(&dir).unwrap();
+        for i in 0..200_000 {
+            fs::File::create(dir.join(format!("f{i:06}.txt"))).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn f58_denied_names_are_never_printed_even_for_a_catch_all_glob() {
+        let world = World::new();
+        for name in [
+            "a.pem",
+            ".env",
+            "id_rsa",
+            ".ssh/config",
+            ".ssh/x/y",
+            "ok.txt",
+        ] {
+            world.put(name, "x");
+        }
+        let answer = world
+            .call("find_files", json!({"glob": "*", "type": "any"}))
+            .await;
+        assert_eq!(found(&answer), ["ok.txt"], "{answer}");
+        // the denied folder counts as visited and is not entered
+        assert!(answer.contains("visited 5;"), "{answer}");
+    }
+
+    /// The tmpfs mount of F59 needs a privileged job.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs a privileged CI job: mounts a tmpfs inside the tree"]
+    async fn f59_a_mount_is_printed_marked_and_not_entered() {
+        let world = World::new();
+        world.put("keep/x.txt", "x");
+        let mount = world.root().join("mnt");
+        fs::create_dir(&mount).unwrap();
+        let status = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&mount)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::write(mount.join("inside.txt"), "x").unwrap();
+        let answer = world
+            .call("find_files", json!({"glob": "*", "type": "any"}))
+            .await;
+        let _ = std::process::Command::new("umount").arg(&mount).status();
+        assert_eq!(
+            found(&answer),
+            ["keep/", "keep/x.txt", "mnt/ (other file system)"],
+            "{answer}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn f60_a_non_utf8_name_prints_marked_and_its_folder_is_not_entered() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let world = World::new();
+        fs::write(world.root().join(OsStr::from_bytes(b"bad\xff.txt")), "x").unwrap();
+        let dir = world.root().join(OsStr::from_bytes(b"dir\xfe"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("in.txt"), "x").unwrap();
+        world.put("good.txt", "x");
+        let answer = world.call("find_files", json!({"glob": "*.txt"})).await;
+        assert!(
+            answer.contains("(name not valid UTF-8; cannot be opened)"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("good.txt") && !answer.contains("in.txt"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("skipped: 0 unreadable, 2 non-UTF-8"),
+            "{answer}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn f61_a_cancel_ends_the_walk_and_the_model_gets_no_partial_list() {
+        // the cap is raised so that the walk is still running after 50 ms
+        let limits = FsLimits::new().with_find_max_visited(1_000_000);
+        let world = World::with(Access::ReadWrite, limits);
+        build_huge(&world);
+        let (agent, _model) = world.agent(vec![ToolCall::new(
+            "c0",
+            "find_files",
+            json!({"glob": "*.zzz"}),
+        )]);
+        let mut run = agent.ask("go");
+        let handle = run.stop_handle();
+        let started = std::time::Instant::now();
+        let mut events = Vec::new();
+        while let Some(event) = run.next().await {
+            if matches!(&event, AgentEvent::ToolStarted { call, .. } if call.name == "find_files") {
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    handle.cancel(CancelReason::User);
+                });
+            }
+            events.push(event);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let finished = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ToolFinished(_)))
+            .map(|event| format!("{event:?}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!finished.contains("[matched"), "{finished}");
     }
 }

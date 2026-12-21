@@ -33,6 +33,9 @@ read_file lossy: [note: the file is not valid UTF-8; invalid bytes are shown as 
 read_file line cut: … [line cut]
 write_file executable:  It stays executable.
 write_file unconfirmed:  It is written, but the system could not confirm it is on disk.
+find_files slash hint: a glob with "/" is matched from <path>; to match a name anywhere, leave the folder out (for example "*.md")
+find_files truncated: [truncated: showed 37 of at least 38 matches; narrow the glob or the path]
+find_files summary: [matched 37; visited 4812; complete]
 edit_file not found: the text to replace was not found; read the file again and copy the text exactly, including spaces and line ends
 edit_file crlf:  (the file uses \r\n line ends)
 edit_file many: the text to replace appears 2 times; include more of the surrounding lines so it appears once, or set replace_all: true
