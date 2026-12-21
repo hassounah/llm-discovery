@@ -248,7 +248,7 @@ mod rows {
         let tmp = tempfile::tempdir().unwrap();
         // a crash: a turn left open in the store, closed with a recovered `turn_end` when the session opens
         let store: Arc<dyn HistoryStore> = Arc::new(
-            FileStore::builder(&tmp.path().join("sessions"))
+            FileStore::builder(tmp.path().join("sessions"))
                 .build()
                 .unwrap(),
         );
