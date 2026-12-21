@@ -468,19 +468,26 @@ impl<C: Send + Sync + 'static> Turn<C> {
 /// `bound` is `None` for a run with no session: there is no store to protect, so the hook is not called (it would
 /// warn that a store is unprotected). `Some(location)` is the bound session's store location, itself `None` for a
 /// store with none.
-pub(super) fn run_turn_start<C>(agent: &AgentInner<C>, bound: Option<Option<&Path>>) -> bool {
-    call_turn_start(&agent.turn_start, bound)
+pub(super) async fn run_turn_start<C>(agent: &AgentInner<C>, bound: Option<Option<&Path>>) -> bool {
+    call_turn_start(&agent.turn_start, bound).await
 }
 
-/// The body of [`run_turn_start`], on the hooks alone. Every hook runs (one failing does not skip the next);
-/// the result is `false` when any of them failed.
-fn call_turn_start(hooks: &[crate::agent::TurnStartHook], bound: Option<Option<&Path>>) -> bool {
+/// The body of [`run_turn_start`], on the hooks alone. Every hook runs (one failing does not skip the next), each
+/// on a blocking thread because the fs protection does file I/O; a hook that panics (a join error) counts as a
+/// failure. The result is `false` when any of them failed.
+async fn call_turn_start(
+    hooks: &[crate::agent::TurnStartHook],
+    bound: Option<Option<&Path>>,
+) -> bool {
     let Some(location) = bound else {
         return true;
     };
     let mut all_ok = true;
     for hook in hooks {
-        all_ok &= hook(location).is_ok();
+        let hook = Arc::clone(hook);
+        let location = location.map(Path::to_path_buf);
+        let done = tokio::task::spawn_blocking(move || hook(location.as_deref())).await;
+        all_ok &= matches!(done, Ok(Ok(())));
     }
     all_ok
 }
@@ -784,12 +791,13 @@ mod tests {
 
     mod rows {
         use super::*;
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicU32, Ordering};
 
         /// B4 (lead): a run with no session never calls the turn-start hook, so it cannot warn that a store is
         /// unprotected; a bound session calls it with its location (itself `None` for a store with none).
-        #[test]
-        fn s19_a_sessionless_run_skips_the_turn_start_hook() {
+        #[tokio::test]
+        async fn s19_a_sessionless_run_skips_the_turn_start_hook() {
             let calls = Arc::new(AtomicU32::new(0));
             let seen = calls.clone();
             let hook: crate::agent::TurnStartHook = Arc::new(move |_| {
@@ -797,18 +805,33 @@ mod tests {
                 Ok(())
             });
             let hooks = [hook];
-            assert!(call_turn_start(&hooks, None));
+            assert!(call_turn_start(&hooks, None).await);
             assert_eq!(calls.load(Ordering::Relaxed), 0);
-            assert!(call_turn_start(&hooks, Some(None)));
-            assert!(call_turn_start(&hooks, Some(Some(Path::new("/s")))));
+            assert!(call_turn_start(&hooks, Some(None)).await);
+            assert!(call_turn_start(&hooks, Some(Some(Path::new("/s")))).await);
             assert_eq!(calls.load(Ordering::Relaxed), 2);
-            assert!(call_turn_start(&[], Some(None)));
+            assert!(call_turn_start(&[], Some(None)).await);
             // a failing hook is reported, and does not stop the next one from running
             let failing: crate::agent::TurnStartHook =
                 Arc::new(|_| Err(crate::agent::FsProtectError("no")));
             let both = [failing, hooks[0].clone()];
-            assert!(!call_turn_start(&both, Some(None)));
+            assert!(!call_turn_start(&both, Some(None)).await);
             assert_eq!(calls.load(Ordering::Relaxed), 3);
+            // a hook that panics is a failure too, and the turn survives it
+            let panicking: crate::agent::TurnStartHook = Arc::new(|_| panic!("hook"));
+            assert!(!call_turn_start(&[panicking], Some(None)).await);
+            // the hook gets the location it was called with, on a blocking thread
+            let seen_path = Arc::new(Mutex::new(None));
+            let slot = seen_path.clone();
+            let recording: crate::agent::TurnStartHook = Arc::new(move |path| {
+                *slot.lock().unwrap() = path.map(Path::to_path_buf);
+                Ok(())
+            });
+            assert!(call_turn_start(&[recording], Some(Some(Path::new("/store")))).await);
+            assert_eq!(
+                seen_path.lock().unwrap().as_deref(),
+                Some(Path::new("/store"))
+            );
         }
 
         /// S09: equal `idle_turns`: the earliest loaded is evicted.

@@ -1080,7 +1080,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         // (once) and put its toolkit in the refusing state, which is where it fails closed (P-SEC-M2); the turn
         // itself goes on, so a model that needs no fs tool still answers
         let bound = self.binding.as_ref().map(|b| b.session.store_location());
-        let _protected = toolkits::run_turn_start(&self.agent, bound);
+        let _protected = toolkits::run_turn_start(&self.agent, bound).await;
         self.hold_run_seeds(input.grants).await;
         // a session's last snapshot, else the seed of a sessionless run; the checks run once the toolkits are set up
         self.persisted_toolkits = self

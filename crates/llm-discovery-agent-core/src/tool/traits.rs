@@ -7,7 +7,7 @@ use llm_discovery::CancelToken;
 use llm_discovery_client::{ClientError, ToolCall, ToolMessage, ToolOutput, ToolSpec};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::TurnContext;
+use crate::agent::{GrantsSource, TurnContext};
 use crate::config::{Notices, OutputCap, ms};
 use crate::dispatch::TurnState;
 use crate::error::{cap_multiline, echo};
@@ -15,7 +15,7 @@ use crate::event::ToolProgress;
 use crate::fence::fence;
 use crate::ids::BoxFuture;
 use crate::outcome::UsageTotals;
-use crate::policy::{Approver, Decision, DenyReason, Grant, GrantScope};
+use crate::policy::{Approver, Decision, DenyReason, Grant, GrantScope, GrantsView};
 
 /// The longest free text in a `ToolError`, in bytes (D85).
 const MAX_ERROR_TEXT: usize = 2_048;
@@ -228,11 +228,15 @@ pub struct ToolContext<C = ()> {
     turn_state: Option<Arc<TurnState>>,
     /// How this call was admitted, and the grants that admitted it (G1, D217).
     admission: Arc<CallAdmission>,
+    /// Reads the grants that are live now for this call's turn and session. Set by dispatch, only when the
+    /// agent has a grants source.
+    live_grants: Option<GrantsSource>,
 }
 
 impl<C> Clone for ToolContext<C> {
     fn clone(&self) -> Self {
         Self {
+            live_grants: self.live_grants.clone(),
             admission: Arc::clone(&self.admission),
             turn: self.turn.clone(),
             call_id: Arc::clone(&self.call_id),
@@ -273,7 +277,23 @@ impl<C> ToolContext<C> {
             usage: Arc::default(),
             turn_state: None,
             admission: Arc::default(),
+            live_grants: None,
         }
+    }
+
+    /// The grants that are live right now for this call, read at the moment of the call: a tool re-checks with
+    /// it that the grants that admitted it still hold (a revoke between admission and run shows here). `None`
+    /// when the agent has no grant state. Crate-private (D246).
+    #[allow(dead_code)] // the fs tools read it (B4); remove this allow when they do
+    pub(crate) fn live_grants(&self) -> Option<GrantsView> {
+        self.live_grants.as_ref().map(|read| read())
+    }
+
+    /// Sets the live-grants reader; the dispatcher sets it for every call when the agent has grant state.
+    #[must_use]
+    pub(crate) fn with_live_grants(mut self, read: GrantsSource) -> Self {
+        self.live_grants = Some(read);
+        self
     }
 
     /// How this call was admitted, and the grants that admitted it (G1, D217). A tool that needs the grant
@@ -771,6 +791,23 @@ mod tests {
             let read: ToolExchange = serde_json::from_value(future).unwrap();
             assert_eq!(read.scope, None);
         }
+    }
+
+    /// A context has no live grants until dispatch sets a reader; the reader is called on every ask (so a revoke
+    /// shows) and survives a clone.
+    #[test]
+    fn live_grants_is_read_at_the_moment_of_the_ask() {
+        let bare = tool_context((), "c1");
+        assert!(bare.live_grants().is_none());
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = Arc::clone(&reads);
+        let cx = bare.with_live_grants(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            GrantsView::default()
+        }));
+        assert!(cx.live_grants().is_some());
+        assert!(cx.clone().live_grants().is_some());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]

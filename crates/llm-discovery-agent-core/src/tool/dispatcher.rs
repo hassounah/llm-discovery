@@ -1212,6 +1212,13 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         if let Some(approver) = env.cx.inherited_approver().or(self.approver.as_ref()) {
             tcx = tcx.with_approver(Arc::clone(approver));
         }
+        // the live grants, read when the tool asks (a tool re-checks its admitting grants after its permit)
+        if let Some(grants) = &self.grants {
+            let (grants, state) = (Arc::clone(grants), Arc::clone(env.state));
+            tcx = tcx.with_live_grants(Arc::new(move || {
+                grants.live_view(state.session.get(), Some(&state.turn_grants))
+            }));
+        }
         // a source's tool knows its own name, not the prefixed one the model uses
         let native = match &entry.origin {
             ToolOrigin::Source { prefix, .. } => call
