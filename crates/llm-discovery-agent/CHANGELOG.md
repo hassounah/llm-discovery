@@ -2,12 +2,6 @@
 
 ## [Unreleased]
 
-## [0.1.3](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-v0.1.1...llm-discovery-agent-v0.1.3) - 2026-12-20
-
-### Fixed
-
-- 0.1.2 was tagged but never published, because a test in the release workflow failed. 0.1.3 is the first published version with the 0.1.2 changes below.
-
 ## [0.1.2](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-v0.1.1...llm-discovery-agent-v0.1.2) - 2026-12-20
 
 ### Added
