@@ -620,23 +620,26 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measurement: prints the F72 table"]
+    #[ignore = "measurement: the F72 table is in the failure text of the last assert"]
     fn measure_the_regex_size_boundaries() {
+        let mut table = String::new();
         for (name, limit) in [
             ("256 KiB", 256 << 10),
             ("512 KiB", 512 << 10),
             ("1 MiB", 1 << 20),
         ] {
-            println!(
-                "{name}: \\w{{n}} {}, \\w{{1,n}} {}, [\\s\\S]{{n}} {}, (?-u:\\w){{1,n}} {}, [a-z]{{1,n}} {}, \\d{{1,n}} {}",
+            table.push_str(&format!(
+                "{name}: \\w{{n}} {}, \\w{{1,n}} {}, [\\s\\S]{{n}} {}, (?-u:\\w){{1,n}} {}, [a-z]{{1,n}} {}, \\d{{1,n}} {}\n",
                 boundary(|n| format!("\\w{{{n}}}"), limit),
                 boundary(|n| format!("\\w{{1,{n}}}"), limit),
                 boundary(|n| format!("[\\s\\S]{{{n}}}"), limit),
                 boundary(|n| format!("(?-u:\\w){{1,{n}}}"), limit),
                 boundary(|n| format!("[a-z]{{1,{n}}}"), limit),
                 boundary(|n| format!("\\d{{1,{n}}}"), limit),
-            );
+            ));
         }
+        // read the table by making the row fail on purpose: `-- --ignored` and look at the message
+        assert!(table.lines().count() != 3, "{table}");
     }
 
     #[test]

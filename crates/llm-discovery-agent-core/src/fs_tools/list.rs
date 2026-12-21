@@ -386,10 +386,12 @@ mod tests {
                 Flow::Continue
             });
             let took = started.elapsed();
-            println!("perf_list: {shown} entries, {bytes} bytes in {took:?}");
             assert_eq!(summary.end, End::Complete);
             assert_eq!(shown, 50 + 50 * 400);
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            assert!(
+                took < Duration::from_secs(2),
+                "{shown} entries, {bytes} bytes in {took:?}"
+            );
         }
 
         /// F13 (list half): the output stays inside `output_bytes`, with the marker.

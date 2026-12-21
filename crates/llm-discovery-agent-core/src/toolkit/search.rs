@@ -582,7 +582,6 @@ mod tests {
             .collect();
         times.sort();
         let median = times[50];
-        println!("perf_wordmatch median: {median:?}");
         assert!(
             median < Duration::from_millis(5),
             "median {median:?} is over the 5 ms CI bound"

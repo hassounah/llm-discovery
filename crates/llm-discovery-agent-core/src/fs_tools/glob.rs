@@ -642,8 +642,7 @@ mod tests {
                 assert!(!glob.is_match(&path));
             }
             let took = started.elapsed();
-            println!("perf_g05 20,000 rounds: {took:?}");
-            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert!(took < Duration::from_secs(1), "20,000 rounds took {took:?}");
         }
 
         /// Time follows the path length and not the pattern: best of five, so a busy moment does not decide it.
@@ -665,16 +664,14 @@ mod tests {
                     .unwrap_or_default()
             };
             let (short, long) = (best(31, 1000), best(31, 4000));
-            println!("perf_g05b path 1000: {short:?}, path 4000: {long:?}");
             assert!(
                 long < short.max(Duration::from_micros(50)) * 6,
-                "{short:?} {long:?}"
+                "path 1000: {short:?}, path 4000: {long:?}"
             );
             let (few, many) = (best(4, 4000), best(31, 4000));
-            println!("perf_g05b 4 pairs: {few:?}, 31 pairs: {many:?}");
             assert!(
                 many < few.max(Duration::from_micros(50)) * 4,
-                "{few:?} {many:?}"
+                "4 pairs: {few:?}, 31 pairs: {many:?}"
             );
         }
 

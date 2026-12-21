@@ -127,13 +127,9 @@ mod tests {
                     spec.name.len() + spec.description.len() + spec.parameters.to_string().len()
                 })
                 .sum();
-            println!(
-                "f40a: fs {tokens} tokens ({bytes} bytes), meta {meta} tokens, fs + meta {}",
-                tokens + meta
-            );
             assert!(
                 bytes <= 2_900 && tokens <= 1_000 && tokens + meta <= 1_228,
-                "{bytes} bytes serialized, {counted} counted, {tokens} tokens, fs + meta {}; per spec {:?}",
+                "f40a: fs {tokens} tokens ({bytes} bytes serialized, {counted} counted), meta {meta} tokens, fs + meta {}; per spec {:?}",
                 tokens + meta,
                 specs
                     .iter()
