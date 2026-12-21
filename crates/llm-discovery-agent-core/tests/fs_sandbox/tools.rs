@@ -841,7 +841,7 @@ mod unix_tools {
                         leaked += 1;
                     }
                 }
-                if round % 4 == 0
+                if round.is_multiple_of(4)
                     && sandbox
                         .write_file("d/g", b"written", &WriteOptions::new())
                         .is_ok()
