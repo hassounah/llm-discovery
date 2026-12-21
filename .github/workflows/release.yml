@@ -244,6 +244,14 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
+      # A second mount for the fs_sandbox mount-boundary test (H64), as in ci.yml. Under CI that row
+      # fails rather than skip when the mount is missing.
+      - name: fs_sandbox test mount
+        run: |
+          sudo mkdir -p /tmp/fs-sandbox-mnt/sub
+          sudo mount -t tmpfs -o size=1m tmpfs /tmp/fs-sandbox-mnt/sub
+          sudo chown -R "$USER" /tmp/fs-sandbox-mnt
+          echo "FS_SANDBOX_TEST_MOUNT=/tmp/fs-sandbox-mnt" >> "$GITHUB_ENV"
       - run: cargo test --workspace --exclude llm-discovery-client --all-features --locked
       # The client's suites hold timers and local servers: serial, so a loaded runner does not
       # stretch one test's wait into another's (B-M7).
