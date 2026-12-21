@@ -467,6 +467,7 @@ impl FsAccess {
             .with_tags(TAGS.iter().map(|t| (*t).to_owned()).collect())
             .with_guide(guide)
             .with_requires_policy(true)
+            .with_turn_start(self.turn_start_hook())
             .tool(ListFiles::new(self.clone()))
             .tool(FindFiles::new(self.clone()))
             .tool(SearchText::new(self.clone()))

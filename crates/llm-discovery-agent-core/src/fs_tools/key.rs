@@ -309,20 +309,45 @@ fn within(ancestor: &[String], dir: &[String]) -> bool {
 
 /// Whether `comps` (any case) is, or is under, a dir on the never-always list.
 fn never_always(comps: &[String]) -> bool {
+    never_entry(comps).is_some()
+}
+
+/// The never-always entry that `comps` (any case) is, or is under.
+fn never_entry(comps: &[String]) -> Option<&'static [&'static str]> {
     let lower: Vec<String> = comps.iter().map(|c| c.to_lowercase()).collect();
     let drive = lower.first().is_some_and(|first| first.ends_with(':'));
-    let (rest, list): (&[String], &[&[&str]]) = if drive {
+    let (rest, list): (&[String], &[&'static [&'static str]]) = if drive {
         (&lower[1..], &NEVER_ALWAYS_WINDOWS)
     } else {
         (&lower, &NEVER_ALWAYS_UNIX)
     };
-    list.iter().any(|entry| {
+    list.iter().copied().find(|entry| {
         rest.len() >= entry.len()
             && rest
                 .iter()
                 .zip(entry.iter())
                 .all(|(have, want)| have == want)
     })
+}
+
+/// Top components a home can never be under for the home exemption of [`wide_grant_eligible`].
+const NO_HOME_EXEMPTION: [&str; 6] = ["tmp", "proc", "sys", "dev", "etc", "run"];
+
+/// Whether `comps` is on the never-always list and not excused: the one entry a canonical home itself sits under
+/// (`/var` for `/var/home/u`) is skipped for a dir below that home. Only a home two components deep or more,
+/// whose top component is not a root that is always refused, excuses anything.
+fn never_always_for(comps: &[String], home: Option<&[String]>) -> bool {
+    let Some(entry) = never_entry(comps) else {
+        return false;
+    };
+    let excused = home.is_some_and(|home| {
+        home.len() >= 2
+            && !NO_HOME_EXEMPTION.contains(&home[0].to_lowercase().as_str())
+            && comps.len() > home.len()
+            && comps.starts_with(home)
+            && never_entry(home) == Some(entry)
+    });
+    !excused
 }
 
 /// The one rule for a wider-than-Once `fs/dir` grant (S-H3, D248): `sandbox.path_always_eligible(dir)` and not on
@@ -347,13 +372,10 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
     let Some(comps) = components_of(dir) else {
         return false;
     };
-    // A dir below the canonical home is judged by the sandbox alone, so `/home` linked to `/var/home` still works.
-    let below_home = sandbox
-        .home_path()
-        .and_then(|home| components_of(&home))
-        .is_some_and(|home| comps.len() > home.len() && comps.starts_with(&home));
+    // The canonical home excuses the one entry it sits under, so `/home` linked to `/var/home` still works.
+    let home = sandbox.home_path().and_then(|home| components_of(&home));
     sandbox.path_always_eligible(dir)
-        && (below_home || !never_always(&comps))
+        && !never_always_for(&comps, home.as_deref())
         && key_round_trips(dir)
 }
 
@@ -676,31 +698,28 @@ mod tests {
             assert!(find_cover(&sandbox, [&wide], &sibling, need, true).is_none());
         }
 
-        /// L6: a home that sits under a never-always name (`/home` linked to `/var/home`) still gets wide grants
-        /// below it; the same dir is refused when it is not below home.
-        #[cfg(unix)]
+        /// L6: a home that sits under a never-always name (`/home` linked to `/var/home`) excuses that one entry
+        /// for the dirs below it, and nothing else.
         #[test]
-        fn k24_a_dir_below_a_home_under_a_system_name_is_eligible() {
-            let tmp = crate::fs_tools::fixture::eligible_tmp();
-            let top = std::fs::canonicalize(tmp.path()).unwrap();
-            let sandbox = Sandbox::builder(CanonicalDir::new(&top).unwrap())
-                .no_protected_dirs()
-                .home("/var")
-                .build();
-            let Ok(sandbox) = sandbox else {
-                return; // no usable /var on this host
+        fn k24_the_home_exemption_skips_only_the_entry_home_sits_under() {
+            let comps = |text: &str| components_of(Path::new(text)).unwrap();
+            let refused = |dir: &str, home: Option<&str>| {
+                let home = home.map(comps);
+                never_always_for(&comps(dir), home.as_deref())
             };
-            let below = Path::new("/var/lib/p");
-            let eligible = wide_grant_eligible(&sandbox, below);
-            let plain = Sandbox::builder(CanonicalDir::new(&top).unwrap())
-                .no_protected_dirs()
-                .build()
-                .unwrap();
-            assert!(!wide_grant_eligible(&plain, below));
-            assert!(
-                eligible,
-                "a dir below the canonical home is judged by the sandbox alone"
-            );
+            let silverblue = Some("/var/home/u");
+            assert!(!refused("/var/home/u/proj", silverblue));
+            assert!(refused("/var/log", silverblue));
+            assert!(refused("/var/home/other/p", silverblue));
+            assert!(refused("/etc/x", silverblue));
+            assert!(refused("/var/home/u/proj", None));
+            // a home under an always-refused root, or too shallow, excuses nothing
+            assert!(refused("/tmp/u/x", Some("/tmp/u")));
+            assert!(refused("/proc/x/y", Some("/proc/x")));
+            assert!(refused("/etc/u/x", Some("/etc/u")));
+            assert!(refused("/tmp/x", Some("/")));
+            assert!(refused("/var/x", Some("/var")));
+            assert!(refused("/tmp/x", Some("/tmp")));
         }
 
         #[test]

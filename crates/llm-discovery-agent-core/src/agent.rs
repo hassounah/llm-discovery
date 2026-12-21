@@ -891,7 +891,7 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         self.policy = Some(Arc::new(access.policy().with_fallback(fallback)));
         // every turn protects the session store's folder before any tool runs (D255); the toolkit carries the hook,
         // so an app that registers the toolkit by hand gets it too
-        self.toolkit(access.toolkit().with_turn_start(access.turn_start_hook()))
+        self.toolkit(access.toolkit())
     }
 
     /// Sets the sink that receives every Session and Always grant and every revoke (D245). Without one,

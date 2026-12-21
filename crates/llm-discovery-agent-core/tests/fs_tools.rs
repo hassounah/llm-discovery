@@ -1193,8 +1193,13 @@ mod rows {
         }
         assert!(!real.root.join(evil).exists());
         assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
 
-        // by hand, with no `protect`: the same write goes through
+    /// B4 (security-b4 M1): an app that wires `.toolkit(access.toolkit())` by hand, with its own policy, still gets
+    /// the store protected, because the toolkit carries the turn-start hook.
+    #[tokio::test]
+    async fn b4_manual_wiring_still_protects_store_files() {
+        let evil = "sessions/evil.txt";
         let bare = Real::new();
         let dir = bare.root.join("sessions");
         let session = file_session_at(&dir, "s22b").await;
@@ -1214,7 +1219,13 @@ mod rows {
             .build()
             .unwrap();
         turn(&agent, &session, "go").await;
-        assert!(bare.root.join(evil).exists(), "{}", answer(&model, "w1"));
+        assert!(!bare.root.join(evil).exists(), "{}", answer(&model, "w1"));
+        let guarded = bare.access.sandbox().with_protected(&dir).unwrap();
+        let want = guarded
+            .check(evil, Access::ReadWrite)
+            .unwrap_err()
+            .to_string();
+        assert!(answer(&model, "w1").contains(&want));
     }
 
     /// A26: two stores inside the anchor, on one agent: each is protected, and the second does not undo the first.
