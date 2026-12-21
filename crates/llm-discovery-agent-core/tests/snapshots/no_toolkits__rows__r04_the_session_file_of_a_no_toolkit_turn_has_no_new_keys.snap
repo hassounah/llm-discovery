@@ -1,0 +1,89 @@
+---
+source: crates/llm-discovery-agent-core/tests/no_toolkits.rs
+expression: shape
+---
+[
+  {
+    "keys": [
+      "cause",
+      "created_ms",
+      "format",
+      "generation",
+      "prev_last_seq",
+      "session",
+      "version"
+    ],
+    "kind": "header",
+    "rec_keys": null
+  },
+  {
+    "keys": [
+      "rec"
+    ],
+    "kind": "message",
+    "rec_keys": [
+      "at_ms",
+      "message",
+      "provenance",
+      "seq",
+      "turn",
+      "type"
+    ]
+  },
+  {
+    "keys": [
+      "rec"
+    ],
+    "kind": "message",
+    "rec_keys": [
+      "at_ms",
+      "message",
+      "provenance",
+      "seq",
+      "turn",
+      "type"
+    ]
+  },
+  {
+    "keys": [
+      "rec"
+    ],
+    "kind": "message",
+    "rec_keys": [
+      "at_ms",
+      "message",
+      "provenance",
+      "seq",
+      "turn",
+      "type"
+    ]
+  },
+  {
+    "keys": [
+      "rec"
+    ],
+    "kind": "message",
+    "rec_keys": [
+      "at_ms",
+      "message",
+      "provenance",
+      "seq",
+      "turn",
+      "type"
+    ]
+  },
+  {
+    "keys": [
+      "rec"
+    ],
+    "kind": "turn_end",
+    "rec_keys": [
+      "at_ms",
+      "seq",
+      "stop",
+      "turn",
+      "type",
+      "usage"
+    ]
+  }
+]

@@ -1,0 +1,32 @@
+---
+source: crates/llm-discovery-agent-core/tests/no_toolkits.rs
+expression: offered(&requests)
+---
+[
+  {
+    "system": "## Available skills\nUse load_skill(name=\"<skill-name>\") to load full instructions.\n- s: The s skill",
+    "tools": [
+      "alpha",
+      "omega",
+      "load_skill"
+    ]
+  },
+  {
+    "system": "## Available skills\nUse load_skill(name=\"<skill-name>\") to load full instructions.\n- s: The s skill",
+    "tools": [
+      "alpha",
+      "gated",
+      "omega",
+      "load_skill"
+    ]
+  },
+  {
+    "system": "## Available skills\nUse load_skill(name=\"<skill-name>\") to load full instructions.\n- s: The s skill",
+    "tools": [
+      "alpha",
+      "gated",
+      "omega",
+      "load_skill"
+    ]
+  }
+]

@@ -66,6 +66,10 @@ name = "file_store"
 required-features = ["file-store"]
 
 [[test]]
+name = "no_toolkits"
+required-features = ["file-store"]
+
+[[test]]
 name = "fs_sandbox"
 required-features = ["fs-sandbox"]
 
