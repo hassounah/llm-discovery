@@ -2042,8 +2042,8 @@ mod rows {
     // A4: the catalogue in the turn (C, L08) ---------------------------------------------------------------
 
     use llm_discovery_agent_core::{
-        ContentPart, ContextConfig, SearchOffer, SectionPriority, Skill, SkillName, SkillSet,
-        SkillTrust, StagedContext,
+        ContentPart, ContextConfig, SearchError, SearchOffer, SectionPriority, Skill, SkillName,
+        SkillSet, SkillTrust, StagedContext,
     };
 
     fn system_text(request: &ChatRequest) -> String {
@@ -2260,6 +2260,92 @@ mod rows {
             answer_to(&requests[1], "b"),
             "no more searches in this turn (limit 1)"
         );
+    }
+
+    /// C13b: a `search_results` of 0 that was set on the field (not through the builder) still answers with one.
+    #[tokio::test]
+    async fn c13b_a_zero_search_results_is_clamped_to_one() {
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![find("a", "alpha")]))
+            .reply(said("done"));
+        let mut config = ToolkitConfig::new().with_search(SearchOffer::Always);
+        config.search_results = 0;
+        let (model, agent, _runs) = kit_agent(model, &["alpha"], config);
+        ask(&agent, "go").await;
+        assert!(answer_to(&model.requests()[1], "a").contains("toolkit alpha"));
+    }
+
+    /// C05b: with the loader hidden by the policy, `Always` still offers `find_tools` for the skills, and no
+    /// toolkit is listed in the section or the results.
+    #[tokio::test]
+    async fn c05b_a_hidden_loader_still_leaves_the_search_for_skills() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![find("f", "review")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(
+            model,
+            &["alpha"],
+            &runs,
+            ToolkitConfig::new().with_search(SearchOffer::Always),
+        );
+        let agent = b
+            .policy(Hiding {
+                tool: Some("load_toolkit"),
+                toolkit: None,
+            })
+            .skills(skill_set(SkillTrust::Trusted, &["review"]))
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        let requests = model.requests();
+        let names = tool_names(&requests[0]);
+        assert!(names.contains(&"find_tools".to_owned()), "{names:?}");
+        assert!(!names.contains(&"load_toolkit".to_owned()), "{names:?}");
+        let text = answer_to(&requests[1], "f");
+        assert!(text.contains("skill review"), "{text}");
+        assert!(!text.contains("toolkit alpha"), "{text}");
+    }
+
+    /// C15: an app search that fails falls back to the built-in one, and the failure is reported as a warning.
+    #[tokio::test]
+    async fn c15_a_failing_app_search_warns_and_falls_back() {
+        struct Broken;
+        impl llm_discovery_agent_core::CatalogueSearch<()> for Broken {
+            fn search<'a>(
+                &'a self,
+                _query: &'a str,
+                _items: &'a [llm_discovery_agent_core::CatalogueItem],
+                _limit: usize,
+                _cx: &'a TurnContext<()>,
+            ) -> BoxFuture<'a, Result<Vec<llm_discovery_agent_core::CatalogueHit>, SearchError>>
+            {
+                Box::pin(std::future::ready(Err(SearchError::new("index offline"))))
+            }
+        }
+        let runs = Arc::new(AtomicUsize::new(0));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![find("a", "alpha")]))
+            .reply(said("done"));
+        let (model, b) = with_kits(
+            model,
+            &["alpha"],
+            &runs,
+            ToolkitConfig::new().with_search(SearchOffer::Always),
+        );
+        let agent = b.catalogue_search(Broken).build().unwrap();
+        let events = ask(&agent, "go").await;
+        assert!(answer_to(&model.requests()[1], "a").contains("toolkit alpha"));
+        let failed = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    AgentEvent::Warning(Warning::CatalogueSearchFailed { .. })
+                )
+            })
+            .count();
+        assert_eq!(failed, 1);
     }
 
     /// L08: when the fit drops the toolkits section mid-turn, `find_tools` is appended from the next step on; the

@@ -18,7 +18,7 @@ use crate::skill::{self, LoadSkillTool, SkillRun};
 use crate::tool::{Tool, ToolExchange, ToolResult};
 use crate::toolkit::budget::{self, SpecCounter};
 use crate::toolkit::catalogue::{Catalogue, Tier};
-use crate::toolkit::load::{CatalogueSource, FindToolsTool, find_tools_spec};
+use crate::toolkit::load::{CatalogueSource, FindToolsTool, MAX_ENUM_NAMES, find_tools_spec};
 use crate::toolkit::load::{LoadToolkitTool, load_toolkit_spec};
 use crate::toolkit::store::{CatalogueEntry, Limits, LoadStore};
 use crate::toolkit::{CatalogueItem, CatalogueKind, SearchOffer};
@@ -112,13 +112,19 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         // the loader as it will be offered, with its enum: the names of every toolkit the policy lets through
         // are the most it can list, so the cost is never short
-        let possible: Vec<ToolkitName> = self
+        let mut possible: Vec<ToolkitName> = self
             .prepared
             .toolkits
             .iter()
             .filter(|kit| kit.catalogued)
             .map(|kit| kit.info.name.clone())
             .collect();
+        // above the enum cap the loader may still be offered with an enum when some toolkits are left out of the
+        // catalogue (too large, narrowed): the 16 longest names are the most such an enum can cost
+        if possible.len() > MAX_ENUM_NAMES {
+            possible.sort_by_key(|name| std::cmp::Reverse(name.as_str().len()));
+            possible.truncate(MAX_ENUM_NAMES);
+        }
         fixed = fixed.saturating_add(
             counter
                 .count(&load_toolkit_spec(&config.loader_name, Some(&possible)))
@@ -263,7 +269,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             config.loader_name.as_str(),
             agent.config.skills.tool_name.as_str(),
             Arc::new(agent.config.notices.clone()),
-            config.search_results as usize,
+            config.effective_search_results() as usize,
             config.max_searches_per_turn,
         );
         self.find_warnings = Some(finder.warnings());
@@ -323,13 +329,23 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 store.clear_catalogue();
             }
         }
-        if find_offered && (loader_added || !catalogue.has_toolkits()) {
+        // what is left to find now: a hidden loader has cleared the toolkits, so only skills may remain
+        let left = source();
+        let find_now = find_possible
+            && match config.search {
+                SearchOffer::Always => !left.is_empty(),
+                _ => left.has_toolkits() && tier != Tier::Full,
+            };
+        if find_now {
             agent
                 .dispatcher
                 .add_loader(&mut self.prepared, Arc::clone(&finder), &cx);
             self.find_added = true;
         }
-        self.find_tool = (find_possible && !catalogue.is_empty()).then_some(finder);
+        // a fit that drops the section appends the finder later, but never advertises an unoffered loader
+        self.find_tool =
+            (find_possible && !left.is_empty() && (loader_added || !left.has_toolkits()))
+                .then_some(finder);
 
         // the prompt: the toolkits section, then the guides of what is loaded now, before the skills section
         let mut added = Vec::new();
@@ -729,6 +745,8 @@ impl<C: Send + Sync + 'static> Turn<C> {
     /// A toolkit loaded in this turn, or one of whose tools had an admitted call, is idle 0; every other live
     /// one gets one more. The dormant entries are written after the live ones unchanged (BE-M5, D261).
     pub(super) async fn close_toolkits(&mut self) {
+        // a search that ran in a step that was cancelled or failed has not been reported yet
+        self.drain_search_warnings().await;
         if !self.carry.recorded {
             return;
         }
