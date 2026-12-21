@@ -324,6 +324,64 @@ A `Warning` is an `AgentEvent::Warning`: the run went on, and something is worth
 - `Warning::RecordRejected`: a refreshed record was outside the refresh scope and was ignored.
 - `Warning::RecordQuarantined`: a refreshed record is for a new origin. It is kept out of use until you promote
   it.
+- `Warning::ToolkitTooLarge`: a toolkit's tool schemas cost more than the room this turn, so it is not in the
+  catalogue. The model sees nothing about it. See `Agent::toolkit_costs`.
+- `Warning::ToolBudgetExceeded`: loading a toolkit would pass the schema budget, so it was not loaded. The model
+  is told the toolkit is over budget.
+- `Warning::CatalogueSearchFailed`: the app's catalogue search failed or panicked, and word matching answered
+  instead.
+- `Warning::ToolkitDropped`: a toolkit saved in the session was not restored. See
+  [`ToolkitDropReason`](#why-a-toolkit-was-dropped).
+- `Warning::ToolkitDormant`: a loaded toolkit is kept but not offered this turn. See
+  [`DormantReason`](#why-a-toolkit-is-dormant).
+- `Warning::SnapshotDropped`: the record that held the saved toolkits could not be used, so none was restored.
+- `Warning::GrantScopeRefused`: an approval asked for a wider scope than the tool or the policy allows, and it
+  was narrowed.
+- `Warning::GrantNotSaved`: the grant sink did not save a grant, so it holds for this process only.
+- `Warning::GrantNotRevoked`: the grant sink did not confirm a revoke. The grant is gone from memory.
+- `Warning::GrantDropped`: a grant was dropped, for example when the policy no longer accepts it.
+- `Warning::GrantRefused`: a seeded grant was refused. The reason says why.
+- `Warning::DetailRefused`: a policy's approval detail was refused, and the call asks without it.
+
+## Toolkit errors
+
+`ToolkitError`, returned when a toolkit is built or registered. Each message names the toolkit and the rule.
+
+- `ToolkitError::Name`: the toolkit's name broke the name rule.
+- `ToolkitError::Description`: the description is empty or too long.
+- `ToolkitError::Tags`: more than 8 tags, or a tag that breaks the rule.
+- `ToolkitError::Guide`: the guide is too long.
+- `ToolkitError::ToolCount`: a toolkit holds 1 to 32 tools.
+- `ToolkitError::DuplicateTool`: two tools of the toolkit, or a tool and one of the agent, share a name.
+- `ToolkitError::Duplicate`: two toolkits share a name.
+- `ToolkitError::PolicyMissing`: the toolkit requires a policy, and none is set at `build()`.
+
+A call to a tool of a toolkit that is not loaded is recorded as a policy denial with a failure text, not as a new
+kind of denial. Key on the decision, not on the text of the result.
+
+## Why a toolkit was dropped
+
+`ToolkitDropReason`, inside `Warning::ToolkitDropped`. Only the app sees it.
+
+- `ToolkitDropReason::Unregistered`: the agent no longer registers the toolkit.
+- `ToolkitDropReason::Hidden`: the policy hides the toolkit or all its tools.
+- `ToolkitDropReason::NeedsApproval`: the toolkit needs approval to load, and no live grant covers it.
+
+## Why a toolkit is dormant
+
+`DormantReason`, inside `Warning::ToolkitDormant`.
+
+- `DormantReason::Narrowed`: the run's `RunOverrides::with_toolkits` left it out.
+- `DormantReason::OverBudget`: it does not fit this turn's schema budget, for example after a switch to a smaller
+  model.
+
+## Why a grant was revoked
+
+`RevokeReason`, inside `AgentEvent::GrantRevoked`.
+
+- `RevokeReason::Revoked`: the app or a person revoked it.
+- `RevokeReason::Cap`: the oldest grant of its scope was dropped at the cap.
+- `RevokeReason::Rekeyed`: a wider approval of a changed tool replaced it.
 
 ## Why a skill is hidden
 
@@ -357,6 +415,7 @@ A `Warning` is an `AgentEvent::Warning`: the run went on, and something is worth
 - `NameKind::Skill`: a skill name.
 - `NameKind::IdempotencyKey`: an idempotency key.
 - `NameKind::SourcePrefix`: a tool-source prefix.
+- `NameKind::Toolkit`: a toolkit name.
 
 ## Why a step started again
 

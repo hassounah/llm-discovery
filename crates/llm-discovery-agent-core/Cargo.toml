@@ -14,7 +14,7 @@ categories = ["asynchronous", "api-bindings"]
 include = ["src/**", "!src/**/snapshots/**", "docs/**", "/README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [package.metadata.docs.rs]
-features = ["blocking", "schemars", "context", "file-store", "fs-sandbox"]
+features = ["blocking", "schemars", "context", "file-store", "fs-sandbox", "fs-tools"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -22,6 +22,7 @@ default = ["context", "file-store"]
 context = []
 file-store = ["dep:crc32fast", "dep:rustix"]
 fs-sandbox = ["dep:rustix", "dep:unicode-normalization"]
+fs-tools = ["fs-sandbox"]
 blocking = ["tokio/rt-multi-thread"]
 schemars = ["llm-discovery-client/schemars"]
 __test-support = ["blocking"]
@@ -64,6 +65,10 @@ required-features = ["blocking"]
 [[test]]
 name = "file_store"
 required-features = ["file-store"]
+
+[[test]]
+name = "fs_tools"
+required-features = ["fs-tools"]
 
 [[test]]
 name = "no_toolkits"

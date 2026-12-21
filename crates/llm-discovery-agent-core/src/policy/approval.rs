@@ -8,8 +8,10 @@ use llm_discovery::{sanitize_display, sanitize_multiline};
 use llm_discovery_client::{ToolCall, ToolSpec};
 use serde::{Deserialize, Serialize};
 
+use super::detail::AskDetail;
+use super::grant::GrantScope;
 use crate::agent::TurnContext;
-use crate::config::ms_opt;
+use crate::config::{ms, ms_opt};
 use crate::error::{cap_multiline, echo};
 use crate::ids::{ApprovalId, BoxFuture, TurnId};
 
@@ -50,6 +52,15 @@ pub struct ApprovalConfig {
     pub repeat_denied: RepeatDenied,
     /// The most approval requests per turn: 10 (D79).
     pub max_approvals_per_turn: Option<u32>,
+    /// The most Turn-scope grants held at once: 64. Past it the oldest is dropped (D211).
+    pub max_turn_grants: u32,
+    /// The most Session-scope grants held per `Session` object: 256.
+    pub max_session_grants: u32,
+    /// The most Always grants held per standing set: 256.
+    pub max_standing_grants: u32,
+    /// The total time for one admission's `GrantSink` calls: 5 s (BE-M7).
+    #[serde(rename = "sink_timeout_ms", with = "ms")]
+    pub sink_timeout: Duration,
 }
 
 impl ApprovalConfig {
@@ -86,6 +97,34 @@ impl ApprovalConfig {
         self.max_approvals_per_turn = n;
         self
     }
+
+    /// Sets the most Turn grants.
+    #[must_use]
+    pub fn with_max_turn_grants(mut self, n: u32) -> Self {
+        self.max_turn_grants = n;
+        self
+    }
+
+    /// Sets the most Session grants.
+    #[must_use]
+    pub fn with_max_session_grants(mut self, n: u32) -> Self {
+        self.max_session_grants = n;
+        self
+    }
+
+    /// Sets the most Always grants.
+    #[must_use]
+    pub fn with_max_standing_grants(mut self, n: u32) -> Self {
+        self.max_standing_grants = n;
+        self
+    }
+
+    /// Sets the total time for one admission's sink calls.
+    #[must_use]
+    pub fn with_sink_timeout(mut self, timeout: Duration) -> Self {
+        self.sink_timeout = timeout;
+        self
+    }
 }
 
 impl Default for ApprovalConfig {
@@ -95,6 +134,10 @@ impl Default for ApprovalConfig {
             trust_tool_hints: true,
             repeat_denied: RepeatDenied::AutoDeny,
             max_approvals_per_turn: Some(10),
+            max_turn_grants: 64,
+            max_session_grants: 256,
+            max_standing_grants: 256,
+            sink_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -239,6 +282,10 @@ pub struct ApprovalRequest {
     pub spec: ToolSpec,
     /// Why approval is needed.
     pub reason: String,
+    /// What the person is asked to approve and the scopes on offer, after the library's normalisation (D212).
+    /// `None` is a string-only ask: render the reason, and Once is the only scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<AskDetail>,
 }
 
 impl ApprovalRequest {
@@ -251,7 +298,15 @@ impl ApprovalRequest {
             call,
             spec,
             reason: cap_multiline(reason, 2048),
+            detail: None,
         }
+    }
+
+    /// Sets the detail.
+    #[must_use]
+    pub fn with_detail(mut self, detail: AskDetail) -> Self {
+        self.detail = Some(detail);
+        self
     }
 
     /// The arguments as pretty JSON, sanitized, at most 4 KiB.
@@ -349,13 +404,26 @@ pub enum ApprovalDecision {
         /// Why.
         reason: String,
     },
+    /// Run the call and record a grant on every subject for `scope`. A scope that was not offered approves the
+    /// call for this call only, with `Warning::GrantScopeRefused` (D213).
+    #[non_exhaustive]
+    ApproveFor {
+        /// The scope.
+        scope: GrantScope,
+    },
 }
 
 impl ApprovalDecision {
-    /// Approves.
+    /// Approves for this call only (`Once`).
     #[must_use]
     pub fn approve() -> Self {
         Self::Approve
+    }
+
+    /// Approves, and records a grant on every subject for `scope`.
+    #[must_use]
+    pub fn approve_for(scope: GrantScope) -> Self {
+        Self::ApproveFor { scope }
     }
 
     /// Approves with other arguments.
@@ -417,6 +485,9 @@ impl<C: Send + Sync + 'static> ApproverFn<C> {
     /// An approver from a sync closure, run on `spawn_blocking`. A panic in the closure is raised again in the
     /// caller, where the dispatcher turns it into `Denied { ApproverFailed }` (D90); so does a task that ends
     /// without an answer, such as one cut off by a closed runtime.
+    ///
+    /// The closure sees the app data only. To read the turn's grants or active skills, use
+    /// [`blocking_with_context`](Self::blocking_with_context).
     pub fn blocking<F>(f: F) -> Self
     where
         F: Fn(&ApprovalRequest, &C) -> ApprovalDecision + Send + Sync + 'static,
@@ -442,6 +513,32 @@ impl<C: Send + Sync + 'static> ApproverFn<C> {
             }),
         }
     }
+
+    /// A sync approver that also gets the turn's context: its grants, active skills and app data (G11, D218).
+    /// It runs on `spawn_blocking`, and a panic is handled as in [`blocking`](Self::blocking).
+    pub fn blocking_with_context<F>(f: F) -> Self
+    where
+        F: Fn(&ApprovalRequest, &TurnContext<C>) -> ApprovalDecision + Send + Sync + 'static,
+    {
+        let f = Arc::new(f);
+        Self {
+            f: Box::new(move |request, cx| {
+                let f = Arc::clone(&f);
+                Box::pin(async move {
+                    let work = move || crate::worker::off_the_workers(|| f(&request, &cx));
+                    match tokio::task::spawn_blocking(work).await {
+                        Ok(decision) => decision,
+                        Err(error) => match error.try_into_panic() {
+                            Ok(payload) => std::panic::resume_unwind(payload),
+                            Err(_) => {
+                                std::panic::resume_unwind(Box::new("the approver task ended"))
+                            }
+                        },
+                    }
+                })
+            }),
+        }
+    }
 }
 
 impl<C: Send + Sync + 'static> Approver<C> for ApproverFn<C> {
@@ -458,6 +555,26 @@ impl<C: Send + Sync + 'static> Approver<C> for ApproverFn<C> {
 mod tests {
     use super::*;
     use crate::testing::turn_context;
+
+    mod rows {
+        use super::*;
+
+        /// N08: a 0.1.3 `ApprovalRequest` decodes, and a request with no detail re-serializes byte-identical.
+        #[test]
+        fn n08_a_013_approval_request_round_trips_byte_identical() {
+            let original = ApprovalRequest::new(
+                TurnId::generate(),
+                ToolCall::new("1", "delete", serde_json::json!({"path": "a"})),
+                ToolSpec::new("delete", "d", serde_json::json!({"type": "object"})),
+                "removes a file",
+            );
+            let text = serde_json::to_string(&original).unwrap();
+            assert!(!text.contains("detail"), "{text}");
+            let back: ApprovalRequest = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.detail, None);
+            assert_eq!(serde_json::to_string(&back).unwrap(), text);
+        }
+    }
 
     fn request(arguments: serde_json::Value) -> ApprovalRequest {
         ApprovalRequest::new(

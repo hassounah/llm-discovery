@@ -287,3 +287,76 @@ mod fs_sandbox_paths {
         assert!(is_temp_name(".a.0123456789abcdef.tmp"));
     }
 }
+
+/// The toolkit and grant paths (0008): the same items the core crate defines, through the facade.
+mod toolkit_paths {
+    use llm_discovery_agent::{
+        AskDetail, CallAdmission, CatalogueHit, CatalogueItem, CatalogueKind, CatalogueSearch,
+        DetailError, DormantReason, Grant, GrantId, GrantImport, GrantKey, GrantRefusal,
+        GrantScope, GrantSink, GrantSinkError, GrantsView, LoadVia, LoadedToolkit, RefusedGrant,
+        RevokeReason, SearchError, SearchOffer, Severity, SinkContext, StandingGrants, Subject,
+        SubjectAction, SubjectKind, Toolkit, ToolkitConfig, ToolkitCost, ToolkitDropReason,
+        ToolkitError, ToolkitInfo, ToolkitName, UnloadReason, WordMatch,
+    };
+
+    #[test]
+    fn toolkit_paths_resolve() {
+        let _: Option<AskDetail> = None;
+        let _: Option<CallAdmission> = None;
+        let _: Option<CatalogueHit> = None;
+        let _: Option<CatalogueItem> = None;
+        let _: Option<CatalogueKind> = None;
+        let _: Option<DetailError> = None;
+        let _: Option<DormantReason> = None;
+        let _: Option<Grant> = None;
+        let _: Option<GrantId> = None;
+        let _: Option<GrantImport> = None;
+        let _: Option<GrantKey> = None;
+        let _: Option<GrantRefusal> = None;
+        let _: Option<GrantScope> = None;
+        let _: Option<GrantSinkError> = None;
+        let _: Option<GrantsView> = None;
+        let _: Option<LoadVia> = None;
+        let _: Option<LoadedToolkit> = None;
+        let _: Option<RefusedGrant> = None;
+        let _: Option<RevokeReason> = None;
+        let _: Option<SearchError> = None;
+        let _: Option<SearchOffer> = None;
+        let _: Option<Severity> = None;
+        let _: Option<SinkContext> = None;
+        let _: Option<StandingGrants> = None;
+        let _: Option<Subject> = None;
+        let _: Option<SubjectAction> = None;
+        let _: Option<SubjectKind> = None;
+        let _: Option<Toolkit<()>> = None;
+        let _: Option<ToolkitConfig> = None;
+        let _: Option<ToolkitCost> = None;
+        let _: Option<ToolkitDropReason> = None;
+        let _: Option<ToolkitError> = None;
+        let _: Option<ToolkitInfo> = None;
+        let _: Option<ToolkitName> = None;
+        let _: Option<UnloadReason> = None;
+        let _: Option<WordMatch> = None;
+        let _: Option<&dyn GrantSink> = None;
+        let _: Option<&dyn CatalogueSearch<()>> = None;
+        assert!(ToolkitName::new("fs").is_ok());
+        let _ = llm_discovery_agent::toolkit::MAX_TOOLKITS;
+    }
+}
+
+#[cfg(feature = "fs-tools")]
+mod fs_tools_paths {
+    use llm_discovery_agent::fs_tools::{
+        AllowListPolicy, FsAccess, FsLimits, KEY_DIR, KEY_OWNER, TOOLKIT, dir_key, entry_of,
+        wide_grant_eligible,
+    };
+
+    #[test]
+    fn fs_tools_paths_resolve() {
+        let _: Option<FsAccess> = None;
+        let _: Option<FsLimits> = None;
+        let _: Option<AllowListPolicy<llm_discovery_agent::AllowAll>> = None;
+        let _ = (KEY_DIR, KEY_OWNER, TOOLKIT);
+        let _ = (dir_key, entry_of, wide_grant_eligible);
+    }
+}

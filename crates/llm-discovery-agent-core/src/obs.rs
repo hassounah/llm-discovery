@@ -17,11 +17,13 @@ use llm_discovery_client::{ErrorKind, ModelInfo, Url};
 
 use crate::context::CatalogueTrim;
 use crate::error::echo;
-use crate::event::SkillHiddenReason;
-use crate::ids::{CallId, SessionId, ToolName, TurnId};
+use crate::event::{RevokeReason, SkillHiddenReason};
+use crate::ids::{CallId, SessionId, ToolName, ToolkitName, TurnId};
 use crate::outcome::{Seam, StopCode, UsageTotals};
+use crate::policy::{GrantKey, GrantScope};
 use crate::session::LoadReport;
 use crate::skill::{SkillErrorCode, SkillName, SkillTrust};
+use crate::toolkit::{LoadVia, ToolkitDropReason, UnloadReason};
 
 /// A limit that was left off at build time (a `None` timeout).
 #[non_exhaustive]
@@ -591,6 +593,179 @@ pub(crate) fn release_wait_timed_out(turn: &TurnId) {
     tracing::warn!(target: "llm_discovery_agent::blocking", turn_id = turn_label(turn), "the turn was not released in time when its run was dropped");
 }
 
+/// A grant key's owner and kind, the only parts of it that are ever logged. Both match a fixed pattern when the
+/// key is built (`GrantKey::new`); the value and the label are never logged.
+fn key_parts(key: &GrantKey) -> (String, String) {
+    (echo(key.owner()), echo(key.kind()))
+}
+
+/// A toolkit was loaded (INFO, §3.5). Counts only: `tokens` is what its schemas cost and `budget` the room.
+pub(crate) fn toolkit_loaded(name: &ToolkitName, via: &LoadVia, tokens: u64, budget: u64) {
+    let via = match via {
+        LoadVia::Model => "model",
+        LoadVia::Skill { .. } => "skill",
+        LoadVia::Restored => "restored",
+        LoadVia::Preload => "preload",
+        #[allow(unreachable_patterns)]
+        _ => "other",
+    };
+    tracing::info!(
+        target: "llm_discovery_agent::toolkit",
+        toolkit = name.as_str(),
+        via,
+        tokens,
+        budget,
+        "toolkit loaded"
+    );
+}
+
+/// A loaded toolkit was unloaded to make room (INFO). The name only.
+pub(crate) fn toolkit_evicted(name: &ToolkitName, reason: UnloadReason) {
+    let reason = match reason {
+        UnloadReason::Evicted => "evicted",
+        #[allow(unreachable_patterns)]
+        _ => "other",
+    };
+    tracing::info!(
+        target: "llm_discovery_agent::toolkit",
+        toolkit = name.as_str(),
+        reason,
+        "toolkit unloaded"
+    );
+}
+
+/// A saved toolkit was dropped at restore (WARN, D270).
+pub(crate) fn toolkit_dropped(name: &ToolkitName, reason: ToolkitDropReason) {
+    let reason = match reason {
+        ToolkitDropReason::Unregistered => "unregistered",
+        ToolkitDropReason::Hidden => "hidden",
+        ToolkitDropReason::NeedsApproval => "needs_approval",
+        #[allow(unreachable_patterns)]
+        _ => "other",
+    };
+    tracing::warn!(
+        target: "llm_discovery_agent::toolkit",
+        toolkit = name.as_str(),
+        reason,
+        "saved toolkit dropped"
+    );
+}
+
+/// The model called a tool of a toolkit that is not loaded (DEBUG, D241). `same_step` is a call made in the same
+/// step as the load that would have made it available. The tool name is the model's text and is not logged.
+pub(crate) fn toolkit_not_loaded(same_step: bool) {
+    tracing::debug!(
+        target: "llm_discovery_agent::toolkit",
+        same_step,
+        "a call named a tool of a toolkit that is not loaded"
+    );
+}
+
+/// A toolkit costs more than the room for it (WARN, D257), at `build()` when the window is known, and at a turn.
+pub(crate) fn toolkit_too_large(name: &ToolkitName, tokens: u64, room: u64) {
+    tracing::warn!(
+        target: "llm_discovery_agent::toolkit",
+        toolkit = name.as_str(),
+        tokens,
+        room,
+        "toolkit is larger than the room for tool schemas"
+    );
+}
+
+/// The catalogue was searched (DEBUG). `fallback` is true when the app's search failed and word matching
+/// answered. The query is never logged.
+pub(crate) fn catalogue_searched(hits: usize, fallback: bool) {
+    tracing::debug!(
+        target: "llm_discovery_agent::toolkit",
+        hits = u64::try_from(hits).unwrap_or(u64::MAX),
+        fallback,
+        "catalogue searched"
+    );
+}
+
+/// A grant was recorded (INFO). Scope, owner, kind and whether the sink kept it; never the value or the label.
+pub(crate) fn grant_recorded(scope: GrantScope, key: &GrantKey, saved: bool) {
+    let (owner, kind) = key_parts(key);
+    tracing::info!(
+        target: "llm_discovery_agent::grant",
+        scope = scope.label(),
+        owner = owner.as_str(),
+        kind = kind.as_str(),
+        saved,
+        "grant recorded"
+    );
+}
+
+/// A call was admitted by a grant (DEBUG).
+pub(crate) fn grant_used(scope: GrantScope, key: &GrantKey) {
+    let (owner, kind) = key_parts(key);
+    tracing::debug!(
+        target: "llm_discovery_agent::grant",
+        scope = scope.label(),
+        owner = owner.as_str(),
+        kind = kind.as_str(),
+        "grant used"
+    );
+}
+
+/// A grant was revoked (INFO).
+pub(crate) fn grant_revoked(scope: GrantScope, key: &GrantKey, reason: RevokeReason, saved: bool) {
+    let (owner, kind) = key_parts(key);
+    let reason = match reason {
+        RevokeReason::Revoked => "revoked",
+        RevokeReason::Cap => "cap",
+        RevokeReason::Rekeyed => "rekeyed",
+        #[allow(unreachable_patterns)]
+        _ => "other",
+    };
+    tracing::info!(
+        target: "llm_discovery_agent::grant",
+        scope = scope.label(),
+        owner = owner.as_str(),
+        kind = kind.as_str(),
+        reason,
+        saved,
+        "grant revoked"
+    );
+}
+
+/// Seeded grants were imported (INFO). Counts only.
+pub(crate) fn grant_imported(accepted: usize, refused: usize) {
+    tracing::info!(
+        target: "llm_discovery_agent::grant",
+        accepted = u64::try_from(accepted).unwrap_or(u64::MAX),
+        refused = u64::try_from(refused).unwrap_or(u64::MAX),
+        "grants imported"
+    );
+}
+
+/// A scope the tool or the policy does not allow was asked for, and the approval was narrowed (WARN).
+pub(crate) fn grant_scope_refused(scope: GrantScope) {
+    tracing::warn!(
+        target: "llm_discovery_agent::grant",
+        scope = scope.label(),
+        "a grant scope was refused"
+    );
+}
+
+/// A policy's `AskDetail` was refused (WARN). The reason is fixed text kept in `Warning::DetailRefused`.
+pub(crate) fn detail_refused() {
+    tracing::warn!(
+        target: "llm_discovery_agent::grant",
+        "an approval detail was refused and the call asks without it"
+    );
+}
+
+/// The agent's session store reports no location, or its location cannot be protected (WARN, P-SEC-M2). The fs
+/// tools cannot keep a file tool away from the session files. Logged once per agent.
+#[cfg_attr(not(feature = "fs-tools"), allow(dead_code))]
+pub(crate) fn fs_store_unprotected() {
+    tracing::warn!(
+        target: "llm_discovery_agent::fs",
+        "the session store has no location the fs tools can protect; its files are not guarded from file tools"
+    );
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
@@ -811,6 +986,8 @@ pub(crate) mod tests {
         let report = LoadReport::new();
         let trim = CatalogueTrim::default();
         let error = SkillError::duplicate(&name).code();
+        let kit = ToolkitName::new("fs").unwrap();
+        let key = GrantKey::new("fs", "dir", "/secret/value").unwrap();
 
         type Call<'a> = (&'static str, Box<dyn Fn() + 'a>);
 
@@ -942,6 +1119,46 @@ pub(crate) mod tests {
             "release_wait_timed_out",
             Box::new(|| release_wait_timed_out(&turn)),
         );
+        calls.add(
+            "toolkit_loaded",
+            Box::new(|| toolkit_loaded(&kit, &LoadVia::Model, 10, 100)),
+        );
+        calls.add(
+            "toolkit_evicted",
+            Box::new(|| toolkit_evicted(&kit, UnloadReason::Evicted)),
+        );
+        calls.add(
+            "toolkit_dropped",
+            Box::new(|| toolkit_dropped(&kit, ToolkitDropReason::Hidden)),
+        );
+        calls.add("toolkit_not_loaded", Box::new(|| toolkit_not_loaded(true)));
+        calls.add(
+            "toolkit_too_large",
+            Box::new(|| toolkit_too_large(&kit, 500, 100)),
+        );
+        calls.add(
+            "catalogue_searched",
+            Box::new(|| catalogue_searched(3, false)),
+        );
+        calls.add(
+            "grant_recorded",
+            Box::new(|| grant_recorded(GrantScope::Session, &key, true)),
+        );
+        calls.add(
+            "grant_used",
+            Box::new(|| grant_used(GrantScope::Turn, &key)),
+        );
+        calls.add(
+            "grant_revoked",
+            Box::new(|| grant_revoked(GrantScope::Always, &key, RevokeReason::Cap, false)),
+        );
+        calls.add("grant_imported", Box::new(|| grant_imported(2, 1)));
+        calls.add(
+            "grant_scope_refused",
+            Box::new(|| grant_scope_refused(GrantScope::Always)),
+        );
+        calls.add("detail_refused", Box::new(detail_refused));
+        calls.add("fs_store_unprotected", Box::new(fs_store_unprotected));
         calls.add("session_reload_failed", Box::new(session_reload_failed));
         calls.add(
             "blocking_fallback",
@@ -981,6 +1198,22 @@ pub(crate) mod tests {
             declared, called,
             "an obs function is not called by this test"
         );
+    }
+
+    #[test]
+    fn a_grant_line_names_scope_owner_and_kind_and_never_the_value() {
+        let key = GrantKey::new("fs", "dir", "/very/private/place").unwrap();
+        let lines = capture(|| {
+            grant_recorded(GrantScope::Session, &key, true);
+            grant_used(GrantScope::Turn, &key);
+            grant_revoked(GrantScope::Always, &key, RevokeReason::Revoked, true);
+        });
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines {
+            assert!(line.contains("owner=fs"), "{line}");
+            assert!(line.contains("kind=dir"), "{line}");
+            assert!(!line.contains("private"), "{line}");
+        }
     }
 
     #[test]

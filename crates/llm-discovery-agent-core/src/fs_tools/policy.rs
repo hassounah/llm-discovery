@@ -32,7 +32,7 @@ const FS_TOOLS: [&str; 6] = [
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let dir = std::env::temp_dir();
-/// let access = FsAccess::new(Sandbox::builder(CanonicalDir::new(&dir)?).build()?);
+/// let access = FsAccess::new(Sandbox::builder(CanonicalDir::new(&dir)?).no_protected_dirs().build()?);
 /// let _policy: AllowListPolicy = AllowListPolicy::new(access);
 /// # Ok(())
 /// # }

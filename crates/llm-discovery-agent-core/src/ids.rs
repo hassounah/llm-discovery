@@ -20,6 +20,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const MAX_NAME_BYTES: usize = 64;
 /// The longest `IdempotencyKey`, in bytes.
 const MAX_KEY_BYTES: usize = 128;
+/// The longest `ToolkitName`, in bytes.
+const MAX_TOOLKIT_NAME_BYTES: usize = 32;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -46,6 +48,8 @@ pub enum NameKind {
     IdempotencyKey,
     /// A tool-source prefix.
     SourcePrefix,
+    /// A [`ToolkitName`].
+    Toolkit,
 }
 
 impl fmt::Display for NameKind {
@@ -56,6 +60,7 @@ impl fmt::Display for NameKind {
             Self::Skill => "skill",
             Self::IdempotencyKey => "idempotency key",
             Self::SourcePrefix => "source prefix",
+            Self::Toolkit => "toolkit",
         })
     }
 }
@@ -95,6 +100,8 @@ impl NameError {
 
 const SESSION_RULE: &str = "use 1 to 64 characters from A-Z, a-z, 0-9, '_' and '-'";
 const TOOL_RULE: &str = "use 1 to 64 characters from A-Z, a-z, 0-9, '_' and '-'";
+const TOOLKIT_RULE: &str =
+    "use 1 to 32 characters from a-z, 0-9, '_' and '-', starting with a lowercase letter";
 const KEY_RULE: &str = "use 1 to 128 visible ASCII characters (no spaces or control characters)";
 
 const DEVICE_RULE: &str = "'CON', 'PRN', 'AUX', 'NUL', 'COM1'-'COM9' and 'LPT1'-'LPT9' are reserved file names on Windows; pick another id";
@@ -259,6 +266,65 @@ impl Borrow<str> for ToolName {
 }
 
 impl fmt::Display for ToolName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Names a [`Toolkit`](crate::Toolkit): `^[a-z][a-z0-9_-]{0,31}$`. It is lowercase, so a word search matches it
+/// exactly (D172).
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::ToolkitName;
+///
+/// assert!(ToolkitName::new("fs").is_ok());
+/// assert!(ToolkitName::new("Fs").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ToolkitName(String);
+
+impl ToolkitName {
+    /// Validates `name` against `^[a-z][a-z0-9_-]{0,31}$`.
+    pub fn new(name: impl Into<String>) -> Result<Self, NameError> {
+        let name = name.into();
+        let bytes = name.as_bytes();
+        let ok = !bytes.is_empty()
+            && bytes.len() <= MAX_TOOLKIT_NAME_BYTES
+            && bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+        if ok {
+            Ok(Self(name))
+        } else {
+            Err(NameError::new(NameKind::Toolkit, &name, TOOLKIT_RULE))
+        }
+    }
+
+    /// The name as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ToolkitName {
+    type Error = NameError;
+    fn try_from(value: String) -> Result<Self, NameError> {
+        Self::new(value)
+    }
+}
+
+impl From<ToolkitName> for String {
+    fn from(name: ToolkitName) -> String {
+        name.0
+    }
+}
+
+impl fmt::Display for ToolkitName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }

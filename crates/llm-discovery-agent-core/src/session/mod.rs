@@ -1,6 +1,7 @@
 //! Sessions and stores (TRD 4.12): `Session` (the writer lock, the append mutex, the cached state and the stale
 //! flag), the in-memory store and the projection of records into the model's view.
 
+mod grants;
 mod memory;
 pub(crate) mod project;
 mod record;
@@ -29,6 +30,7 @@ use crate::config::Notices;
 use crate::error::{AgentError, StoreError};
 use crate::ids::{Seq, SessionId, TurnId};
 use crate::outcome::{StopReason, UsageTotals};
+use crate::policy::Grant;
 use crate::run::Provenance;
 use crate::supervisor::AdmissionError;
 
@@ -57,6 +59,11 @@ struct Inner {
     busy: AtomicBool,
     /// The notices of the agent that last ran a turn here, for `history()`.
     notices: Mutex<Option<Notices>>,
+    /// The Session-scope grants of this object, in memory only (OD-18, D246). An `Arc<[Grant]>` swap cell: a
+    /// reader clones the `Arc` under the lock and reads without it. `session/grants.rs` and `policy::grant`
+    /// own every mutation.
+    #[allow(dead_code)] // STUB(0008): AP1 reads it
+    grants: Mutex<Arc<[Grant]>>,
 }
 
 /// A conversation: an id, a store and the single-writer state (D43). Cheap to clone; the writer lock is held
@@ -120,6 +127,7 @@ impl Session {
                 }),
                 busy: AtomicBool::new(false),
                 notices: Mutex::new(None),
+                grants: Mutex::new(Arc::from(Vec::new())),
             }),
         }
     }
@@ -238,6 +246,19 @@ impl Session {
     #[must_use]
     pub fn id(&self) -> &SessionId {
         &self.inner.id
+    }
+
+    /// The directory of the store this session writes to, when the store has one (D255). The fs toolkit
+    /// protects it at turn start.
+    #[allow(dead_code)] // STUB(0008): the turn-start hook calls it (see run/turn/toolkits.rs)
+    pub(crate) fn store_location(&self) -> Option<&std::path::Path> {
+        self.inner.store.location()
+    }
+
+    /// The Session-scope grant cell (D246). Crate-private: only `policy::grant` and `session/grants.rs` write it.
+    #[allow(dead_code)] // STUB(0008): AP1 uses it
+    pub(crate) fn grants_cell(&self) -> &Mutex<Arc<[Grant]>> {
+        &self.inner.grants
     }
 
     /// The process-unique number of this open session (clones share it); a session opened again under the same

@@ -11,6 +11,7 @@ use crate::error::echo;
 use crate::ids::{Seq, TurnId};
 use crate::skill::SkillName;
 use crate::tool::ToolExchange;
+use crate::toolkit::LoadedToolkit;
 
 /// Which model-facing seam panicked (D90).
 #[non_exhaustive]
@@ -672,6 +673,9 @@ pub struct RunOutcome {
     /// The skills loaded this turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills_loaded: Vec<SkillName>,
+    /// The loaded toolkits after this turn's eviction (D177).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolkits: Vec<LoadedToolkit>,
 }
 
 impl RunOutcome {
@@ -687,6 +691,7 @@ impl RunOutcome {
             model: None,
             fit: None,
             skills_loaded: Vec::new(),
+            toolkits: Vec::new(),
         }
     }
 
@@ -729,6 +734,13 @@ impl RunOutcome {
     #[must_use]
     pub fn with_skills_loaded(mut self, skills: Vec<SkillName>) -> Self {
         self.skills_loaded = skills;
+        self
+    }
+
+    /// Sets the loaded toolkits.
+    #[must_use]
+    pub fn with_toolkits(mut self, toolkits: Vec<LoadedToolkit>) -> Self {
+        self.toolkits = toolkits;
         self
     }
 

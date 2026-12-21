@@ -47,6 +47,7 @@ use crate::supervisor::AdmissionError;
 use crate::tool::{ToolError, ToolExchange, ToolResult};
 
 mod skills;
+mod toolkits;
 
 /// The record cap (D48, D85): 1 MiB.
 pub(crate) const RECORD_CAP: usize = 1 << 20;
@@ -997,6 +998,19 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }
             self.write(record).await.map_err(Ending::Fail)?;
         }
+        // the three frozen calls for toolkits and grants (§3.8); each is inert until A3, AP2 and B4 write it
+        let location = self
+            .binding
+            .as_ref()
+            .and_then(|b| b.session.store_location());
+        let _protected = toolkits::run_turn_start(&self.agent, location);
+        let _imported = toolkits::import_run_grants(&self.agent, input.grants);
+        let snapshot = self
+            .binding
+            .as_ref()
+            .map(|b| b.state.loaded_toolkits())
+            .unwrap_or_default();
+        let _loaded = toolkits::restore_toolkits(&self.agent, snapshot, input.toolkits);
         let notices = &self.agent.config.notices;
         let content = fenced_content(human.content, &provenance, notices);
         let history: Vec<ViewItem> = match &self.binding {

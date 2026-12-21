@@ -16,6 +16,14 @@ use crate::ids::{IdempotencyKey, Seq, TurnId};
 use crate::outcome::StopReason;
 use crate::run::Provenance;
 use crate::skill::SkillName;
+use crate::toolkit::LoadedToolkit;
+
+/// The snapshot of loaded toolkits that the next turn restores (§3.8). A3 writes it.
+pub(crate) fn loaded_toolkits(state: &SessionState) -> Vec<LoadedToolkit> {
+    // STUB(0008): A3 reads the last snapshot of the live window. Fail closed: nothing is restored.
+    let _ = state;
+    Vec::new()
+}
 
 /// The turn the window ends in, when that turn has no `TurnEnd` (D84).
 pub(crate) fn open_turn(records: &[Record]) -> Option<TurnId> {

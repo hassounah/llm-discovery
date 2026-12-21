@@ -25,8 +25,8 @@ use tokio::time::Instant;
 use super::cap::{apply_cap, effective_cap, effective_timeout, fence_output};
 use super::fn_tool::TOOL_FAILED;
 use super::{
-    SourceTrust, Tool, ToolContext, ToolError, ToolExchange, ToolResult, ToolSet, ToolSource,
-    ToolTraits,
+    CallAdmission, SourceTrust, Tool, ToolContext, ToolError, ToolExchange, ToolResult, ToolSet,
+    ToolSource, ToolTraits,
 };
 use crate::agent::TurnContext;
 use crate::config::{AgentConfig, Notices, OutputCap, ToolExecution};
@@ -51,6 +51,9 @@ pub(crate) const MAX_SOURCE_TOOLS: usize = 128;
 
 /// The reason text of the approval floor (D78).
 const FLOOR_REASON: &str = "this tool requires approval";
+
+/// The reason of the ask that replaces a `Granted` that no live grant backs (D222).
+const STALE_GRANT_REASON: &str = "the earlier approval is no longer valid";
 
 /// Why a call that never started has no result.
 const STOPPED_BY_HOOK: &str = "the turn was stopped by a hook";
@@ -334,8 +337,19 @@ struct Job<'a, C> {
     call: ToolCall,
     run_arguments: serde_json::Value,
     decision: Decision,
+    /// How the call was admitted, and the grants that admitted it, for the tool's `ToolContext` (G1, D217).
+    admission: CallAdmission,
+    /// Releases a load reservation when the job is dropped unless `call()` consumed it (P-BE-H4). A2 and AP2
+    /// write it; it is empty until then.
+    #[allow(dead_code)] // STUB(0008): A2 sets it at `Admission::Run` construction
+    reservation: Option<ReservationGuard>,
     entry: &'a ToolEntry<C>,
 }
+
+/// The guard of a toolkit load reservation (D259, P-BE-H4): it gives the reserved schema room back on drop.
+/// STUB(0008): A2 writes it.
+#[allow(dead_code)]
+pub(crate) struct ReservationGuard;
 
 enum Admission<'a, C> {
     /// Finished without running.
@@ -514,6 +528,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             entries: Arc::new(entries),
             warnings,
             hidden,
+            toolkits: Vec::new(),
         }
     }
 
@@ -750,6 +765,11 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             return Admission::Done(unrun(call, DenyReason::ApprovalLimit));
         }
         let mut verdict = self.check(&call, &entry.spec, cx).await;
+        if matches!(verdict, Verdict::Granted { .. }) {
+            // STUB(0008): AP2 resolves a `Granted` by id and key against the live sets. Until then it is not
+            // trusted: it asks, as an `Ask` with no detail does.
+            verdict = Verdict::ask(STALE_GRANT_REASON);
+        }
         if floor {
             verdict = verdict.at_least(Verdict::ask(FLOOR_REASON));
         }
@@ -768,7 +788,10 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
                 };
                 match self.ask(approver, &call, &reason, entry, env).await {
                     Err(finished) => return Admission::Done(finished),
-                    Ok(ApprovalDecision::Approve) => decision = Decision::Approved,
+                    // STUB(0008): AP2 records the grants of `ApproveFor`. Until then it approves this call only.
+                    Ok(ApprovalDecision::Approve | ApprovalDecision::ApproveFor { .. }) => {
+                        decision = Decision::Approved;
+                    }
                     Ok(ApprovalDecision::ApproveWith { arguments, .. }) => {
                         // the policy sees the rewritten call; an `Ask` there counts as approved (D79)
                         let rewritten =
@@ -805,11 +828,14 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         if cx.cancel().is_cancelled() {
             return Admission::Done(unrun(call, DenyReason::policy(CANCELLED)));
         }
+        let admission = CallAdmission::new(decision.clone(), Vec::new());
         Admission::Run(Job {
             index,
             call,
             run_arguments,
             decision,
+            admission,
+            reservation: None,
             entry,
         })
     }
@@ -1007,6 +1033,8 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
             call,
             run_arguments,
             decision,
+            admission,
+            reservation: _reservation,
             entry,
         } = job;
         let cancel = env.cx.cancel();
@@ -1033,6 +1061,7 @@ impl<C: Send + Sync + 'static> ToolDispatcher<C> {
         )
         .with_usage_slot(Arc::clone(&usage))
         .with_turn_state(Arc::clone(env.state))
+        .with_admission(admission)
         .with_progress(Arc::new(move |update| {
             progress_sink.emit(AgentEvent::ToolUpdate {
                 call_id: progress_id.clone(),

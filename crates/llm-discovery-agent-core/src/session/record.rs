@@ -8,6 +8,7 @@ use crate::ids::{IdempotencyKey, Seq, SessionId, Timestamp, TurnId};
 use crate::outcome::{StopReason, UsageTotals};
 use crate::run::Provenance;
 use crate::skill::SkillName;
+use crate::toolkit::LoadedToolkit;
 
 /// How a stored message ended abnormally (D85, D92).
 #[non_exhaustive]
@@ -109,6 +110,14 @@ pub enum Record {
         kept_from: Seq,
         /// What it did.
         stats: CompactionStats,
+        /// The loaded toolkits at this point (D177). Absent for an agent with no toolkits and in files written
+        /// before toolkits. Read leniently: see `lenient_toolkits`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_toolkits"
+        )]
+        toolkits: Option<Vec<LoadedToolkit>>,
     },
     /// The end of a turn.
     #[non_exhaustive]
@@ -127,6 +136,14 @@ pub enum Record {
         /// Whether the end was written by recovery (D84).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         recovered: bool,
+        /// The loaded toolkits at the end of the turn (D177). Absent for an agent with no toolkits and in files
+        /// written before toolkits. Read leniently: see `lenient_toolkits`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_toolkits"
+        )]
+        toolkits: Option<Vec<LoadedToolkit>>,
     },
     /// Hides everything before it from the model (D87).
     #[non_exhaustive]
@@ -161,6 +178,36 @@ impl Record {
             | Self::Reset { at, .. } => *at,
         }
     }
+}
+
+/// The most loaded toolkits a record keeps.
+pub(crate) const MAX_RECORD_TOOLKITS: usize = 64;
+
+/// Reads the `toolkits` field of a record without ever failing the record (D177, P-SEC-M5). The field is data
+/// from a file, so it is not trusted: an entry that does not decode as a `LoadedToolkit` (a bad name, a wrong
+/// type) is dropped; the first occurrence of each name wins; at most 64 are kept. A value that is not a list
+/// reads as absent.
+fn lenient_toolkits<'de, D>(deserializer: D) -> Result<Option<Vec<LoadedToolkit>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let mut kept: Vec<LoadedToolkit> = Vec::new();
+    for item in items {
+        if kept.len() >= MAX_RECORD_TOOLKITS {
+            break;
+        }
+        let Ok(entry) = serde_json::from_value::<LoadedToolkit>(item) else {
+            continue;
+        };
+        if kept.iter().all(|seen| seen.name != entry.name) {
+            kept.push(entry);
+        }
+    }
+    Ok(Some(kept))
 }
 
 /// The `type` tags of the record kinds this version reads. A stored line with another tag is
@@ -207,6 +254,8 @@ pub enum NewRecord {
         kept_from: Seq,
         /// What it did.
         stats: CompactionStats,
+        /// The loaded toolkits, when the agent has toolkits.
+        toolkits: Option<Vec<LoadedToolkit>>,
     },
     /// The end of a turn.
     #[non_exhaustive]
@@ -219,6 +268,8 @@ pub enum NewRecord {
         usage: UsageTotals,
         /// Whether recovery wrote it.
         recovered: bool,
+        /// The loaded toolkits, when the agent has toolkits.
+        toolkits: Option<Vec<LoadedToolkit>>,
     },
     /// A reset.
     Reset,
@@ -257,6 +308,7 @@ impl NewRecord {
             stop,
             usage,
             recovered: false,
+            toolkits: None,
         }
     }
 
@@ -267,7 +319,18 @@ impl NewRecord {
             summary: summary.into(),
             kept_from,
             stats,
+            toolkits: None,
         }
+    }
+
+    /// Sets the loaded toolkits of a turn end or a compaction; other kinds are returned unchanged. `Some`, even
+    /// when empty, says the agent has toolkits and none is loaded.
+    #[must_use]
+    pub fn with_toolkits(mut self, loaded: Vec<LoadedToolkit>) -> Self {
+        if let Self::TurnEnd { toolkits, .. } | Self::Compaction { toolkits, .. } = &mut self {
+            *toolkits = Some(loaded);
+        }
+        self
     }
 
     /// Sets the provenance of a message record; other kinds are returned unchanged.
@@ -345,18 +408,21 @@ impl NewRecord {
                 summary,
                 kept_from,
                 stats,
+                toolkits,
             } => Record::Compaction {
                 seq,
                 at,
                 summary,
                 kept_from,
                 stats,
+                toolkits,
             },
             Self::TurnEnd {
                 turn,
                 stop,
                 usage,
                 recovered,
+                toolkits,
             } => Record::TurnEnd {
                 seq,
                 at,
@@ -364,6 +430,7 @@ impl NewRecord {
                 stop,
                 usage,
                 recovered,
+                toolkits,
             },
             Self::Reset => Record::Reset { seq, at },
         }
@@ -398,6 +465,13 @@ impl SessionState {
             usage: UsageTotals::new(),
             ..Self::default()
         }
+    }
+
+    /// The snapshot of loaded toolkits that the next turn restores (§3.8): the last `toolkits` field of a turn
+    /// end or compaction in the live window. Empty when there is none.
+    #[must_use]
+    pub fn loaded_toolkits(&self) -> Vec<LoadedToolkit> {
+        super::project::loaded_toolkits(self)
     }
 }
 
@@ -524,6 +598,7 @@ mod tests {
     use llm_discovery_client::{AiMessage, HumanMessage};
 
     use super::*;
+    use crate::ids::ToolkitName;
 
     fn at() -> Timestamp {
         Timestamp::from_millis(1_700_000_000_000)
@@ -531,6 +606,128 @@ mod tests {
 
     fn turn() -> TurnId {
         TurnId::from_string("t_1_1")
+    }
+
+    /// The `turn_end` record of 0.1.3, as a fixture type: it has no `toolkits` field and ignores what it does not
+    /// know, as a 0.1.3 reader does.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Record013 {
+        TurnEnd {
+            seq: u64,
+            at_ms: u64,
+            turn: String,
+            usage: UsageTotals,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    fn turn_end_json(toolkits: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "type": "turn_end", "seq": 9, "at_ms": 1, "turn": "t_1_1",
+            "stop": {"type": "completed"},
+            "usage": {"input_tokens": 3, "output_tokens": 4, "reasoning_tokens": 0, "model_calls": 1,
+                      "tool_calls": 0, "complete": true},
+            "toolkits": toolkits
+        })
+    }
+
+    mod rows {
+        use super::*;
+
+        /// S02: a turn end that carries `toolkits` is read by the 0.1.3 shape: it parses, with the same seq and
+        /// usage.
+        #[test]
+        fn s02_a_013_reader_parses_a_turn_end_with_toolkits() {
+            let ours = Record::TurnEnd {
+                seq: Seq(9),
+                at: at(),
+                turn: turn(),
+                stop: StopReason::Completed,
+                usage: UsageTotals::new(),
+                recovered: false,
+                toolkits: Some(vec![LoadedToolkit::new(ToolkitName::new("fs").unwrap())]),
+            };
+            let json = serde_json::to_value(&ours).unwrap();
+            assert_eq!(json["toolkits"][0]["name"], "fs");
+            let Record013::TurnEnd {
+                seq,
+                at_ms,
+                turn: t,
+                usage,
+            } = serde_json::from_value(json).unwrap()
+            else {
+                unreachable!("a turn end")
+            };
+            assert_eq!((seq, at_ms, t.as_str()), (9, 1_700_000_000_000, "t_1_1"));
+            assert_eq!(usage, UsageTotals::new());
+            // an agent with no toolkits writes the 0.1.3 bytes: no `toolkits` key
+            let plain = Record::TurnEnd {
+                seq: Seq(9),
+                at: at(),
+                turn: turn(),
+                stop: StopReason::Completed,
+                usage: UsageTotals::new(),
+                recovered: false,
+                toolkits: None,
+            };
+            assert!(
+                serde_json::to_value(&plain)
+                    .unwrap()
+                    .get("toolkits")
+                    .is_none()
+            );
+            assert!(matches!(
+                serde_json::from_value::<Record013>(serde_json::json!({"type": "x"})).unwrap(),
+                Record013::Other
+            ));
+        }
+
+        /// S03: the decoder keeps what is valid and never fails the record.
+        #[test]
+        fn s03_the_toolkits_decoder_is_lenient() {
+            let read = |value: serde_json::Value| -> Option<Vec<String>> {
+                let Record::TurnEnd { toolkits, .. } =
+                    serde_json::from_value(turn_end_json(value)).unwrap()
+                else {
+                    unreachable!("a turn end")
+                };
+                toolkits.map(|v| v.iter().map(|t| t.name.as_str().to_owned()).collect())
+            };
+            // a bad name and a value of the wrong type are dropped
+            assert_eq!(
+                read(serde_json::json!([{"name": "BAD"}, {"name": "fs"}, 7])),
+                Some(vec!["fs".to_owned()])
+            );
+            // the first occurrence of each name wins, in order
+            assert_eq!(
+                read(serde_json::json!([{"name": "fs"}, {"name": "fs"}, {"name": "git"}])),
+                Some(vec!["fs".to_owned(), "git".to_owned()])
+            );
+            // not a list: absent
+            assert_eq!(read(serde_json::json!("fs")), None);
+            assert_eq!(read(serde_json::Value::Null), None);
+            // an empty list is kept: the agent has toolkits and none is loaded
+            assert_eq!(read(serde_json::json!([])), Some(Vec::new()));
+        }
+
+        /// S03, cap: 10,000 valid distinct names keep 64, the record parses, and no line is skipped.
+        #[test]
+        fn s03_the_toolkits_decoder_keeps_at_most_64() {
+            let many: Vec<serde_json::Value> = (0..10_000)
+                .map(|i| serde_json::json!({"name": format!("k{i}")}))
+                .collect();
+            let record: Record =
+                serde_json::from_value(turn_end_json(serde_json::Value::Array(many))).unwrap();
+            let Record::TurnEnd { toolkits, .. } = record else {
+                unreachable!("a turn end")
+            };
+            let kept = toolkits.unwrap();
+            assert_eq!(kept.len(), MAX_RECORD_TOOLKITS);
+            assert_eq!(kept[0].name.as_str(), "k0");
+            assert_eq!(kept[63].name.as_str(), "k63");
+        }
     }
 
     fn message(skill: Option<&str>, key: Option<&str>, finish: Option<RecordFinish>) -> Record {
@@ -576,6 +773,7 @@ mod tests {
                 summary: "earlier".to_owned(),
                 kept_from: Seq(3),
                 stats: CompactionStats::new(4, 900, 200),
+                toolkits: None,
             },
             Record::TurnEnd {
                 seq: Seq(6),
@@ -584,6 +782,7 @@ mod tests {
                 stop: StopReason::Completed,
                 usage: UsageTotals::new(),
                 recovered: false,
+                toolkits: None,
             },
             Record::TurnEnd {
                 seq: Seq(7),
@@ -594,6 +793,7 @@ mod tests {
                 },
                 usage: UsageTotals::default(),
                 recovered: true,
+                toolkits: None,
             },
             Record::Reset {
                 seq: Seq(8),
@@ -630,6 +830,7 @@ mod tests {
             stop,
             usage: UsageTotals::new(),
             recovered: false,
+            toolkits: None,
         };
         vec![
             Record::Message {

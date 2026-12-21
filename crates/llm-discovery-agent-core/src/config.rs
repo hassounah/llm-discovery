@@ -11,6 +11,7 @@ use crate::outcome::StopReason;
 use crate::policy::ApprovalConfig;
 use crate::pool::FallbackPolicy;
 use crate::skill::SkillConfig;
+use crate::toolkit::ToolkitConfig;
 
 use crate::fence::Fence;
 
@@ -614,6 +615,8 @@ pub struct AgentConfig {
     pub consumer_stall_timeout: Duration,
     /// Skill options.
     pub skills: SkillConfig,
+    /// Toolkit options.
+    pub toolkits: ToolkitConfig,
     /// Every library-written text and fence.
     pub notices: Notices,
 }
@@ -779,6 +782,13 @@ impl AgentConfig {
         self
     }
 
+    /// Sets the toolkit options.
+    #[must_use]
+    pub fn with_toolkits(mut self, t: ToolkitConfig) -> Self {
+        self.toolkits = t;
+        self
+    }
+
     /// Sets the notices.
     #[must_use]
     pub fn with_notices(mut self, n: Notices) -> Self {
@@ -812,6 +822,7 @@ impl Default for AgentConfig {
             stream_buffer: StreamBuffer::default(),
             consumer_stall_timeout: Duration::from_secs(60),
             skills: SkillConfig::default(),
+            toolkits: ToolkitConfig::default(),
             notices: Notices::default(),
         }
     }
@@ -891,7 +902,8 @@ impl StopReplies {
 /// Every library-written text and fence, overridable (D81). A weaker text weakens the defence.
 ///
 /// Placeholders: `{name}` in `skill_stub`, `{tool}` in `catalogue_instruction` and `skill_stub`, `{remaining}`
-/// in `wrap_up`, `{name}` and `{available}` in `unknown_tool`, `{reason}` in `denied`.
+/// in `wrap_up`, `{name}` and `{available}` in `unknown_tool`, `{reason}` in `denied`. The toolkit texts have their
+/// own placeholders, named on each field.
 ///
 /// # Example
 ///
@@ -923,6 +935,29 @@ pub struct Notices {
     pub skill_stub: String,
     /// What the model sees for an unknown, hidden or gated tool (D26).
     pub unknown_tool: String,
+    /// The header line of the toolkits section (D181).
+    pub toolkit_header: String,
+    /// The instruction of the toolkits section when `find_tools` is not offered (D181). Placeholder: `{loader}`,
+    /// the loader tool's name.
+    pub toolkit_instruction: String,
+    /// The instruction of the toolkits section when `find_tools` is offered (D181, UX-L4). Placeholders:
+    /// `{loader}`, the loader tool's name, and `{search}`, the search tool's name.
+    pub toolkit_search_instruction: String,
+    /// What the model sees for a call to a tool of a toolkit that is not loaded (D181, D241). Placeholders:
+    /// `{name}`, the called tool, `{loader}`, the loader tool's name, and `{toolkit}`, the toolkit's name.
+    pub not_loaded: String,
+    /// What the model sees for a call to a tool of a toolkit that was loaded in this same step (UX-M3).
+    /// Placeholder: `{name}`, the called tool.
+    pub not_loaded_same_step: String,
+    /// The loader's answer when a toolkit does not fit the schema budget and another is loaded (D180).
+    /// Placeholder: `{name}`, the toolkit.
+    pub toolkit_over_budget: String,
+    /// The loader's answer when a toolkit does not fit the schema budget and nothing is loaded (UX-H5).
+    /// Placeholder: `{name}`, the toolkit.
+    pub toolkit_over_budget_empty: String,
+    /// What the model sees for an unknown tool when `find_tools` is offered (D181). Placeholders: `{name}`, the
+    /// called name, `{available}`, the offered tool names, and `{search}`, the search tool's name.
+    pub unknown_tool_search: String,
     /// What the model sees for a denied call (D26).
     pub denied: String,
     /// What the model sees for a call whose outcome is unknown (D84).
@@ -1019,6 +1054,62 @@ impl Notices {
         self
     }
 
+    /// Sets the toolkits section's header.
+    #[must_use]
+    pub fn with_toolkit_header(mut self, t: impl Into<String>) -> Self {
+        self.toolkit_header = t.into();
+        self
+    }
+
+    /// Sets the toolkits section's instruction (`{loader}`).
+    #[must_use]
+    pub fn with_toolkit_instruction(mut self, t: impl Into<String>) -> Self {
+        self.toolkit_instruction = t.into();
+        self
+    }
+
+    /// Sets the toolkits section's instruction when search is offered (`{loader}`, `{search}`).
+    #[must_use]
+    pub fn with_toolkit_search_instruction(mut self, t: impl Into<String>) -> Self {
+        self.toolkit_search_instruction = t.into();
+        self
+    }
+
+    /// Sets the not-loaded text (`{name}`, `{loader}`, `{toolkit}`).
+    #[must_use]
+    pub fn with_not_loaded(mut self, t: impl Into<String>) -> Self {
+        self.not_loaded = t.into();
+        self
+    }
+
+    /// Sets the same-step not-loaded text (`{name}`).
+    #[must_use]
+    pub fn with_not_loaded_same_step(mut self, t: impl Into<String>) -> Self {
+        self.not_loaded_same_step = t.into();
+        self
+    }
+
+    /// Sets the over-budget text (`{name}`).
+    #[must_use]
+    pub fn with_toolkit_over_budget(mut self, t: impl Into<String>) -> Self {
+        self.toolkit_over_budget = t.into();
+        self
+    }
+
+    /// Sets the over-budget text for an empty loaded set (`{name}`).
+    #[must_use]
+    pub fn with_toolkit_over_budget_empty(mut self, t: impl Into<String>) -> Self {
+        self.toolkit_over_budget_empty = t.into();
+        self
+    }
+
+    /// Sets the unknown-tool text when search is offered (`{name}`, `{available}`, `{search}`).
+    #[must_use]
+    pub fn with_unknown_tool_search(mut self, t: impl Into<String>) -> Self {
+        self.unknown_tool_search = t.into();
+        self
+    }
+
     /// Sets the denied text.
     #[must_use]
     pub fn with_denied(mut self, t: impl Into<String>) -> Self {
@@ -1095,6 +1186,29 @@ impl Default for Notices {
             catalogue_instruction: "Use {tool}(name=\"<skill-name>\") to load full instructions.".to_owned(),
             skill_stub: "[skill '{name}' was loaded in an earlier turn; call {tool} to use it again]".to_owned(),
             unknown_tool: "unknown tool '{name}'; available: {available}".to_owned(),
+            toolkit_header: "## Toolkits".to_owned(),
+            toolkit_instruction: "Tools are grouped in toolkits, and only the tools of loaded toolkits can be \
+                                  called. Load one with {loader}(name=\"<toolkit>\"); its tools are offered from \
+                                  your next step and stay loaded in later turns."
+                .to_owned(),
+            toolkit_search_instruction: "Tools are grouped in toolkits, and only the tools of loaded toolkits can \
+                                         be called. Find one with {search}(query=\"<words>\"), then load it with \
+                                         {loader}(name=\"<toolkit>\"). {search} also finds skills."
+                .to_owned(),
+            not_loaded: "tool '{name}' is not loaded; call {loader}(name=\"{toolkit}\") first, then call it in \
+                         your next step"
+                .to_owned(),
+            not_loaded_same_step: "tool '{name}' became available just now; call it again in your next step"
+                .to_owned(),
+            toolkit_over_budget: "toolkit {name} does not fit the tool space left for this model in this turn; \
+                                  continue with the loaded tools, or tell the user what you need"
+                .to_owned(),
+            toolkit_over_budget_empty: "toolkit {name} does not fit the tool space of this model; tell the user \
+                                        it cannot be used here"
+                .to_owned(),
+            unknown_tool_search: "unknown tool '{name}'; available: {available}; to find other tools, call \
+                                  {search}"
+                .to_owned(),
             denied: "this call was not allowed: {reason}".to_owned(),
             outcome_unknown: "this call was interrupted; it may have taken effect. Check before you repeat it."
                 .to_owned(),
@@ -1233,6 +1347,104 @@ mod tests {
     fn notices_texts_are_pinned() {
         let n = Notices::default();
         insta::assert_json_snapshot!("notices_default", n);
+    }
+
+    /// Each new text with the placeholders its default holds and its rustdoc must name (UX-L7).
+    const NEW_TEXTS: [(&str, &[&str]); 8] = [
+        ("toolkit_header", &[]),
+        ("toolkit_instruction", &["loader"]),
+        ("toolkit_search_instruction", &["loader", "search"]),
+        ("not_loaded", &["name", "loader", "toolkit"]),
+        ("not_loaded_same_step", &["name"]),
+        ("toolkit_over_budget", &["name"]),
+        ("toolkit_over_budget_empty", &["name"]),
+        ("unknown_tool_search", &["name", "available", "search"]),
+    ];
+
+    fn placeholders(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('{') {
+            let Some(len) = rest[open..].find('}') else {
+                break;
+            };
+            let name = rest[open + 1..open + len].to_owned();
+            if !found.contains(&name) {
+                found.push(name);
+            }
+            rest = &rest[open + len + 1..];
+        }
+        found.sort();
+        found
+    }
+
+    mod rows {
+        use super::*;
+
+        // N04: a snapshot of every new notice with one rendered example per placeholder, and a source check that
+        // each placeholder is named in the field's rustdoc.
+        #[test]
+        fn n04_new_notices_are_pinned_and_their_placeholders_are_documented() {
+            let notices = serde_json::to_value(Notices::default()).unwrap();
+            let mut pinned = serde_json::Map::new();
+            for (field, expected) in NEW_TEXTS {
+                let text = notices[field].as_str().unwrap().to_owned();
+                let mut expected: Vec<String> = expected.iter().map(|p| (*p).to_owned()).collect();
+                expected.sort();
+                assert_eq!(placeholders(&text), expected, "{field}");
+
+                let source = include_str!("config.rs");
+                let declaration = format!("    pub {field}: String,");
+                let at = source
+                    .find(&declaration)
+                    .unwrap_or_else(|| panic!("{field}"));
+                let doc: String = source[..at]
+                    .lines()
+                    .rev()
+                    .take_while(|line| line.trim_start().starts_with("///"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for name in &expected {
+                    assert!(
+                        doc.contains(&format!("`{{{name}}}`")),
+                        "{field}: rustdoc names {{{name}}}"
+                    );
+                }
+
+                let mut rendered = text.clone();
+                for name in &expected {
+                    rendered = rendered.replace(&format!("{{{name}}}"), &format!("<{name}>"));
+                }
+                pinned.insert(field.to_owned(), serde_json::Value::String(rendered));
+            }
+            insta::assert_json_snapshot!("n04_new_notices", pinned);
+        }
+
+        #[test]
+        fn n04_the_new_notice_setters_set_their_field() {
+            let n = Notices::default()
+                .with_toolkit_header("h")
+                .with_toolkit_instruction("i")
+                .with_toolkit_search_instruction("s")
+                .with_not_loaded("n")
+                .with_not_loaded_same_step("ns")
+                .with_toolkit_over_budget("o")
+                .with_toolkit_over_budget_empty("oe")
+                .with_unknown_tool_search("u");
+            let texts = [
+                &n.toolkit_header,
+                &n.toolkit_instruction,
+                &n.toolkit_search_instruction,
+                &n.not_loaded,
+                &n.not_loaded_same_step,
+                &n.toolkit_over_budget,
+                &n.toolkit_over_budget_empty,
+                &n.unknown_tool_search,
+            ];
+            assert_eq!(texts, ["h", "i", "s", "n", "ns", "o", "oe", "u"]);
+            let c = AgentConfig::default().with_toolkits(ToolkitConfig::new().with_max_loaded(9));
+            assert_eq!(c.toolkits.max_loaded, 9);
+        }
     }
 
     #[test]

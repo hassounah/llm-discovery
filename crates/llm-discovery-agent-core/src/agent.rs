@@ -17,9 +17,12 @@ use crate::context::{ContextBudget, FixedCost, WindowSource};
 use crate::context::{ContextManager, PromptSource, TokenCounter};
 use crate::dispatch::Dispatcher;
 use crate::error::{AgentError, ConfigError};
-use crate::ids::{NameError, NameKind, SessionId, ToolName, TurnId};
+use crate::ids::{NameError, NameKind, SessionId, ToolName, ToolkitName, TurnId};
 use crate::obs::{self, Unbounded};
-use crate::policy::{AllowAll, Approver, Hook, ToolPolicy};
+use crate::policy::{
+    AllowAll, Approver, Grant, GrantId, GrantImport, GrantSink, GrantSinkError, GrantState,
+    GrantsView, Hook, StandingGrants, ToolPolicy,
+};
 use crate::pool::{ModelPool, ModelRequirements};
 use crate::redact::Redactor;
 use crate::run::turn::{self, ChildSetup, TurnSetup};
@@ -30,6 +33,7 @@ use crate::skill::{
 };
 use crate::tool::dispatcher::ToolDispatcher;
 use crate::tool::{Tool, ToolSet};
+use crate::toolkit::{CatalogueSearch, Toolkit, ToolkitCost};
 #[cfg(feature = "context")]
 use llm_discovery_client::ChatRequest;
 
@@ -158,7 +162,14 @@ struct TurnInner<C> {
     active_skills: Vec<(SkillName, SkillTrust)>,
     /// The parent's approver, for a child turn that inherits it (D107).
     inherited_approver: Option<Arc<dyn Approver<C>>>,
+    /// Reads the live grants (D246). `None` is an empty view.
+    grants: Option<GrantsSource>,
+    /// The toolkits loaded now, in load order (D177).
+    loaded_toolkits: Vec<ToolkitName>,
 }
+
+/// Reads the live grants for `TurnContext::grants`. Set by the loop; a context built any other way has none.
+pub(crate) type GrantsSource = Arc<dyn Fn() -> GrantsView + Send + Sync>;
 
 /// What the seams see. Cheap to clone (an `Arc`).
 pub struct TurnContext<C = ()> {
@@ -192,6 +203,8 @@ impl<C> TurnContext<C> {
                 depth: 0,
                 active_skills: Vec::new(),
                 inherited_approver: None,
+                grants: None,
+                loaded_toolkits: Vec::new(),
             }),
         }
     }
@@ -212,6 +225,8 @@ impl<C> TurnContext<C> {
                 depth: shared.depth,
                 active_skills: shared.active_skills.clone(),
                 inherited_approver: shared.inherited_approver.clone(),
+                grants: shared.grants.clone(),
+                loaded_toolkits: shared.loaded_toolkits.clone(),
             },
         };
         f(&mut inner);
@@ -284,6 +299,37 @@ impl<C> TurnContext<C> {
     #[must_use]
     pub(crate) fn with_active_skills(self, skills: Vec<(SkillName, SkillTrust)>) -> Self {
         self.edit(|i| i.active_skills = skills)
+    }
+
+    /// Sets where the live grants are read from (D246).
+    #[must_use]
+    #[allow(dead_code)] // STUB(0008): AP2 calls it when the loop builds the turn context
+    pub(crate) fn with_grants_source(self, source: GrantsSource) -> Self {
+        self.edit(|i| i.grants = Some(source))
+    }
+
+    /// Sets the loaded toolkits.
+    #[must_use]
+    #[allow(dead_code)] // STUB(0008): A2 calls it when the loop builds the turn context
+    pub(crate) fn with_loaded_toolkits(self, names: Vec<ToolkitName>) -> Self {
+        self.edit(|i| i.loaded_toolkits = names)
+    }
+
+    /// The live grants, read at each call: the standing set, this `Session` object's set and this turn's set. A
+    /// `GrantsView` already obtained is a snapshot and does not change (D246).
+    #[must_use]
+    pub fn grants(&self) -> GrantsView {
+        // a context the loop did not build has no source: an empty view. AP2 sets the source in the loop.
+        self.inner
+            .grants
+            .as_ref()
+            .map_or_else(GrantsView::default, |source| source())
+    }
+
+    /// The toolkits loaded now, in load order.
+    #[must_use]
+    pub fn loaded_toolkits(&self) -> &[ToolkitName] {
+        &self.inner.loaded_toolkits
     }
 
     /// The app's value.
@@ -379,7 +425,31 @@ pub(crate) struct AgentInner<C> {
     pub(crate) requirements: ModelRequirements,
     pub(crate) redactor: Arc<Redactor>,
     pub(crate) redact_content: bool,
+    /// The registered toolkits, in registration order (D171).
+    pub(crate) toolkits: Vec<Toolkit<C>>,
+    /// The app's catalogue search, when it set one (D184).
+    pub(crate) catalogue_search: Option<Arc<dyn CatalogueSearch<C>>>,
+    /// The grant state: the standing set, the sink, the mode and the id counter (P-SEC-H1).
+    pub(crate) grants: Arc<GrantState>,
+    /// Runs at every turn start with the session store's location; fails closed (P-SEC-M2).
+    pub(crate) turn_start: Option<TurnStartHook>,
 }
+
+/// What the turn-start hook reports when it cannot protect a location. The fs toolkit then refuses every write
+/// (P-SEC-M2). The text names no path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FsProtectError(pub(crate) &'static str);
+
+impl std::fmt::Display for FsProtectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Called at every turn start with the session store's location (`None` for a store with none). An `Err` makes
+/// the fs tools refuse every write for the agent: the hook fails closed (P-SEC-M2).
+pub(crate) type TurnStartHook =
+    Arc<dyn Fn(Option<&std::path::Path>) -> Result<(), FsProtectError> + Send + Sync>;
 
 /// A configured agent: cheap to clone, shares everything.
 pub struct Agent<C = ()> {
@@ -518,6 +588,73 @@ impl<C: Send + Sync + 'static> Agent<C> {
     pub fn requirements(&self) -> &ModelRequirements {
         &self.inner.requirements
     }
+
+    /// The schema cost of each registered toolkit for the default model slot (UX-H5, D257). Empty until A1 and
+    /// A2 count the schemas.
+    #[must_use]
+    pub fn toolkit_costs(&self) -> Vec<ToolkitCost> {
+        // STUB(0008): A1 writes the count. Fail closed: an empty list.
+        Vec::new()
+    }
+
+    /// The live standing (Always) grants, oldest first.
+    #[must_use]
+    pub fn standing_grants(&self) -> Vec<Grant> {
+        self.inner.grants.standing_grants()
+    }
+
+    /// What `AgentBuilder::grants` imported at build: the grants held and the ones refused, with a reason.
+    #[must_use]
+    pub fn standing_import(&self) -> &GrantImport {
+        self.inner.grants.standing_import()
+    }
+
+    /// Session-scope grants for one `Session` object, from the app's own store. Call it after opening or
+    /// creating the session, before its first turn. Each goes through the strict rules and the owning policy's
+    /// `accept_grant`, and gets a fresh id (D244, D247). Under `StandingGrants::PerSession` it also accepts the
+    /// user's Always grants for this session.
+    pub fn seed_session_grants(
+        &self,
+        session: &Session,
+        grants: impl IntoIterator<Item = Grant>,
+    ) -> GrantImport {
+        self.inner
+            .grants
+            .import_session(&self.inner.policy, session, grants.into_iter().collect())
+    }
+
+    /// Removes a standing grant at once, even during a busy turn, then awaits the sink's `revoke` under
+    /// `sink_timeout`. `Ok(false)` means there is no such live grant.
+    ///
+    /// # Errors
+    ///
+    /// The sink's error. The grant is gone from memory either way.
+    pub async fn revoke_standing(&self, id: GrantId) -> Result<bool, GrantSinkError> {
+        self.inner.grants.revoke_standing(id).await
+    }
+
+    /// Removes a Session grant of `session` at once, then awaits the sink's `revoke`. `Ok(false)`: no such live
+    /// grant.
+    ///
+    /// # Errors
+    ///
+    /// The sink's error. The grant is gone from memory either way.
+    pub async fn revoke_session_grant(
+        &self,
+        session: &Session,
+        id: GrantId,
+    ) -> Result<bool, GrantSinkError> {
+        self.inner.grants.revoke_session_grant(session, id).await
+    }
+
+    /// Removes every Session grant of `session`, and returns how many there were.
+    ///
+    /// # Errors
+    ///
+    /// The first sink error. The grants are gone from memory either way.
+    pub async fn clear_session_grants(&self, session: &Session) -> Result<usize, GrantSinkError> {
+        self.inner.grants.clear_session_grants(session).await
+    }
 }
 
 impl<C> std::fmt::Debug for Agent<C> {
@@ -565,6 +702,12 @@ pub struct AgentBuilder<C = ()> {
     requirements: ModelRequirements,
     secrets: Vec<String>,
     redactor: Option<Arc<Redactor>>,
+    toolkits: Vec<Toolkit<C>>,
+    catalogue_search: Option<Arc<dyn CatalogueSearch<C>>>,
+    grant_sink: Option<Arc<dyn GrantSink>>,
+    grant_seeds: Vec<Grant>,
+    standing_mode: StandingGrants,
+    turn_start: Option<TurnStartHook>,
 }
 
 /// What the shortcut setters of the builder ask for. They are kept apart from the configuration and applied over
@@ -638,6 +781,12 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
             requirements: ModelRequirements::default(),
             secrets: Vec::new(),
             redactor: None,
+            toolkits: Vec::new(),
+            catalogue_search: None,
+            grant_sink: None,
+            grant_seeds: Vec::new(),
+            standing_mode: StandingGrants::default(),
+            turn_start: None,
         }
     }
 
@@ -695,6 +844,59 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
     #[must_use]
     pub fn policy(mut self, p: impl ToolPolicy<C> + 'static) -> Self {
         self.policy = Some(Arc::new(p));
+        self
+    }
+
+    /// Registers a toolkit (D171). The model loads it on demand; until it does, its tools are neither offered nor
+    /// callable. Repeatable. STUB(0008): A1 makes `build()` check the toolkit (names, tool count, a clash with
+    /// another tool or toolkit, `PolicyMissing`); until then it is not checked.
+    #[must_use]
+    pub fn toolkit(mut self, kit: Toolkit<C>) -> Self {
+        self.toolkits.push(kit);
+        self
+    }
+
+    /// Sets the catalogue search that `find_tools` uses; the default is [`WordMatch`](crate::WordMatch) (D184).
+    #[must_use]
+    pub fn catalogue_search(mut self, s: impl CatalogueSearch<C> + 'static) -> Self {
+        self.catalogue_search = Some(Arc::new(s));
+        self
+    }
+
+    /// Registers the fs toolkit and wraps the policy in the toolkit's own (D255): the policy set so far, or
+    /// `AllowAll`, becomes its fallback. Call it after `policy(..)`: a policy set afterwards replaces the wrap,
+    /// and `build()` then fails with `ToolkitError::PolicyMissing`.
+    #[cfg(feature = "fs-tools")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fs-tools")))]
+    #[must_use]
+    pub fn fs_tools(mut self, access: crate::fs_tools::FsAccess) -> Self {
+        // STUB(0008): B4 adds the session-store protection hook. The tools and the policy refuse until then.
+        let fallback: Arc<dyn ToolPolicy<C>> =
+            self.policy.take().unwrap_or_else(|| Arc::new(AllowAll));
+        self.policy = Some(Arc::new(access.policy().with_fallback(fallback)));
+        self.toolkit(access.toolkit())
+    }
+
+    /// Sets the sink that receives every Session and Always grant and every revoke (D245). Without one,
+    /// `Always` is not offered.
+    #[must_use]
+    pub fn grant_sink(mut self, sink: impl GrantSink + 'static) -> Self {
+        self.grant_sink = Some(Arc::new(sink));
+        self
+    }
+
+    /// Standing (Always) grants from the app's own store, validated at `build()`. Never a build error: a refusal
+    /// is in [`Agent::standing_import`] (D244). Repeatable.
+    #[must_use]
+    pub fn grants(mut self, standing: impl IntoIterator<Item = Grant>) -> Self {
+        self.grant_seeds.extend(standing);
+        self
+    }
+
+    /// Where Always grants are held; the default is one set for the agent (D269).
+    #[must_use]
+    pub fn standing_grants_mode(mut self, mode: StandingGrants) -> Self {
+        self.standing_mode = mode;
         self
     }
 
@@ -891,6 +1093,17 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         }
         let skill_selector = self.skill_selector.unwrap_or_else(|| Arc::new(SelectAll));
         let policy = self.policy.unwrap_or_else(|| Arc::new(AllowAll));
+        let registered_names: Vec<ToolkitName> =
+            self.toolkits.iter().map(|kit| kit.name().clone()).collect();
+        let (standing, import) =
+            crate::policy::grant::import_standing(&policy, &registered_names, self.grant_seeds);
+        let grants = Arc::new(GrantState::new(
+            self.grant_sink,
+            self.standing_mode,
+            standing,
+            import,
+            registered_names,
+        ));
         let context = default_context(self.context, self.without_context);
         #[cfg(feature = "context")]
         check_windows(&self.pool, context.as_ref())?;
@@ -926,6 +1139,10 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
                 requirements: self.requirements,
                 redactor,
                 redact_content: self.redact_content,
+                toolkits: self.toolkits,
+                catalogue_search: self.catalogue_search,
+                grants,
+                turn_start: self.turn_start,
             }),
         })
     }

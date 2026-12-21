@@ -799,6 +799,15 @@ const OBS_PARAM_TYPES: &[&str] = &[
     "Recount",
     "SummaryCause",
     "FallbackCall",
+    // 0008: toolkit and grant lines. `GrantKey` holds a value that is free text; the functions that take it log
+    // its owner and kind only, which `GrantKey::new` restricts to a fixed pattern.
+    "ToolkitName",
+    "LoadVia",
+    "UnloadReason",
+    "ToolkitDropReason",
+    "GrantScope",
+    "GrantKey",
+    "RevokeReason",
 ];
 
 /// `code` with every `#[cfg(test)]` item blanked out (newlines kept, so line numbers hold): the attribute and the

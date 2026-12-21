@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{File, Metadata, TryLockError};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -375,6 +375,12 @@ impl FileStore {
         }
     }
 
+    /// The directory that holds the session files.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        self.inner.root.path()
+    }
+
     /// The sessions that exist, found from their `.head` files, in id order. A removed session is left out.
     ///
     /// # Errors
@@ -455,6 +461,10 @@ impl HistoryStore for FileStore {
             })
             .await
         })
+    }
+
+    fn location(&self) -> Option<&Path> {
+        Some(self.dir())
     }
 
     fn lock<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<StoreLock, StoreError>> {
@@ -1003,6 +1013,26 @@ mod tests {
 
     use super::*;
     use crate::ids::TurnId;
+
+    mod rows {
+        use super::*;
+
+        /// N02: a store reports where its files are, and an `Arc` of it forwards the answer.
+        #[test]
+        fn n02_an_arc_of_a_file_store_forwards_its_location() {
+            let dir = tempfile::tempdir().unwrap();
+            let sessions = dir.path().join("sessions");
+            let store = FileStore::builder(&sessions).build().unwrap();
+            let dir = store.dir().to_path_buf();
+            assert!(dir.ends_with("sessions"), "{dir:?}");
+            assert_eq!(HistoryStore::location(&store), Some(dir.as_path()));
+            let shared = Arc::new(store);
+            assert_eq!(HistoryStore::location(&shared), Some(dir.as_path()));
+            let erased: Arc<dyn HistoryStore> = shared;
+            assert_eq!(erased.location(), Some(dir.as_path()));
+            assert_eq!(crate::session::MemoryStore::new().location(), None);
+        }
+    }
 
     /// The cached writer is dropped when the head names another incarnation, even though the generation, the
     /// file and its size are all as the writer left them. This is what finds a removed and created again

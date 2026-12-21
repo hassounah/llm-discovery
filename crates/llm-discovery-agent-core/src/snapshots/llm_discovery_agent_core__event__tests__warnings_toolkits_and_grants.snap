@@ -1,0 +1,62 @@
+---
+source: crates/llm-discovery-agent-core/src/event.rs
+expression: redacted
+---
+[
+  {
+    "budget": 600,
+    "name": "fs",
+    "tokens": 900,
+    "type": "toolkit_too_large"
+  },
+  {
+    "budget": 2048,
+    "tokens": 3000,
+    "type": "tool_budget_exceeded"
+  },
+  {
+    "reason": "down",
+    "type": "catalogue_search_failed"
+  },
+  {
+    "name": "fs",
+    "reason": "needs_approval",
+    "type": "toolkit_dropped"
+  },
+  {
+    "name": "fs",
+    "reason": "over_budget",
+    "type": "toolkit_dormant"
+  },
+  {
+    "record": 7,
+    "type": "snapshot_dropped"
+  },
+  {
+    "approval_id": "<approval id>",
+    "scope": "always",
+    "type": "grant_scope_refused"
+  },
+  {
+    "approval_id": "<approval id>",
+    "reason": "disk full",
+    "type": "grant_not_saved"
+  },
+  {
+    "id": 3,
+    "reason": "disk full",
+    "type": "grant_not_revoked"
+  },
+  {
+    "reason": "cap",
+    "type": "grant_dropped"
+  },
+  {
+    "reason": "scope",
+    "type": "grant_refused"
+  },
+  {
+    "reason": "agent key",
+    "type": "detail_refused"
+  }
+]

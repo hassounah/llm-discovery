@@ -9,12 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::{CatalogueTrim, FitReport, TokenEstimate};
 use crate::error::{AgentError, cap_multiline};
-use crate::ids::{SessionId, ToolName, TurnId};
+use crate::ids::{ApprovalId, Seq, SessionId, ToolName, ToolkitName, TurnId};
 use crate::outcome::{ModelFailure, RunOutcome, Step};
-use crate::policy::ApprovalRequest;
+use crate::policy::{ApprovalRequest, Grant, GrantId, GrantScope};
 use crate::session::LoadReport;
 use crate::skill::{SkillName, SkillTrust};
 use crate::tool::ToolExchange;
+use crate::toolkit::{DormantReason, LoadVia, ToolkitDropReason, UnloadReason};
 
 /// The longest tool progress note, in bytes (D85).
 pub const MAX_NOTE_BYTES: usize = 2_048;
@@ -173,6 +174,95 @@ pub enum Warning {
         /// The record's origin.
         origin: String,
     },
+    /// A toolkit's schemas cost more than the room left, so it is not catalogued this turn (D180).
+    #[non_exhaustive]
+    ToolkitTooLarge {
+        /// The toolkit.
+        name: ToolkitName,
+        /// Its cost in tokens.
+        tokens: u64,
+        /// The room it would need to fit in.
+        budget: u64,
+    },
+    /// The base and meta tools alone are over the schema budget (D180).
+    #[non_exhaustive]
+    ToolBudgetExceeded {
+        /// What they cost.
+        tokens: u64,
+        /// The effective budget.
+        budget: u64,
+    },
+    /// A custom catalogue search failed; the built-in matcher answered (D184).
+    #[non_exhaustive]
+    CatalogueSearchFailed {
+        /// Why.
+        reason: String,
+    },
+    /// A saved toolkit was removed from the loaded set at restore (D270).
+    #[non_exhaustive]
+    ToolkitDropped {
+        /// The toolkit.
+        name: ToolkitName,
+        /// Why.
+        reason: ToolkitDropReason,
+    },
+    /// A saved toolkit is kept but not offered this turn (D261).
+    #[non_exhaustive]
+    ToolkitDormant {
+        /// The toolkit.
+        name: ToolkitName,
+        /// Why.
+        reason: DormantReason,
+    },
+    /// A record was written without its optional toolkit and scope data, because it was over the size cap
+    /// (D254).
+    #[non_exhaustive]
+    SnapshotDropped {
+        /// The record's sequence number.
+        record: Seq,
+    },
+    /// An approver chose a scope that was not offered; the call was approved for this call only (D213).
+    #[non_exhaustive]
+    GrantScopeRefused {
+        /// The approval.
+        approval_id: ApprovalId,
+        /// The scope that was asked for.
+        scope: GrantScope,
+    },
+    /// The app's grant sink did not save a grant; it is held for a narrower scope (D216).
+    #[non_exhaustive]
+    GrantNotSaved {
+        /// The approval.
+        approval_id: ApprovalId,
+        /// Why.
+        reason: String,
+    },
+    /// The app's grant sink did not accept a revoke (D245).
+    #[non_exhaustive]
+    GrantNotRevoked {
+        /// The grant.
+        id: GrantId,
+        /// Why.
+        reason: String,
+    },
+    /// The oldest grant of a scope was dropped at its cap (D211).
+    #[non_exhaustive]
+    GrantDropped {
+        /// Why.
+        reason: String,
+    },
+    /// A grant seeded with the turn input was refused (D244).
+    #[non_exhaustive]
+    GrantRefused {
+        /// Why.
+        reason: String,
+    },
+    /// A policy's ask detail was dropped at admission and the ask went on as a string ask (D242).
+    #[non_exhaustive]
+    DetailRefused {
+        /// Why.
+        reason: String,
+    },
 }
 
 fn clean(text: &str) -> String {
@@ -289,6 +379,109 @@ impl Warning {
             origin: clean(origin),
         }
     }
+
+    /// `ToolkitTooLarge`.
+    #[must_use]
+    pub fn toolkit_too_large(name: ToolkitName, tokens: u64, budget: u64) -> Self {
+        Self::ToolkitTooLarge {
+            name,
+            tokens,
+            budget,
+        }
+    }
+
+    /// `ToolBudgetExceeded`.
+    #[must_use]
+    pub fn tool_budget_exceeded(tokens: u64, budget: u64) -> Self {
+        Self::ToolBudgetExceeded { tokens, budget }
+    }
+
+    /// `CatalogueSearchFailed`, with the reason sanitized.
+    #[must_use]
+    pub fn catalogue_search_failed(reason: &str) -> Self {
+        Self::CatalogueSearchFailed {
+            reason: clean(reason),
+        }
+    }
+
+    /// `ToolkitDropped`.
+    #[must_use]
+    pub fn toolkit_dropped(name: ToolkitName, reason: ToolkitDropReason) -> Self {
+        Self::ToolkitDropped { name, reason }
+    }
+
+    /// `ToolkitDormant`.
+    #[must_use]
+    pub fn toolkit_dormant(name: ToolkitName, reason: DormantReason) -> Self {
+        Self::ToolkitDormant { name, reason }
+    }
+
+    /// `SnapshotDropped`.
+    #[must_use]
+    pub fn snapshot_dropped(record: Seq) -> Self {
+        Self::SnapshotDropped { record }
+    }
+
+    /// `GrantScopeRefused`.
+    #[must_use]
+    pub fn grant_scope_refused(approval_id: ApprovalId, scope: GrantScope) -> Self {
+        Self::GrantScopeRefused { approval_id, scope }
+    }
+
+    /// `GrantNotSaved`, with the reason sanitized.
+    #[must_use]
+    pub fn grant_not_saved(approval_id: ApprovalId, reason: &str) -> Self {
+        Self::GrantNotSaved {
+            approval_id,
+            reason: clean(reason),
+        }
+    }
+
+    /// `GrantNotRevoked`, with the reason sanitized.
+    #[must_use]
+    pub fn grant_not_revoked(id: GrantId, reason: &str) -> Self {
+        Self::GrantNotRevoked {
+            id,
+            reason: clean(reason),
+        }
+    }
+
+    /// `GrantDropped`, with the reason sanitized.
+    #[must_use]
+    pub fn grant_dropped(reason: &str) -> Self {
+        Self::GrantDropped {
+            reason: clean(reason),
+        }
+    }
+
+    /// `GrantRefused`, with the reason sanitized.
+    #[must_use]
+    pub fn grant_refused(reason: &str) -> Self {
+        Self::GrantRefused {
+            reason: clean(reason),
+        }
+    }
+
+    /// `DetailRefused`, with the reason sanitized.
+    #[must_use]
+    pub fn detail_refused(reason: &str) -> Self {
+        Self::DetailRefused {
+            reason: clean(reason),
+        }
+    }
+}
+
+/// Why a Session or Always grant was removed (D223).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeReason {
+    /// The app or a person revoked it.
+    Revoked,
+    /// The oldest grant of its scope was dropped at the cap.
+    Cap,
+    /// A wider approval of a changed tool definition replaced it (D252).
+    Rekeyed,
 }
 
 /// Progress of a running tool (D102).
@@ -402,6 +595,10 @@ pub enum AgentEvent {
         update: ToolProgress,
     },
     /// A tool call ended.
+    ///
+    /// Key on the exchange's `decision`, not on the shape of its result. A call to a tool of a toolkit that is
+    /// not loaded has the decision `Denied` with a `Policy` reason, and its result is a failure that holds the
+    /// text alone, so the model does not read "load it first" as a permission refusal.
     ToolFinished(ToolExchange),
     /// A skill body was loaded (D71).
     #[non_exhaustive]
@@ -414,6 +611,48 @@ pub enum AgentEvent {
         reload: bool,
         /// The skill's trust.
         trust: SkillTrust,
+    },
+    /// A toolkit was loaded (D175). `tokens` is its schema cost and `budget` the effective budget, so one log
+    /// line is enough to tune from (UX-H5).
+    #[non_exhaustive]
+    ToolkitLoaded {
+        /// The toolkit.
+        name: ToolkitName,
+        /// The loader call, when the model made one.
+        call_id: Option<String>,
+        /// How it came to be loaded.
+        via: LoadVia,
+        /// Its schema cost in tokens.
+        tokens: u64,
+        /// The effective schema budget.
+        budget: u64,
+    },
+    /// Toolkits left the loaded set at a turn boundary (D178).
+    #[non_exhaustive]
+    ToolkitsUnloaded {
+        /// The toolkits.
+        names: Vec<ToolkitName>,
+        /// Why.
+        reason: UnloadReason,
+    },
+    /// A grant was recorded (D223). `saved` is false only after a sink failure; it is true for Once and Turn,
+    /// which have no sink call.
+    #[non_exhaustive]
+    GrantRecorded {
+        /// The grant.
+        grant: Grant,
+        /// Whether the app's sink saved it, where it has a sink call.
+        saved: bool,
+    },
+    /// A Session or Always grant was removed (D223).
+    #[non_exhaustive]
+    GrantRevoked {
+        /// The grant.
+        grant: Grant,
+        /// Why.
+        reason: RevokeReason,
+        /// Whether the app's sink accepted the revoke.
+        saved: bool,
     },
     /// The context was fitted and a stage did work.
     ContextFitted(FitReport),
@@ -549,6 +788,45 @@ mod tests {
             );
         }
         insta::assert_json_snapshot!("warnings", warnings);
+    }
+
+    #[test]
+    fn the_toolkit_and_grant_warnings_round_trip_with_snake_case_tags() {
+        let kit = || ToolkitName::new("fs").unwrap();
+        let approval = || ApprovalId::generate();
+        let warnings = vec![
+            Warning::toolkit_too_large(kit(), 900, 600),
+            Warning::tool_budget_exceeded(3000, 2048),
+            Warning::catalogue_search_failed("down"),
+            Warning::toolkit_dropped(kit(), ToolkitDropReason::NeedsApproval),
+            Warning::toolkit_dormant(kit(), DormantReason::OverBudget),
+            Warning::snapshot_dropped(Seq(7)),
+            Warning::grant_scope_refused(approval(), GrantScope::Always),
+            Warning::grant_not_saved(approval(), "disk full"),
+            Warning::grant_not_revoked(GrantId::new(3), "disk full"),
+            Warning::grant_dropped("cap"),
+            Warning::grant_refused("scope"),
+            Warning::detail_refused("agent key"),
+        ];
+        for warning in &warnings {
+            let json = serde_json::to_string(warning).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<Warning>(&json).unwrap(),
+                warning,
+                "{json}"
+            );
+        }
+        let redacted: Vec<serde_json::Value> = warnings
+            .iter()
+            .map(|w| {
+                let mut value = serde_json::to_value(w).unwrap();
+                if let Some(id) = value.get_mut("approval_id") {
+                    *id = serde_json::Value::String("<approval id>".to_owned());
+                }
+                value
+            })
+            .collect();
+        insta::assert_json_snapshot!("warnings_toolkits_and_grants", redacted);
     }
 
     #[test]

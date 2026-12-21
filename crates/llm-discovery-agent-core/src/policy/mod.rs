@@ -2,6 +2,8 @@
 //! approval flow in dispatch is step 2.3.
 
 mod approval;
+mod detail;
+pub(crate) mod grant;
 mod hook;
 
 use std::sync::Arc;
@@ -10,17 +12,24 @@ pub use approval::{
     ApprovalConfig, ApprovalDecision, ApprovalRequest, Approver, ApproverFn, Decision, DenyReason,
     RepeatDenied,
 };
+pub use detail::{AskDetail, DetailError, Severity, Subject, SubjectAction, SubjectKind};
+pub(crate) use grant::GrantState;
+pub use grant::{
+    Grant, GrantId, GrantImport, GrantKey, GrantRefusal, GrantScope, GrantSink, GrantSinkError,
+    GrantsView, RefusedGrant, SinkContext, StandingGrants,
+};
 pub use hook::{Checkpoint, Hook, HookAction};
 
 use llm_discovery_client::{ToolCall, ToolSpec};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::TurnContext;
-use crate::ids::BoxFuture;
+use crate::ids::{BoxFuture, ToolkitName};
 use crate::skill::{Skill, SkillTrust};
 use crate::tool::ToolTraits;
+use crate::toolkit::ToolkitInfo;
 
-/// What a policy says about one call. Ordered `Allow < Ask < Deny` (D78).
+/// What a policy says about one call. Ordered `Allow < Granted < Ask < Deny` (D78).
 ///
 /// # Example
 ///
@@ -36,11 +45,24 @@ use crate::tool::ToolTraits;
 pub enum Verdict {
     /// Run the call.
     Allow,
+    /// Run the call because a live grant covers it. Made by [`Verdict::granted`]. The dispatcher accepts it only
+    /// when a live grant has this id and this key (D247, D222); otherwise it asks, with no detail.
+    #[non_exhaustive]
+    Granted {
+        /// The grant.
+        grant: GrantId,
+        /// The key the policy looked it up under.
+        key: GrantKey,
+    },
     /// Ask the approver first.
     #[non_exhaustive]
     Ask {
         /// Why.
         reason: String,
+        /// What the person is asked to approve, and the scopes on offer. `None` is a string-only ask, which
+        /// offers Once alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<AskDetail>,
     },
     /// Refuse the call.
     #[non_exhaustive]
@@ -56,6 +78,27 @@ impl Verdict {
     pub fn ask(reason: impl Into<String>) -> Self {
         Self::Ask {
             reason: reason.into(),
+            detail: None,
+        }
+    }
+
+    /// An `Ask` with a detail. The dispatcher re-validates the detail at admission and drops an invalid one,
+    /// or one that holds an `agent` key, to a string ask (Once only) with `Warning::DetailRefused` (D242).
+    #[must_use]
+    pub fn ask_with(reason: impl Into<String>, detail: AskDetail) -> Self {
+        Self::Ask {
+            reason: reason.into(),
+            detail: Some(detail),
+        }
+    }
+
+    /// A `Granted`: an existing grant covers the call. It carries the grant's id and key, and the dispatcher
+    /// checks that a live grant has both.
+    #[must_use]
+    pub fn granted(grant: &Grant) -> Self {
+        Self::Granted {
+            grant: grant.id(),
+            key: grant.key().clone(),
         }
     }
 
@@ -70,8 +113,9 @@ impl Verdict {
     fn rank(&self) -> u8 {
         match self {
             Self::Allow => 0,
-            Self::Ask { .. } => 1,
-            Self::Deny { .. } => 2,
+            Self::Granted { .. } => 1,
+            Self::Ask { .. } => 2,
+            Self::Deny { .. } => 3,
         }
     }
 
@@ -133,6 +177,41 @@ pub trait ToolPolicy<C = ()>: Send + Sync {
         let _ = (skill, tool, traits, cx);
         trust == SkillTrust::Trusted
     }
+
+    /// Whether a toolkit may be catalogued this turn (D186). A toolkit none of whose tools pass `visible` is
+    /// hidden too.
+    fn toolkit_visible(&self, toolkit: &ToolkitInfo, cx: &TurnContext<C>) -> bool {
+        let _ = (toolkit, cx);
+        true
+    }
+
+    /// Whether loading `skill` may also load `toolkit`, which the skill's required tools need (D185). Loading
+    /// never skips `check` or approval. The default allows a trusted skill only.
+    fn load_for_skill(
+        &self,
+        skill: &Skill,
+        trust: SkillTrust,
+        toolkit: &ToolkitInfo,
+        cx: &TurnContext<C>,
+    ) -> bool {
+        let _ = (skill, toolkit, cx);
+        trust == SkillTrust::Trusted
+    }
+
+    /// Whether this policy handles the approvals of `name`. `build()` fails with `ToolkitError::PolicyMissing`
+    /// for a toolkit that requires its policy unless this is true (D255). The default is `false`.
+    fn serves_toolkit(&self, name: &ToolkitName) -> bool {
+        let _ = name;
+        false
+    }
+
+    /// Whether a seeded grant may be held (D244). Called for every grant whose key owner is not `agent`. The
+    /// default is `true`: a policy that never reads grants never answers `Granted`, so a grant under its owner
+    /// has no effect.
+    fn accept_grant(&self, grant: &Grant) -> bool {
+        let _ = grant;
+        true
+    }
 }
 
 impl<C, T: ToolPolicy<C> + ?Sized> ToolPolicy<C> for Arc<T> {
@@ -162,6 +241,28 @@ impl<C, T: ToolPolicy<C> + ?Sized> ToolPolicy<C> for Arc<T> {
         cx: &TurnContext<C>,
     ) -> bool {
         (**self).unlock_for_skill(skill, trust, tool, traits, cx)
+    }
+
+    fn toolkit_visible(&self, toolkit: &ToolkitInfo, cx: &TurnContext<C>) -> bool {
+        (**self).toolkit_visible(toolkit, cx)
+    }
+
+    fn load_for_skill(
+        &self,
+        skill: &Skill,
+        trust: SkillTrust,
+        toolkit: &ToolkitInfo,
+        cx: &TurnContext<C>,
+    ) -> bool {
+        (**self).load_for_skill(skill, trust, toolkit, cx)
+    }
+
+    fn serves_toolkit(&self, name: &ToolkitName) -> bool {
+        (**self).serves_toolkit(name)
+    }
+
+    fn accept_grant(&self, grant: &Grant) -> bool {
+        (**self).accept_grant(grant)
     }
 }
 
@@ -193,6 +294,19 @@ mod tests {
     use super::*;
     use crate::skill::ListedSkill;
     use crate::testing::{skill, turn_context};
+
+    mod rows {
+        use super::*;
+
+        /// N08: a 0.1.3 `Verdict::Ask` decodes, and a verdict with no detail re-serializes byte-identical.
+        #[test]
+        fn n08_a_013_ask_verdict_round_trips_byte_identical() {
+            let text = r#"{"type":"ask","reason":"write a file"}"#;
+            let verdict: Verdict = serde_json::from_str(text).unwrap();
+            assert_eq!(verdict, Verdict::ask("write a file"));
+            assert_eq!(serde_json::to_string(&verdict).unwrap(), text);
+        }
+    }
 
     #[test]
     fn verdicts_are_ordered_allow_ask_deny() {

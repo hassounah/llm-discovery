@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use llm_discovery::CancelToken;
 use llm_discovery_client::{ToolCall, ToolOutput, ToolSpec};
 use serde::de::DeserializeOwned;
 
@@ -74,6 +75,29 @@ impl<C: Send + Sync + 'static> FnTool<C> {
                 .await
                 .unwrap_or_else(|_| Err(ToolError::failed(TOOL_FAILED)))
             })
+        };
+        Self {
+            spec,
+            traits: ToolTraits::default(),
+            handler: Box::new(handler),
+        }
+    }
+
+    /// A tool from a sync closure that also gets the call's cancel token, run on `spawn_blocking` (G7, D192).
+    /// The closure is expected to poll the token and return early; it cannot be stopped otherwise.
+    pub fn blocking_cancellable<A, F>(spec: ToolSpec, f: F) -> Self
+    where
+        A: DeserializeOwned + Send + 'static,
+        F: Fn(A, &C, &CancelToken) -> Result<ToolOutput, ToolError> + Send + Sync + 'static,
+    {
+        // STUB(0008): A5 writes the body. Until then the tool refuses every call.
+        let _ = f;
+        let handler = move |_call: ToolCall,
+                            _cx: ToolContext<C>|
+              -> BoxFuture<'static, Result<ToolOutput, ToolError>> {
+            Box::pin(std::future::ready(Err(ToolError::failed(
+                crate::testing::stub_not_implemented(),
+            ))))
         };
         Self {
             spec,

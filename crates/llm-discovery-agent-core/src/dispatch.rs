@@ -16,8 +16,8 @@ use llm_discovery_client::{ToolCall, ToolSpec};
 
 use crate::agent::TurnContext;
 use crate::event::{AgentEvent, Warning};
-use crate::ids::BoxFuture;
-use crate::policy::{Decision, DenyReason};
+use crate::ids::{BoxFuture, ToolkitName};
+use crate::policy::{Decision, DenyReason, Grant};
 use crate::skill::{Skill, SkillTrust};
 use crate::tool::{SourceTrust, Tool, ToolError, ToolExchange, ToolResult, ToolTraits};
 
@@ -32,6 +32,12 @@ pub(crate) enum ToolOrigin {
         prefix: String,
         /// How much the source is trusted.
         trust: SourceTrust,
+    },
+    /// Registered in a toolkit the model loaded (D171). It runs under the toolkit's own name for trust.
+    #[allow(dead_code)] // STUB(0008): A2 builds it in `prepare_all`
+    Toolkit {
+        /// The toolkit that holds the tool.
+        name: ToolkitName,
     },
 }
 
@@ -132,6 +138,8 @@ pub(crate) struct Prepared<C> {
     pub(crate) warnings: Vec<Warning>,
     /// The names of the tools the policy hid this turn, so a skill that needs one can say why it is hidden (D97).
     pub(crate) hidden: Vec<String>,
+    /// The toolkits whose tools are in `entries` this turn, in load order. Empty until A2.
+    pub(crate) toolkits: Vec<ToolkitName>,
 }
 
 impl<C> Prepared<C> {
@@ -165,6 +173,7 @@ impl<C> Clone for Prepared<C> {
             entries: Arc::clone(&self.entries),
             warnings: self.warnings.clone(),
             hidden: self.hidden.clone(),
+            toolkits: self.toolkits.clone(),
         }
     }
 }
@@ -176,6 +185,7 @@ impl<C> Default for Prepared<C> {
             entries: Arc::default(),
             warnings: Vec::new(),
             hidden: Vec::new(),
+            toolkits: Vec::new(),
         }
     }
 }
@@ -234,6 +244,11 @@ pub(crate) struct TurnState {
     pub(crate) approval_max: Option<u32>,
     /// Whether the turn's agent or an ancestor auto-denies a repeat of a denied call (D79).
     pub(crate) auto_deny: bool,
+    /// The Turn-scope grants of this turn (D246): a swap cell, so a reader clones the `Arc` under the lock and
+    /// reads without it. A fresh empty cell by default. A child turn gets its own: a grant never crosses into a
+    /// child (D247). AP1 and AP2 write it.
+    #[allow(dead_code)] // STUB(0008): AP1 reads it
+    pub(crate) turn_grants: Mutex<Arc<[Grant]>>,
 }
 
 /// The stricter of two limits: the smaller one, where `None` is no limit.
