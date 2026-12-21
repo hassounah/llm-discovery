@@ -15,10 +15,11 @@ mod rows {
     use llm_discovery_agent_core::mock::MockChatModel;
     use llm_discovery_agent_core::{
         Agent, AgentBuilder, AgentConfig, AgentEvent, AgentTool, ApprovalConfig, ApprovalDecision,
-        ApproverFn, AskDetail, BoxFuture, ChatResponse, Decision, FileStore, FnTool, Grant,
-        GrantKey, GrantScope, GrantSink, GrantSinkError, HistoryStore, RunContext, Session,
-        SessionId, SinkContext, Subject, SubjectAction, ToolCall, ToolOutput, ToolPolicy, ToolSpec,
-        ToolTraits, Toolkit, ToolkitConfig, TurnContext, TurnInput, Verdict,
+        ApproverFn, AskDetail, BoxFuture, ChatResponse, CompactionStats, Decision, FileStore,
+        FnTool, Grant, GrantKey, GrantScope, GrantSink, GrantSinkError, HistoryStore, Message,
+        NewRecord, Record, RunContext, Seq, Session, SessionId, SinkContext, Subject,
+        SubjectAction, ToolCall, ToolOutput, ToolPolicy, ToolSpec, ToolTraits, Toolkit,
+        ToolkitConfig, TurnContext, TurnId, TurnInput, Verdict,
     };
     use serde_json::{Value, json};
     use tokio::sync::Notify;
@@ -245,7 +246,24 @@ mod rows {
         let runs = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let tmp = tempfile::tempdir().unwrap();
-        let session = file_session(tmp.path(), "y09").await;
+        // a crash: a turn left open in the store, closed with a recovered `turn_end` when the session opens
+        let store: Arc<dyn HistoryStore> = Arc::new(
+            FileStore::builder(&tmp.path().join("sessions"))
+                .build()
+                .unwrap(),
+        );
+        let id = SessionId::new("y09").unwrap();
+        let lost = TurnId::generate();
+        store
+            .append(
+                &id,
+                NewRecord::message(lost.clone(), Message::human("lost question")),
+            )
+            .await
+            .unwrap();
+        let opened = Session::open(Arc::clone(&store), id.clone()).await.unwrap();
+        assert!(opened.report.closed_open_turn);
+        let session = opened.session;
         let mut replies = Vec::new();
         for d in ["turn", "session", "always"] {
             replies.push(asks(vec![call("c", "act", json!({ "d": d }))]));
@@ -293,7 +311,30 @@ mod rows {
             }
             assert!(!text.contains("\"grants\""), "{when}: a grant field");
         };
-        scan("after the approvals");
+        assert!(
+            store_text(tmp.path()).contains("\"recovered\":true"),
+            "the recovered turn_end is in the scan"
+        );
+        scan("after the approvals and the recovery");
+        // a compaction that folds the last turn_end: everything before the summary leaves the live window
+        let (state, _) = store.load(&id).await.unwrap();
+        let after = Seq(state.last_seq.0 + 1);
+        store
+            .append(
+                &id,
+                NewRecord::compaction("the summary", after, CompactionStats::new(1, 10, 3)),
+            )
+            .await
+            .unwrap();
+        let (state, _) = store.load(&id).await.unwrap();
+        assert!(
+            state
+                .records
+                .iter()
+                .all(|r| !matches!(r, Record::TurnEnd { .. })),
+            "the compaction folded every turn_end"
+        );
+        scan("after the compaction");
         session.reset().await.unwrap();
         scan("after the reset");
         assert_eq!(agent.standing_grants().len(), standing);
@@ -388,13 +429,47 @@ mod rows {
             assert!(recorded.contains(needle), "GrantRecorded lacks {needle}");
         }
 
+        // the serialized forms count, not only `Debug`
+        let asked_json: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ApprovalRequested(request) => {
+                    Some(serde_json::to_string(request).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        let recorded_json: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::GrantRecorded { grant, .. } => {
+                    Some(serde_json::to_string(grant).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        for needle in [LABEL, SUMMARY] {
+            assert!(asked_json.contains(needle), "serialized ask lacks {needle}");
+        }
+        assert!(
+            recorded_json.contains(LABEL),
+            "serialized grant lacks the label"
+        );
         let finished: String = events
             .iter()
-            .filter(|e| matches!(e, AgentEvent::ToolFinished(_)))
-            .map(|e| format!("{e:?}"))
+            .filter_map(|e| match e {
+                AgentEvent::ToolFinished(exchange) => {
+                    Some(format!("{e:?}{}", serde_json::to_string(exchange).unwrap()))
+                }
+                _ => None,
+            })
             .collect();
         let outcome_json = serde_json::to_string(outcome(&events)).unwrap();
-        let next_request = format!("{:?}", model.requests().last().unwrap());
+        let last_request = model.requests().last().unwrap().clone();
+        let next_request = format!(
+            "{last_request:?}{}",
+            serde_json::to_string(&last_request.messages).unwrap()
+        );
         let records = store_text(tmp.path());
         let places = [
             ("a record", &records),
