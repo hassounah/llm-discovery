@@ -2592,6 +2592,37 @@ mod rows {
         assert_eq!(*seen, [Vec::<String>::new(), vec!["alpha".to_owned()]]);
     }
 
+    /// Over the cap, the turn-boundary eviction leaves the next turn's `TurnContext::loaded_toolkits` with only the
+    /// toolkits that were kept, in load order.
+    #[tokio::test]
+    async fn flow_the_turn_context_lists_only_the_kept_toolkits_after_eviction() {
+        let store: Arc<dyn HistoryStore> = Arc::new(MemoryStore::new());
+        let session = mem_session(&store, "flow-evict").await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "a")]))
+            .reply(said("one"))
+            .reply(asks(vec![load("l2", "b")]))
+            .reply(said("two"))
+            .reply(asks(vec![use_tool("u1", "b_tool")]))
+            .reply(said("three"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (_m, b) = with_kits(model, &["a", "b"], &runs, roomy().with_max_loaded(1));
+        let agent = b
+            .policy(SeesLoaded {
+                seen: Arc::clone(&seen),
+            })
+            .build()
+            .unwrap();
+        for turn in ["one", "two", "three"] {
+            invariants::check(&drain(agent.chat(&session, turn)).await);
+        }
+        let seen = seen.lock().unwrap();
+        // the loads of turns 1 and 2 are checked with nothing loaded yet in their step; the call of turn 3 sees
+        // only b: a was evicted at the boundary
+        assert_eq!(seen.last().unwrap(), &vec!["b".to_owned()], "{seen:?}");
+    }
+
     /// §4.9.1: the first file read in a new session. One toolkit is catalogued in full (no `find_tools`), the model
     /// loads it, its tools appear in the next step, and the turn end records it with `idle_turns` 0.
     #[tokio::test]
