@@ -33,7 +33,7 @@ pub(super) const TOO_SLOW: &str = "[stopped: the pattern is too slow on this inp
 /// The text of a pattern that is empty or too long.
 pub(super) const BAD_PATTERN: &str = "pattern must be between 1 and 256 bytes";
 /// The tail of a summary line for a line searched in parts.
-pub(super) const IN_PARTS: &str = "; a line over 64 KiB was searched in parts";
+pub(super) const IN_PARTS: &str = "; a line over 64 KiB was searched in parts that overlap by 4 KiB: a match longer than that across a part edge may be missed (^, $ and word boundaries still see the whole line)";
 
 /// The arguments. Unknown fields are refused (D24).
 #[derive(Debug, Deserialize)]
@@ -215,24 +215,36 @@ impl Search<'_> {
             self.skipped += 1;
             return Flow::Continue;
         }
-        // one read never passes the file cap or what is left of the call's total
-        let left = self
-            .limits
-            .search_text_max_total_bytes
-            .saturating_sub(self.bytes);
-        let cap = usize::try_from(max.min(left)).unwrap_or(usize::MAX);
-        let Ok(read) = file.read_range(0, cap) else {
-            self.skipped += 1;
-            return Flow::Continue;
-        };
-        // what was read counts whether or not the file is searched
-        self.charge(read.bytes.len().saturating_sub(head.bytes.len()));
-        if read.truncated {
+        // the rest is read from where the sniff stopped, so no byte is read twice; one read never passes the file
+        // cap or what is left of the call's total
+        let mut bytes = head.bytes;
+        let mut truncated = head.truncated;
+        if truncated {
+            // what was spent before this file: the sniff is part of the file's own bytes
+            let before = self.bytes.saturating_sub(bytes.len() as u64);
+            let left = self
+                .limits
+                .search_text_max_total_bytes
+                .saturating_sub(before);
+            let cap = usize::try_from(max.min(left)).unwrap_or(usize::MAX);
+            let want = cap.saturating_sub(bytes.len());
+            if want > 0 {
+                let Ok(rest) = file.read_range(bytes.len() as u64, want) else {
+                    self.skipped += 1;
+                    return Flow::Continue;
+                };
+                // what was read counts whether or not the file is searched
+                self.charge(rest.bytes.len());
+                bytes.extend_from_slice(&rest.bytes);
+                truncated = rest.truncated;
+            }
+        }
+        if truncated {
             self.skipped += 1;
             return Flow::Continue;
         }
         let path = join_path(self.base, item.shown);
-        for (index, raw) in lines(&read.bytes).enumerate() {
+        for (index, raw) in lines(&bytes).enumerate() {
             if index % STOP_EVERY == 0 && self.stop.is_set() {
                 return self.end(Why::Cancelled);
             }
@@ -569,6 +581,22 @@ mod tests {
             let text = run(&tree.sandbox, &limits, &args("x"), &never()).unwrap();
             assert!(text.contains("1 skipped as binary or too large"), "{text}");
             assert!(!text.contains("big:1"), "{text}");
+            // the sniffed 8 KiB are reused, not read again: three text files of 8,998 bytes cost 8,998 each, so
+            // the first two fit in 20,000 and are searched whole, and the third has 2,002 left and is skipped
+            let tree = Tree::new();
+            let body = format!("needle\n{}", "yyyyyyyy\n".repeat(999));
+            for name in ["a", "b", "c"] {
+                tree.put(name, &body);
+            }
+            let mut limits = super::limits();
+            limits.search_text_max_total_bytes = 20_000;
+            let text = run(&tree.sandbox, &limits, &args("needle"), &never()).unwrap();
+            assert!(text.starts_with("a:1: needle\nb:1: needle\n"), "{text}");
+            assert!(!text.contains("c:1"), "{text}");
+            assert!(
+                text.contains("3 files; 1 skipped as binary or too large"),
+                "{text}"
+            );
         }
 
         #[test]

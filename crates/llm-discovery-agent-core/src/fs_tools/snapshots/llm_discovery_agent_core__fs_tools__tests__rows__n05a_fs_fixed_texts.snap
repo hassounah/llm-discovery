@@ -27,7 +27,7 @@ list_files limit: [truncated: the limit of 200 entries was reached, so there may
 list_files handles: [stopped descending: too many folders at once; list a sub-folder, or use find_files]
 search_text pattern: pattern must be between 1 and 256 bytes
 search_text too slow: [stopped: the pattern is too slow on this input; use plain text (regex: false), a simpler pattern, or a narrower path or glob]
-search_text parts: ; a line over 64 KiB was searched in parts
+search_text parts: ; a line over 64 KiB was searched in parts that overlap by 4 KiB: a match longer than that across a part edge may be missed (^, $ and word boundaries still see the whole line)
 read_file binary: binary file; it cannot be shown as text
 read_file lossy: [note: the file is not valid UTF-8; invalid bytes are shown as �]
 read_file line cut: … [line cut]
