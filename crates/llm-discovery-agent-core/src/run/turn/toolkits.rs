@@ -270,9 +270,22 @@ impl<C: Send + Sync + 'static> Turn<C> {
                         .map(|tool| (tool.as_str().to_owned(), kit.info.clone()))
                 })
                 .collect();
-            let (dispatcher, gate_cx) = (Arc::clone(&agent.dispatcher), cx.clone());
+            // the decision reads the context of the step that runs (kept by `step`), so it sees the toolkits loaded
+            // earlier in the turn; the context of the turn's setup stands in until the first step sets one
+            let (dispatcher, setup_cx) = (Arc::clone(&agent.dispatcher), cx.clone());
+            let step_cx = Arc::clone(&self.skill_gate_cx);
             let gate: SkillLoadGate = Arc::new(move |skill, trust, info| {
-                Dispatcher::load_for_skill(&*dispatcher, skill, trust, info, &gate_cx)
+                let current = step_cx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Dispatcher::load_for_skill(
+                    &*dispatcher,
+                    skill,
+                    trust,
+                    info,
+                    current.as_ref().unwrap_or(&setup_cx),
+                )
             });
             run.attach_toolkits(ToolkitLink::new(
                 Arc::clone(&store),

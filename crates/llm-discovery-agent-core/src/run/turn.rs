@@ -374,6 +374,9 @@ struct Turn<C> {
     toolkit_store: Option<Arc<LoadStore>>,
     /// The effective schema budget of this turn, for `ToolkitLoaded` events.
     toolkit_budget: u64,
+    /// The context of the step that runs, for the skill-load decision (`load_for_skill`): it is replaced at every
+    /// step, so the policy sees the toolkits loaded earlier in the turn.
+    skill_gate_cx: Arc<std::sync::Mutex<Option<TurnContext<C>>>>,
     /// The names offered so far, in the order they first were: the offer only ever appends (D179).
     offer_log: OfferLog,
 }
@@ -526,6 +529,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             snapshot_dropped: std::sync::atomic::AtomicU64::new(0),
             toolkit_store: None,
             toolkit_budget: 0,
+            skill_gate_cx: Arc::new(std::sync::Mutex::new(None)),
             offer_log: OfferLog::default(),
         })
     }
@@ -1232,6 +1236,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     .unwrap_or_default(),
             )
             .with_grants_source(self.grants_source());
+        *self
+            .skill_gate_cx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.clone());
         let config = self.agent.config.clone();
 
         // 3.1 checkpoint, cancel, budget

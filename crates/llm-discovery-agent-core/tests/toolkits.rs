@@ -3013,6 +3013,60 @@ mod rows {
         );
     }
 
+    /// A policy whose `load_for_skill` records the toolkits the context lists as loaded.
+    struct SkillGateSees {
+        seen: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl ToolPolicy<()> for SkillGateSees {
+        fn load_for_skill(
+            &self,
+            _skill: &Skill,
+            _trust: SkillTrust,
+            _toolkit: &ToolkitInfo,
+            cx: &TurnContext<()>,
+        ) -> bool {
+            self.seen.lock().unwrap().push(
+                cx.loaded_toolkits()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            );
+            true
+        }
+
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            Box::pin(std::future::ready(Verdict::Allow))
+        }
+    }
+
+    /// P03c: the skill-load decision gets the context of the step it runs in, so it sees a toolkit loaded earlier
+    /// in the same turn.
+    #[tokio::test]
+    async fn p03c_the_skill_load_decision_sees_toolkits_loaded_earlier_in_the_turn() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model = MockChatModel::new("m")
+            .reply(asks(vec![load("l1", "alpha")]))
+            .reply(asks(vec![load_skill("s1", "review")]))
+            .reply(said("done"));
+        let (_m, b) = with_kits(model, &["alpha", "beta"], &runs, roomy());
+        let agent = b
+            .skills(needing(SkillTrust::Trusted, &["beta_tool"]))
+            .policy(SkillGateSees {
+                seen: Arc::clone(&seen),
+            })
+            .build()
+            .unwrap();
+        ask(&agent, "go").await;
+        assert_eq!(*seen.lock().unwrap(), [vec!["alpha".to_owned()]]);
+    }
+
     /// P04: an untrusted skill loads nothing; the hint line is after the body, outside the fence.
     #[tokio::test]
     async fn p04_an_untrusted_skill_gets_the_hint_line_outside_the_fence() {
