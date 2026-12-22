@@ -1770,7 +1770,11 @@ mod rows {
         drain(agent.chat(&session, "go")).await;
         let text = std::fs::read_dir(&root)
             .unwrap()
-            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap_or_default())
+            .map(|f| f.unwrap().path())
+            // `<id>.lock` holds nothing, and on Windows the lock the open `Session` holds on it makes it
+            // unreadable (os error 33); every other file is read, and a read error panics
+            .filter(|path| path.extension().is_none_or(|ext| ext != "lock"))
+            .map(|path| String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned())
             .collect::<String>();
         assert!(
             !text.contains("secretkitname9"),
