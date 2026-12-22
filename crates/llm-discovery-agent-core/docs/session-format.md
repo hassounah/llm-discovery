@@ -64,7 +64,16 @@ generation. Then come the records, one per line:
   Provenance, an idempotency key and the finish reason sit beside the message.
 - A message a caller seeded (`Session::seed`) with the system or tool role carries an external provenance, so
   the model sees it in the external fence.
-- A record is at most 1 MiB and a line at most 4 MiB.
+- A `turn_end` or `compaction` of an agent with toolkits carries `"toolkits":[{"name":"fs","idle_turns":0}]`, the
+  loaded set in load order, dormant entries last. A record without the field is one written before toolkits, or by
+  an agent with none; `[]` says that toolkits exist and none was loaded. The field is read leniently: an entry
+  with a bad name or the wrong type is dropped, the first of a repeated name wins, at most 64 are kept, and a
+  list of which nothing could be read counts as absent. No grant is ever stored in a record.
+- The loaded set of a session is the field of the newest `turn_end` or `compaction` in the live window that has
+  one; a `reset` ends the search with nothing loaded, and a recovered `turn_end` (written when a crashed turn was
+  closed) has none, so the one before it is used.
+- A record is at most 1 MiB and a line at most 4 MiB. A `turn_end` or `compaction` that would pass the cap with
+  its `toolkits` is written without them, and the turn reports `Warning::SnapshotDropped`.
 - A generation made by a `Compaction` holds copies of the records the compaction keeps (`kept_from` and later), with
   their original sequence numbers, and then the compaction record. A generation made by a `Reset` holds the reset
   record. New records follow. Sequence numbers keep rising across generations.

@@ -767,6 +767,7 @@ pub(super) fn write(
         base: base.clone(),
         relative_display: display::escape_capped(&input),
         durable: WINDOWS_DURABLE,
+        executable: false,
     })
 }
 

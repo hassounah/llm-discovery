@@ -1,0 +1,227 @@
+# The fs toolkit
+
+The `fs` toolkit gives a model six tools to look at and change files inside a `Sandbox`: `list_files`,
+`find_files`, `search_text`, `read_file`, `write_file` and `edit_file`. It needs the `fs-tools` feature.
+
+```
+use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
+use llm_discovery_agent_core::fs_tools::{FsAccess, FsLimits};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let sandbox = Sandbox::for_dir(dir.path(), Access::ReadWrite)?;
+let access = FsAccess::new(sandbox).with_limits(FsLimits::new().with_max_concurrent(2));
+let toolkit = access.toolkit::<()>();
+assert_eq!(toolkit.name().as_str(), "fs");
+assert!(toolkit.validate().is_ok());
+# Ok(())
+# }
+```
+
+Every tool takes a `path` that is relative to the working folder or absolute, refuses `~`, `..` and links, and
+never follows a link or runs anything. A tool's work runs on the blocking pool while it holds one of
+`FsLimits::max_concurrent` permits, and it stops within one entry of a cancel or a timeout.
+
+## What each tool prints
+
+The model reads the text below. Paths are printed the way the model typed its `path`, so a line can be passed back
+to another tool unchanged. A name that starts with `~` at the top of the working folder prints as `./~name`.
+
+### `list_files`
+
+One folder, a few levels deep, breadth-first, so the top of the folder comes first. Folders end in `/`, files show a
+size, links are marked and never followed.
+
+```text
+README.md (2 B)
+link -> (link, not followed)
+src/
+src/main.rs (4.1 KB)
+```
+
+It stops at `limit` entries (default 200, at most 500), at `FsLimits::list_max_visited` names, and holds at most
+`FsLimits::max_open_dirs` folders open at once. Each stop ends with one line:
+
+```text
+[truncated: the limit of 10 entries was reached, so there may be more; list a sub-folder, or use find_files]
+[stopped descending: too many folders at once; list a sub-folder, or use find_files]
+```
+
+### `find_files`
+
+Paths that match a glob. A glob without `/` matches names at any depth; a glob with `/` matches from the folder.
+`type` is `file` (default), `dir` or `any`. A link is listed for every `type`, as `path -> (link, not followed)`,
+because it is never followed and so its target's type is unknown. A summary line ends the answer.
+
+### `search_text`
+
+Lines that contain a text, like `grep`. The pattern is plain text unless `regex: true`. Each match is
+`path:line: text`, the text cut at 200 bytes on a character boundary, and a summary ends the answer.
+
+```text
+src/a/b.rs:1: let needle = 1;
+[searched 1 files; 0 skipped as binary or too large]
+```
+
+Files over `FsLimits::search_text_max_file_bytes`, binary files (a NUL in the first 8 KiB) and files that cannot be
+opened are skipped and counted. A `glob` without `/` matches names at any depth; a glob with `/` matches from the
+searched folder.
+
+**Regular expressions** use the `regex` crate's syntax: linear time, no lookaround, no backreferences. A pattern
+that does not compile is refused with one fixed text per class, which never repeats the pattern. The compiled
+program may take at most 1 MiB. A Unicode class such as `\w` is large once compiled, so a count on it stops early:
+
+| Pattern | Largest `n` that compiles at 1 MiB |
+|---|---|
+| `\w{n}` and `\w{1,n}` | 20 |
+| `\d{1,n}` | 202 |
+| `[\s\S]{n}` | 1,087 |
+| `(?-u:\w){1,n}` (ASCII `\w`) | 7,708 |
+| `[a-z]{1,n}` | 9,360 |
+
+A pattern over the limit is refused with a text that names the ASCII class as the way out. A line over 64 KiB is
+searched in windows of 64 KiB that overlap by 4 KiB, so a match longer than 4 KiB that crosses a window edge may be
+missed; the summary says when a line was searched in parts. A search that spends `FsLimits::regex_time_budget` of
+matching ends with a `[stopped: the pattern is too slow on this input; ...]` line.
+
+### `read_file`
+
+A text file, 400 lines at a time (up to 2,000), with no line-number prefixes: a model that copies them into
+`edit_file` would never match. The header gives the range.
+
+```text
+[f.txt: lines 10-12 of 50]
+line 10
+line 11
+line 12
+```
+
+A file over `FsLimits::read_max_bytes` reads as `of at least N`. A line over 2,000 characters is cut with `… [line cut]`.
+Invalid UTF-8 is shown as U+FFFD with a note, and a binary file is refused. A file with several hard links reads
+as any other, and the run reports the link count as a progress note (the model's text has no note).
+
+### `write_file`
+
+Creates a file or replaces a whole one, atomically, up to `FsLimits::write_max_bytes` (256 KiB). A replaced file keeps
+its execute bit and the text says so.
+
+```text
+created a/b.txt (3 bytes). 1 new folder(s) were created.
+replaced a/b.txt (3 -> 5 bytes).
+```
+
+### `edit_file`
+
+Replaces an exact piece of text. It must match once, unless `replace_all` is set. The file is written back only if
+it is still the file that was read; otherwise the call fails and the other change stays. The answer shows the line
+of the first change with the line before and the line after.
+
+```text
+edited f.rs: 1 replacement(s)
+fn a() {}
+let x = 2;
+fn b() {}
+```
+
+The file and the result may be up to 2 MiB (`FsLimits::edit_max_file_bytes`). The failure texts are fixed and never
+repeat what the model sent: the text was not found (with a hint when the file uses `\r\n` line ends), or it appears
+N times.
+
+## Approvals
+
+`AllowListPolicy` decides each call of the six tools from the sandbox's own check; every other call goes to its
+fallback.
+
+| Where the path is | Verdict |
+|---|---|
+| inside an entry that covers the need | allowed, nothing asked (with `FsAccess::with_ask_writes(true)`, a write is asked) |
+| a write inside a read-only entry, or any path in no entry | asked, unless a live grant covers it |
+| in no entry, and a link leads into an entry | refused with the entry-relative name to use instead; never asked |
+| a secret, a start-up file, this app's settings, the session store | refused with the sandbox's own text; no grant lifts it |
+
+The ask names the folder that a grant would cover: the target itself when it is a folder, else its parent. It
+offers `Once` always, and `Turn`, `Session` and `Always` only where `wide_grant_eligible` holds. That is false for
+`/`, home and its parents, `~/bin`, protected and system folders, a name with unusual characters, a path too long to
+show whole, and anything under `/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/boot`, `/srv`,
+`/tmp`, `/mnt`, `/media`, `/run`, `/nix`, `/snap`, `/root`, `/cores`, `/private/{etc,var,tmp}`, `/System`,
+`/Library`, `/Applications`, or `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, and on
+Windows the temp folders: `%TEMP%` (as given and canonicalized) and `<home>\AppData\Local\Temp`. It is also false
+for a folder that sits above one of those (`/private`, `<home>\AppData`, `<home>\AppData\Local`), because a
+recursive tool started there would walk into it. A wide grant also covers a call only when the call's own folder
+passes the same rule. One
+function decides the offer, the check, the tool's own search and the seeds, so a wider grant on such a folder never
+covers a call, however it arrived, and a seed of one is refused with `GrantRefusal::NotEligible`. A `Once` seed given
+to a run (`TurnInput::with_grants`) covers its folder for the whole run, not one call: seeds come from the app, never
+from the model, and the app chose to give it.
+
+A grant is an `fs/dir` key: the folder's canonical path, with `%`, control characters and bytes that are not UTF-8
+written as `%XX`. `dir_key` builds one and `entry_of` reads one back, as the folder and `Access::Read` (or
+`ReadWrite` for a Write grant), for a `GrantSink` that keeps `allowed-dirs.json`.
+
+```
+use llm_discovery_agent_core::fs_sandbox::CanonicalDir;
+use llm_discovery_agent_core::fs_tools::{dir_key, entry_of};
+use llm_discovery_agent_core::{Grant, GrantScope, SubjectAction, SubjectKind};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = CanonicalDir::new(std::env::temp_dir())?;
+let key = dir_key(&dir);
+let grant = Grant::seed(key, SubjectAction::Write, GrantScope::Always, dir.display(), SubjectKind::Path);
+let (path, _access) = entry_of(&grant).ok_or("not an fs grant")?;
+// the key spells the shown form, which has no Windows `\\?\` prefix
+assert_eq!(path, std::path::Path::new(dir.display()));
+# Ok(())
+# }
+```
+
+The tool checks its path again when it runs, so a folder swapped for a link after the approval is refused, and a
+grant covers only the folder it was approved for (a `Once` grant, only that one). A call under a wide grant whose
+own folder cannot carry one is refused with "this folder needs its own approval" and asked again. A wide grant
+covers a path only when it is written below the folder: a path that goes through a link in its parent needs `Once`.
+The ask and the grant never reach the model or the session files.
+
+## Install and the session store
+
+```
+use llm_discovery_agent_core::AgentBuilder;
+use llm_discovery_agent_core::fs_tools::FsAccess;
+
+fn install(builder: AgentBuilder<()>, access: FsAccess) -> AgentBuilder<()> {
+    // after `policy(..)`: the policy set so far becomes the fallback
+    builder.fs_tools(access)
+}
+```
+
+`AgentBuilder::fs_tools(access)` registers the toolkit, wraps the policy set so far as the fallback of
+`AllowListPolicy`, and protects the session store at the start of every turn. A `policy(..)` call after it replaces
+the wrap, and `build()` then fails with `ToolkitError::PolicyMissing`. Installing twice is the duplicate-toolkit
+error. A tool of any other source that is named like an fs tool is a duplicate-tool error, so the policy's names
+can only be the toolkit's own.
+
+**A harness MUST keep the session store out of the model's reach.** The records hold the conversation, and a model
+that could write them could plant fake results or messages for the next turn. The install protects the folder that
+`HistoryStore::location()` reports (`FileStore` reports its root). A store with its own files returns that path from
+`location()`, or the app calls `FsAccess::protect` itself. With no location the library logs `fs_store_unprotected`
+once. If the folder cannot be protected, every fs call, reads included, is refused with a fixed text until a later
+turn protects it.
+
+## Build cost of `fs-tools`
+
+The feature adds `regex`, `regex-automata` and `regex-syntax` (minimal features) to the target build. Measured on
+2026-12-21 at commit `ceb2afc`, rustc 1.100.1, Linux x86_64, release profile without strip, each build in its own
+target dir.
+
+| What | Command | Result |
+| --- | --- | --- |
+| Binary without `fs-tools` | `cargo build --release --locked -p llm-discovery-agent --example chat --features file-store` | 14,077,624 bytes (text 10,238,186) |
+| Binary with `fs-tools` | `cargo build --release --locked -p llm-discovery-agent --example fs_tools --features fs-tools` | 15,792,040 bytes (text 11,268,800) |
+| Regex share of that binary | `nm -S -t d -C fs_tools`, summed over the `regex`, `regex_automata` and `regex_syntax` symbols | 416,097 bytes (0.40 MiB); the same sum for `chat` is 0 |
+| Cold cost of the regex crates | `cargo build --locked --timings -p llm-discovery-agent-core --features fs-tools` after a default build in the same dev target dir | `regex-syntax` 1.58 s, `regex-automata` 1.82 s, `regex` 0.40 s (3.8 s of CPU); the whole step took 12.7 s wall with `llm-discovery-agent-core` itself at 10.3 s |
+
+The two binaries are different programs, so the 1.63 MiB difference is the whole fs toolkit plus the example, not the
+regex path alone; the symbol sum is the regex path. The timing reports are in `target/`, not in the repository.
+
+## See also
+
+How asks, scopes, grants and seeds work in general is in [`approvals_guide`](crate::approvals_guide). The facade
+crate's `fs_tools` example wires a terminal approver and a printing grant sink around the install above.

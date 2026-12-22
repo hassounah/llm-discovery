@@ -207,6 +207,8 @@ fn elide_middle(units: &[String], max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
+
     use super::*;
 
     /// A cut inside an escape would leave a `\u{` with no closing brace before the next one.
@@ -336,17 +338,15 @@ mod tests {
 
     #[test]
     fn the_cf_table_matches_the_unicode_database() {
-        use unicode_general_category::{GeneralCategory, get_general_category};
         for v in 0..=0x10FFFFu32 {
             let Some(c) = char::from_u32(v) else { continue };
-            let want = get_general_category(c) == GeneralCategory::Format;
+            let want = get_general_category(c) == G::Format;
             assert_eq!(is_cf(c), want, "U+{v:04X}");
         }
     }
 
     #[test]
     fn the_tables_agree_with_the_sanitize_copy_on_the_hidden_set() {
-        use unicode_general_category::{GeneralCategory as G, get_general_category};
         for v in 0..=0x10FFFFu32 {
             let Some(c) = char::from_u32(v) else { continue };
             let core = matches!(

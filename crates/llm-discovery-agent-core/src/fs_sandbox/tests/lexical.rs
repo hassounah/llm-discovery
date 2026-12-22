@@ -3,7 +3,11 @@
 //! outside branch (H28, H72 to H72c, H78, H79), `always_eligible` (H69b), `with_entry` (H77, H41) and `protect`
 //! (H38, H38c).
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::sync::Arc;
 
@@ -1873,10 +1877,247 @@ fn a_child_permit_is_the_name_below_the_dir_after_the_syntax_and_deny_checks() {
         ("..", SandboxErrorKind::ParentComponent),
         (".", SandboxErrorKind::Alias),
         ("a/b", SandboxErrorKind::Alias),
-        ("~x", SandboxErrorKind::Tilde),
         ("CREDEN~1.JSO", SandboxErrorKind::ShortName),
     ] {
         let error = mint_child(&dir_full, bad, Op::Read, Arc::clone(&set)).unwrap_err();
         assert_eq!(error.kind(), want, "{bad}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------- B1 (H81 to H92)
+
+#[test]
+fn h81_access_parses_exactly_its_two_names() {
+    assert_eq!("read".parse::<Access>(), Ok(Access::Read));
+    assert_eq!("read_write".parse::<Access>(), Ok(Access::ReadWrite));
+    for bad in ["Read", "READ", "rw", "", " read", "read ", "read-write"] {
+        let error = bad.parse::<Access>().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "expected \"read\" or \"read_write\"",
+            "{bad:?}"
+        );
+    }
+    for access in [Access::Read, Access::ReadWrite] {
+        assert_eq!(access.as_str().parse::<Access>(), Ok(access));
+    }
+}
+
+#[test]
+fn h83_a_leading_tilde_is_a_name_only_with_a_dot_slash() {
+    let fx = Fx::new();
+    fs::write(fx.root.path().join("~$doc.docx"), b"x").unwrap();
+    let sandbox = fx.sandbox(Access::Read);
+    assert!(sandbox.open_file("./~$doc.docx").is_ok());
+    let error = sandbox.open_file("~$doc.docx").unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Tilde);
+    assert!(error.to_string().contains("./~name"), "{error}");
+}
+
+#[test]
+fn h91_the_path_form_of_always_eligible_matches_the_dir_form() {
+    let fx = Fx::new();
+    fs::create_dir_all(fx.root.path().join("plain")).unwrap();
+    fs::create_dir_all(fx.root.path().join("cfg")).unwrap();
+    fs::create_dir_all(fx.home.path().join("bin")).unwrap();
+    fs::create_dir_all(fx.home.path().join("work")).unwrap();
+    let sandbox = fx
+        .builder(Access::ReadWrite)
+        .protect(fx.root.path().join("cfg"))
+        .build()
+        .unwrap();
+    let existing = [
+        fx.root.path().join("plain"),
+        fx.outside.path().to_owned(),
+        fx.home.path().to_owned(),
+        fx.home.path().join("bin"),
+        fx.home.path().join("work"),
+        fx.root.path().join("cfg"),
+        fx.base.clone(),
+        PathBuf::from(fx.base.ancestors().last().unwrap()),
+    ];
+    for path in &existing {
+        let dir = CanonicalDir::new(path).unwrap();
+        assert_eq!(
+            sandbox.path_always_eligible(dir.path()),
+            sandbox.always_eligible(&dir),
+            "{}",
+            path.display()
+        );
+    }
+    assert!(sandbox.path_always_eligible(&fx.root.path().join("plain")));
+    assert!(sandbox.path_always_eligible(fx.outside.path()));
+    assert!(!sandbox.path_always_eligible(fx.home.path()));
+    assert!(!sandbox.path_always_eligible(&fx.home.path().join("bin")));
+    assert!(!sandbox.path_always_eligible(&fx.root.path().join("cfg")));
+    assert!(!sandbox.path_always_eligible(&fx.base));
+    assert!(!sandbox.path_always_eligible(fx.base.ancestors().last().unwrap()));
+    // No I/O, so a dir that does not exist is judged by its text.
+    assert!(sandbox.path_always_eligible(&fx.outside.path().join("not-there")));
+    // A hidden character, an elided display, a relative path and a `.` or `..` component are never eligible.
+    assert!(!sandbox.path_always_eligible(&fx.outside.path().join("a\u{202e}b")));
+    let mut long = fx.outside.path().to_owned();
+    for _ in 0..40 {
+        long.push("d".repeat(100));
+    }
+    assert!(!sandbox.path_always_eligible(&long));
+    assert!(!sandbox.path_always_eligible(Path::new("plain")));
+    // (built on the plain base: Windows' `push` resolves a `.` or `..` lexically on a verbatim `\\?\` path)
+    let outside = fx.base.join("outside");
+    assert!(!sandbox.path_always_eligible(&outside.join("..").join("x")));
+    assert!(!sandbox.path_always_eligible(&outside.join(".")));
+}
+
+/// H91 (more): a path with a trailing slash is judged like the same path without it, a non-UTF-8 path is never
+/// eligible, and a link is judged as written (the caller passes the canonical form).
+#[test]
+fn h91_trailing_slash_non_utf8_and_link_paths() {
+    let fx = Fx::new();
+    fs::create_dir_all(fx.root.path().join("plain")).unwrap();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let plain = fx.root.path().join("plain");
+    let slashed = PathBuf::from(format!("{}/", plain.display()));
+    assert_eq!(
+        sandbox.path_always_eligible(&slashed),
+        sandbox.path_always_eligible(&plain)
+    );
+    let home = PathBuf::from(format!("{}/", fx.home.path().display()));
+    assert!(!sandbox.path_always_eligible(&home));
+    #[cfg(unix)]
+    {
+        let bad = fx.outside.path().join(OsStr::from_bytes(b"caf\xe9"));
+        assert!(!sandbox.path_always_eligible(&bad));
+        // as written: a link to home is not home, so the text alone says it is eligible
+        let link = fx.outside.path().join("to-home");
+        std::os::unix::fs::symlink(fx.home.path(), &link).unwrap();
+        assert!(sandbox.path_always_eligible(&link));
+        let dir = CanonicalDir::new(&link).unwrap();
+        assert!(!sandbox.always_eligible(&dir));
+    }
+}
+
+#[test]
+fn h91_the_path_form_makes_no_system_call() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    probe::clear();
+    counter::reset();
+    for path in [
+        fx.outside.path().to_owned(),
+        fx.home.path().to_owned(),
+        PathBuf::from("relative"),
+        fx.outside.path().join("..").join("x"),
+    ] {
+        let _ = sandbox.path_always_eligible(&path);
+    }
+    assert!(probe::calls().is_empty());
+    assert_eq!(counter::count(), 0);
+}
+
+#[test]
+fn h92_with_protected_adds_one_dir_and_keeps_the_rest() {
+    let fx = Fx::new();
+    for rel in ["app/sub", "cfg", "open", ".ssh"] {
+        fs::create_dir_all(fx.root.path().join(rel)).unwrap();
+    }
+    fs::write(fx.root.path().join("app/sub/f"), b"x").unwrap();
+    fs::write(fx.root.path().join("open/f"), b"x").unwrap();
+    let original = fx
+        .builder(Access::ReadWrite)
+        .protect(fx.root.path().join("cfg"))
+        .build()
+        .unwrap();
+    let derived = original
+        .with_protected(&fx.root.path().join("app"))
+        .unwrap();
+    let path = |rel: &str| fx.abs(&fx.root, rel);
+    // The new dir: read, write and list are refused, for a file and for the dir itself.
+    for rel in ["app/sub/f", "app/new", "app/sub", "app"] {
+        for access in [Access::Read, Access::ReadWrite] {
+            assert!(
+                matches!(
+                    kind(derived.check(&path(rel), access)),
+                    SandboxErrorKind::Denied(_)
+                ),
+                "{rel}"
+            );
+        }
+    }
+    assert!(matches!(
+        kind(derived.open_file(&path("app/sub/f"))),
+        SandboxErrorKind::Denied(_)
+    ));
+    assert!(matches!(
+        kind(derived.open_dir(&path("app/sub"))),
+        SandboxErrorKind::Denied(_)
+    ));
+    // Earlier protections and the fixed denies stay.
+    for rel in ["cfg/x", ".ssh/id"] {
+        assert!(
+            matches!(
+                kind(derived.check(&path(rel), Access::Read)),
+                SandboxErrorKind::Denied(_)
+            ),
+            "{rel}"
+        );
+    }
+    // The same dir again adds nothing.
+    let again = derived.with_protected(&fx.root.path().join("app")).unwrap();
+    assert_eq!(again.inner.protected.len(), derived.inner.protected.len());
+    assert_eq!(
+        derived.inner.protected.len(),
+        original.inner.protected.len() + 1
+    );
+    // Other dirs are not affected, and the original is unchanged.
+    assert!(derived.open_file(&path("open/f")).is_ok());
+    assert!(original.open_file(&path("app/sub/f")).is_ok());
+    assert!(original.check(&path("app/new"), Access::ReadWrite).is_ok());
+    // The same rule as `protect`.
+    assert_eq!(
+        build_kind(original.with_protected(Path::new("rel"))),
+        SandboxBuildErrorKind::NotAbsolute
+    );
+    assert_eq!(
+        // (the plain base: a verbatim `\\?\` path has its `..` resolved by `push` on Windows)
+        build_kind(original.with_protected(&fx.base.join("root").join("a").join(".."))),
+        SandboxBuildErrorKind::ParentComponent
+    );
+    assert_eq!(
+        build_kind(original.with_protected(fx.base.ancestors().last().unwrap())),
+        SandboxBuildErrorKind::ProtectRoot
+    );
+}
+
+#[cfg(unix)]
+mod rows {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    /// H90 (D208): L5 is unchanged. A link outside the entries that leads into `.ssh` is `Denied`; the error
+    /// carries the input the model gave and nothing of the canonical path, in its fields or in its text.
+    #[test]
+    fn h90_a_link_into_ssh_outside_the_entries_is_denied_with_the_input_only() {
+        let fx = Fx::new();
+        let ssh = fx.outside.path().join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        fs::write(ssh.join("id_rsa"), b"k").unwrap();
+        symlink(&ssh, fx.base.join("l")).unwrap();
+        let sandbox = fx.sandbox(Access::Read);
+        let input = fx.base.join("l").join("id_rsa");
+        let input = input.to_str().unwrap();
+        for result in [
+            sandbox.check(input, Access::Read).map(|_| ()),
+            sandbox.open_file(input).map(|_| ()),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::Secret));
+            assert_eq!(error.input.as_ref().map(|s| s.as_str()), Some(input));
+            let text = error.to_string();
+            let canonical = ssh.to_str().unwrap();
+            assert!(!text.contains(canonical), "{text}");
+            assert!(!format!("{error:?}").contains(canonical), "{error:?}");
+            assert!(text.contains("l/id_rsa"), "{text}");
+        }
     }
 }

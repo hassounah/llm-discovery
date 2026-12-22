@@ -19,10 +19,12 @@ use crate::context::{
     ContextManager, FitInput, FitReport, Origin, PromptSection, ReplyObservation, SummaryEnv,
     SummaryOutcome, View, ViewItem, WindowSource,
 };
-use crate::dispatch::{Dispatched, EventSink, Offered, Prepared, TurnState, stricter_limit};
-use crate::error::AgentError;
+use crate::dispatch::{
+    Dispatched, EventSink, OfferLog, Offered, Prepared, TurnState, stricter_limit,
+};
+use crate::error::{AgentError, StoreErrorKind};
 use crate::event::{AgentEvent, ResetReason, Warning};
-use crate::ids::{BoxFuture, Seq, ToolName, TurnId};
+use crate::ids::{BoxFuture, Seq, ToolName, ToolkitName, TurnId};
 use crate::obs::{self, HookPoint, Recount};
 use crate::outcome::{
     BudgetKind, CancelReason, InputRejection, ModelFailure, RunOutcome, Seam, Step, StopReason,
@@ -44,9 +46,12 @@ use crate::step::{
     is_origin_failure, scrub_call, scrub_event, scrub_exchange, until,
 };
 use crate::supervisor::AdmissionError;
-use crate::tool::{ToolError, ToolExchange, ToolResult};
+use crate::tool::{Tool, ToolError, ToolExchange, ToolResult};
+use crate::toolkit::LoadedToolkit;
+use crate::toolkit::store::LoadStore;
 
 mod skills;
+mod toolkits;
 
 /// The record cap (D48, D85): 1 MiB.
 pub(crate) const RECORD_CAP: usize = 1 << 20;
@@ -236,12 +241,29 @@ pub(crate) async fn run<C: Send + Sync + 'static>(mut setup: TurnSetup<C>, emitt
         })
         .await;
     let mut ending = turn.drive().await;
+    // the loaded set is aged and evicted to the cap between turns: here, before `turn_end` is written (D178)
+    turn.close_toolkits().await;
     if let Ending::Stop(stop) = &ending
         && turn.wrote()
     {
         // D29: every turn that wrote a record is closed
-        let end = NewRecord::turn_end(turn_id.clone(), stop.clone(), turn.usage);
-        if let Err(error) = turn.write(end).await {
+        let mut end = NewRecord::turn_end(turn_id.clone(), stop.clone(), turn.usage);
+        if let Some(snapshot) = turn.final_toolkits.clone() {
+            end = end.with_toolkits(snapshot);
+        }
+        let snapshotted = turn.final_toolkits.is_some();
+        let mut written = turn.write(end).await;
+        if snapshotted
+            && matches!(&written, Err(AgentError::Store(e)) if e.kind() == StoreErrorKind::TooLarge)
+        {
+            // D254: a record over the cap loses its snapshot (the exchange scopes are left to the store's own cap)
+            let plain = NewRecord::turn_end(turn_id.clone(), stop.clone(), turn.usage);
+            written = turn.write(plain).await;
+            if let Ok(Some(seq)) = &written {
+                turn.warn(Warning::snapshot_dropped(*seq)).await;
+            }
+        }
+        if let Err(error) = written {
             ending = Ending::Fail(error);
         }
     }
@@ -329,6 +351,34 @@ struct Turn<C> {
     loaded_calls: Vec<(String, SkillName)>,
     /// `CatalogueTrimmed` was emitted in this turn.
     catalogue_warned: bool,
+    // toolkits (A2)
+    /// What the session's last snapshot (or the input's seed) names, to be restored once the toolkits are set up.
+    saved_toolkits: Vec<LoadedToolkit>,
+    /// `RunOverrides.toolkits`: the names this turn may catalogue and load. It only narrows.
+    toolkit_override: Option<Vec<ToolkitName>>,
+    /// What the restore leaves for the turn-end snapshot: the idle counters, the dormant entries, the preloads.
+    carry: toolkits::Carry,
+    /// The loaded set after the turn-end eviction, for the `turn_end` record and the outcome.
+    final_toolkits: Option<Vec<LoadedToolkit>>,
+    /// The warnings the `find_tools` searches of this turn have raised, drained after each step.
+    find_warnings: Option<Arc<std::sync::Mutex<Vec<Warning>>>>,
+    /// `find_tools` as it would be offered, when it could be: kept for the append after a fit drop.
+    find_tool: Option<Arc<dyn Tool<C>>>,
+    /// `find_tools` is in the offered tools already.
+    find_added: bool,
+    /// The snapshot the session last persisted, which a compaction record in this turn carries on.
+    persisted_toolkits: Vec<LoadedToolkit>,
+    /// Set by a compaction that had to leave its snapshot out (D254): the record's sequence number.
+    snapshot_dropped: std::sync::atomic::AtomicU64,
+    /// The turn's loaded set, once the toolkits are set up (the same one `tool_state` holds).
+    toolkit_store: Option<Arc<LoadStore>>,
+    /// The effective schema budget of this turn, for `ToolkitLoaded` events.
+    toolkit_budget: u64,
+    /// The context of the step that runs, for the skill-load decision (`load_for_skill`): it is replaced at every
+    /// step, so the policy sees the toolkits loaded earlier in the turn.
+    skill_gate_cx: Arc<std::sync::Mutex<Option<TurnContext<C>>>>,
+    /// The names offered so far, in the order they first were: the offer only ever appends (D179).
+    offer_log: OfferLog,
 }
 
 impl<C: Send + Sync + 'static> Turn<C> {
@@ -401,6 +451,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
             stricter_limit(own_approval.max_approvals_per_turn, tool_state.approval_max);
         let auto_deny =
             own_approval.repeat_denied == RepeatDenied::AutoDeny || tool_state.auto_deny;
+        if let Some(binding) = &binding {
+            // admission holds Session grants in the session's own set
+            let _ = tool_state.session.set(binding.session.clone());
+        }
         let tool_state = tool_state
             .with_redaction(Arc::clone(&redactor), redact_content)
             .with_approval_rules(approval_max, auto_deny);
@@ -464,6 +518,19 @@ impl<C: Send + Sync + 'static> Turn<C> {
             skill_input: None,
             loaded_calls: Vec::new(),
             catalogue_warned: false,
+            saved_toolkits: Vec::new(),
+            toolkit_override: None,
+            carry: toolkits::Carry::default(),
+            final_toolkits: None,
+            find_warnings: None,
+            find_tool: None,
+            find_added: false,
+            persisted_toolkits: Vec::new(),
+            snapshot_dropped: std::sync::atomic::AtomicU64::new(0),
+            toolkit_store: None,
+            toolkit_budget: 0,
+            skill_gate_cx: Arc::new(std::sync::Mutex::new(None)),
+            offer_log: OfferLog::default(),
         })
     }
 
@@ -488,6 +555,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
         // a load of the attempt that is void unlocks nothing
         if let Some(run) = &self.skills {
             run.discard_pending();
+        }
+        if let Some(store) = &self.toolkit_store {
+            store.discard_pending();
         }
     }
 
@@ -566,6 +636,16 @@ impl<C: Send + Sync + 'static> Turn<C> {
         self.window_warned = false;
         self.reasoning_model = slot.model.supports(&ModelFeature::Reasoning).is_reported();
         self.limit = Self::limit_for(&self.agent, &slot);
+        if let Some(store) = &self.toolkit_store {
+            // the loads that follow are checked against the new slot's window; nothing is unloaded
+            let config = &self.agent.config.toolkits;
+            let budget = crate::toolkit::budget::known_window(&slot)
+                .map_or(config.schema_budget, |window| {
+                    crate::toolkit::budget::effective_budget(config, window)
+                });
+            self.toolkit_budget = budget;
+            store.set_budget(budget);
+        }
         self.info = slot.info();
         self.slot = slot;
         self.slot_ref = to;
@@ -656,9 +736,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
     }
 
     /// Appends a record of this turn. A turn without a session writes nothing.
-    async fn write(&mut self, mut record: NewRecord) -> Result<(), AgentError> {
+    async fn write(&mut self, mut record: NewRecord) -> Result<Option<Seq>, AgentError> {
         let Some(binding) = &mut self.binding else {
-            return Ok(());
+            return Ok(None);
         };
         // the first message of a retry turn says which human message it retries, so the projection leaves the
         // replies it supersedes out
@@ -669,12 +749,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         binding.wrote = true;
         let redactor = &self.redactor;
-        binding
+        let written = binding
             .session
             .append(record)
             .await
             .map_err(|error| error.scrubbed(redactor))?;
-        Ok(())
+        Ok(Some(written.seq()))
     }
 
     /// The origin of a step's messages in the view: transient when the steps are not written (D5).
@@ -829,6 +909,9 @@ impl<C: Send + Sync + 'static> Turn<C> {
         }
         if let Some(fit) = &self.fit {
             outcome = outcome.with_fit(fit.clone());
+        }
+        if let Some(toolkits) = &self.final_toolkits {
+            outcome = outcome.with_toolkits(toolkits.clone());
         }
         outcome.with_skills_loaded(self.skills_loaded())
     }
@@ -997,6 +1080,23 @@ impl<C: Send + Sync + 'static> Turn<C> {
             }
             self.write(record).await.map_err(Ending::Fail)?;
         }
+        // every registered toolkit's turn-start hook runs for a bound session. A failing hook has already warned
+        // (once) and put its toolkit in the refusing state, which is where it fails closed (P-SEC-M2); the turn
+        // itself goes on, so a model that needs no fs tool still answers
+        let bound = self.binding.as_ref().map(|b| b.session.store_location());
+        let _protected = toolkits::run_turn_start(&self.agent, bound).await;
+        self.hold_run_seeds(input.grants).await;
+        // a session's last snapshot, else the seed of a sessionless run; the checks run once the toolkits are set up
+        self.persisted_toolkits = self
+            .binding
+            .as_ref()
+            .map(|b| b.state.loaded_toolkits())
+            .unwrap_or_default();
+        self.saved_toolkits = match &self.binding {
+            Some(binding) => toolkits::saved_set(binding.state.loaded_toolkits()),
+            None => toolkits::saved_set(input.toolkits),
+        };
+        self.toolkit_override.clone_from(&input.overrides.toolkits);
         let notices = &self.agent.config.notices;
         let content = fenced_content(human.content, &provenance, notices);
         let history: Vec<ViewItem> = match &self.binding {
@@ -1063,6 +1163,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
             self.warn(warning).await;
         }
         self.select_skills().await;
+        self.setup_toolkits().await;
         let mut index = 0;
         while index < self.max_steps {
             if let Some(ending) = self.step(index).await {
@@ -1127,7 +1228,18 @@ impl<C: Send + Sync + 'static> Turn<C> {
             .with_model(self.info.clone())
             .with_remaining(self.remaining(index))
             .with_deadline(self.deadline)
-            .with_active_skills(self.active_skill_pairs());
+            .with_active_skills(self.active_skill_pairs())
+            .with_loaded_toolkits(
+                self.toolkit_store
+                    .as_ref()
+                    .map(|store| store.loaded())
+                    .unwrap_or_default(),
+            )
+            .with_grants_source(self.grants_source());
+        *self
+            .skill_gate_cx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.clone());
         let config = self.agent.config.clone();
 
         // 3.1 checkpoint, cancel, budget
@@ -1160,9 +1272,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         let offered = if tools_off {
             Offered::default()
         } else {
-            self.agent
-                .dispatcher
-                .offer(&self.prepared, &self.active_skills(), &cx)
+            self.offer_step(&cx)
         };
         self.debug_check_loader_offered(&offered, tools_off);
         // a step that offers tools needs a slot that may call them (D31)
@@ -1197,6 +1307,10 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 if let Some(binding) = &self.binding {
                     input = input.with_session(&binding.session);
                 }
+                if self.carry.recorded {
+                    input = input
+                        .with_toolkits(self.persisted_toolkits.clone(), &self.snapshot_dropped);
+                }
                 input = input.with_summary_env(SummaryEnv {
                     pool: &self.agent.pool,
                     requirements: &self.agent.requirements,
@@ -1223,6 +1337,12 @@ impl<C: Send + Sync + 'static> Turn<C> {
                     }
                     fitted = guarded(|| manager.fit(self.view_messages(), input)) => fitted,
                 };
+                let dropped = self
+                    .snapshot_dropped
+                    .swap(0, std::sync::atomic::Ordering::Relaxed);
+                if dropped > 0 {
+                    self.warn(Warning::snapshot_dropped(Seq(dropped))).await;
+                }
                 match fitted {
                     Some(Ok((view, report))) => {
                         // the summary call is a model call of the turn (D28)
@@ -1270,6 +1390,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
                 self.fit = Some(report.clone());
             }
             self.apply_fit_to_skills(report).await;
+            self.apply_fit_to_toolkits(&report.sections_dropped);
             if report.budget.source == WindowSource::Assumed && !self.window_warned {
                 self.window_warned = true;
                 obs::window_assumed(&self.info, report.budget.window);
@@ -1759,6 +1880,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
         self.view
             .push(ViewItem::new(Message::Ai(kept), origin.clone()));
         self.loaded_calls = self.record_loads(&exchanges).await;
+        self.record_toolkit_loads(&exchanges).await;
         for exchange in &exchanges {
             let message = exchange
                 .result

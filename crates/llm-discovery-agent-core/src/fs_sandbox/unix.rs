@@ -205,6 +205,38 @@ pub(super) fn open_refused_for_type(errno: Errno) -> bool {
     [Errno::NXIO, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&errno)
 }
 
+/// The type of `name` before the final open of a file (D206): a socket, pipe, device or folder is `NotRegular`
+/// with **no `open`**, because opening a device can have effects of its own. A link, a missing name and a
+/// regular file go on to the open, which stays the authority (`O_NOFOLLOW`, then `fstat`); a window between
+/// this look and the open remains, and the open's own check covers it.
+fn refuse_unless_openable(parent: BorrowedFd<'_>, name: &str) -> Result<(), Fail> {
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile | FileType::Symlink => Ok(()),
+            _ => Err(Fail::Kind(SandboxErrorKind::NotRegular)),
+        },
+        Err(_) => Ok(()),
+    }
+}
+
+// The final opens of a file that this thread made, for the H87 row.
+#[cfg(test)]
+thread_local! {
+    static FINAL_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Takes and resets the count of final file opens on this thread.
+#[cfg(test)]
+pub(super) fn take_final_opens() -> usize {
+    FINAL_OPENS.with(|count| count.replace(0))
+}
+
+/// Counts a final open (tests only).
+fn note_final_open() {
+    #[cfg(test)]
+    FINAL_OPENS.with(|count| count.set(count.get() + 1));
+}
+
 /// What an open that failed with a type-like errno means: the name is looked at without following a link, and
 /// a socket, pipe or device is `NotRegular`; anything else is the operating-system error as it was.
 fn classify_unopenable(dir: BorrowedFd<'_>, name: &str, errno: Errno) -> Fail {
@@ -297,6 +329,8 @@ pub(super) fn walk_read(start: BorrowedFd<'_>, rest: &[String]) -> Result<OwnedF
 
 /// The final open of a file for reading: `name` below `parent`, `RDONLY|NOFOLLOW|NONBLOCK|NOCTTY`.
 fn open_final_file(parent: BorrowedFd<'_>, name: &str) -> Result<OwnedFd, Fail> {
+    refuse_unless_openable(parent, name)?;
+    note_final_open();
     match rustix::fs::openat(parent, name, OFlags::RDONLY | FILE, Mode::empty()) {
         Ok(fd) => Ok(fd),
         Err(Errno::LOOP | Errno::MLINK) => Err(Fail::Kind(SandboxErrorKind::Symlink)),
@@ -327,7 +361,8 @@ pub(super) fn walk_parent<'r>(
     Ok((walk_dirs(start, parents, true)?, name.as_str()))
 }
 
-/// Opens the regular file `rest` below `start` for reading: one `openat2` call, or the walk.
+/// Opens the regular file `rest` below `start` for reading: its parent by one `openat2` call or the walk, then
+/// the final open.
 ///
 /// An `ENOTDIR` from `openat2` is classified by the walk: opening a link with `DIRECTORY` reports `ENOTDIR`,
 /// and the walk tells that apart from a file with `statat(SYMLINK_NOFOLLOW)`, so both resolvers answer alike
@@ -337,9 +372,17 @@ fn open_read(start: BorrowedFd<'_>, rest: &[String]) -> Result<OwnedFd, Fail> {
         // A target with no file name (D159); `openat2` would say `ENOENT` for the empty path.
         return Err(Fail::Kind(SandboxErrorKind::NotRegular));
     }
+    // The parent first (one `openat2` or the walk), then the type of the name and the final open on the parent
+    // fd (D206): a pipe, socket or device is refused from `statat`, and is never opened.
     check_components(rest)?;
-    match beneath(start, &rest.join("/"), OFlags::RDONLY | FILE) {
-        Beneath::Opened(fd) => Ok(fd),
+    let Some((name, parents)) = rest.split_last() else {
+        return Err(Fail::Kind(SandboxErrorKind::NotRegular));
+    };
+    if parents.is_empty() {
+        return walk_read(start, rest);
+    }
+    match beneath(start, &parents.join("/"), OFlags::RDONLY | DIR) {
+        Beneath::Opened(parent) => open_final_file(parent.as_fd(), name),
         Beneath::Failed(Fail::Kind(SandboxErrorKind::NotADirectory)) | Beneath::Walk => {
             walk_read(start, rest)
         }
@@ -940,6 +983,8 @@ fn create_temp(parent: &OwnedFd, name: &str, mode: Mode) -> Result<(OwnedFd, Str
 // `st_nlink` is a `u64` on Linux and narrower on Apple targets, so the conversion is needed there.
 #[allow(clippy::useless_conversion)]
 fn open_target(parent: &OwnedFd, name: &str) -> Result<Option<(OwnedFd, rustix::fs::Stat)>, Fail> {
+    refuse_unless_openable(parent.as_fd(), name)?;
+    note_final_open();
     let fd = match rustix::fs::openat(parent, name, OFlags::RDONLY | FILE, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
@@ -1172,7 +1217,7 @@ fn write_target(
     name: &str,
     contents: &[u8],
     expect: &Expect,
-) -> Result<(WriteOutcome, bool), Fail> {
+) -> Result<(WriteOutcome, bool, bool), Fail> {
     let target = open_target(parent, name)?;
     check_expect(expect, target.as_ref().map(|(_, stat)| stat))?;
     // A file that its owner cannot write is not replaced: the rename would not care, but the owner asked for it
@@ -1223,7 +1268,9 @@ fn write_target(
         None => WriteOutcome::Created,
         Some((_, old_size, _)) => WriteOutcome::Overwrote { old_size },
     };
-    Ok((outcome, durable))
+    // the replaced file's execute bits are kept by the commit (`old` mode), and reported (D206)
+    let executable = old.is_some_and(|(mode, _, _)| mode & 0o111 != 0);
+    Ok((outcome, durable, executable))
 }
 
 /// `fsync` of a folder; a test can make it fail with a chosen errno (B-H2).
@@ -1299,9 +1346,10 @@ pub(super) fn write(
         &options.expect,
     )
     .map_err(fail)?;
-    let (outcome, durable) =
+    let (outcome, durable, executable) =
         write_target(&parent, name, contents, &options.expect).map_err(fail)?;
     Ok(WriteReport {
+        executable,
         outcome,
         size: u64::try_from(contents.len()).unwrap_or(u64::MAX),
         created_dirs,

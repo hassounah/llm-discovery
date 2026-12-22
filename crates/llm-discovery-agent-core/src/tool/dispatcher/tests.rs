@@ -1816,6 +1816,7 @@ fn trusted_skill_needing(tool: &str) -> ActiveSkills {
             skill: Arc::new(skill_needing(tool)),
             trust: SkillTrust::Trusted,
         }],
+        ..ActiveSkills::default()
     }
 }
 
@@ -1825,6 +1826,7 @@ fn untrusted_skill_needing(tool: &str) -> ActiveSkills {
             skill: Arc::new(skill_needing(tool)),
             trust: SkillTrust::Untrusted,
         }],
+        ..ActiveSkills::default()
     }
 }
 
@@ -2562,4 +2564,463 @@ async fn s_l3_an_error_cut_at_the_cap_loses_the_start_of_a_secret_at_the_cut() {
         &message[message.len() - 20..]
     );
     assert!(message.starts_with("xxxx"));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Y31i (P-SEC-M6): the approver's spec and the key's digest come from one `ToolSpec`
+
+mod rows {
+    use super::*;
+    use crate::policy::grant::Digest;
+    use crate::policy::{GrantImport, StandingGrants};
+    use crate::tool::source::ToolSource;
+
+    /// A source whose definition differs on every `list`, so a second listing would give another digest.
+    struct Shifting {
+        listed: AtomicUsize,
+    }
+
+    impl ToolSource<()> for Shifting {
+        fn list(&self) -> BoxFuture<'_, Vec<ToolSpec>> {
+            let n = self
+                .listed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(vec![ToolSpec::new(
+                "act",
+                format!("description number {n}"),
+                json!({"type": "object", "n": n}),
+            )]))
+        }
+
+        fn get(&self, name: &str) -> Option<Arc<dyn Tool<()>>> {
+            (name == "act").then(|| {
+                Arc::new(text_tool(
+                    "act",
+                    ToolTraits::new().with_untrusted_output(false),
+                )) as Arc<dyn Tool<()>>
+            })
+        }
+    }
+
+    /// A policy that asks about every call with a detail of its own.
+    struct OwnDetail;
+
+    impl ToolPolicy<()> for OwnDetail {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let subject = crate::policy::Subject::path(
+                "p",
+                crate::policy::SubjectAction::Read,
+                GrantKey::new("app", "dir", "x").unwrap(),
+            );
+            let detail = AskDetail::single("own", subject)
+                .with_scopes(&[GrantScope::Once, GrantScope::Turn]);
+            Box::pin(std::future::ready(Verdict::ask_with("own", detail)))
+        }
+    }
+
+    fn state() -> Arc<GrantState> {
+        Arc::new(GrantState::new(
+            None,
+            StandingGrants::default(),
+            Vec::new(),
+            GrantImport::default(),
+            Vec::new(),
+        ))
+    }
+
+    /// L1: a policy's own detail for an untrusted tool keeps the library's floor subject, so an approval also
+    /// records the floor key.
+    #[tokio::test]
+    async fn y31_policy_detail_keeps_floor_key_beside_its_own() {
+        let approver = ApproverFn::<()>::new(|_request, _cx| async {
+            ApprovalDecision::approve_for(GrantScope::Turn)
+        });
+        let dispatcher = Rig::new(ToolSet::new().with_source(
+            "ext",
+            Shifting {
+                listed: AtomicUsize::new(0),
+            },
+            SourceTrust::Untrusted,
+        ))
+        .policy(OwnDetail)
+        .approver(approver)
+        .build()
+        .with_grants(state());
+        let step = run(&dispatcher, vec![call("1", "ext__act", json!({}))]).await;
+        let keys: Vec<String> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::GrantRecorded { grant, .. } => Some(format!(
+                    "{}/{}/{}",
+                    grant.key().owner(),
+                    grant.key().kind(),
+                    grant.key().value()
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(keys.iter().any(|k| k == "app/dir/x"));
+        assert!(
+            keys.iter().any(|k| k.starts_with("agent/tool/ext/act#")),
+            "{keys:?}"
+        );
+    }
+
+    /// M2: a floor the library could not pin is asked Once only, whether the detail is the library's or the
+    /// policy's.
+    #[tokio::test]
+    async fn y24_ungrantable_offers_once_only_for_both_kinds_of_detail() {
+        for own in [false, true] {
+            let scopes = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&scopes);
+            let approver = ApproverFn::<()>::new(move |request, _cx| {
+                log.lock()
+                    .unwrap()
+                    .push(request.detail.expect("a detail").scopes().to_vec());
+                async { ApprovalDecision::approve_for(GrantScope::Turn) }
+            });
+            let rig = Rig::new(ToolSet::new().with_source(
+                "ext",
+                Shifting {
+                    listed: AtomicUsize::new(0),
+                },
+                SourceTrust::Untrusted,
+            ));
+            let rig = if own { rig.policy(OwnDetail) } else { rig };
+            let dispatcher = rig.approver(approver).build().with_grants(state());
+            let cx = turn_context(());
+            let mut prepared = dispatcher.prepare(&cx).await;
+            Arc::make_mut(&mut prepared.entries)
+                .get_mut("ext__act")
+                .expect("the source tool")
+                .trust = crate::policy::ToolTrust::UntrustedUnhashed;
+            let offered = dispatcher.offer(&prepared, &ActiveSkills::default(), &cx);
+            let sink = EventSink::new(|_| {});
+            let st = Arc::new(TurnState::new());
+            dispatcher
+                .dispatch(
+                    vec![call("1", "ext__act", json!({}))],
+                    &offered,
+                    &cx,
+                    &sink,
+                    &st,
+                )
+                .await;
+            assert_eq!(*scopes.lock().unwrap(), [[GrantScope::Once]], "own={own}");
+        }
+    }
+
+    #[tokio::test]
+    async fn y31i_the_approvers_spec_and_the_key_digest_come_from_one_tool_spec() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let approver = ApproverFn::<()>::new(move |request, _cx| {
+            log.lock().unwrap().push(request.spec.clone());
+            async { ApprovalDecision::approve_for(GrantScope::Turn) }
+        });
+        let grants = Arc::new(GrantState::new(
+            None,
+            StandingGrants::default(),
+            Vec::new(),
+            GrantImport::default(),
+            Vec::new(),
+        ));
+        let dispatcher = Rig::new(ToolSet::new().with_source(
+            "ext",
+            Shifting {
+                listed: AtomicUsize::new(0),
+            },
+            SourceTrust::Untrusted,
+        ))
+        .approver(approver)
+        .build()
+        .with_grants(grants);
+        let step = run(&dispatcher, vec![call("1", "ext__act", json!({}))]).await;
+        let spec = seen.lock().unwrap()[0].clone();
+        let digest = Digest::of(&spec.name, &spec.description, &spec.parameters);
+        let recorded: Vec<&Grant> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::GrantRecorded { grant, .. } => Some(grant),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].key().value(),
+            format!("ext/act#{}", digest.as_str())
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Y24 (OD-17, D219): the floor of an untrusted tool that the library could not pin to a definition
+
+mod unhashed_floor {
+    use super::*;
+    use crate::policy::grant::{ToolTrust, fresh_id, now_ms};
+    use crate::policy::{GrantImport, StandingGrants, SubjectAction};
+    use crate::tool::source::ToolSource;
+
+    struct Src;
+
+    impl ToolSource<()> for Src {
+        fn list(&self) -> BoxFuture<'_, Vec<ToolSpec>> {
+            Box::pin(std::future::ready(vec![spec("act")]))
+        }
+
+        fn get(&self, name: &str) -> Option<Arc<dyn Tool<()>>> {
+            (name == "act").then(|| {
+                Arc::new(text_tool(
+                    "act",
+                    ToolTraits::new().with_untrusted_output(false),
+                )) as Arc<dyn Tool<()>>
+            })
+        }
+    }
+
+    /// Holds a grant under `key` for the tool `ext__act`, for the turn.
+    fn hold(grants: &GrantState, state: &TurnState, key: &GrantKey) {
+        let subject = crate::policy::Subject::path("act", SubjectAction::Other, key.clone());
+        let grant = Grant::recorded(fresh_id(), &subject, GrantScope::Turn, "ext__act", now_ms());
+        let _ = grants.hold_turn(&state.turn_grants, grant);
+    }
+
+    /// A tool pinned to `trust`, a policy that answers `Granted` for every live grant it finds, and the grants
+    /// the test holds: the approver is asked, and no grant admits the call.
+    #[tokio::test]
+    async fn y24_unhashed_never_lifted() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let approver = ApproverFn::<()>::new(move |_request, _cx| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { ApprovalDecision::approve() }
+        });
+        let grants = Arc::new(GrantState::new(
+            None,
+            StandingGrants::default(),
+            Vec::new(),
+            GrantImport::default(),
+            Vec::new(),
+        ));
+        let dispatcher = Rig::new(ToolSet::new().with_source("ext", Src, SourceTrust::Untrusted))
+            .policy(GrantedByAnything)
+            .approver(approver)
+            .build()
+            .with_grants(Arc::clone(&grants));
+        let state = Arc::new(TurnState::new());
+        let (live, cell) = (Arc::clone(&grants), Arc::clone(&state));
+        let cx = turn_context(()).with_grants_source(Arc::new(move || {
+            live.live_view(None, Some(&cell.turn_grants))
+        }));
+        let mut prepared = dispatcher.prepare(&cx).await;
+        let entry = Arc::make_mut(&mut prepared.entries)
+            .get_mut("ext__act")
+            .expect("the source tool");
+        entry.trust = ToolTrust::UntrustedUnhashed;
+        // the plain `ext/act` form, and the `#unhashed` text the library itself would key it by
+        for value in ["ext/act", "ext/act#unhashed"] {
+            hold(&grants, &state, &GrantKey::agent("tool", value));
+        }
+        let offered = dispatcher.offer(&prepared, &ActiveSkills::default(), &cx);
+        let sink = EventSink::new(|_| {});
+        let dispatched = dispatcher
+            .dispatch(
+                vec![call("1", "ext__act", json!({}))],
+                &offered,
+                &cx,
+                &sink,
+                &state,
+            )
+            .await;
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "it asked"
+        );
+        assert_eq!(dispatched.exchanges[0].decision, Decision::Approved);
+        assert_eq!(
+            dispatched.exchanges[0].scope, None,
+            "no held grant admitted it: a Once approval is unscoped"
+        );
+    }
+
+    /// Answers `Granted` for the first live grant the view holds.
+    struct GrantedByAnything;
+
+    impl ToolPolicy<()> for GrantedByAnything {
+        fn check<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let view = cx.grants();
+            let verdict = view.iter().next().map_or(Verdict::Allow, Verdict::granted);
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// L19 (D259): a load that was admitted and reserved but never started gives its reservation back
+
+mod load_reservations {
+    use super::*;
+    use crate::ids::ToolkitName;
+    use crate::toolkit::load::LoadToolkitTool;
+    use crate::toolkit::store::{CatalogueEntry, Limits, LoadStore};
+
+    fn entry(name: &str) -> CatalogueEntry {
+        CatalogueEntry {
+            name: ToolkitName::new(name).unwrap(),
+            tokens: 100,
+            tools: vec![format!("{name}_tool")],
+            guide: None,
+            gated: false,
+        }
+    }
+
+    /// A rig whose set holds the real `load_toolkit`, and a state that holds its store.
+    fn rig(
+        configure: impl FnOnce(Rig) -> Rig,
+    ) -> (ToolDispatcher<()>, Arc<TurnState>, Arc<LoadStore>) {
+        let store = LoadStore::new(
+            Limits {
+                max_loads: 4,
+                budget: 10_000,
+            },
+            0,
+            vec![entry("a"), entry("b")],
+        );
+        let loader = LoadToolkitTool::new(
+            crate::ids::ToolName::new("load_toolkit").unwrap(),
+            Arc::clone(&store),
+            Arc::new(crate::config::Notices::default()),
+            None,
+            "load_skill",
+        );
+        // parallel execution, so the admitted loads wait in a batch while later calls are admitted
+        let dispatcher =
+            configure(Rig::new(ToolSet::new().with(loader)).config(parallel(4))).build();
+        let state = Arc::new(TurnState::new());
+        state.toolkits.set(Arc::clone(&store)).ok();
+        (dispatcher, state, store)
+    }
+
+    fn two_loads() -> Vec<ToolCall> {
+        vec![
+            call("l1", "load_toolkit", json!({"name": "a"})),
+            call("l2", "load_toolkit", json!({"name": "b"})),
+        ]
+    }
+
+    fn nothing_held(store: &LoadStore) {
+        assert_eq!(store.loads(), 0, "the limit is not used up");
+        assert_eq!(store.reserved_tokens(), 0, "the budget is not held");
+        assert!(!store.has_loaded());
+    }
+
+    /// Stops at the second `BeforeTool`, after the first load was admitted and reserved.
+    struct StopSecond(AtomicUsize);
+
+    impl Hook<()> for StopSecond {
+        fn checkpoint<'a>(
+            &'a self,
+            at: Checkpoint,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, HookAction> {
+            let action = if at == Checkpoint::BeforeTool
+                && self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                HookAction::stop("halt", "stop")
+            } else {
+                HookAction::Continue
+            };
+            Box::pin(std::future::ready(action))
+        }
+    }
+
+    #[tokio::test]
+    async fn l19_a_cancelled_turn_reserves_nothing() {
+        let (dispatcher, state, store) = rig(|rig| rig);
+        let cx = turn_context(());
+        cx.cancel().cancel();
+        run_in(
+            &dispatcher,
+            two_loads(),
+            &cx,
+            &ActiveSkills::default(),
+            &state,
+        )
+        .await;
+        nothing_held(&store);
+    }
+
+    #[tokio::test]
+    async fn l19_a_hook_stop_after_an_admitted_load_gives_the_reservation_back() {
+        let (dispatcher, state, store) = rig(|rig| rig.hook(StopSecond(AtomicUsize::new(0))));
+        let step = run_in(
+            &dispatcher,
+            two_loads(),
+            &turn_context(()),
+            &ActiveSkills::default(),
+            &state,
+        )
+        .await;
+        assert_eq!(step.dispatched.exchanges.len(), 2);
+        nothing_held(&store);
+    }
+
+    #[tokio::test]
+    async fn l19_a_load_left_unexecuted_in_a_batch_gives_the_reservation_back() {
+        // the second call asks the approver, which cancels the turn: the first load, admitted and reserved
+        // before it, never starts
+        let cx = turn_context(());
+        let token = cx.cancel().clone();
+        let approver = ApproverFn::<()>::new(move |_request, _cx| {
+            let token = token.clone();
+            async move {
+                token.cancel();
+                ApprovalDecision::approve()
+            }
+        });
+        let (dispatcher, state, store) = rig(|rig| rig.policy(AsksForSecond).approver(approver));
+        run_in(
+            &dispatcher,
+            two_loads(),
+            &cx,
+            &ActiveSkills::default(),
+            &state,
+        )
+        .await;
+        nothing_held(&store);
+    }
+
+    /// Asks about the call `l2` only.
+    struct AsksForSecond;
+
+    impl ToolPolicy<()> for AsksForSecond {
+        fn check<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _spec: &'a ToolSpec,
+            _cx: &'a TurnContext<()>,
+        ) -> BoxFuture<'a, Verdict> {
+            let verdict = if call.id == "l2" {
+                Verdict::ask("check")
+            } else {
+                Verdict::Allow
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
 }

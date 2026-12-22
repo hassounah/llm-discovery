@@ -38,6 +38,14 @@ condition = "AND"
 paths = ['''^crates/llm-discovery-agent-core/''']
 regexes = ['''^(?:sk_live_ABCDEF0123456789|sk-RECORD-SECRET-0123456789|ABCDEFGH12345678|abcdef0123456789)$''']
 
+# The y09 approvals row once held a made-up grant label and value (commit 09dcda0); the history still has them.
+# Only these exact literals, only in that test file.
+[[allowlists]]
+description = "Agent core approvals test, historic y09 literals"
+condition = "AND"
+paths = ['''^crates/llm-discovery-agent-core/tests/approvals\.rs$''']
+regexes = ['''^(?:label-for-y09-7c1f|value-for-y09-3b8e)$''']
+
 # Step 0.3a value patterns: things the recorder's scrubber replaces, searched for again in committed
 # fixtures. The one allowed address is the synthetic LiteLLM `api_base` placeholder.
 

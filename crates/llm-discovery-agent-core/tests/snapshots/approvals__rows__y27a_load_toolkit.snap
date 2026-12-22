@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery-agent-core/tests/approvals.rs
+expression: "&texts[1].1"
+---
+load_toolkit: this tool requires approval
+  load toolkit shell
+  - shell (Other)
+  allow: This call, Rest of this turn

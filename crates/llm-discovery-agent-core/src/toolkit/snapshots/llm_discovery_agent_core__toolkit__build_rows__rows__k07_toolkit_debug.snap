@@ -1,0 +1,22 @@
+---
+source: crates/llm-discovery-agent-core/src/toolkit/build_rows.rs
+expression: "format!(\"{kit:#?}\")"
+---
+Toolkit {
+    name: ToolkitName(
+        "git",
+    ),
+    description: "Read the repository",
+    tags: [
+        "vcs",
+    ],
+    guide_bytes: Some(
+        17,
+    ),
+    tools: [
+        "log",
+        "diff",
+    ],
+    load_approval: false,
+    requires_policy: false,
+}

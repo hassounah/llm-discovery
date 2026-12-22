@@ -48,10 +48,15 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// The active skills for this step's offered set (D72).
     pub(super) fn active_skills(&self) -> ActiveSkills {
-        self.skills
+        let mut active = self
+            .skills
             .as_ref()
             .map(|run| run.active())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(store) = &self.toolkit_store {
+            active.toolkits = store.loaded();
+        }
+        active
     }
 
     /// The active skills with their trust, for `TurnContext::active_skills` (D95).
@@ -226,7 +231,7 @@ impl<C: Send + Sync + 'static> Turn<C> {
 
     /// Rebuilds the leading system message from the static text and the text sections, after the skills added
     /// theirs. A manager that renders the sections itself ignores this message (D38).
-    fn refresh_system(&mut self) {
+    pub(super) fn refresh_system(&mut self) {
         let mut parts: Vec<String> = Vec::new();
         if let Some(text) = &self.agent.system {
             parts.push(text.clone());

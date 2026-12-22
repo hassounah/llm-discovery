@@ -22,9 +22,11 @@ use crate::agent::{RunContext, TurnContext};
 use crate::event::{AgentEvent, Warning};
 use crate::ids::{BoxFuture, TurnId};
 use crate::outcome::RunOutcome;
-use crate::policy::{ApprovalDecision, ApprovalRequest, Approver, Checkpoint, Hook, HookAction};
+use crate::policy::{
+    ApprovalDecision, ApprovalRequest, Approver, Checkpoint, Grant, GrantsView, Hook, HookAction,
+};
 use crate::run::AgentRun;
-use crate::skill::{Skill, SkillName};
+use crate::skill::{Skill, SkillName, SkillTrust};
 use crate::tool::{ToolContext, ToolExchange};
 
 /// A turn context around `app`, at step 0 and depth 0, with a fresh cancel token and the model `test-model`.
@@ -38,6 +40,47 @@ pub fn turn_context<C>(app: C) -> TurnContext<C> {
     )
 }
 
+/// A turn context like [`turn_context`], with `grants` as the live grants it reports (`TurnContext::grants`) and
+/// `skills` as its active skills. For a policy or a tool test that reads either.
+#[must_use]
+pub fn turn_context_with<C>(
+    app: C,
+    grants: Vec<Grant>,
+    skills: Vec<(SkillName, SkillTrust)>,
+) -> TurnContext<C> {
+    let held: Arc<[Grant]> = Arc::from(grants);
+    turn_context(app)
+        .with_grants_source(Arc::new(move || GrantsView::from_grants(Arc::clone(&held))))
+        .with_active_skills(skills)
+}
+
+/// Renders an approval request the way the tests of the approval text read it: the reason, then the detail's
+/// summary, its subjects and the scopes on offer, using each scope's own label. One renderer, so the two
+/// approver-text tests stay in step (P-UX-M4).
+#[must_use]
+pub fn render_ask(request: &ApprovalRequest) -> String {
+    let mut out = format!("{}: {}", request.call.name, request.reason);
+    let Some(detail) = &request.detail else {
+        return out;
+    };
+    out.push_str("\n  ");
+    out.push_str(detail.summary());
+    for subject in detail.subjects() {
+        out.push_str(&format!(
+            "\n  - {} ({:?})",
+            subject.label(),
+            subject.action()
+        ));
+        if subject.untrusted() {
+            out.push_str(" [untrusted]");
+        }
+    }
+    let scopes: Vec<&str> = detail.scopes().iter().map(|scope| scope.label()).collect();
+    out.push_str("\n  allow: ");
+    out.push_str(&scopes.join(", "));
+    out
+}
+
 /// A tool context around `app` for the call `call_id`, with a fresh cancel token and the default notices.
 #[must_use]
 pub fn tool_context<C>(app: C, call_id: &str) -> ToolContext<C> {
@@ -49,6 +92,17 @@ pub fn tool_context<C>(app: C, call_id: &str) -> ToolContext<C> {
         cancel,
         Arc::new(crate::config::Notices::default()),
     )
+}
+
+/// Like [`tool_context`], for a call that was admitted as `admission` says: how a tool test models a call that a
+/// grant admitted.
+#[must_use]
+pub fn tool_context_with_admission<C>(
+    app: C,
+    call_id: &str,
+    admission: crate::tool::CallAdmission,
+) -> ToolContext<C> {
+    tool_context(app, call_id).with_admission(admission)
 }
 
 /// A run context around `app`.
@@ -519,6 +573,37 @@ mod tests {
         assert_eq!(log.warnings().len(), 1);
         assert_eq!(log.events().len(), 4);
         assert!(!EventLog::new().ends_once());
+    }
+
+    /// The files under `dir` that carry the stub marker, found by reading the source tree. The marker is built
+    /// from two pieces so that this file does not carry it itself.
+    fn files_with_stubs(dir: &std::path::Path, found: &mut Vec<String>) {
+        let marker = concat!("STUB", "(0008)");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files_with_stubs(&path, found);
+            } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "md"))
+                && std::fs::read_to_string(&path).is_ok_and(|text| text.contains(marker))
+            {
+                found.push(path.display().to_string());
+            }
+        }
+    }
+
+    /// The stub list (0008, P-UX-L1): no unwritten body ships, so no file carries the marker.
+    #[test]
+    fn no_stub_marker_remains() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        for part in ["src", "docs", "tests"] {
+            files_with_stubs(&root.join(part), &mut found);
+        }
+        found.sort();
+        assert!(found.is_empty(), "stubs remain in: {found:?}");
     }
 
     #[tokio::test]

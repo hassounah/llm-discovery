@@ -162,7 +162,16 @@ fn files_under(root: &std::path::Path) -> String {
                     .expect("a directory")
                     .map(|entry| entry.expect("an entry").path()),
             );
-        } else if let Ok(contents) = std::fs::read(&path) {
+        } else if path.extension().is_some_and(|ext| ext == "lock") {
+            // `<id>.lock` is the session's lock file: it holds nothing, and on Windows the lock an open `Session`
+            // holds on it makes it unreadable (os error 33). Its size is still checked.
+            assert_eq!(
+                std::fs::metadata(&path).expect("a lock file").len(),
+                0,
+                "a lock file holds nothing"
+            );
+        } else {
+            let contents = std::fs::read(&path).expect("a store file is readable");
             text.push_str(&String::from_utf8_lossy(&contents));
         }
     }

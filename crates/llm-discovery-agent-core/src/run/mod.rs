@@ -21,9 +21,11 @@ use serde::{Deserialize, Serialize};
 use crate::config::ms_opt;
 use crate::error::AgentError;
 use crate::event::AgentEvent;
-use crate::ids::{IdempotencyKey, Seq, TurnId};
+use crate::ids::{IdempotencyKey, Seq, ToolkitName, TurnId};
 use crate::outcome::{CancelReason, RunOutcome};
+use crate::policy::Grant;
 use crate::skill::SkillName;
+use crate::toolkit::LoadedToolkit;
 
 /// Who produced an input. Anything but `User` is fenced as data when it is projected (D56).
 #[non_exhaustive]
@@ -113,6 +115,10 @@ pub struct RunOverrides {
     /// The skills this run may catalogue (D68).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<SkillName>>,
+    /// The toolkits this run may catalogue and load (D68). It can only narrow: a name that is not registered
+    /// is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolkits: Option<Vec<ToolkitName>>,
 }
 
 impl RunOverrides {
@@ -156,6 +162,13 @@ impl RunOverrides {
         self.skills = Some(skills);
         self
     }
+
+    /// Limits the run's toolkits. It can only narrow.
+    #[must_use]
+    pub fn with_toolkits(mut self, toolkits: Vec<ToolkitName>) -> Self {
+        self.toolkits = Some(toolkits);
+        self
+    }
 }
 
 /// One turn's input.
@@ -164,7 +177,15 @@ impl RunOverrides {
 /// could claim `User` provenance to avoid the fence, or set `persist_steps: false` (D112). Use
 /// [`TurnInput::from_untrusted`] in webhook and API handlers.
 ///
-/// `Debug` prints message content: do not log it at levels you ship (D105).
+/// `Debug` prints message content and the labels of any grants seeded with [`with_grants`](Self::with_grants):
+/// do not log it at levels you ship (D105, P-SEC-L3).
+///
+/// **Run-only seeds.** [`with_toolkits`](Self::with_toolkits) and [`with_grants`](Self::with_grants) seed a run
+/// without a session. They are in-memory only and are `#[serde(skip)]`: serializing an input leaves them out,
+/// and deserializing one never seeds anything, so a stored or untrusted JSON input cannot carry a grant. The round
+/// trip is therefore lossy on purpose, and `PartialEq` ignores both seeds for the same reason. A grant seeded this
+/// way is accepted at any scope and holds for this run only; it never enters the session's or the agent's set.
+/// [`from_untrusted`](Self::from_untrusted) leaves both empty.
 ///
 /// # Example
 ///
@@ -176,7 +197,7 @@ impl RunOverrides {
 /// assert_eq!(input.provenance, Provenance::external("webhook"));
 /// ```
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnInput {
     /// The message, or the record to retry.
     pub message: InputMessage,
@@ -189,6 +210,23 @@ pub struct TurnInput {
     /// Per-run narrowing.
     #[serde(default)]
     pub overrides: RunOverrides,
+    /// The loaded set for a run without a session (D189). Run-only; not serialized.
+    #[serde(skip)]
+    pub(crate) toolkits: Vec<LoadedToolkit>,
+    /// Grants for this run only. Not serialized.
+    #[serde(skip)]
+    pub(crate) grants: Vec<Grant>,
+}
+
+/// Compares the message, key, provenance and overrides. The run-only seeds are ignored (they are not data that
+/// round-trips).
+impl PartialEq for TurnInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+            && self.idempotency_key == other.idempotency_key
+            && self.provenance == other.provenance
+            && self.overrides == other.overrides
+    }
 }
 
 impl TurnInput {
@@ -200,6 +238,8 @@ impl TurnInput {
             idempotency_key: None,
             provenance: Provenance::User,
             overrides: RunOverrides::default(),
+            toolkits: Vec::new(),
+            grants: Vec::new(),
         }
     }
 
@@ -227,6 +267,8 @@ impl TurnInput {
             idempotency_key: None,
             provenance: Provenance::User,
             overrides: RunOverrides::default(),
+            toolkits: Vec::new(),
+            grants: Vec::new(),
         }
     }
 
@@ -248,6 +290,25 @@ impl TurnInput {
     #[must_use]
     pub fn with_overrides(mut self, overrides: RunOverrides) -> Self {
         self.overrides = overrides;
+        self
+    }
+
+    /// Seeds the loaded set of a run without a session (D189). A toolkit that needs approval to load
+    /// (`with_load_approval`) is restored only under a live grant (OD-19), so a seed alone never loads one.
+    /// Run-only: see the type's notes.
+    #[must_use]
+    pub fn with_toolkits(mut self, loaded: Vec<LoadedToolkit>) -> Self {
+        self.toolkits = loaded;
+        self
+    }
+
+    /// Seeds grants for this run only, at any scope. Each one goes through the owning policy's `accept_grant`
+    /// and the strict rules, gets a fresh id, and is refused with `Warning::GrantRefused` when it is forged or
+    /// ineligible. A seed never enters the session's or the agent's set, and is gone when the run ends. Run-only:
+    /// see the type's notes.
+    #[must_use]
+    pub fn with_grants(mut self, grants: Vec<Grant>) -> Self {
+        self.grants = grants;
         self
     }
 }
@@ -546,6 +607,33 @@ mod tests {
 
     use super::*;
     use crate::outcome::StopReason;
+
+    mod rows {
+        use super::*;
+
+        /// N01: the run-only seeds are never read from JSON, never written, and not part of equality.
+        #[test]
+        fn n01_turn_input_seeds_are_run_only() {
+            let mut json = serde_json::to_value(TurnInput::text("hi")).unwrap();
+            assert!(json.get("grants").is_none() && json.get("toolkits").is_none());
+            json["grants"] = serde_json::json!([{"scope": "always"}]);
+            json["toolkits"] = serde_json::json!([{"name": "fs"}]);
+            let read: TurnInput = serde_json::from_value(json).unwrap();
+            assert!(read.grants.is_empty());
+            assert!(read.toolkits.is_empty());
+
+            let seeded = TurnInput::text("hi")
+                .with_toolkits(vec![LoadedToolkit::new(ToolkitName::new("fs").unwrap())]);
+            assert_eq!(seeded.toolkits.len(), 1);
+            assert_eq!(seeded, TurnInput::text("hi"));
+            let written = serde_json::to_value(&seeded).unwrap();
+            assert!(written.get("grants").is_none() && written.get("toolkits").is_none());
+            assert_eq!(
+                serde_json::to_value(TurnInput::text("hi")).unwrap(),
+                written
+            );
+        }
+    }
 
     fn human(text: &str) -> HumanMessage {
         HumanMessage::new(vec![ContentPart::text(text)])

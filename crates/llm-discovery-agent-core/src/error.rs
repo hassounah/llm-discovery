@@ -395,7 +395,12 @@ mod tests {
     #[test]
     fn errors_md_has_an_entry_for_every_variant_of_every_error_and_reason_enum() {
         let page = include_str!("../docs/errors.md");
-        let sources: [(&str, &str, &[&str]); 9] = [
+        let sources: [(&str, &str, &[&str]); 10] = [
+            (
+                include_str!("toolkit/mod.rs"),
+                "toolkit/mod.rs",
+                &["ToolkitError", "ToolkitDropReason", "DormantReason"],
+            ),
             (
                 include_str!("error.rs"),
                 "error.rs",
@@ -425,7 +430,12 @@ mod tests {
             (
                 include_str!("event.rs"),
                 "event.rs",
-                &["Warning", "SkillHiddenReason", "ResetReason"],
+                &[
+                    "Warning",
+                    "SkillHiddenReason",
+                    "ResetReason",
+                    "RevokeReason",
+                ],
             ),
             (
                 include_str!("session/record.rs"),

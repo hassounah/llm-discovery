@@ -185,6 +185,21 @@ fn scope<C>(
         {
             item.skill.required_tools.iter().find_map(|tool| {
                 match env.prepared.status_of(tool.as_str()) {
+                    // a toolkit's tool counts as visible only when its toolkit is catalogued (the policy shows it
+                    // and the run is not narrowed away from it), else the skill is hidden (D185, P10)
+                    ToolStatus::Visible
+                        if env.prepared.toolkit_of(tool.as_str()).is_some_and(|kit| {
+                            !kit.catalogued
+                                || env
+                                    .input
+                                    .overrides
+                                    .toolkits
+                                    .as_ref()
+                                    .is_some_and(|only| !only.contains(&kit.info.name))
+                        }) =>
+                    {
+                        Some(SkillHiddenReason::ToolHidden { tool: tool.clone() })
+                    }
                     ToolStatus::Visible => None,
                     ToolStatus::Hidden => {
                         Some(SkillHiddenReason::ToolHidden { tool: tool.clone() })

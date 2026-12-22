@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use llm_discovery::CancelToken;
 use llm_discovery_client::{ToolOutput, ToolSpec};
 use serde::de::DeserializeOwned;
 
@@ -112,6 +113,22 @@ impl<C: Send + Sync + 'static> ToolSet<C> {
         F: Fn(A, &C) -> Result<ToolOutput, ToolError> + Send + Sync + 'static,
     {
         self.with(FnTool::blocking(spec, f).with_traits(traits))
+    }
+
+    /// Adds a sync closure tool that also gets the call's cancel token, run on `spawn_blocking` (G7, D192). The
+    /// closure is expected to poll the token and return early; it cannot be stopped otherwise.
+    #[must_use]
+    pub fn blocking_function_cancellable<A, F>(
+        self,
+        spec: ToolSpec,
+        traits: ToolTraits,
+        f: F,
+    ) -> Self
+    where
+        A: DeserializeOwned + Send + 'static,
+        F: Fn(A, &C, &CancelToken) -> Result<ToolOutput, ToolError> + Send + Sync + 'static,
+    {
+        self.with(FnTool::blocking_cancellable(spec, f).with_traits(traits))
     }
 
     /// Adds a typed closure tool: the schema comes from `A` (D98). Needs the `schemars` feature.

@@ -349,7 +349,9 @@ fn h65b_child_names() {
         assert_eq!(child("a/", flavor), Some(K::Alias));
         assert_eq!(child("a\0", flavor), Some(K::ControlCharacter));
         assert_eq!(child("PROGRA~1", flavor), Some(K::ShortName));
-        assert_eq!(child("~x", flavor), Some(K::Tilde));
+        // a child is never expanded, so a leading "~" is an ordinary name there (D204)
+        assert_eq!(child("~x", flavor), None);
+        assert_eq!(child("~$doc.docx", flavor), None);
         assert_eq!(child("notes.txt", flavor), None);
         assert_eq!(child("a~b", flavor), None);
     }
@@ -357,8 +359,9 @@ fn h65b_child_names() {
     assert_eq!(child("/a", WINDOWS), Some(K::RootRelative));
     assert_eq!(child("a\\b", UNIX), Some(K::Backslash));
     assert_eq!(child("a\\b", WINDOWS), Some(K::Alias));
-    assert_eq!(child("C:", WINDOWS), Some(K::DriveRelative));
-    assert_eq!(child("x:y", WINDOWS), Some(K::DriveRelative));
+    // One name cannot be drive-relative, so any colon in a child is `Colon` (D204, H84).
+    assert_eq!(child("C:", WINDOWS), Some(K::Colon));
+    assert_eq!(child("x:y", WINDOWS), Some(K::Colon));
     assert_eq!(child("xy:z", WINDOWS), Some(K::Colon));
     // An empty extension still has the shape on unix; on Windows the trailing dot is refused first.
     assert_eq!(child("a~1.", UNIX), Some(K::ShortName));
@@ -366,4 +369,21 @@ fn h65b_child_names() {
     assert_eq!(child("nul", WINDOWS), Some(K::ReservedName));
     assert_eq!(child("C:", UNIX), None);
     assert_eq!(child("nul", UNIX), None);
+}
+
+mod rows {
+    use super::*;
+
+    /// H84 (D204): one name cannot be drive-relative, so a child with a colon is `Colon` on Windows, whether it
+    /// is `x:y`, `C:` or a stream name. On unix a colon is an ordinary character.
+    #[test]
+    fn h84_a_child_with_a_colon_is_colon_not_drive_relative() {
+        for name in ["x:y", "C:", "C:x", "xy:z", "a:b:c", "file.txt:stream"] {
+            assert_eq!(child(name, WINDOWS), Some(K::Colon), "{name}");
+            assert_eq!(child(name, UNIX), None, "{name}");
+        }
+        // The path form still says drive-relative: only a child is different.
+        assert_eq!(kind("C:x", WINDOWS), Some(K::DriveRelative));
+        assert_eq!(kind("x:y", WINDOWS), Some(K::DriveRelative));
+    }
 }

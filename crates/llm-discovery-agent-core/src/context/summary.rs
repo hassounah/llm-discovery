@@ -17,6 +17,7 @@ use super::budget::{ContextBudget, ContextConfig, FixedCost, SummaryConfig};
 use super::count::HeuristicCounter;
 use super::{FitInput, Origin, SummaryOutcome, View, ViewItem};
 use crate::config::{Notices, Priority};
+use crate::error::StoreError;
 use crate::fence::{Fence, fence, strip_json, strip_tags};
 use crate::ids::Seq;
 use crate::obs::{self, SummaryCause};
@@ -367,11 +368,24 @@ pub(super) async fn run(job: &Job<'_>, view: View) -> Summarized {
         tokens_before,
         job.counter.text_estimate(&summary),
     );
-    if session
-        .append(NewRecord::compaction(summary.clone(), kept_from, stats))
-        .await
-        .is_err()
-    {
+    let mut record = NewRecord::compaction(summary.clone(), kept_from, stats);
+    if let Some(toolkits) = &job.input.toolkits {
+        record = record.with_toolkits(toolkits.clone());
+    }
+    let committed = match session.append(record).await {
+        Err(StoreError::TooLarge { .. }) if job.input.toolkits.is_some() => {
+            // D254: a record over the cap loses its snapshot first; the turn says so
+            let retried = session
+                .append(NewRecord::compaction(summary.clone(), kept_from, stats))
+                .await;
+            if let (Ok(written), Some(flag)) = (&retried, job.input.snapshot_dropped) {
+                flag.store(written.seq().0, std::sync::atomic::Ordering::Relaxed);
+            }
+            retried
+        }
+        other => other,
+    };
+    if committed.is_err() {
         return failed(view, SummaryCause::Commit);
     }
     obs::summary_committed(stats.records_folded, partial);
@@ -464,6 +478,115 @@ mod tests {
             });
         let (_, report) = manager.fit(view, input).await.unwrap();
         (report, session)
+    }
+
+    /// Runs the fit of `fit()` on `session`, handing the compaction `toolkits` to carry; returns whether the
+    /// summary was committed.
+    async fn fit_carrying(
+        pool: &ModelPool,
+        session: &Session,
+        toolkits: Vec<crate::toolkit::LoadedToolkit>,
+        dropped: &std::sync::atomic::AtomicU64,
+    ) -> SummaryOutcome {
+        let words = "word ".repeat(200);
+        let view = View::new(vec![
+            item(Message::human(format!("old question {words}")), 1),
+            item(Message::ai(format!("old answer {words}")), 2),
+            item(Message::human(format!("new question {words}")), 3),
+        ])
+        .with_current_turn_start(2);
+        let manager = StagedContext::new(
+            ContextConfig::default()
+                .with_window_override(2048)
+                .with_turn_start_fraction(0.1)
+                .with_summarize(SummaryConfig::new()),
+        );
+        let trusted = pool.slots()[1].clone();
+        let request = ChatRequest::new(Vec::new());
+        let notices = Notices::default();
+        let requirements = ModelRequirements::default();
+        let input = FitInput::new(&trusted, &request, &[], &notices)
+            .with_session(session)
+            .with_toolkits(toolkits, dropped)
+            .with_summary_env(SummaryEnv {
+                pool,
+                requirements: &requirements,
+                same_tier_only: false,
+                redactor: None,
+                turn: "t_test",
+                calls_left: None,
+            });
+        let (_, report) = manager.fit(view, input).await.unwrap();
+        report.unwrap().summary
+    }
+
+    fn entries(count: usize) -> Vec<crate::toolkit::LoadedToolkit> {
+        (0..count)
+            .map(|n| {
+                crate::toolkit::LoadedToolkit::new(
+                    crate::ids::ToolkitName::new(format!("toolkit_with_a_long_name_{n:02}"))
+                        .unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// S07: a compaction record carries the last persisted snapshot, so folding away the last `turn_end` keeps
+    /// the loaded set.
+    #[tokio::test]
+    async fn s07_a_compaction_record_carries_the_snapshot() {
+        let (pool, _stranger, _trusted) = pool();
+        let session = Session::transient();
+        let dropped = std::sync::atomic::AtomicU64::new(0);
+        let outcome = fit_carrying(&pool, &session, entries(2), &dropped).await;
+        assert_eq!(outcome, SummaryOutcome::Committed);
+        let carried = session.state().await.records.iter().find_map(|r| match r {
+            crate::session::Record::Compaction { toolkits, .. } => toolkits.clone(),
+            _ => None,
+        });
+        assert_eq!(carried.unwrap().len(), 2);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// S18 (compaction): a compaction whose record would pass the size cap with its snapshot is written
+    /// without it, and the sequence number is reported for the warning; the summary still commits.
+    #[tokio::test]
+    async fn s18_a_compaction_over_the_cap_loses_its_snapshot_not_its_summary() {
+        let (pool, _stranger, _trusted) = pool();
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn crate::session::HistoryStore> = Arc::new(
+            crate::FileStore::builder(dir.path().join("sessions"))
+                .record_cap(1800)
+                .build()
+                .unwrap(),
+        );
+        let session = Session::open_or_create(store, crate::ids::SessionId::new("s18c").unwrap())
+            .await
+            .unwrap()
+            .session;
+        for text in ["old question", "old answer", "new question"] {
+            session
+                .append(NewRecord::message(
+                    crate::ids::TurnId::generate(),
+                    Message::human(text),
+                ))
+                .await
+                .unwrap();
+        }
+        let dropped = std::sync::atomic::AtomicU64::new(0);
+        let outcome = fit_carrying(&pool, &session, entries(60), &dropped).await;
+        assert_eq!(outcome, SummaryOutcome::Committed);
+        let seq = dropped.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(seq > 0, "the drop is reported");
+        let state = session.state().await;
+        assert_eq!(state.summary.as_deref(), Some("FROM-M"));
+        assert!(state.records.iter().all(|r| !matches!(
+            r,
+            crate::session::Record::Compaction {
+                toolkits: Some(_),
+                ..
+            }
+        )));
     }
 
     #[tokio::test]

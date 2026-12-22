@@ -9,17 +9,21 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use llm_discovery_client::{ToolCall, ToolSpec};
 
 use crate::agent::TurnContext;
 use crate::event::{AgentEvent, Warning};
-use crate::ids::BoxFuture;
-use crate::policy::{Decision, DenyReason};
+use crate::ids::{BoxFuture, ToolkitName};
+use crate::policy::grant::Digest;
+use crate::policy::{Decision, DenyReason, Grant, ToolTrust};
+use crate::session::Session;
 use crate::skill::{Skill, SkillTrust};
 use crate::tool::{SourceTrust, Tool, ToolError, ToolExchange, ToolResult, ToolTraits};
+use crate::toolkit::ToolkitInfo;
+use crate::toolkit::store::LoadStore;
 
 /// Where a tool came from.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +36,11 @@ pub(crate) enum ToolOrigin {
         prefix: String,
         /// How much the source is trusted.
         trust: SourceTrust,
+    },
+    /// Registered in a toolkit the model loaded (D171). It runs under the toolkit's own name for trust.
+    Toolkit {
+        /// The toolkit that holds the tool.
+        name: ToolkitName,
     },
 }
 
@@ -46,6 +55,52 @@ pub(crate) struct ToolEntry<C> {
     pub(crate) origin: ToolOrigin,
     /// The tool to call.
     pub(crate) tool: Arc<dyn Tool<C>>,
+    /// How far the tool's source is trusted, with the definition digest of an untrusted one. Computed once, when
+    /// the entry is pinned, from this entry's own `spec`, so the key of a grant and the spec the approver sees
+    /// come from the same definition (OD-17, D252, Y31i).
+    pub(crate) trust: ToolTrust,
+}
+
+impl<C> ToolEntry<C> {
+    /// A pinned tool; its trust and digest are worked out here, once.
+    pub(crate) fn new(
+        spec: ToolSpec,
+        traits: ToolTraits,
+        origin: ToolOrigin,
+        tool: Arc<dyn Tool<C>>,
+    ) -> Self {
+        let trust = match &origin {
+            ToolOrigin::Source {
+                trust: SourceTrust::Untrusted,
+                ..
+            } => ToolTrust::Untrusted(Digest::of(&spec.name, &spec.description, &spec.parameters)),
+            _ => ToolTrust::Trusted,
+        };
+        Self {
+            spec,
+            traits,
+            origin,
+            tool,
+            trust,
+        }
+    }
+
+    /// The source prefix and the bare tool name that a grant key is built from (D219, D252): a source's tools
+    /// are listed under `prefix__name`, and the key holds `prefix` and `name` apart.
+    pub(crate) fn key_parts(&self) -> (Option<&str>, &str) {
+        match &self.origin {
+            ToolOrigin::Source { prefix, .. } => {
+                let bare = self
+                    .spec
+                    .name
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.strip_prefix("__"))
+                    .unwrap_or(&self.spec.name);
+                (Some(prefix.as_str()), bare)
+            }
+            ToolOrigin::Local | ToolOrigin::Toolkit { .. } => (None, &self.spec.name),
+        }
+    }
 }
 
 impl<C> Clone for ToolEntry<C> {
@@ -55,6 +110,7 @@ impl<C> Clone for ToolEntry<C> {
             traits: self.traits.clone(),
             origin: self.origin.clone(),
             tool: Arc::clone(&self.tool),
+            trust: self.trust.clone(),
         }
     }
 }
@@ -132,6 +188,21 @@ pub(crate) struct Prepared<C> {
     pub(crate) warnings: Vec<Warning>,
     /// The names of the tools the policy hid this turn, so a skill that needs one can say why it is hidden (D97).
     pub(crate) hidden: Vec<String>,
+    /// Every registered toolkit with at least one visible tool, in registration order (§3.4). Their tools are in
+    /// `entries` and not in `specs`: a toolkit tool is offered only when its toolkit is loaded (A2).
+    pub(crate) toolkits: Vec<PreparedToolkit>,
+}
+
+/// One registered toolkit as `prepare` pinned it for the turn (§3.4).
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // A2 reads it when it builds the catalogue and the offer
+pub(crate) struct PreparedToolkit {
+    /// The metadata, listing only the visible tools.
+    pub(crate) info: ToolkitInfo,
+    /// The pinned specs of the visible tools, in registration order.
+    pub(crate) specs: Vec<ToolSpec>,
+    /// Whether the policy lets the toolkit be catalogued: `toolkit_visible` is true.
+    pub(crate) catalogued: bool,
 }
 
 impl<C> Prepared<C> {
@@ -144,6 +215,15 @@ impl<C> Prepared<C> {
         } else {
             ToolStatus::Missing
         }
+    }
+}
+
+impl<C> Prepared<C> {
+    /// The registered toolkit that owns the visible tool `name`, if it is a toolkit's (D185).
+    pub(crate) fn toolkit_of(&self, name: &str) -> Option<&PreparedToolkit> {
+        self.toolkits
+            .iter()
+            .find(|kit| kit.info.tools.iter().any(|tool| tool.as_str() == name))
     }
 }
 
@@ -165,6 +245,7 @@ impl<C> Clone for Prepared<C> {
             entries: Arc::clone(&self.entries),
             warnings: self.warnings.clone(),
             hidden: self.hidden.clone(),
+            toolkits: self.toolkits.clone(),
         }
     }
 }
@@ -176,6 +257,7 @@ impl<C> Default for Prepared<C> {
             entries: Arc::default(),
             warnings: Vec::new(),
             hidden: Vec::new(),
+            toolkits: Vec::new(),
         }
     }
 }
@@ -199,11 +281,42 @@ pub(crate) struct ActiveSkill {
     pub(crate) trust: SkillTrust,
 }
 
+/// The names a turn has offered, in the order they first were (D179). Each step's list is the set the dispatcher
+/// computed, in this order, so within a turn the list of step `n` is a prefix of the list of step `n + 1` as long
+/// as the set only grows. That keeps the model's prompt cache valid for the tool block.
+#[derive(Debug, Default)]
+pub(crate) struct OfferLog {
+    order: Vec<String>,
+}
+
+impl OfferLog {
+    /// Appends the names of `specs` that the log has not seen, in their order, and returns `specs` in the log's
+    /// order. A name that left the set is skipped, and keeps its place for when it returns.
+    pub(crate) fn apply(&mut self, specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        for spec in &specs {
+            if !self.order.contains(&spec.name) {
+                self.order.push(spec.name.clone());
+            }
+        }
+        let mut by_name: BTreeMap<String, ToolSpec> = specs
+            .into_iter()
+            .map(|spec| (spec.name.clone(), spec))
+            .collect();
+        self.order
+            .iter()
+            .filter_map(|name| by_name.remove(name))
+            .collect()
+    }
+}
+
 /// The skills loaded so far in the turn (D72, D95).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ActiveSkills {
     /// In load order.
     pub(crate) skills: Vec<ActiveSkill>,
+    /// The toolkits that are loaded for this step, in load order: their tools are offered after the base and meta
+    /// tools (D179). Loaded at turn start, or settled from an earlier step.
+    pub(crate) toolkits: Vec<ToolkitName>,
 }
 
 /// State that lives as long as one turn and is shared by its tool calls: the loop creates it, dispatch and the
@@ -234,6 +347,15 @@ pub(crate) struct TurnState {
     pub(crate) approval_max: Option<u32>,
     /// Whether the turn's agent or an ancestor auto-denies a repeat of a denied call (D79).
     pub(crate) auto_deny: bool,
+    /// The Turn-scope grants of this turn (D246): a swap cell, so a reader clones the `Arc` under the lock and
+    /// reads without it. A fresh empty cell by default. A child turn gets its own: a grant never crosses into a
+    /// child (D247). AP1 and AP2 write it.
+    pub(crate) turn_grants: Mutex<Arc<[Grant]>>,
+    /// The `Session` object this turn runs in, when it has one: Session grants are held in its set (D246). Set
+    /// once at turn start. A child turn has none, so it never sees or writes the parent's.
+    pub(crate) session: OnceLock<Session>,
+    /// The turn's loaded set, set once when the toolkits are set up (A2). A child turn has its own, or none.
+    pub(crate) toolkits: OnceLock<Arc<LoadStore>>,
 }
 
 /// The stricter of two limits: the smaller one, where `None` is no limit.
@@ -290,6 +412,11 @@ impl TurnState {
             auto_deny: self.auto_deny,
             ..Self::default()
         }
+    }
+
+    /// The turn's loaded set, once the toolkits are set up.
+    pub(crate) fn toolkit_store(&self) -> Option<&Arc<LoadStore>> {
+        self.toolkits.get()
     }
 
     /// Counts one sub-agent call; false when it is over the limit.
@@ -392,6 +519,19 @@ pub(crate) trait Dispatcher<C>: Send + Sync {
     fn skill_visible(&self, skill: &Skill, trust: SkillTrust, cx: &TurnContext<C>) -> bool {
         let _ = (skill, trust, cx);
         true
+    }
+
+    /// Whether loading `skill` may also load `toolkit`, which the skill's required tools need (D185); a panic
+    /// gives `false`.
+    fn load_for_skill(
+        &self,
+        skill: &Skill,
+        trust: SkillTrust,
+        toolkit: &ToolkitInfo,
+        cx: &TurnContext<C>,
+    ) -> bool {
+        let _ = (skill, trust, toolkit, cx);
+        false
     }
 
     /// Adds the skill loader to the turn's tools (D71). Like any tool it passes `ToolPolicy::visible`, so the
@@ -536,12 +676,12 @@ mod tests {
         for name in ["a", "hidden"] {
             map.insert(
                 name.to_owned(),
-                ToolEntry {
-                    spec: spec.clone(),
-                    traits: ToolTraits::new(),
-                    origin: ToolOrigin::Local,
-                    tool: Arc::clone(&tool),
-                },
+                ToolEntry::new(
+                    spec.clone(),
+                    ToolTraits::new(),
+                    ToolOrigin::Local,
+                    Arc::clone(&tool),
+                ),
             );
         }
         let offered = Offered {
@@ -585,6 +725,7 @@ mod tests {
                 skill: Arc::clone(&skill),
                 trust: SkillTrust::Trusted,
             }],
+            toolkits: Vec::new(),
         };
         assert_eq!(active.skills[0].skill.name.as_str(), "review");
         assert_eq!(active.skills[0].trust, SkillTrust::Trusted);

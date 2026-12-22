@@ -1,0 +1,78 @@
+---
+source: crates/llm-discovery-agent-core/src/toolkit/load.rs
+expression: specs
+---
+[
+  {
+    "name": "load_skill",
+    "description": "Load the full instructions of a skill from the skills catalogue.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The name of the skill, as listed in the skills catalogue.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "load_toolkit",
+    "description": "Load a toolkit; its tools come next step.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "A toolkit name.",
+          "enum": [
+            "fs",
+            "git"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "load_toolkit",
+    "description": "Load a toolkit; its tools come next step.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "A toolkit name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "find_tools",
+    "description": "Search toolkits and skills by words.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "description": "Words for what you need, e.g. \"edit files\".",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    }
+  }
+]

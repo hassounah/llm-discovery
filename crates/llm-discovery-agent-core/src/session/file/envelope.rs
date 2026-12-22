@@ -23,14 +23,18 @@ pub(super) fn crc_hex(bytes: &[u8]) -> String {
 }
 
 /// Frames `record` as one line, newline included. Refuses a record over the cap before anything is written.
+#[cfg(test)]
 pub(super) fn encode(record: &Record) -> Result<Vec<u8>, StoreError> {
+    encode_within(record, MAX_RECORD_BYTES)
+}
+
+/// `encode` with the cap given: a store holds its own, which a row can shrink (the cap is never read from
+/// anywhere but the store).
+pub(super) fn encode_within(record: &Record, cap: usize) -> Result<Vec<u8>, StoreError> {
     let rec = serde_json::to_string(record)
         .map_err(|_| StoreError::backend("a record could not be serialized"))?;
-    if rec.len() > MAX_RECORD_BYTES {
-        return Err(StoreError::too_large(
-            rec.len() as u64,
-            MAX_RECORD_BYTES as u64,
-        ));
+    if rec.len() > cap {
+        return Err(StoreError::too_large(rec.len() as u64, cap as u64));
     }
     let mut line = String::with_capacity(rec.len() + 32);
     line.push_str(r#"{"crc32":""#);
@@ -39,6 +43,18 @@ pub(super) fn encode(record: &Record) -> Result<Vec<u8>, StoreError> {
     line.push_str(&rec);
     line.push_str("}\n");
     Ok(line.into_bytes())
+}
+
+/// Frames hand-written record JSON as one valid line, newline included: the checksum is right, so the line is
+/// accepted as written by a store. For rows that forge a record a program would never write.
+#[cfg(test)]
+pub(super) fn forged_line(rec: &serde_json::Value) -> Vec<u8> {
+    let rec = rec.to_string();
+    format!(r#"{{"crc32":"{}","rec":{rec}}}"#, crc_hex(rec.as_bytes()))
+        .into_bytes()
+        .into_iter()
+        .chain(std::iter::once(b'\n'))
+        .collect()
 }
 
 #[derive(Deserialize)]

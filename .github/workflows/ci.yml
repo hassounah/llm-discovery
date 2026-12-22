@@ -62,7 +62,8 @@ jobs:
           sudo mount -t tmpfs -o size=1m tmpfs /tmp/fs-sandbox-mnt/sub
           sudo chown -R "$USER" /tmp/fs-sandbox-mnt
           echo "FS_SANDBOX_TEST_MOUNT=/tmp/fs-sandbox-mnt" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --all-features --locked
+      # --no-fail-fast: one run reports the failures of every test binary, not only the first that fails
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
       - name: Synthetic fixture count
         run: cargo test -p llm-discovery --test fixtures_schema --locked -- --nocapture counts_synthetic_fixtures
       # The agent crate's `on_unimplemented` message keeps its two key phrases (Decision 2). It builds a
@@ -257,7 +258,7 @@ jobs:
       - run: rustup toolchain install --profile minimal
       - run: cargo doc --no-deps --workspace --locked
       # The agent crates' docs.rs feature set: the facade's glob re-export must resolve every link.
-      - run: cargo doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store,fs-sandbox --locked
+      - run: cargo doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store,fs-sandbox,fs-tools --locked
 
   docs-nightly:
     name: docs-nightly
@@ -273,7 +274,7 @@ jobs:
       # The client's docs.rs feature set, not --all-features (which adds the test hooks).
       - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery-client --features blocking,schemars --locked
       # The agent crates' docs.rs feature set.
-      - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store,fs-sandbox --locked
+      - run: cargo +nightly-2026-11-20 doc --no-deps -p llm-discovery-agent-core -p llm-discovery-agent --features blocking,schemars,context,file-store,fs-sandbox,fs-tools --locked
 
   package:
     name: package
@@ -342,6 +343,11 @@ jobs:
       - name: Client and agent crates (skipped while unpublished)
         run: |
           for crate in llm-discovery-client llm-discovery-agent-core llm-discovery-agent; do
+            # the client has no fs-sandbox feature; the agent crates are checked with it
+            features="blocking,schemars"
+            if [ "$crate" != "llm-discovery-client" ]; then
+              features="blocking,schemars,fs-sandbox"
+            fi
             status=$(curl -sS --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
               -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: llm-discovery-release (github.com/hassounah/llm-discovery)' \
@@ -350,7 +356,7 @@ jobs:
               exit 1
             }
             case "$status" in
-              200) cargo semver-checks --package "$crate" --default-features --features blocking,schemars ;;
+              200) cargo semver-checks --package "$crate" --default-features --features "$features" ;;
               404) echo "::notice::$crate is not on crates.io yet; its semver check is skipped" ;;
               *)
                 echo "::error::crates.io answered HTTP $status for $crate"

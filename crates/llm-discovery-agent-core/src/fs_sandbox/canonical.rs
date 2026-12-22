@@ -16,7 +16,12 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
+#[cfg(not(unix))]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags};
 
 use super::EntryKind;
 use super::build_error::SandboxBuildError;
@@ -147,6 +152,28 @@ impl CanonicalDir {
     pub(super) fn components(&self) -> Vec<&str> {
         split_components(self.open.to_str().unwrap_or(""))
     }
+}
+
+/// The lexical facts of an absolute path, with no I/O: its shown text (verbatim prefix stripped), whether the
+/// name holds an unusual character and whether its display would be elided. `None` for a relative path, a
+/// non-UTF-8 path, and a path with a `.` or `..` component: such a path names no canonical dir.
+pub(super) fn lexical_facts(path: &Path) -> Option<(String, bool, bool)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let text = path.to_str()?;
+    let shown = strip_verbatim(text);
+    if split_components(text)
+        .iter()
+        .any(|c| *c == "." || *c == "..")
+    {
+        return None;
+    }
+    Some((
+        shown.to_owned(),
+        display::has_unusual(shown),
+        display::is_elided(shown),
+    ))
 }
 
 /// The components of an absolute path text, without the verbatim prefix and without empty parts. On unix only
@@ -309,7 +336,6 @@ pub(super) mod probe {
         record(Call::OpenDirIdentity, path);
         #[cfg(unix)]
         {
-            use rustix::fs::{Mode, OFlags};
             let fd = rustix::fs::open(
                 path,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -319,7 +345,6 @@ pub(super) mod probe {
         }
         #[cfg(not(unix))]
         {
-            use std::os::windows::fs::MetadataExt;
             let meta = std::fs::metadata(path)?;
             if !meta.is_dir() {
                 return Err(io::Error::from(io::ErrorKind::NotADirectory));
@@ -378,6 +403,12 @@ pub(super) mod counter {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    use std::ffi::OsStr;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
 
     use tempfile::TempDir;
 
@@ -405,7 +436,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_identity_comes_from_the_opened_fd() {
-        use std::os::unix::fs::MetadataExt;
         let (_guard, real) = tmp();
         let dir = CanonicalDir::new(&real).unwrap();
         let meta = std::fs::metadata(&real).unwrap();
@@ -499,8 +529,6 @@ mod tests {
     #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn a_non_utf8_canonical_path_is_refused() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let (_guard, real) = tmp();
         let bad = real.join(OsStr::from_bytes(b"caf\xe9"));
         std::fs::create_dir(&bad).unwrap();

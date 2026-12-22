@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use llm_discovery::CancelToken;
 use llm_discovery_client::{ToolCall, ToolOutput, ToolSpec};
 use serde::de::DeserializeOwned;
 
@@ -16,6 +17,15 @@ pub(crate) const TOOL_FAILED: &str = "the tool failed unexpectedly";
 type Handler<C> = dyn Fn(ToolCall, ToolContext<C>) -> BoxFuture<'static, Result<ToolOutput, ToolError>>
     + Send
     + Sync;
+
+/// Cancels its token when dropped: the call's future ended or was dropped, so work still polling the token stops.
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 /// A tool made from a closure. `blocking` runs a sync closure on `spawn_blocking` (D98).
 pub struct FnTool<C = ()> {
@@ -55,11 +65,27 @@ impl<C: Send + Sync + 'static> FnTool<C> {
     /// A call whose future is dropped (a timeout, a cancel after the grace period) leaves the closure running
     /// to completion: it cannot be stopped. It keeps its side effects and holds a thread of the blocking pool
     /// (512 by default) until it returns, while the model is told the call timed out or was cancelled. Make the
-    /// closure idempotent, and use `ToolSet::function` and `cx.cancel()` for work that must stop.
+    /// closure idempotent, and use [`blocking_cancellable`](Self::blocking_cancellable) (a token to poll) or
+    /// `ToolSet::function` and `cx.cancel()` for work that must stop.
     pub fn blocking<A, F>(spec: ToolSpec, f: F) -> Self
     where
         A: DeserializeOwned + Send + 'static,
         F: Fn(A, &C) -> Result<ToolOutput, ToolError> + Send + Sync + 'static,
+    {
+        // the same runner, with a token the closure does not look at
+        Self::blocking_cancellable(spec, move |args, app, _token| f(args, app))
+    }
+
+    /// A tool from a sync closure that also gets the call's cancel token, run on `spawn_blocking` (G7, D192).
+    /// The closure is expected to poll the token and return early; it cannot be stopped otherwise.
+    ///
+    /// The token is a child of the call's own: it is cancelled when the turn stops or the call times out, and also
+    /// when the call's future is dropped, so a closure that polls it ends within one look and gives its blocking
+    /// thread back. A panic in the closure is a `Failed` result, as in [`blocking`](Self::blocking).
+    pub fn blocking_cancellable<A, F>(spec: ToolSpec, f: F) -> Self
+    where
+        A: DeserializeOwned + Send + 'static,
+        F: Fn(A, &C, &CancelToken) -> Result<ToolOutput, ToolError> + Send + Sync + 'static,
     {
         let f = Arc::new(f);
         let handler = move |call: ToolCall,
@@ -68,8 +94,10 @@ impl<C: Send + Sync + 'static> FnTool<C> {
             let f = Arc::clone(&f);
             Box::pin(async move {
                 let args = decode_arguments::<A>(&call)?;
+                let token = cx.cancel().child();
+                let _stop_on_drop = CancelOnDrop(token.clone());
                 tokio::task::spawn_blocking(move || {
-                    crate::worker::off_the_workers(|| f(args, cx.app()))
+                    crate::worker::off_the_workers(|| f(args, cx.app(), &token))
                 })
                 .await
                 .unwrap_or_else(|_| Err(ToolError::failed(TOOL_FAILED)))
@@ -153,6 +181,95 @@ mod tests {
         assert!(matches!(bad, Err(ToolError::InvalidArguments { .. })));
         assert_eq!(tool.spec().name, "double");
         assert_eq!(tool.traits(), ToolTraits::default());
+    }
+
+    mod rows {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use super::*;
+
+        /// P12 (G7): the closure of `blocking_cancellable` sees the cancel after the call's future was dropped (a
+        /// timeout) and again when the turn's token is cancelled; its result and a panic come through as for
+        /// `blocking`.
+        #[tokio::test]
+        async fn p12_blocking_cancellable_sees_the_cancel_after_a_timeout() {
+            let seen = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&seen);
+            let tool = FnTool::<()>::blocking_cancellable(spec(), move |_a: Args, _app, cancel| {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                flag.store(true, Ordering::SeqCst);
+                Ok(ToolOutput::text("stopped"))
+            });
+            let call = tool.call(
+                ToolCall::new("1", "double", serde_json::json!({"n": 1})),
+                tool_context((), "1"),
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), call)
+                    .await
+                    .is_err()
+            );
+            for _ in 0..200 {
+                if seen.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(seen.load(Ordering::SeqCst), "the closure saw the cancel");
+        }
+
+        /// P12, the turn's own cancel and the plain results.
+        #[tokio::test]
+        async fn p12_the_turns_cancel_reaches_the_closure_and_results_come_through() {
+            let cx = tool_context((), "1");
+            let turn_cancel = cx.cancel().clone();
+            let tool = FnTool::<()>::blocking_cancellable(spec(), |a: Args, _app, cancel| {
+                if a.n == 0 {
+                    while !cancel.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    return Err(ToolError::Cancelled);
+                }
+                if a.n == 99 {
+                    panic!("boom");
+                }
+                Ok(ToolOutput::text((a.n * 2).to_string()))
+            });
+            let ok = tool
+                .call(
+                    ToolCall::new("1", "double", serde_json::json!({"n": 4})),
+                    tool_context((), "1"),
+                )
+                .await;
+            assert_eq!(ok.unwrap(), ToolOutput::text("8"));
+            let panicked = tool
+                .call(
+                    ToolCall::new("1", "double", serde_json::json!({"n": 99})),
+                    tool_context((), "1"),
+                )
+                .await;
+            assert_eq!(panicked, Err(ToolError::failed(TOOL_FAILED)));
+            let bad = tool
+                .call(
+                    ToolCall::new("1", "double", serde_json::json!({"n": "x"})),
+                    tool_context((), "1"),
+                )
+                .await;
+            assert!(matches!(bad, Err(ToolError::InvalidArguments { .. })));
+            let waiting = tool.call(
+                ToolCall::new("1", "double", serde_json::json!({"n": 0})),
+                cx,
+            );
+            let canceller = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                turn_cancel.cancel();
+            });
+            assert_eq!(waiting.await, Err(ToolError::Cancelled));
+            canceller.await.unwrap();
+        }
     }
 
     #[tokio::test]

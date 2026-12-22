@@ -1,0 +1,193 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_tools/mod.rs
+expression: specs
+---
+[
+  {
+    "name": "list_files",
+    "description": "Show what is in one folder (names and sizes, a few levels deep). To find a file by name, use find_files.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_depth": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "find_files",
+    "description": "Find files by name or path glob under a folder: \"*.rs\" matches at any depth, \"src/*.rs\" from the folder. To find text inside files, use search_text.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "glob": {
+          "description": "glob such as \"*.rs\"",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_depth": {
+          "maximum": 32,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "description": "what to return (default file); links are always listed",
+          "enum": [
+            "file",
+            "dir",
+            "any"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "glob"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "search_text",
+    "description": "Find lines containing a text in files under a folder, like grep. The pattern is plain text unless regex: true. To find files by name, use find_files.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "case_insensitive": {
+          "type": "boolean"
+        },
+        "glob": {
+          "description": "file name glob such as \"*.rs\"; not the text to find",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pattern": {
+          "description": "text to find inside files",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "regex": {
+          "description": "pattern is a regex (default: plain text)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "read_file",
+    "description": "Read a text file, 400 lines at a time; use offset for more.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "maximum": 2000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "first line",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "write_file",
+    "description": "Create a file or replace a whole file with the content you give. To change part of a file, use edit_file.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "maxLength": 262144,
+          "type": "string"
+        },
+        "create_dirs": {
+          "description": "create missing folders",
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "edit_file",
+    "description": "Replace an exact, unique piece of text in a file. Read the file first.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "new": {
+          "maxLength": 65536,
+          "type": "string"
+        },
+        "old": {
+          "description": "exact text, copied from the file",
+          "maxLength": 65536,
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "replace_all": {
+          "description": "every match, not just a unique one",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "old",
+        "new"
+      ],
+      "type": "object"
+    }
+  }
+]

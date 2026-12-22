@@ -437,13 +437,12 @@ fn h65b_a_child_name_is_one_plain_component() {
         ("..", SandboxErrorKind::ParentComponent),
         ("a/b", SandboxErrorKind::Alias),
         ("a\0", SandboxErrorKind::ControlCharacter),
-        ("~x", SandboxErrorKind::Tilde),
     ];
     if cfg!(windows) {
         bad.extend([
             ("a\\b", SandboxErrorKind::Alias),
-            ("C:", SandboxErrorKind::DriveRelative),
-            ("x:y", SandboxErrorKind::DriveRelative),
+            ("C:", SandboxErrorKind::Colon),
+            ("x:y", SandboxErrorKind::Colon),
         ]);
     }
     for (name, kind) in bad {

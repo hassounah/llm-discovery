@@ -529,6 +529,12 @@ pub struct FitInput<'a> {
     /// Whether the skill loader is offered this turn. When it is not, the stub of an earlier turn's skill body
     /// does not name it.
     pub(crate) skill_loader: bool,
+    /// The loaded set the session last persisted, which a compaction record carries so that folding away the
+    /// last `turn_end` keeps it (§3.8). `None` for an agent with no toolkits.
+    pub(crate) toolkits: Option<Vec<crate::toolkit::LoadedToolkit>>,
+    /// Set to the record's sequence number when a compaction had to be written without its `toolkits`, because
+    /// the record would pass the size cap (D254). The turn reads it and warns.
+    pub(crate) snapshot_dropped: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 /// What the built-in summary stage reads from the loop (D83): where to find a model, which ones it may use and
@@ -572,7 +578,21 @@ impl<'a> FitInput<'a> {
             skill_tool: None,
             catalogue_limits: None,
             skill_loader: true,
+            toolkits: None,
+            snapshot_dropped: None,
         }
+    }
+
+    /// Gives the loaded set a compaction record carries, and where to report that it was left out.
+    #[must_use]
+    pub(crate) fn with_toolkits(
+        mut self,
+        toolkits: Vec<crate::toolkit::LoadedToolkit>,
+        dropped: &'a std::sync::atomic::AtomicU64,
+    ) -> Self {
+        self.toolkits = Some(toolkits);
+        self.snapshot_dropped = Some(dropped);
+        self
     }
 
     /// Says that the skill loader is not offered this turn, so the stub of an earlier turn's skill body must not

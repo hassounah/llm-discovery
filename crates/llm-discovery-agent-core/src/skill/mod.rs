@@ -17,7 +17,7 @@ pub(crate) use catalogue::render_catalogue;
 pub(crate) use catalogue::{
     SECTION as CATALOGUE_SECTION, add_entry, remove_entries, section_texts,
 };
-pub(crate) use load::{LoadSkillTool, SkillRun};
+pub(crate) use load::{LoadSkillTool, SkillLoadGate, SkillRun, ToolkitLink, load_skill_spec};
 pub(crate) use select::{Env as SelectEnv, entry_of, select as select_skills};
 pub use select::{MatchTriggers, SelectAll};
 pub use set::SkillSet;
@@ -263,7 +263,7 @@ impl SkillError {
 }
 
 /// True when `text` holds a `Cc`, `Cf`, `Zl` or `Zp` character, which a skill's metadata must not.
-fn has_bad_char(text: &str) -> bool {
+pub(crate) fn has_bad_char(text: &str) -> bool {
     let mut buffer = [0_u8; 4];
     text.chars()
         .any(|c| c.is_control() || sanitize_multiline(c.encode_utf8(&mut buffer)).is_empty())

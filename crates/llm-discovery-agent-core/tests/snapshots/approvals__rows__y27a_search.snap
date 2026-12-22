@@ -1,0 +1,8 @@
+---
+source: crates/llm-discovery-agent-core/tests/approvals.rs
+expression: "&texts[2].1"
+---
+search: a tool of an outside server
+  Run search on the docs server
+  - docs-server/search (Other)
+  allow: This call

@@ -1,0 +1,44 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_tools/mod.rs
+expression: "lines.join(\"\\n\")"
+---
+# glob refusals
+braces: the glob is not valid: braces such as {a,b} are not supported; call the tool once per alternative, for example "*.rs" then "*.toml"
+backslash: the glob is not valid: "\" is not supported; use "/" between folders, and [*] or [?] for a literal * or ?
+not_relative: the glob is not valid: it must be relative to path, without ".." or a leading "/"; put the folder in path instead
+too_long: the glob is not valid: it is too long or has too many parts; use a shorter glob or a narrower path
+bad_class: the glob is not valid: a [...] class is not closed or is malformed; use [*] for a literal *
+unsupported: the glob is not valid: use *, **, ? and [abc] with "/" between folders
+
+# regex refusals
+look_around: invalid regex: lookaround and backreferences are not supported; use plain text (regex: false) or simpler syntax
+nested: invalid regex: it is nested too deeply (at most 32 levels); use simpler syntax
+repetition: invalid regex: a repetition such as {2,5}, *, + or ? is malformed
+bracket: invalid regex: a bracket or parenthesis is not closed or is malformed; to search for these characters as text, set regex: false
+escape: invalid regex: an escape such as \x is not valid; to search for a backslash as text, set regex: false
+unicode_class: invalid regex: Unicode classes such as \p{...} are not supported; use \w, \d, \s or [a-z] style classes
+too_big: invalid regex: the pattern is too large once compiled; use fewer or smaller repetitions, or an ASCII class such as [A-Za-z0-9_] or (?-u:\w) instead of \w
+other: invalid regex: the syntax is not supported; use plain text (regex: false) or simpler syntax
+
+# tool texts
+list_files empty: (empty folder)
+list_files cut: [truncated: the list is longer than the output limit; list a sub-folder, or use find_files]
+list_files limit: [truncated: the limit of 200 entries was reached, so there may be more; list a sub-folder, or use find_files]
+list_files handles: [stopped descending: too many folders at once; list a sub-folder, or use find_files]
+search_text pattern: pattern must be between 1 and 256 bytes
+search_text too slow: [stopped: the pattern is too slow on this input; use plain text (regex: false), a simpler pattern, or a narrower path or glob]
+search_text parts: ; a line over 64 KiB was searched in parts that overlap by 4 KiB: a match longer than that across a part edge may be missed (^, $ and word boundaries still see the whole line)
+read_file binary: binary file; it cannot be shown as text
+read_file lossy: [note: the file is not valid UTF-8; invalid bytes are shown as �]
+read_file line cut: … [line cut]
+write_file executable:  It stays executable.
+write_file unconfirmed:  It is written, but the system could not confirm it is on disk.
+find_files slash hint: a glob with "/" is matched from <path>; to match a name anywhere, leave the folder out (for example "*.md")
+find_files truncated: [truncated: showed 37 of at least 38 matches; narrow the glob or the path]
+find_files summary: [matched 37; visited 4812; complete]
+edit_file not found: the text to replace was not found; read the file again and copy the text exactly, including spaces and line ends
+edit_file crlf:  (the file uses \r\n line ends)
+edit_file many: the text to replace appears 2 times; include more of the surrounding lines so it appears once, or set replace_all: true
+edit_file not utf8: the file is not valid UTF-8; edit_file only edits text files
+edit_file file too large: the file is larger than 2 MiB; edit_file cannot read it
+edit_file result too large: the edited file would be larger than 2 MiB; make a smaller change

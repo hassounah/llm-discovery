@@ -81,6 +81,14 @@ pub trait HistoryStore: Send + Sync {
         record: NewRecord,
     ) -> BoxFuture<'a, Result<Record, StoreError>>;
 
+    /// The directory that holds this store's files, when it has one. The fs toolkit protects it, so a file tool
+    /// can never read or rewrite a session file (D255). The default is `None`: a store with no location on disk.
+    /// A store that keeps files elsewhere than in memory should return where, or the fs toolkit warns that it
+    /// cannot protect it.
+    fn location(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Takes the single-writer lock. The default holds it in this process only; a file store overrides it with
     /// a cross-process lock.
     ///
@@ -122,6 +130,10 @@ impl<T: HistoryStore + ?Sized> HistoryStore for Arc<T> {
 
     fn lock<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<StoreLock, StoreError>> {
         (**self).lock(id)
+    }
+
+    fn location(&self) -> Option<&std::path::Path> {
+        (**self).location()
     }
 }
 

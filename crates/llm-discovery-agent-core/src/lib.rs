@@ -27,6 +27,9 @@ pub mod fence;
 #[cfg(feature = "fs-sandbox")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs-sandbox")))]
 pub mod fs_sandbox;
+#[cfg(feature = "fs-tools")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fs-tools")))]
+pub mod fs_tools;
 pub mod ids;
 pub mod outcome;
 pub mod policy;
@@ -39,6 +42,7 @@ pub mod sub;
 pub mod supervisor;
 pub mod testing;
 pub mod tool;
+pub mod toolkit;
 
 mod dispatch;
 mod obs;
@@ -61,11 +65,13 @@ pub use context::{
     SummaryConfig,
 };
 pub use error::{AgentError, AgentErrorKind, ConfigError, StoreError, StoreErrorKind};
-pub use event::{AgentEvent, Phase, ResetReason, SkillHiddenReason, ToolProgress, Warning};
+pub use event::{
+    AgentEvent, Phase, ResetReason, RevokeReason, SkillHiddenReason, ToolProgress, Warning,
+};
 pub use fence::{Fence, fence};
 pub use ids::{
     ApprovalId, BoxFuture, IdempotencyKey, NameError, NameKind, Seq, SessionId, Timestamp,
-    ToolName, TurnId,
+    ToolName, ToolkitName, TurnId,
 };
 /// The `schemars` crate the typed tools use, so that an app can `#[derive(JsonSchema)]` without a dependency of
 /// its own that has to match the version. Add `#[schemars(crate = "llm_discovery_agent::schemars")]` to the type.
@@ -77,8 +83,11 @@ pub use outcome::{
     Stopped, UsageTotals,
 };
 pub use policy::{
-    AllowAll, ApprovalConfig, ApprovalDecision, ApprovalRequest, Approver, ApproverFn, Checkpoint,
-    Decision, DenyReason, Hook, HookAction, RepeatDenied, ToolPolicy, Verdict,
+    AllowAll, ApprovalConfig, ApprovalDecision, ApprovalRequest, Approver, ApproverFn, AskDetail,
+    Checkpoint, Decision, DenyReason, DetailError, Grant, GrantId, GrantImport, GrantKey,
+    GrantRefusal, GrantScope, GrantSink, GrantSinkError, GrantsView, Hook, HookAction,
+    RefusedGrant, RepeatDenied, Severity, SinkContext, StandingGrants, Subject, SubjectAction,
+    SubjectKind, ToolPolicy, Verdict,
 };
 pub use pool::{
     FallbackPolicy, InOrder, MAX_COOLDOWN, ModelPool, ModelPoolBuilder, ModelRequirements,
@@ -102,11 +111,17 @@ pub use supervisor::{
     AdmissionError, DrainReport, Supervisor, SupervisorConfig, SupervisorStats, TurnHandle,
 };
 pub use tool::{
-    FnTool, SourceTrust, Tool, ToolContext, ToolError, ToolExchange, ToolResult, ToolSet,
-    ToolSource, ToolTraits,
+    CallAdmission, FnTool, SourceTrust, Tool, ToolContext, ToolError, ToolExchange, ToolResult,
+    ToolSet, ToolSource, ToolTraits,
 };
 #[cfg(feature = "schemars")]
 pub use tool::{Typed, TypedTool};
+pub use toolkit::{
+    CatalogueHit, CatalogueItem, CatalogueKind, CatalogueSearch, DormantReason, LoadVia,
+    LoadedToolkit, MAX_TOOLKIT_DESCRIPTION_BYTES, MAX_TOOLKIT_GUIDE_BYTES, MAX_TOOLKIT_TAGS,
+    MAX_TOOLKIT_TOOLS, MAX_TOOLKITS, SearchError, SearchOffer, Toolkit, ToolkitConfig, ToolkitCost,
+    ToolkitDropReason, ToolkitError, ToolkitInfo, UnloadReason, WordMatch,
+};
 
 /// Troubleshooting: the errors and stops the agent returns and what to do about each.
 pub mod troubleshooting {
@@ -116,4 +131,21 @@ pub mod troubleshooting {
 /// The on-disk session format (format v1) that the file store reads and writes.
 pub mod session_format {
     #![doc = include_str!("../docs/session-format.md")]
+}
+
+/// Toolkits: groups of tools the model loads on demand, the catalogue and search, and the schema budget.
+pub mod toolkits_guide {
+    #![doc = include_str!("../docs/toolkits.md")]
+}
+
+/// Approvals and grants: asks, scopes, seeding, the grant sink and revocation.
+pub mod approvals_guide {
+    #![doc = include_str!("../docs/approvals.md")]
+}
+
+/// The fs toolkit: six file tools over the sandbox, and the policy that asks before a path outside it.
+#[cfg(feature = "fs-tools")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fs-tools")))]
+pub mod fs_tools_guide {
+    #![doc = include_str!("../docs/fs-tools.md")]
 }

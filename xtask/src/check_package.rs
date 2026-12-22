@@ -47,12 +47,15 @@ const PACKAGES: &[(&str, &str)] = &[
     ("llm-discovery-agent", "src/lib.rs"),
 ];
 
-/// The agent crate that holds the code and the two doc pages its package must contain.
+/// The agent crate that holds the code and the doc pages its package must contain.
 const AGENT_CORE: &str = "llm-discovery-agent-core";
 const AGENT_CORE_PAGES: &[&str] = &[
     "docs/errors.md",
     "docs/session-format.md",
     "docs/fs-sandbox.md",
+    "docs/approvals.md",
+    "docs/fs-tools.md",
+    "docs/toolkits.md",
 ];
 
 /// The facade, whose package must contain every example of its source tree.
@@ -324,25 +327,18 @@ mod tests {
         assert!(expected.contains(&AGENT_CORE) && expected.contains(&FACADE));
     }
 
-    const CORE_LIST: &str = "Cargo.toml\nREADME.md\nsrc/lib.rs\ndocs/errors.md\ndocs/session-format.md\ndocs/fs-sandbox.md\n";
+    const CORE_LIST: &str = "Cargo.toml\nREADME.md\nsrc/lib.rs\ndocs/errors.md\ndocs/session-format.md\ndocs/fs-sandbox.md\ndocs/approvals.md\ndocs/fs-tools.md\ndocs/toolkits.md\n";
 
     #[test]
     fn agent_core_must_list_every_doc_page_and_no_tests() {
         assert!(check_agent_list(AGENT_CORE, CORE_LIST, &[]).is_empty());
-        let problems = check_agent_list(
-            AGENT_CORE,
-            "Cargo.toml\nsrc/lib.rs\ndocs/errors.md\ndocs/fs-sandbox.md\n",
-            &[],
-        );
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("docs/session-format.md"));
-        let problems = check_agent_list(
-            AGENT_CORE,
-            "Cargo.toml\nsrc/lib.rs\ndocs/errors.md\ndocs/session-format.md\n",
-            &[],
-        );
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("docs/fs-sandbox.md"));
+        // each page, left out alone, is reported by name
+        for page in AGENT_CORE_PAGES {
+            let without = CORE_LIST.replace(&format!("{page}\n"), "");
+            let problems = check_agent_list(AGENT_CORE, &without, &[]);
+            assert_eq!(problems.len(), 1, "{page}: {problems:?}");
+            assert!(problems[0].contains(page), "{problems:?}");
+        }
         let shipped = check_agent_list(
             AGENT_CORE,
             &format!("{CORE_LIST}tests/turn_loop.rs\ntests/fixtures/sessions/a.json\n"),

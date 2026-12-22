@@ -1,0 +1,14 @@
+---
+source: crates/llm-discovery-agent-core/src/config.rs
+expression: pinned
+---
+{
+  "not_loaded": "tool '<name>' is not loaded; call <loader>(name=\"<toolkit>\") first, then call it in your next step",
+  "not_loaded_same_step": "tool '<name>' became available just now; call it again in your next step",
+  "toolkit_header": "## Toolkits",
+  "toolkit_instruction": "Tools are grouped in toolkits, and only the tools of loaded toolkits can be called. Load one with <loader>(name=\"<toolkit>\"); its tools are offered from your next step and stay loaded in later turns.",
+  "toolkit_over_budget": "toolkit <name> does not fit the tool space left for this model in this turn; continue with the loaded tools, or tell the user what you need",
+  "toolkit_over_budget_empty": "toolkit <name> does not fit the tool space of this model; tell the user it cannot be used here",
+  "toolkit_search_instruction": "Tools are grouped in toolkits, and only the tools of loaded toolkits can be called. Find one with <search>(query=\"<words>\"), then load it with <loader>(name=\"<toolkit>\"). <search> also finds skills.",
+  "unknown_tool_search": "unknown tool '<name>'; available: <available>; to find other tools, call <search>"
+}

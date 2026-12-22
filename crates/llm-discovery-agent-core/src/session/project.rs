@@ -16,6 +16,30 @@ use crate::ids::{IdempotencyKey, Seq, TurnId};
 use crate::outcome::StopReason;
 use crate::run::Provenance;
 use crate::skill::SkillName;
+use crate::toolkit::LoadedToolkit;
+
+/// The snapshot of loaded toolkits that the next turn restores (§3.8). A3 writes it.
+///
+/// Scans the live window backwards and takes the first `turn_end` or `compaction` whose `toolkits` is recorded
+/// (`Some`). A `reset` stops the scan with an empty set: a new conversation unloads everything. A recovered
+/// `turn_end` has no list, so the snapshot before it is used and the crashed turn's loads are lost.
+pub(crate) fn loaded_toolkits(state: &SessionState) -> Vec<LoadedToolkit> {
+    for record in state.records.iter().rev() {
+        match record {
+            Record::TurnEnd {
+                toolkits: Some(list),
+                ..
+            }
+            | Record::Compaction {
+                toolkits: Some(list),
+                ..
+            } => return list.clone(),
+            Record::Reset { .. } => return Vec::new(),
+            _ => {}
+        }
+    }
+    Vec::new()
+}
 
 /// The turn the window ends in, when that turn has no `TurnEnd` (D84).
 pub(crate) fn open_turn(records: &[Record]) -> Option<TurnId> {

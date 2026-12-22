@@ -7,7 +7,7 @@ use llm_discovery::CancelToken;
 use llm_discovery_client::{ClientError, ToolCall, ToolMessage, ToolOutput, ToolSpec};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::TurnContext;
+use crate::agent::{GrantsSource, TurnContext};
 use crate::config::{Notices, OutputCap, ms};
 use crate::dispatch::TurnState;
 use crate::error::{cap_multiline, echo};
@@ -15,7 +15,7 @@ use crate::event::ToolProgress;
 use crate::fence::fence;
 use crate::ids::BoxFuture;
 use crate::outcome::UsageTotals;
-use crate::policy::{Approver, Decision, DenyReason};
+use crate::policy::{Approver, Decision, DenyReason, Grant, GrantScope, GrantsView};
 
 /// The longest free text in a `ToolError`, in bytes (D85).
 const MAX_ERROR_TEXT: usize = 2_048;
@@ -97,6 +97,9 @@ pub struct ToolTraits {
     pub timeout: Option<Duration>,
     /// The tool's output cap, clamped to `max_tool_output_cap` (D80).
     pub output_cap: Option<OutputCap>,
+    /// The widest approval scope the library offers for a call to this tool: `Always` (S-M3, D253). Use `Once`
+    /// for a destructive tool (delete, exec, shell).
+    pub max_grant_scope: GrantScope,
 }
 
 impl Default for ToolTraits {
@@ -109,6 +112,7 @@ impl Default for ToolTraits {
             untrusted_output: true,
             timeout: None,
             output_cap: None,
+            max_grant_scope: GrantScope::Always,
         }
     }
 }
@@ -161,6 +165,49 @@ impl ToolTraits {
         self.output_cap = Some(c);
         self
     }
+
+    /// Sets the widest approval scope the library offers for this tool.
+    #[must_use]
+    pub fn with_max_grant_scope(mut self, scope: GrantScope) -> Self {
+        self.max_grant_scope = scope;
+        self
+    }
+}
+
+/// How a call was admitted, for the tool that runs it (G1, D217).
+///
+/// # Example
+///
+/// ```
+/// use llm_discovery_agent_core::{CallAdmission, Decision};
+///
+/// let admission = CallAdmission::default();
+/// assert_eq!(admission.decision, Decision::Allowed);
+/// assert!(admission.grants.is_empty());
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallAdmission {
+    /// How the call was admitted.
+    pub decision: Decision,
+    /// The grants that admitted it: the existing grant for `Verdict::Granted`; one per subject for an approval
+    /// (Once, or the approved scope); empty for `Allow`.
+    pub grants: Vec<Grant>,
+}
+
+impl CallAdmission {
+    /// An admission by `decision` under `grants`.
+    #[must_use]
+    pub fn new(decision: Decision, grants: Vec<Grant>) -> Self {
+        Self { decision, grants }
+    }
+}
+
+impl Default for CallAdmission {
+    /// `Allowed`, with no grants.
+    fn default() -> Self {
+        Self::new(Decision::Allowed, Vec::new())
+    }
 }
 
 type ProgressSink = Arc<dyn Fn(ToolProgress) + Send + Sync>;
@@ -179,11 +226,18 @@ pub struct ToolContext<C = ()> {
     usage: Arc<Mutex<Option<UsageTotals>>>,
     /// The turn's shared state: approval count, repeat-denied set, sub-agent counter (D79, D107).
     turn_state: Option<Arc<TurnState>>,
+    /// How this call was admitted, and the grants that admitted it (G1, D217).
+    admission: Arc<CallAdmission>,
+    /// Reads the grants that are live now for this call's turn and session. Set by dispatch, only when the
+    /// agent has a grants source.
+    live_grants: Option<GrantsSource>,
 }
 
 impl<C> Clone for ToolContext<C> {
     fn clone(&self) -> Self {
         Self {
+            live_grants: self.live_grants.clone(),
+            admission: Arc::clone(&self.admission),
             turn: self.turn.clone(),
             call_id: Arc::clone(&self.call_id),
             cancel: self.cancel.clone(),
@@ -222,7 +276,40 @@ impl<C> ToolContext<C> {
             approver: None,
             usage: Arc::default(),
             turn_state: None,
+            admission: Arc::default(),
+            live_grants: None,
         }
+    }
+
+    /// The grants that are live right now for this call, read at the moment of the call: a tool re-checks with
+    /// it that the grants that admitted it still hold (a revoke between admission and run shows here). `None`
+    /// when the agent has no grant state. Crate-private (D246).
+    #[cfg_attr(not(feature = "fs-tools"), allow(dead_code))] // read by the fs tools
+    pub(crate) fn live_grants(&self) -> Option<GrantsView> {
+        self.live_grants.as_ref().map(|read| read())
+    }
+
+    /// Sets the live-grants reader; the dispatcher sets it for every call when the agent has grant state.
+    #[must_use]
+    pub(crate) fn with_live_grants(mut self, read: GrantsSource) -> Self {
+        self.live_grants = Some(read);
+        self
+    }
+
+    /// How this call was admitted, and the grants that admitted it (G1, D217). A tool that needs the grant
+    /// (the fs tools) reads it here. The default is `Allowed` with no grants.
+    #[must_use]
+    pub fn decision(&self) -> &CallAdmission {
+        &self.admission
+    }
+
+    /// Sets how the call was admitted. The dispatcher sets it for every call; a test of a tool sets it through
+    /// `testing::tool_context_with_admission`. Crate-private, so no code outside the library can build a context
+    /// that claims a grant.
+    #[must_use]
+    pub(crate) fn with_admission(mut self, admission: CallAdmission) -> Self {
+        self.admission = Arc::new(admission);
+        self
     }
 
     /// Sets the parent's approver, for a sub-agent that inherits it (D107).
@@ -371,6 +458,18 @@ impl ToolResult {
             }
             Self::Error { error } => {
                 let text = match error {
+                    ToolError::UnknownTool {
+                        available,
+                        search: Some(search),
+                        ..
+                    } => render(
+                        &notices.unknown_tool_search,
+                        &[
+                            ("name", &echo(&call.name)),
+                            ("available", &available.join(", ")),
+                            ("search", search),
+                        ],
+                    ),
                     ToolError::UnknownTool { available, .. } => render(
                         &notices.unknown_tool,
                         &[
@@ -393,7 +492,7 @@ impl ToolResult {
 }
 
 /// Fills `{name}` placeholders of a notice text; unknown placeholders stay as written.
-fn render(template: &str, values: &[(&str, &str)]) -> String {
+pub(crate) fn render(template: &str, values: &[(&str, &str)]) -> String {
     let mut text = template.to_owned();
     for (key, value) in values {
         text = text.replace(&format!("{{{key}}}"), value);
@@ -415,6 +514,10 @@ pub enum ToolError {
         /// The offered names: sanitized, at most 32 names and 1 KiB.
         #[serde(default)]
         available: Vec<String>,
+        /// The name of the search tool when it was offered in that step: the model's text then ends with the
+        /// `unknown_tool_search` tail (D181). Absent when it was not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
     },
     /// The arguments do not match the schema.
     #[non_exhaustive]
@@ -464,7 +567,22 @@ impl ToolError {
             }
             available.push(shown);
         }
-        Self::UnknownTool { available }
+        Self::UnknownTool {
+            available,
+            search: None,
+        }
+    }
+
+    /// An unknown tool in a step that offers the search tool `search`: the text points the model at it (D181).
+    #[must_use]
+    pub fn unknown_tool_with_search<S: AsRef<str>>(offered: &[S], search: &str) -> Self {
+        match Self::unknown_tool(offered) {
+            Self::UnknownTool { available, .. } => Self::UnknownTool {
+                available,
+                search: Some(echo(search)),
+            },
+            other => other,
+        }
     }
 
     /// Arguments that do not decode; the reason is sanitized and capped.
@@ -564,6 +682,24 @@ pub struct ToolExchange {
     /// Usage of a sub-agent, when the tool ran one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageTotals>,
+    /// The widest scope among the grants that admitted the call, for a history view ("approved for this
+    /// session"). Display data only: no grant is ever derived from it (P-SEC-L6, D243). It names a scope, never
+    /// a key, label or id. An unknown future scope decodes as `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_scope"
+    )]
+    pub scope: Option<GrantScope>,
+}
+
+/// Reads an optional scope and turns a value this version does not know into `None`.
+fn lenient_scope<'de, D>(deserializer: D) -> Result<Option<GrantScope>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 impl ToolExchange {
@@ -576,7 +712,15 @@ impl ToolExchange {
             result,
             duration,
             usage: None,
+            scope: None,
         }
+    }
+
+    /// Sets the scope of the grants that admitted the call.
+    #[must_use]
+    pub fn with_scope(mut self, scope: GrantScope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     /// Sets the sub-agent usage.
@@ -595,6 +739,75 @@ mod tests {
 
     fn call() -> ToolCall {
         ToolCall::new("c1", "weather", serde_json::json!({"city": "Oslo"}))
+    }
+
+    /// The `ToolExchange` of 0.1.3 as a fixture type: no `scope`, and it ignores what it does not know.
+    #[derive(Debug, serde::Deserialize)]
+    struct Exchange013 {
+        call: ToolCall,
+        decision: Decision,
+        duration_ms: u64,
+    }
+
+    mod rows {
+        use super::*;
+
+        /// Y07: a 0.1.3 reader decodes an exchange that carries `scope`, and reads `Decision::Approved`.
+        #[test]
+        fn y07_a_013_reader_decodes_an_exchange_with_scope() {
+            let with_scope = ToolExchange::new(
+                call(),
+                Decision::Approved,
+                ToolResult::output(llm_discovery_client::ToolOutput::text("sunny")),
+                Duration::from_millis(7),
+            )
+            .with_scope(GrantScope::Session);
+            let json = serde_json::to_value(&with_scope).unwrap();
+            assert_eq!(json["scope"], "session");
+            let old: Exchange013 = serde_json::from_value(json).unwrap();
+            assert_eq!(old.decision, Decision::Approved);
+            assert_eq!(old.call, call());
+            assert_eq!(old.duration_ms, 7);
+        }
+
+        /// N08: a 0.1.3 exchange decodes, and re-serializes byte-identical with `scope: None`. A scope this
+        /// version does not know reads as `None`.
+        #[test]
+        fn n08_a_013_exchange_round_trips_byte_identical() {
+            let plain = ToolExchange::new(
+                call(),
+                Decision::Allowed,
+                ToolResult::output(llm_discovery_client::ToolOutput::text("sunny")),
+                Duration::from_millis(7),
+            );
+            let text = serde_json::to_string(&plain).unwrap();
+            assert!(!text.contains("scope"), "{text}");
+            let back: ToolExchange = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.scope, None);
+            assert_eq!(serde_json::to_string(&back).unwrap(), text);
+
+            let mut future = serde_json::from_str::<serde_json::Value>(&text).unwrap();
+            future["scope"] = serde_json::json!("from_the_future");
+            let read: ToolExchange = serde_json::from_value(future).unwrap();
+            assert_eq!(read.scope, None);
+        }
+    }
+
+    /// A context has no live grants until dispatch sets a reader; the reader is called on every ask (so a revoke
+    /// shows) and survives a clone.
+    #[test]
+    fn live_grants_is_read_at_the_moment_of_the_ask() {
+        let bare = tool_context((), "c1");
+        assert!(bare.live_grants().is_none());
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = Arc::clone(&reads);
+        let cx = bare.with_live_grants(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            GrantsView::default()
+        }));
+        assert!(cx.live_grants().is_some());
+        assert!(cx.clone().live_grants().is_some());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -790,17 +1003,17 @@ mod tests {
     #[test]
     fn unknown_tool_lists_are_sanitized_and_bounded() {
         let many: Vec<String> = (0..100).map(|n| format!("tool_{n}")).collect();
-        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&many) else {
+        let ToolError::UnknownTool { available, .. } = ToolError::unknown_tool(&many) else {
             unreachable!("unknown tool")
         };
         assert_eq!(available.len(), MAX_AVAILABLE_NAMES);
         let long: Vec<String> = (0..32).map(|n| format!("{n}{}", "x".repeat(60))).collect();
-        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&long) else {
+        let ToolError::UnknownTool { available, .. } = ToolError::unknown_tool(&long) else {
             unreachable!("unknown tool")
         };
         let total: usize = available.iter().map(|n| n.len() + 2).sum();
         assert!(total <= MAX_AVAILABLE_BYTES && available.len() < 32);
-        let ToolError::UnknownTool { available } = ToolError::unknown_tool(&["a\u{1b}[31mb\n"])
+        let ToolError::UnknownTool { available, .. } = ToolError::unknown_tool(&["a\u{1b}[31mb\n"])
         else {
             unreachable!("unknown tool")
         };

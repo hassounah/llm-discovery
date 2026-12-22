@@ -14,7 +14,7 @@ categories = ["asynchronous", "api-bindings"]
 include = ["src/**", "!src/**/snapshots/**", "docs/**", "/README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [package.metadata.docs.rs]
-features = ["blocking", "schemars", "context", "file-store", "fs-sandbox"]
+features = ["blocking", "schemars", "context", "file-store", "fs-sandbox", "fs-tools"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
@@ -22,6 +22,7 @@ default = ["context", "file-store"]
 context = []
 file-store = ["dep:crc32fast", "dep:rustix"]
 fs-sandbox = ["dep:rustix", "dep:unicode-normalization"]
+fs-tools = ["fs-sandbox", "dep:regex", "dep:regex-syntax"]
 blocking = ["tokio/rt-multi-thread"]
 schemars = ["llm-discovery-client/schemars"]
 __test-support = ["blocking"]
@@ -41,6 +42,9 @@ thiserror = "2.0"
 tracing = "0.1"
 crc32fast = { version = "1.5", optional = true }
 unicode-normalization = { version = "0.1.24", optional = true }
+regex = { version = "1.13.2", optional = true, default-features = false, features = ["std", "unicode-case", "unicode-perl", "perf-dfa"] }
+regex-syntax = { version = "0.8.12", optional = true, default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+sha2 = { version = "0.11.3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process"], optional = true }
@@ -66,6 +70,14 @@ name = "file_store"
 required-features = ["file-store"]
 
 [[test]]
+name = "fs_tools"
+required-features = ["fs-tools"]
+
+[[test]]
+name = "no_toolkits"
+required-features = ["file-store"]
+
+[[test]]
 name = "fs_sandbox"
 required-features = ["fs-sandbox"]
 
@@ -76,6 +88,14 @@ required-features = ["context"]
 [[test]]
 name = "live"
 required-features = ["context", "file-store"]
+
+[[test]]
+name = "toolkits"
+required-features = ["context", "file-store"]
+
+[[test]]
+name = "approvals_e2e"
+required-features = ["file-store"]
 
 [lints]
 workspace = true
