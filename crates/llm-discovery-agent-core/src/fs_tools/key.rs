@@ -114,12 +114,22 @@ fn under_any(comps: &[String], roots: &[Vec<String>]) -> bool {
         .any(|root| !root.is_empty() && comps.starts_with(root))
 }
 
-/// Whether `comps` is in or under a Windows temp folder; always false elsewhere (`/tmp` and the macOS temp dir are
-/// on the never-always list already).
+/// Whether `comps` is a strict ancestor of one of `roots` (so a grant on it would reach the root by a walk).
+#[cfg(any(windows, test))]
+fn above_any(comps: &[String], roots: &[Vec<String>]) -> bool {
+    roots
+        .iter()
+        .any(|root| comps.len() < root.len() && root.starts_with(comps))
+}
+
+/// Whether `comps` is in or under a Windows temp folder, or a strict ancestor of one (a recursive tool started
+/// there would walk into it); always false elsewhere (`/tmp` and the macOS temp dir are on the never-always list
+/// already).
 fn under_windows_temp(comps: &[String], home: Option<&[String]>) -> bool {
     #[cfg(windows)]
     {
-        under_any(comps, &windows_temp_roots(home))
+        let roots = windows_temp_roots(home);
+        under_any(comps, &roots) || above_any(comps, &roots)
     }
     #[cfg(not(windows))]
     {
@@ -381,6 +391,27 @@ fn never_entry(comps: &[String]) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Whether `comps` (any case) is a strict ancestor of a never-always entry (`/private` above `/private/etc`): a wide
+/// grant there would reach the entry by a recursive walk, so none may sit on such a dir. The root and a drive are
+/// ancestors of everything and are refused elsewhere too. (The Windows temp folders are checked by
+/// [`under_windows_temp`], since they depend on the environment.)
+fn ancestor_of_never_always(comps: &[String]) -> bool {
+    let lower: Vec<String> = comps.iter().map(|c| c.to_lowercase()).collect();
+    let drive = lower.first().is_some_and(|first| first.ends_with(':'));
+    let (rest, list): (&[String], &[&'static [&'static str]]) = if drive {
+        (&lower[1..], &NEVER_ALWAYS_WINDOWS)
+    } else {
+        (&lower, &NEVER_ALWAYS_UNIX)
+    };
+    list.iter().any(|entry| {
+        rest.len() < entry.len()
+            && rest
+                .iter()
+                .zip(entry.iter())
+                .all(|(have, want)| have == want)
+    })
+}
+
 /// Whether `home` is one of the two canonical forms of a home that lives under `/var` (Silverblue and ostree:
 /// `/home` is a link to `/var/home`): `/var/home/<user>` or `/var/roothome`. Nothing else excuses the list.
 fn is_var_home(home: &[String]) -> bool {
@@ -430,6 +461,7 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
     let home = sandbox.home_path().and_then(|home| components_of(&home));
     sandbox.path_always_eligible(dir)
         && !never_always_for(&comps, home.as_deref())
+        && !ancestor_of_never_always(&comps)
         && !under_windows_temp(&comps, home.as_deref())
         && key_round_trips(dir)
 }
@@ -752,6 +784,58 @@ mod tests {
             assert!(!under_any(&strings(&["c:", "u"]), &roots));
             // an empty root names nothing, so it does not match everything
             assert!(!under_any(&strings(&["d:", "x"]), &roots));
+        }
+
+        #[test]
+        fn k29_a_strict_ancestor_of_a_never_always_dir_never_carries_a_wide_grant() {
+            let strings =
+                |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+            // `/private` sits above `/private/etc`; `/private/x` and the entries themselves are not ancestors
+            assert!(ancestor_of_never_always(&strings(&["private"])));
+            assert!(ancestor_of_never_always(&strings(&["Private"])));
+            assert!(!ancestor_of_never_always(&strings(&["private", "x"])));
+            assert!(!ancestor_of_never_always(&strings(&["private", "etc"])));
+            assert!(!ancestor_of_never_always(&strings(&["srv"])));
+            assert!(!ancestor_of_never_always(&strings(&["home", "u", "proj"])));
+            // the roots of a temp folder: strictly above it only
+            let roots = vec![strings(&["c:", "users", "u", "appdata", "local", "temp"])];
+            assert!(above_any(
+                &strings(&["c:", "users", "u", "appdata", "local"]),
+                &roots
+            ));
+            assert!(above_any(
+                &strings(&["c:", "users", "u", "appdata"]),
+                &roots
+            ));
+            assert!(!above_any(
+                &strings(&["c:", "users", "u", "appdata", "local", "temp"]),
+                &roots
+            ));
+            assert!(!above_any(
+                &strings(&["c:", "users", "u", "appdata", "local", "programs"]),
+                &roots
+            ));
+            // a wide grant on `/private` is not eligible through the whole rule either
+            let (_tmp, sandbox, _home) = homed();
+            assert!(!wide_grant_eligible(&sandbox, Path::new("/private")));
+        }
+
+        /// A wide grant on a Windows ancestor of the temp folder is not offered, and a seed of one is refused; the
+        /// sibling `Programs` folder stays eligible.
+        #[cfg(windows)]
+        #[test]
+        fn k30_windows_ancestors_of_the_temp_folder_refuse_a_wide_grant() {
+            let (_tmp, sandbox, home) = homed();
+            for dir in ["AppData", "AppData/Local"] {
+                let text = under(&home, dir);
+                assert!(!wide_grant_eligible(&sandbox, Path::new(&text)), "{text}");
+                for scope in [GrantScope::Turn, GrantScope::Session, GrantScope::Always] {
+                    let seeded = seed(&text, SubjectAction::Read, scope);
+                    assert!(!acceptable(&sandbox, &seeded), "{text} {scope:?}");
+                }
+            }
+            let programs = under(&home, "AppData/Local/Programs/x");
+            assert!(wide_grant_eligible(&sandbox, Path::new(&programs)));
         }
 
         /// The Windows temp folders (the user's and the process's) never carry a wide grant; a dir elsewhere under
