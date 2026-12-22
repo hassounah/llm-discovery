@@ -10,8 +10,8 @@ use tempfile::TempDir;
 use super::super::access::FsLimits;
 use super::super::fixture::{canonical, eligible_tmp};
 use super::super::key::{CHANGED, KEY_DIR, KEY_OWNER, sandbox_for, sandbox_with};
-// only the unix rows (a25) and the Windows row a29 use it
-#[cfg(any(unix, windows))]
+// only the unix rows (a25) use it
+#[cfg(unix)]
 use super::super::key::OWN_APPROVAL;
 use super::super::read::ReadFile;
 use super::super::specs;
@@ -781,8 +781,11 @@ mod rows {
         assert!(sandbox_for(&rig.access, &admission, &new, Access::ReadWrite).is_err());
     }
 
-    /// A wide grant on an eligible ancestor of a temp folder does not cover a call below the temp folder: the call's
-    /// own dir has to pass the whole rule too (the policy asks Once, the tool side refuses with its own-approval text).
+    /// A Session grant on the parent of the temp folder (`AppData\Local`) does not cover a call below the temp
+    /// folder. The ancestor rule makes that parent ineligible, so the grant is no wide cover at all: the policy asks
+    /// Once, and the tool side finds no usable cover, refuses with the CHANGED text and mints nothing. (The
+    /// own-approval answer for "a wide grant above, but this folder cannot carry one" is unreachable on Windows
+    /// since the ancestor rule: a folder above a never-always one is never eligible; a25 pins that answer on Unix.)
     #[cfg(windows)]
     #[tokio::test]
     async fn a29_a_wide_grant_on_an_ancestor_does_not_cover_a_temp_folder() {
@@ -801,7 +804,7 @@ mod rows {
         assert_eq!(ask(&got).1.scopes(), [GrantScope::Once], "{got:?}");
         let admission = CallAdmission::new(Decision::Allowed, vec![wide]);
         let err = sandbox_for(&rig.access, &admission, &path, Access::Read).unwrap_err();
-        assert_eq!(err.to_string(), ToolError::failed(OWN_APPROVAL).to_string());
+        assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
     }
 
     /// L4 (security-b4): a wide grant that admitted the call but was revoked before the tool ran is refused with
