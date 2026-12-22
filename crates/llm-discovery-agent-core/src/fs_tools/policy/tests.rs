@@ -10,8 +10,8 @@ use tempfile::TempDir;
 use super::super::access::FsLimits;
 use super::super::fixture::{canonical, eligible_tmp};
 use super::super::key::{CHANGED, KEY_DIR, KEY_OWNER, sandbox_for, sandbox_with};
-// only the unix rows (a25) use it
-#[cfg(unix)]
+// only the unix rows (a25) and the Windows row a29 use it
+#[cfg(any(unix, windows))]
 use super::super::key::OWN_APPROVAL;
 use super::super::read::ReadFile;
 use super::super::specs;
@@ -779,6 +779,29 @@ mod rows {
         let read_only = grant(&rig.other, SubjectAction::Read, GrantScope::Session, 7);
         let admission = CallAdmission::new(Decision::Allowed, vec![read_only]);
         assert!(sandbox_for(&rig.access, &admission, &new, Access::ReadWrite).is_err());
+    }
+
+    /// A wide grant on an eligible ancestor of a temp folder does not cover a call below the temp folder: the call's
+    /// own dir has to pass the whole rule too (the policy asks Once, the tool side refuses with its own-approval text).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a29_a_wide_grant_on_an_ancestor_does_not_cover_a_temp_folder() {
+        let rig = Rig::new(Access::ReadWrite);
+        let temp = tempfile::tempdir().unwrap();
+        let file = canonical(temp.path()).join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+        let ancestor = canonical(&std::env::temp_dir())
+            .parent()
+            .unwrap()
+            .to_owned();
+        let wide = grant(&ancestor, SubjectAction::Read, GrantScope::Session, 9);
+        let path = file.to_str().unwrap().to_owned();
+        let args = json!({ "path": path });
+        let got = verdict(&rig.access, "read_file", args, vec![wide.clone()]).await;
+        assert_eq!(ask(&got).1.scopes(), [GrantScope::Once], "{got:?}");
+        let admission = CallAdmission::new(Decision::Allowed, vec![wide]);
+        let err = sandbox_for(&rig.access, &admission, &path, Access::Read).unwrap_err();
+        assert_eq!(err.to_string(), ToolError::failed(OWN_APPROVAL).to_string());
     }
 
     /// L4 (security-b4): a wide grant that admitted the call but was revoked before the tool ran is refused with

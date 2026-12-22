@@ -7,7 +7,7 @@ use llm_discovery_client::{ToolCall, ToolSpec};
 use super::access::{FsAccess, STORE_UNPROTECTED};
 use super::key::{
     TOOLKIT, acceptable, action_of, dir_components, dir_key, find_cover, is_invisible,
-    wide_grant_eligible,
+    wide_cover_ok,
 };
 use super::{edit, find, list, read, search_text, write};
 use crate::agent::TurnContext;
@@ -242,7 +242,8 @@ impl<P> AllowListPolicy<P> {
     ) -> Verdict {
         let sandbox = self.access.sandbox();
         let action = action_of(tool.need());
-        let wide_ok = checked.grant_dir().is_some();
+        // the whole rule on this call's own dir, so a grant on an eligible ancestor never covers a never-always dir
+        let wide_ok = wide_cover_ok(&sandbox, checked);
         let grants = cx.grants();
         if let Some(dir) = dir_components(checked.dir())
             && let Some(grant) = find_cover(&sandbox, grants.iter(), &dir, action, wide_ok)
@@ -255,8 +256,7 @@ impl<P> AllowListPolicy<P> {
         } else {
             subject.with_covers(checked.dir().display())
         };
-        let eligible = wide_ok && wide_grant_eligible(&sandbox, checked.dir().path());
-        let scopes: &[GrantScope] = if eligible {
+        let scopes: &[GrantScope] = if wide_ok {
             &[
                 GrantScope::Once,
                 GrantScope::Turn,

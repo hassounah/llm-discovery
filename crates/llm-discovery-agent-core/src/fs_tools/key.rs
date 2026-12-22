@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::access::FsAccess;
 use super::run::refuse;
-use crate::fs_sandbox::{Access, CanonicalDir, Sandbox, Standing};
+use crate::fs_sandbox::{Access, CanonicalDir, Checked, Sandbox, Standing};
 use crate::policy::{Grant, GrantKey, GrantScope, GrantsView, SubjectAction};
 use crate::tool::{CallAdmission, ToolError};
 
@@ -511,6 +511,13 @@ pub(super) fn find_cover<'a>(
         .max_by_key(|grant| (grant.scope(), grant.at_ms()))
 }
 
+/// Whether this call's own dir may be covered by a wider-than-Once grant: it can carry a grant at all, and it passes
+/// the whole rule ([`wide_grant_eligible`]). The check is on the call's dir, not only on the grant's, so a grant on
+/// an eligible ancestor (`~/AppData/Local`, `/private`) never covers a never-always dir below it.
+pub(super) fn wide_cover_ok(sandbox: &Sandbox, checked: &Checked) -> bool {
+    checked.grant_dir().is_some() && wide_grant_eligible(sandbox, checked.dir().path())
+}
+
 /// The subject action of an access need.
 pub(super) fn action_of(need: Access) -> SubjectAction {
     match need {
@@ -567,26 +574,30 @@ pub(super) fn sandbox_with(
         Standing::NeedsWrite | Standing::Outside => {
             let dir = dir_components(checked.dir()).ok_or_else(|| ToolError::failed(CHANGED))?;
             let action = action_of(need);
-            let found = find_cover(&base, own.iter().copied(), &dir, action, true)
-                .ok_or_else(|| ToolError::failed(CHANGED))?;
+            let wide_ok = wide_cover_ok(&base, &checked);
+            let Some(found) = find_cover(&base, own.iter().copied(), &dir, action, wide_ok) else {
+                // a wide grant above this folder exists, but the folder cannot be covered by one: it needs its own
+                // approval; with no grant at all the grants changed since the call was admitted
+                let wide_exists =
+                    find_cover(&base, own.iter().copied(), &dir, action, true).is_some();
+                return Err(ToolError::failed(if wide_exists {
+                    OWN_APPROVAL
+                } else {
+                    CHANGED
+                }));
+            };
             if found.scope() != GrantScope::Once
                 && live.is_some_and(|view| !view.is_live(found.id(), found.key()))
             {
                 return Err(ToolError::failed(CHANGED));
             }
             let minted = if found.scope() == GrantScope::Once {
-                Some(checked.grant_once())
+                checked.grant_once()
             } else {
-                checked.grant_dir()
-            };
-            let minted = match minted {
-                Some(grant) => grant,
-                // a wide grant covers it, but this folder cannot carry one: only an exact Once grant may be used
-                None => {
-                    find_cover(&base, own.iter().copied(), &dir, action, false)
-                        .ok_or_else(|| ToolError::failed(OWN_APPROVAL))?;
-                    checked.grant_once()
-                }
+                // `wide_ok` held, so the folder can carry a grant
+                checked
+                    .grant_dir()
+                    .ok_or_else(|| ToolError::failed(OWN_APPROVAL))?
             };
             base.with_grant(&minted)
                 .map_err(|_| ToolError::failed(REFUSED))
