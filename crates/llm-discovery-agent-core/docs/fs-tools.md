@@ -143,8 +143,9 @@ The ask names the folder that a grant would cover: the target itself when it is 
 offers `Once` always, and `Turn`, `Session` and `Always` only where `wide_grant_eligible` holds. That is false for
 `/`, home and its parents, `~/bin`, protected and system folders, a name with unusual characters, a path too long to
 show whole, and anything under `/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/boot`, `/srv`,
-`/tmp`, `/mnt`, `/media`, `/run/media`, `/nix`, `/snap`, `/root`, `/cores`, `/private/{etc,var,tmp}`, `/System`,
-`/Library`, `/Applications`, or `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`. One
+`/tmp`, `/mnt`, `/media`, `/run`, `/nix`, `/snap`, `/root`, `/cores`, `/private/{etc,var,tmp}`, `/System`,
+`/Library`, `/Applications`, or `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, and on
+Windows the temp folders: `%TEMP%` (as given and canonicalized) and `<home>\AppData\Local\Temp`. One
 function decides the offer, the check, the tool's own search and the seeds, so a wider grant on such a folder never
 covers a call, however it arrived, and a seed of one is refused with `GrantRefusal::NotEligible`. A `Once` seed given
 to a run (`TurnInput::with_grants`) covers its folder for the whole run, not one call: seeds come from the app, never

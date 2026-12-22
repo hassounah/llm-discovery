@@ -79,6 +79,55 @@ const NEVER_ALWAYS_WINDOWS: [&[&str]; 4] = [
     &["programdata"],
 ];
 
+/// The temp folders of a Windows user, which no wider-than-Once grant may name (the `/tmp` of Windows): the
+/// process's own temp dir (`TEMP`/`TMP`, as given and as canonicalized, read once) and `<home>\AppData\Local\Temp`.
+/// As lowercase components with the drive first. `C:\Windows\Temp` is already under `windows` above.
+#[cfg(windows)]
+fn windows_temp_roots(home: Option<&[String]>) -> Vec<Vec<String>> {
+    static PROCESS: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
+    let mut roots = PROCESS
+        .get_or_init(|| {
+            let raw = std::env::temp_dir();
+            let mut roots: Vec<Vec<String>> = components_of(&raw).into_iter().collect();
+            if let Some(real) = std::fs::canonicalize(&raw)
+                .ok()
+                .and_then(|real| components_of(&real))
+            {
+                roots.push(real);
+            }
+            roots
+        })
+        .clone();
+    if let Some(home) = home {
+        let mut user = home.to_vec();
+        user.extend(["appdata", "local", "temp"].map(str::to_owned));
+        roots.push(user);
+    }
+    roots
+}
+
+/// Whether `comps` is one of `roots` or below it, component by component (an empty root names nothing).
+#[cfg(any(windows, test))]
+fn under_any(comps: &[String], roots: &[Vec<String>]) -> bool {
+    roots
+        .iter()
+        .any(|root| !root.is_empty() && comps.starts_with(root))
+}
+
+/// Whether `comps` is in or under a Windows temp folder; always false elsewhere (`/tmp` and the macOS temp dir are
+/// on the never-always list already).
+fn under_windows_temp(comps: &[String], home: Option<&[String]>) -> bool {
+    #[cfg(windows)]
+    {
+        under_any(comps, &windows_temp_roots(home))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (comps, home);
+        false
+    }
+}
+
 /// Whether `c` is shown as nothing, or as something else: encoded in a key so that the key text is plain.
 pub(super) fn is_invisible(c: char) -> bool {
     matches!(
@@ -356,7 +405,8 @@ fn never_always_for(comps: &[String], home: Option<&[String]>) -> bool {
 
 /// The one rule for a wider-than-Once `fs/dir` grant (S-H3, D248): `sandbox.path_always_eligible(dir)` and not on
 /// the never-always list (`/etc`, `/usr`, `/var`, `/tmp`, ..., `C:\Windows`, ...). Used by the offer, by `check`, by
-/// the tool's grant search and by `accept_grant`. Lexical only (no I/O), on a canonical absolute path.
+/// the tool's grant search and by `accept_grant`. Lexical (no I/O) on a canonical absolute path, apart from one
+/// read of the process's temp dir on Windows, whose temp folders are never-always too.
 ///
 /// # Example
 ///
@@ -380,6 +430,7 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
     let home = sandbox.home_path().and_then(|home| components_of(&home));
     sandbox.path_always_eligible(dir)
         && !never_always_for(&comps, home.as_deref())
+        && !under_windows_temp(&comps, home.as_deref())
         && key_round_trips(dir)
 }
 
@@ -677,6 +728,52 @@ mod tests {
             assert!(never_always(&comps(&["C:", "ProgramData"])));
             assert!(!never_always(&comps(&["C:", "Users", "u", "p"])));
             assert!(!never_always(&comps(&["C:", "work", "Windows"])));
+        }
+
+        #[test]
+        fn k27_under_any_matches_a_root_and_what_is_below_it_only() {
+            let strings =
+                |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+            let roots = vec![strings(&["c:", "u", "temp"]), Vec::new()];
+            assert!(under_any(&strings(&["c:", "u", "temp"]), &roots));
+            assert!(under_any(&strings(&["c:", "u", "temp", "x", "y"]), &roots));
+            assert!(!under_any(&strings(&["c:", "u", "temporary"]), &roots));
+            assert!(!under_any(&strings(&["c:", "u"]), &roots));
+            // an empty root names nothing, so it does not match everything
+            assert!(!under_any(&strings(&["d:", "x"]), &roots));
+        }
+
+        /// The Windows temp folders (the user's and the process's) never carry a wide grant; a dir elsewhere under
+        /// home still does.
+        #[cfg(windows)]
+        #[test]
+        fn k28_windows_temp_folders_refuse_a_wide_grant() {
+            let (_tmp, sandbox, home) = homed();
+            let user_temp = under(&home, "AppData/Local/Temp");
+            let process_temp = std::env::temp_dir();
+            let real_temp = std::fs::canonicalize(&process_temp).unwrap();
+            for temp in [
+                std::path::PathBuf::from(&user_temp),
+                process_temp,
+                real_temp,
+            ] {
+                let temp = temp
+                    .to_str()
+                    .unwrap()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned();
+                assert!(!wide_grant_eligible(&sandbox, Path::new(&temp)), "{temp}");
+                let below = under(&temp, "proj/sub");
+                assert!(!wide_grant_eligible(&sandbox, Path::new(&below)), "{below}");
+            }
+            assert!(wide_grant_eligible(
+                &sandbox,
+                Path::new(&under(&home, "projects/p"))
+            ));
+            assert!(wide_grant_eligible(
+                &sandbox,
+                Path::new(&under(&home, "AppData/Local/Programs/p"))
+            ));
         }
 
         /// A `CanonicalDir` holds a verbatim path on Windows; its wide grant must still round trip.
