@@ -41,6 +41,15 @@ mod rows {
 
     use crate::common::{asks, builder, drain, said};
 
+    /// A path as the tools print it: on Windows the backslashes of the input are written as `/`.
+    fn printed(path: &str) -> String {
+        if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_owned()
+        }
+    }
+
     /// The canonical form of `path` as a model writes it: Windows' `canonicalize` gives a verbatim `\\?\` path,
     /// which the sandbox refuses as a device path, so the prefix is dropped (a no-op elsewhere).
     fn canonical(path: &Path) -> std::path::PathBuf {
@@ -238,7 +247,7 @@ mod rows {
         let listed = world.call("list_files", json!({"path": abs})).await;
         let file_line = listed.lines().find(|l| l.contains("a.txt")).unwrap();
         let path = file_line.split(" (").next().unwrap().to_owned();
-        assert_eq!(path, format!("{abs}/sub/a.txt"));
+        assert_eq!(path, format!("{}/sub/a.txt", printed(&abs)));
         let read = world.call("read_file", json!({"path": path})).await;
         assert!(read.ends_with("hello"), "{read}");
     }
@@ -450,7 +459,7 @@ mod rows {
             .call("find_files", json!({"glob": "mod.rs", "path": root}))
             .await;
         let line = found(&answer)[0].to_owned();
-        assert_eq!(line, format!("{root}/src/deep/mod.rs"));
+        assert_eq!(line, format!("{}/src/deep/mod.rs", printed(&root)));
         let read = world.call("read_file", json!({"path": line})).await;
         assert!(read.contains("mod x;"), "{read}");
         // the old name of the parameter is not one
@@ -782,6 +791,14 @@ mod rows {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     pending.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "lock") {
+                    // `<id>.lock` is the session's lock file: it holds no records, and on Windows the lock an open
+                    // `Session` holds on it makes it unreadable (os error 33). Its size is still checked.
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().len(),
+                        0,
+                        "a lock file holds nothing"
+                    );
                 } else {
                     text.push_str(&String::from_utf8_lossy(&fs::read(&path).unwrap()));
                     text.push('\n');
