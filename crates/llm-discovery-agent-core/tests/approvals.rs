@@ -1423,8 +1423,8 @@ mod rows {
         let session = file_session(&root, "y09").await;
         let runs = Arc::new(AtomicUsize::new(0));
         let asked = Arc::new(AtomicUsize::new(0));
-        let secret_label = "label-for-y09-7c1f";
-        let secret_value = "value-for-y09-3b8e";
+        let grant_label = "y09 label";
+        let grant_value = "y09 value";
         struct Named {
             label: &'static str,
             value: &'static str,
@@ -1459,8 +1459,8 @@ mod rows {
         let agent = b
             .tool(plain_tool(&runs))
             .policy(Named {
-                label: secret_label,
-                value: secret_value,
+                label: grant_label,
+                value: grant_value,
             })
             .approver(approver(
                 ApprovalDecision::approve_for(GrantScope::Session),
@@ -1481,8 +1481,8 @@ mod rows {
         drain(agent.chat(&session, "three")).await;
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         for text in files_under(&root) {
-            assert!(!text.contains(secret_value), "a record holds the key value");
-            assert!(!text.contains(secret_label), "a record holds the label");
+            assert!(!text.contains(grant_value), "a record holds the key value");
+            assert!(!text.contains(grant_label), "a record holds the label");
             assert!(!text.contains("\"owner\""), "a record holds a key");
         }
     }
