@@ -388,7 +388,17 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
 fn key_round_trips(dir: &Path) -> bool {
     let key = key_of_bytes(&path_bytes(dir));
     let shown = shown_form(dir);
-    decode_value(key.value()).is_some_and(|back| back == shown)
+    drive_based(&shown) && decode_value(key.value()).is_some_and(|back| back == shown)
+}
+
+/// Whether the path starts at a drive (`C:\x`) on Windows, where a network path (`\\server\share\x`) has no
+/// drive and never carries a wide grant; every absolute path is drive-based elsewhere.
+fn drive_based(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let bytes = path.to_str().unwrap_or("").as_bytes();
+    matches!(bytes, [letter, b':', ..] if letter.is_ascii_alphabetic())
 }
 
 /// The path as a key spells it: a Windows verbatim `\\?\C:\x` (what a `CanonicalDir` holds) is `C:\x`. A verbatim
@@ -675,6 +685,24 @@ mod tests {
         fn k25_a_verbatim_path_round_trips_and_a_verbatim_unc_path_does_not() {
             assert!(key_round_trips(Path::new(r"\\?\C:\work\proj")));
             assert!(!key_round_trips(Path::new(r"\\?\UNC\server\share\x")));
+        }
+
+        /// A plain network path has no drive: a seeded wide grant on it is refused, and one on a drive path is not.
+        #[cfg(windows)]
+        #[test]
+        fn k26_a_seeded_wide_grant_on_a_network_path_is_refused() {
+            let (_tmp, sandbox, home) = homed();
+            assert!(!key_round_trips(Path::new(r"\\server\share\x")));
+            assert!(!wide_grant_eligible(
+                &sandbox,
+                Path::new(r"\\server\share\x")
+            ));
+            for scope in [GrantScope::Turn, GrantScope::Session, GrantScope::Always] {
+                let unc = seed(r"\\server\share\x", SubjectAction::Read, scope);
+                assert!(!acceptable(&sandbox, &unc), "{scope:?}");
+                let drive = seed(&under(&home, "projects/p"), SubjectAction::Read, scope);
+                assert!(acceptable(&sandbox, &drive), "{scope:?}");
+            }
         }
 
         #[test]
