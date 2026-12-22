@@ -255,9 +255,15 @@ mod tests {
             tree.file("sub/a.txt");
             let abs = tree.root.to_str().unwrap();
             let text = list(&tree, &args(Some(abs), None, None));
+            // output paths use `/` on every platform: Windows `\` in the input is written as `/`
+            let printed = if cfg!(windows) {
+                abs.replace('\\', "/")
+            } else {
+                abs.to_owned()
+            };
             assert_eq!(
                 text,
-                format!("{abs}/sub/\n{abs}/sub/a.txt (1 B)"),
+                format!("{printed}/sub/\n{printed}/sub/a.txt (1 B)"),
                 "the model's own path, joined"
             );
             let text = list(&tree, &args(Some("./sub/"), None, None));

@@ -627,7 +627,13 @@ mod tests {
             assert_eq!(paths(&find(&tree, &a)), ["src/a.rs"]);
             let abs = tree.root.display().to_string();
             a.path = Some(abs.clone());
-            assert_eq!(paths(&find(&tree, &a)), [format!("{abs}/src/a.rs")]);
+            // output paths use `/` on every platform: Windows `\` in the input is written as `/`
+            let printed = if cfg!(windows) {
+                abs.replace('\\', "/")
+            } else {
+                abs
+            };
+            assert_eq!(paths(&find(&tree, &a)), [format!("{printed}/src/a.rs")]);
         }
     }
 

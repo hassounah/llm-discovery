@@ -387,7 +387,17 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
 /// Windows UNC path), never carries a wide grant.
 fn key_round_trips(dir: &Path) -> bool {
     let key = key_of_bytes(&path_bytes(dir));
-    decode_value(key.value()).is_some_and(|back| back == dir)
+    let shown = shown_form(dir);
+    decode_value(key.value()).is_some_and(|back| back == shown)
+}
+
+/// The path as a key spells it: a Windows verbatim `\\?\C:\x` (what a `CanonicalDir` holds) is `C:\x`. A verbatim
+/// UNC path keeps its `UNC\` part, so it does not decode to an absolute path and never carries a wide grant.
+fn shown_form(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if cfg!(windows) => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Whether a grant on the dir `at` is one the policy may take: an `fs/dir` grant that decodes to a canonical
@@ -657,6 +667,14 @@ mod tests {
             assert!(never_always(&comps(&["C:", "ProgramData"])));
             assert!(!never_always(&comps(&["C:", "Users", "u", "p"])));
             assert!(!never_always(&comps(&["C:", "work", "Windows"])));
+        }
+
+        /// A `CanonicalDir` holds a verbatim path on Windows; its wide grant must still round trip.
+        #[cfg(windows)]
+        #[test]
+        fn k25_a_verbatim_path_round_trips_and_a_verbatim_unc_path_does_not() {
+            assert!(key_round_trips(Path::new(r"\\?\C:\work\proj")));
+            assert!(!key_round_trips(Path::new(r"\\?\UNC\server\share\x")));
         }
 
         #[test]
