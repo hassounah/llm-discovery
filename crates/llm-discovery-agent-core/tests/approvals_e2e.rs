@@ -147,6 +147,14 @@ mod rows {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     pending.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "lock") {
+                    // `<id>.lock` is the session's lock file: it holds no records, and on Windows the lock an open
+                    // `Session` holds on it makes it unreadable (os error 33). Its size is still checked.
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().len(),
+                        0,
+                        "a lock file holds nothing"
+                    );
                 } else {
                     text.push_str(&String::from_utf8_lossy(&fs::read(&path).unwrap()));
                     text.push('\n');
