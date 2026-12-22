@@ -62,7 +62,8 @@ jobs:
           sudo mount -t tmpfs -o size=1m tmpfs /tmp/fs-sandbox-mnt/sub
           sudo chown -R "$USER" /tmp/fs-sandbox-mnt
           echo "FS_SANDBOX_TEST_MOUNT=/tmp/fs-sandbox-mnt" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --all-features --locked
+      # --no-fail-fast: one run reports the failures of every test binary, not only the first that fails
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
       - name: Synthetic fixture count
         run: cargo test -p llm-discovery --test fixtures_schema --locked -- --nocapture counts_synthetic_fixtures
       # The agent crate's `on_unimplemented` message keeps its two key phrases (Decision 2). It builds a
