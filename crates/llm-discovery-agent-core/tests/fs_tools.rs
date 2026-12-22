@@ -41,6 +41,14 @@ mod rows {
 
     use crate::common::{asks, builder, drain, said};
 
+    /// The canonical form of `path` as a model writes it: Windows' `canonicalize` gives a verbatim `\\?\` path,
+    /// which the sandbox refuses as a device path, so the prefix is dropped (a no-op elsewhere).
+    fn canonical(path: &Path) -> std::path::PathBuf {
+        let real = fs::canonicalize(path).unwrap();
+        let text = real.to_str().unwrap();
+        std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+    }
+
     /// A policy that serves the fs toolkit and allows every call.
     struct Open;
 
@@ -73,7 +81,7 @@ mod rows {
 
         fn with(access: Access, limits: FsLimits) -> Self {
             let tmp = tempfile::tempdir().unwrap();
-            let root = fs::canonicalize(tmp.path()).unwrap().join("root");
+            let root = canonical(tmp.path()).join("root");
             fs::create_dir(&root).unwrap();
             let sandbox = Sandbox::for_dir(&root, access).unwrap();
             Self {
@@ -812,7 +820,7 @@ mod rows {
     impl Real {
         fn new() -> Self {
             let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-            let top = fs::canonicalize(tmp.path()).unwrap();
+            let top = canonical(tmp.path());
             let root = top.join("root");
             let other = top.join("other");
             fs::create_dir_all(root.join("src")).unwrap();
@@ -1426,7 +1434,7 @@ mod rows {
     #[tokio::test]
     async fn f41b_the_guides_section_stays_within_608_bytes_for_a_long_anchor() {
         let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let mut deep = fs::canonicalize(tmp.path()).unwrap();
+        let mut deep = canonical(tmp.path());
         // long components, so the sandbox's own shortened display is still over the guide's 256-byte cap
         for _ in 0..3 {
             deep = deep.join("d".repeat(200));

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::super::access::FsLimits;
-use super::super::fixture::eligible_tmp;
+use super::super::fixture::{canonical, eligible_tmp};
 use super::super::key::{CHANGED, KEY_DIR, KEY_OWNER, sandbox_for, sandbox_with};
 // only the unix rows (a25) use it
 #[cfg(unix)]
@@ -34,7 +34,7 @@ struct Rig {
 impl Rig {
     fn new(mode: Access) -> Self {
         let base = eligible_tmp();
-        let top = std::fs::canonicalize(base.path()).unwrap();
+        let top = canonical(base.path());
         let root = top.join("root");
         let other = top.join("other");
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -330,7 +330,7 @@ mod rows {
     #[tokio::test]
     async fn a10_seeds_on_ineligible_dirs_are_refused() {
         let tmp = eligible_tmp();
-        let top = std::fs::canonicalize(tmp.path()).unwrap();
+        let top = canonical(tmp.path());
         let home = top.join("home");
         let proj = home.join("proj");
         let guarded = top.join("guarded");

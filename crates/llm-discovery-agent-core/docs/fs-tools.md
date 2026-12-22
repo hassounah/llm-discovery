@@ -164,7 +164,8 @@ let dir = CanonicalDir::new(std::env::temp_dir())?;
 let key = dir_key(&dir);
 let grant = Grant::seed(key, SubjectAction::Write, GrantScope::Always, dir.display(), SubjectKind::Path);
 let (path, _access) = entry_of(&grant).ok_or("not an fs grant")?;
-assert_eq!(path, dir.path());
+// the key spells the shown form, which has no Windows `\\?\` prefix
+assert_eq!(path, std::path::Path::new(dir.display()));
 # Ok(())
 # }
 ```

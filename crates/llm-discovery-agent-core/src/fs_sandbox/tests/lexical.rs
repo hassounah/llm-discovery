@@ -1962,8 +1962,10 @@ fn h91_the_path_form_of_always_eligible_matches_the_dir_form() {
     }
     assert!(!sandbox.path_always_eligible(&long));
     assert!(!sandbox.path_always_eligible(Path::new("plain")));
-    assert!(!sandbox.path_always_eligible(&fx.outside.path().join("..").join("x")));
-    assert!(!sandbox.path_always_eligible(&fx.outside.path().join(".")));
+    // (built on the plain base: Windows' `push` resolves a `.` or `..` lexically on a verbatim `\\?\` path)
+    let outside = fx.base.join("outside");
+    assert!(!sandbox.path_always_eligible(&outside.join("..").join("x")));
+    assert!(!sandbox.path_always_eligible(&outside.join(".")));
 }
 
 /// H91 (more): a path with a trailing slash is judged like the same path without it, a non-UTF-8 path is never
@@ -2076,7 +2078,8 @@ fn h92_with_protected_adds_one_dir_and_keeps_the_rest() {
         SandboxBuildErrorKind::NotAbsolute
     );
     assert_eq!(
-        build_kind(original.with_protected(&fx.root.path().join("a").join(".."))),
+        // (the plain base: a verbatim `\\?\` path has its `..` resolved by `push` on Windows)
+        build_kind(original.with_protected(&fx.base.join("root").join("a").join(".."))),
         SandboxBuildErrorKind::ParentComponent
     );
     assert_eq!(

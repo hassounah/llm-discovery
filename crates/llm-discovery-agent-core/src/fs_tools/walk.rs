@@ -409,10 +409,10 @@ pub(super) mod hooks {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
     use std::fs;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStrExt;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -432,7 +432,7 @@ mod tests {
     impl Tree {
         fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
-            let root = fs::canonicalize(tmp.path()).unwrap().join("root");
+            let root = crate::fs_tools::fixture::canonical(tmp.path()).join("root");
             fs::create_dir(&root).unwrap();
             let sandbox = Sandbox::for_dir(&root, Access::Read).unwrap();
             Self {
@@ -575,7 +575,8 @@ mod tests {
         assert_eq!(summary.end, End::Complete);
     }
 
-    #[cfg(unix)]
+    // APFS refuses a non-UTF-8 name at create (`EILSEQ`), so only Linux can make one.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_name_that_is_not_utf8_is_shown_lossy_counted_and_not_opened() {
         let tree = Tree::new();

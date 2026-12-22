@@ -29,7 +29,7 @@ impl Tree {
 
     fn with_access(access: Access) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap().join("root");
+        let root = canonical(tmp.path()).join("root");
         fs::create_dir(&root).unwrap();
         let sandbox = Sandbox::for_dir(&root, access).unwrap();
         Self {
@@ -55,6 +55,14 @@ impl Tree {
     pub(super) fn read(&self, rel: &str) -> Vec<u8> {
         fs::read(self.root.join(rel)).unwrap()
     }
+}
+
+/// The canonical form of `path` as a model would write it: Windows' `canonicalize` returns a verbatim `\\?\` path,
+/// which the sandbox refuses as a device path, so the prefix is dropped (a no-op elsewhere).
+pub(super) fn canonical(path: &std::path::Path) -> PathBuf {
+    let real = fs::canonicalize(path).unwrap();
+    let text = real.to_str().unwrap();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
 }
 
 /// A temp folder where a wider-than-Once grant is possible: under the build's own folder, not under `/tmp`, which

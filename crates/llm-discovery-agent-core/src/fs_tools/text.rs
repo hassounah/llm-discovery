@@ -110,6 +110,45 @@ pub(super) fn lines(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 // ------------------------------------------------------------------------------------------------- matching
 
+/// Finds a `\p{...}` or `\P{...}` class, at the top level of the pattern or inside a bracket.
+struct UnicodeClassFinder {
+    found: bool,
+}
+
+impl ast::Visitor for UnicodeClassFinder {
+    type Output = bool;
+    type Err = std::convert::Infallible;
+
+    fn finish(self) -> Result<bool, Self::Err> {
+        Ok(self.found)
+    }
+
+    fn visit_pre(&mut self, node: &ast::Ast) -> Result<(), Self::Err> {
+        self.found |= matches!(node, ast::Ast::ClassUnicode(_));
+        Ok(())
+    }
+
+    fn visit_class_set_item_pre(&mut self, item: &ast::ClassSetItem) -> Result<(), Self::Err> {
+        self.found |= matches!(item, ast::ClassSetItem::Unicode(_));
+        Ok(())
+    }
+}
+
+/// Whether the pattern has a Unicode class (`\p{...}`, `\pL`, `[\p{...}]`). A pattern that does not parse has none
+/// (the caller has already refused it).
+fn has_unicode_class(pattern: &str) -> bool {
+    let Ok(tree) = ast::parse::ParserBuilder::new()
+        .nest_limit(REGEX_NEST_LIMIT)
+        .octal(false)
+        .ignore_whitespace(false)
+        .build()
+        .parse(pattern)
+    else {
+        return false;
+    };
+    ast::visit(&tree, UnicodeClassFinder { found: false }).unwrap_or(false)
+}
+
 /// What one line search found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Scan {
@@ -163,6 +202,11 @@ impl LineMatcher {
             .parse(pattern)
         {
             return Err(RegexRefusal::of_syntax(&error));
+        }
+        // Whether a `\p{...}` class is refused must not depend on which regex features another crate of the build
+        // turns on (feature unification), so the syntax tree is checked for it.
+        if has_unicode_class(pattern) {
+            return Err(RegexRefusal::UnicodeClass);
         }
         RegexBuilder::new(pattern)
             .size_limit(REGEX_SIZE_LIMIT)
@@ -654,6 +698,9 @@ mod tests {
             ("[a-".into(), RegexRefusal::Bracket),
             ("\\y".into(), RegexRefusal::Escape),
             ("\\p{Greek}".into(), RegexRefusal::UnicodeClass),
+            ("\\pL".into(), RegexRefusal::UnicodeClass),
+            ("\\P{Greek}x".into(), RegexRefusal::UnicodeClass),
+            ("[a\\p{Greek}]".into(), RegexRefusal::UnicodeClass),
             ("(?:[a-z]{1000}){1000}".into(), RegexRefusal::TooBig),
         ];
         for (pattern, want) in cases {
@@ -667,6 +714,8 @@ mod tests {
             "^\\s*fn\\s+\\w+",
             "[0-9]{4}-[0-9]{2}",
             "[A-Za-z_]{1,50}",
+            "(?-u:\\w)+",
+            "\\w+@\\d",
         ] {
             assert!(LineMatcher::regex(ok, false).is_ok(), "{ok}");
         }

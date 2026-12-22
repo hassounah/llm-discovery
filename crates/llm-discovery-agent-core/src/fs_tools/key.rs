@@ -260,7 +260,8 @@ fn grant_dir_path(grant: &Grant) -> Option<PathBuf> {
 ///     SubjectKind::Path,
 /// );
 /// let (path, _access) = entry_of(&grant).ok_or("no entry")?;
-/// assert_eq!(path, dir.path());
+/// // the key spells the shown form, which has no Windows `\\?\` prefix
+/// assert_eq!(path, std::path::Path::new(dir.display()));
 /// # Ok(())
 /// # }
 /// ```
@@ -572,7 +573,11 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let dir = CanonicalDir::new(tmp.path()).unwrap();
             let key = dir_key(&dir);
-            assert_eq!(decode_value(key.value()).unwrap(), dir.path());
+            // the key spells the shown form, without a Windows `\\?\` prefix
+            assert_eq!(
+                decode_value(key.value()).unwrap(),
+                std::path::Path::new(dir.display())
+            );
         }
 
         #[test]
@@ -664,10 +669,18 @@ mod tests {
             );
         }
 
+        /// `rel` (`/` separated) below `base`, joined with the platform's separator.
+        fn under(base: &str, rel: &str) -> String {
+            let path = rel
+                .split('/')
+                .fold(std::path::PathBuf::from(base), |path, part| path.join(part));
+            path.to_str().unwrap().to_owned()
+        }
+
         /// A sandbox whose home is `<tmp>/home`, and that path as text.
         fn homed() -> (tempfile::TempDir, Sandbox, String) {
             let tmp = crate::fs_tools::fixture::eligible_tmp();
-            let top = std::fs::canonicalize(tmp.path()).unwrap();
+            let top = crate::fs_tools::fixture::canonical(tmp.path());
             let home = top.join("home");
             std::fs::create_dir(&home).unwrap();
             let sandbox = Sandbox::builder(CanonicalDir::new(&top).unwrap())
@@ -681,18 +694,14 @@ mod tests {
         #[test]
         fn k22_find_cover_rules() {
             let (_tmp, sandbox, base) = homed();
-            let dir: Vec<String> = components_of(Path::new(&format!("{base}/p/sub"))).unwrap();
-            let wide = seed(
-                &format!("{base}/p"),
-                SubjectAction::Read,
-                GrantScope::Session,
-            );
+            let dir: Vec<String> = components_of(Path::new(&under(&base, "p/sub"))).unwrap();
+            let wide = seed(&under(&base, "p"), SubjectAction::Read, GrantScope::Session);
             let once_here = seed(
-                &format!("{base}/p/sub"),
+                &under(&base, "p/sub"),
                 SubjectAction::Read,
                 GrantScope::Once,
             );
-            let once_above = seed(&format!("{base}/p"), SubjectAction::Read, GrantScope::Once);
+            let once_above = seed(&under(&base, "p"), SubjectAction::Read, GrantScope::Once);
             let home = seed(&base, SubjectAction::Read, GrantScope::Always);
             let root = seed("/", SubjectAction::Read, GrantScope::Always);
             let etc = seed("/etc", SubjectAction::Read, GrantScope::Always);
@@ -713,10 +722,10 @@ mod tests {
             assert_eq!(found.scope(), GrantScope::Session);
             // the action must cover the need
             assert!(find_cover(&sandbox, [&wide], &dir, SubjectAction::Write, true).is_none());
-            let write = seed(&format!("{base}/p"), SubjectAction::Write, GrantScope::Turn);
+            let write = seed(&under(&base, "p"), SubjectAction::Write, GrantScope::Turn);
             assert!(find_cover(&sandbox, [&write], &dir, need, true).is_some());
             // a sibling with the same prefix is not below
-            let sibling = components_of(Path::new(&format!("{base}/pq"))).unwrap();
+            let sibling = components_of(Path::new(&under(&base, "pq"))).unwrap();
             assert!(find_cover(&sandbox, [&wide], &sibling, need, true).is_none());
         }
 
@@ -761,7 +770,7 @@ mod tests {
                 "/",
                 &parent,
                 &home,
-                &format!("{home}/bin"),
+                &under(&home, "bin"),
                 "/etc/x",
                 "/private/tmp/x",
                 "/mnt/x",
@@ -778,11 +787,11 @@ mod tests {
                 assert!(!wide_grant_eligible(&sandbox, Path::new(text)), "{text}");
             }
             // a path too long for a key never carries a wide grant, even where the sandbox would allow it
-            let long = format!("{home}/p/{}", "d".repeat(1100));
+            let long = under(&home, &format!("p/{}", "d".repeat(1100)));
             assert!(!wide_grant_eligible(&sandbox, Path::new(&long)));
             assert!(wide_grant_eligible(
                 &sandbox,
-                Path::new(&format!("{home}/projects/p"))
+                Path::new(&under(&home, "projects/p"))
             ));
         }
     }
