@@ -255,7 +255,7 @@ mod fs_sandbox_construct {
         assert_eq!(entry.access(), Access::ReadWrite);
         let built = Sandbox::builder(dir.clone())
             .entry(entry)
-            .protect(tmp.path().join(".app"))
+            .protect(std::path::Path::new(dir.display()).join(".app"))
             .build()
             .unwrap();
         assert_eq!(built.entries().len(), 1);
