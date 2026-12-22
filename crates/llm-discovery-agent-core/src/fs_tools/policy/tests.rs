@@ -182,7 +182,9 @@ mod rows {
 
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("f.txt"), "x").unwrap();
-        let args = json!({"path": temp.path().join("f.txt").to_str().unwrap()});
+        // the long canonical form: a Windows temp dir can carry an 8.3 `RUNNER~1` name, which is refused
+        let file = canonical(temp.path()).join("f.txt");
+        let args = json!({"path": file.to_str().unwrap()});
         let got = verdict(&rig.access, "read_file", args, Vec::new()).await;
         assert_eq!(ask(&got).1.scopes(), [GrantScope::Once]);
     }
