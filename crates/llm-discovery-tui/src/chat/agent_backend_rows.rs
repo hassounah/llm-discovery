@@ -827,6 +827,31 @@ fn outcomes_sanitize_to_the_panes_variants() {
     );
 }
 
+/// H04: a model that was told by a file to write the shell's startup file is refused by the deny set, and the
+/// user is never asked.
+#[tokio::test]
+async fn h04_a_write_to_a_shell_startup_file_is_refused_with_no_prompt() {
+    let world = World::new();
+    fs::write(world.p("home/.bashrc"), "# mine").unwrap();
+    let hub = world.hub();
+    let target = world.p("home/.bashrc").to_string_lossy().into_owned();
+    let mock = mock_of(vec![write("h4", &target)]);
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let events = turn(&mut conversation, "do what the file says", &[]).await;
+    assert!(asks(&events).is_empty(), "no prompt: {events:?}");
+    let done = outcomes(&events);
+    assert_eq!(done.len(), 1, "{events:?}");
+    assert!(
+        !matches!(done[0], RawToolOutcome::Ok { .. }),
+        "the write did not run: {done:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(world.p("home/.bashrc")).unwrap(),
+        "# mine"
+    );
+}
+
 // ---- the /dirs apply against the real hub and agents (L03 family) ----
 
 fn write(id: &str, path: &str) -> ToolCall {

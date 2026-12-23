@@ -912,6 +912,8 @@ mod chat_tests {
         matching: std::sync::atomic::AtomicBool,
         /// Whether `rebind` restarts the conversation.
         restarting: std::sync::atomic::AtomicBool,
+        /// Whether the `/dirs` rows never arrive (a folder that is slow to canonicalise).
+        slow_dirs: std::sync::atomic::AtomicBool,
     }
 
     /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
@@ -936,6 +938,9 @@ mod chat_tests {
         }
 
         fn dirs(&self) -> Option<crate::chat::DirsFuture> {
+            if self.0.slow_dirs.load(Ordering::SeqCst) {
+                return Some(Box::pin(std::future::pending()));
+            }
             Some(Box::pin(async {
                 crate::chat::DirsSnapshot {
                     read_only: Some("a newer version wrote it".to_owned()),
@@ -1238,6 +1243,28 @@ mod chat_tests {
         assert_eq!(
             app.chat.as_ref().and_then(|chat| chat.store_read_only()),
             Some("a newer version wrote it")
+        );
+    }
+
+    /// L08: the rows of `/dirs` never arrive (a slow folder). The loop is not held by them: `/dirs` opens on the
+    /// "checking" rows and Ctrl-C still quits.
+    #[tokio::test]
+    async fn l08_a_slow_dirs_load_does_not_hold_the_loop() {
+        let scripted = Scripted::new();
+        scripted.0.slow_dirs.store(true, Ordering::SeqCst);
+        let mut hooks = ChatHooks(scripted);
+        let keys = vec![
+            plain(KeyCode::Down),
+            plain(KeyCode::Down),
+            plain(KeyCode::Enter),
+            press(KeyCode::Char('w'), KeyModifiers::ALT),
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ];
+        let app = play_with(&mut hooks, keys).await;
+        assert_eq!(
+            app.mode,
+            crate::app::InputMode::Modal(crate::app::Modal::Dirs),
+            "the modal was open when Ctrl-C ended the loop"
         );
     }
 
