@@ -1451,13 +1451,16 @@ mod rows {
         assert!(chat(&app).ask().is_some());
     }
 
-    /// S25 (the rest): every deny key flashes the stop hint, not only `n`.
+    /// S25 (the rest): Esc and `n` flash the stop hint; `x` says the reply is stopped (G3, UX M5).
     #[test]
     fn fx_s25_esc_and_x_flash_the_stop_hint_too() {
-        for action in [Action::ChatStop, Action::Insert('x')] {
+        for (action, flash) in [
+            (Action::ChatStop, copy::FLASH_DENIED_STOP),
+            (Action::Insert('x'), copy::FLASH_DENY_STOPPED),
+        ] {
             let (mut chat, now) = open_prompt(view("a1", "c1", &ALL));
             assert_eq!(chat.apply(action, now), Outcome::Answer);
-            assert_eq!(chat.flash(now), Some(copy::FLASH_DENIED_STOP), "{action:?}");
+            assert_eq!(chat.flash(now), Some(flash), "{action:?}");
         }
     }
 
@@ -1631,6 +1634,102 @@ mod rows {
             at(&mut app, t0, 2000);
             snap(&format!("approval_gate_{w}x{h}"), &app, w, h);
         }
+    }
+
+    /// G3 H1: an approve key refused by the closed gate says why, and the footer lists only keys that act.
+    #[test]
+    fn g3_h1_a_gated_approve_key_flashes_read_first_and_the_footer_agrees() {
+        let high = Some(AskSeverity::High);
+        let mut app = app_with(80, 24, write_view(high, five_rows()));
+        let t0 = app.now;
+        // inside the quiet period there is nothing to say yet
+        at(&mut app, t0, 300);
+        assert_eq!(press(&mut app, 'o'), Effect::None);
+        assert_eq!(chat(&app).flash(app.now), None, "not armed: no flash");
+        at(&mut app, t0, 3000);
+        let shown = screen(&app, 80, 24);
+        assert!(shown.contains(copy::FOOTER_ASK_GATED), "{shown}");
+        assert!(!shown.contains("o approve"), "{shown}");
+        // each key comes after a quiet second, so the prompt is armed when it is refused
+        for (i, c) in ['o', 't', 's', 'a'].into_iter().enumerate() {
+            at(&mut app, t0, 3000 + 5000 * (i as u64 + 1));
+            assert_eq!(press(&mut app, c), Effect::None, "{c} is gated");
+            assert_eq!(
+                chat(&app).flash(app.now),
+                Some(copy::FLASH_READ_FIRST),
+                "{c} says why"
+            );
+        }
+        // an ungated prompt keeps the normal footer
+        let mut app = app_with(160, 40, write_view(high, five_rows()));
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        let shown = screen(&app, 160, 40);
+        assert!(shown.contains("o approve"), "{shown}");
+        assert!(!shown.contains(copy::FOOTER_ASK_GATED), "{shown}");
+    }
+
+    /// G3 H2: the viewer footer is built from the scopes the prompt offers, and says what `n` does during the
+    /// Always question.
+    #[test]
+    fn g3_h2_the_viewer_footer_lists_the_offered_keys_and_the_confirm_keys() {
+        let mut app = with_ask(&ALL);
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        press(&mut app, 'v');
+        // the viewer is narrower than the screen: the border gets the short form
+        let shown = screen(&app, 100, 30);
+        for part in ["o once", "t turn", "s session", "a always", "x deny+stop"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        // a border with room gets the long form, and an unoffered scope is never listed
+        let long = copy::viewer_footer(&[Scope::Once, Scope::Always], 120);
+        assert_eq!(
+            long,
+            "o this call · a always · n deny · x deny and stop · Esc back"
+        );
+        let mut app = with_ask(&[Scope::Once]);
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        press(&mut app, 'v');
+        let shown = screen(&app, 100, 30);
+        assert!(shown.contains("o this call"), "{shown}");
+        assert!(
+            !shown.contains("a always") && !shown.contains("t this turn"),
+            "{shown}"
+        );
+
+        // the Always question open in the viewer: its own keys, and no "n deny"
+        let mut app = app_with(80, 24, endless_confirm());
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        press(&mut app, 'v');
+        app.on_key(&code(KeyCode::Esc));
+        let t0 = t0 + ms(2000);
+        at(&mut app, t0, 2000);
+        press(&mut app, 'a');
+        assert_eq!(app.mode, InputMode::Modal(Modal::AskDetails));
+        let shown = screen(&app, 80, 24);
+        assert!(shown.contains(copy::VIEWER_CONFIRM_FOOTER), "{shown}");
+        assert!(!shown.contains("n deny"), "{shown}");
+    }
+
+    /// G3 M5: after `x` the flash does not tell the user to press `x`, and the transcript says what happened.
+    #[test]
+    fn g3_m5_after_x_the_flash_says_the_reply_is_stopped() {
+        let mut app = with_ask(&ALL);
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        assert_eq!(press(&mut app, 'x'), Effect::AnswerAsk);
+        assert_eq!(chat(&app).flash(app.now), Some(copy::FLASH_DENY_STOPPED));
+        let notes = format!("{:?}", chat(&app).entries());
+        assert!(notes.contains(copy::NOTE_DENY_STOPPED), "{notes}");
+        // `n` still points at `x`
+        let mut app = with_ask(&ALL);
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        press(&mut app, 'n');
+        assert_eq!(chat(&app).flash(app.now), Some(copy::FLASH_DENIED_STOP));
     }
 
     #[test]
@@ -2403,6 +2502,7 @@ mod rows {
             ],
             read_only: None,
             cwd_refusal: None,
+            load_failed: false,
         }
     }
 
@@ -2573,6 +2673,7 @@ mod rows {
             )],
             read_only: None,
             cwd_refusal: None,
+            load_failed: false,
         };
         let mut app = with_dirs(hidden);
         press(&mut app, 'd');

@@ -2,8 +2,9 @@
 //! agent calls, and the book of open asks (TRD §3.2, §3.3, §3.6).
 //!
 //! - **The hub** owns the live sandbox (one anchor, the allowed folders), the saved-folders store and the op
-//!   lock. The op lock is a `std::sync::Mutex` that is taken **only inside `spawn_blocking` closures**, or in a
-//!   synchronous tail that does no I/O and has no `.await` (PS-M5). It is never held across an `.await`.
+//!   lock. The op lock is a `std::sync::Mutex` that is taken **only inside `spawn_blocking` closures**: the
+//!   save's blocking step and its tail alike, because other holders keep it across file I/O (PS-M5, G3). It is
+//!   never held across an `.await`.
 //! - **The approver** parks an ask in the [`AskBook`] and waits for the user's answer. It never times out.
 //! - **The sink** saves an "Always" folder grant cancel-safely: a dropped save leaves no live entry (D325).
 
@@ -300,6 +301,14 @@ pub fn validation_sandbox(
     builder.build()
 }
 
+/// The flag that gave a folder, as the user typed it, for the error that names it.
+const fn flag_of(mode: GrantAction) -> &'static str {
+    match mode {
+        GrantAction::Read => "--allow-dir-read-only",
+        GrantAction::Write => "--allow-dir",
+    }
+}
+
 /// Checks the command line's folders and returns them canonical (D338, PS-L4). `sandbox` is
 /// [`validation_sandbox`]. The first folder that cannot be used gives the text for stderr.
 ///
@@ -318,24 +327,25 @@ pub fn validate_cli_dirs(
         .chain(read_only.iter().map(|p| (p, GrantAction::Read)));
     for (arg, mode) in all {
         let typed = SafeText::line(&arg.to_string_lossy());
+        let flag = flag_of(mode);
         let canonical = match fs::canonicalize(arg) {
             Ok(path) => path,
-            Err(_) => return Err(copy::cli_missing(typed.as_str())),
+            Err(_) => return Err(copy::cli_missing_for(flag, typed.as_str())),
         };
         let dir = match CanonicalDir::new(&canonical) {
             Ok(dir) => dir,
             Err(_) if !canonical.is_dir() => {
-                return Err(copy::cli_not_a_folder(typed.as_str()));
+                return Err(copy::cli_not_a_folder_for(flag, typed.as_str()));
             }
-            Err(_) => return Err(copy::cli_missing(typed.as_str())),
+            Err(_) => return Err(copy::cli_missing_for(flag, typed.as_str())),
         };
         if let Some(why) = wide_grant_refusal(sandbox, dir.path()) {
-            return Err(copy::cli_refused(typed.as_str(), &why));
+            return Err(copy::cli_refused_for(flag, typed.as_str(), &why));
         }
         let path = PathBuf::from(dir.display());
         if let Some(seen) = out.rows.iter_mut().find(|(p, _)| *p == path) {
             seen.1 = widest(seen.1, mode);
-            let note = copy::merge_note(SafeText::path(&path.to_string_lossy()).as_str());
+            let note = copy::merge_note_for(SafeText::path(&path.to_string_lossy()).as_str());
             if !out.merged.contains(&note) {
                 out.merged.push(note);
             }
@@ -360,7 +370,12 @@ pub fn validate_with(
     let Some(first) = read_write.first().or_else(|| read_only.first()) else {
         return Ok(CliDirs::default());
     };
-    let missing = || copy::cli_missing(SafeText::line(&first.to_string_lossy()).as_str());
+    let flag = flag_of(if read_write.is_empty() {
+        GrantAction::Read
+    } else {
+        GrantAction::Write
+    });
+    let missing = || copy::cli_missing_for(flag, SafeText::line(&first.to_string_lossy()).as_str());
     let anchor = CanonicalDir::new(&input.cwd)
         .or_else(|_| CanonicalDir::new(first))
         .map_err(|_| missing())?;
@@ -637,6 +652,7 @@ impl ToolsHub {
             rows,
             read_only,
             cwd_refusal,
+            load_failed: false,
         }
     }
 
@@ -705,8 +721,19 @@ impl ToolsHub {
         if let Some(file) = &self.store {
             // every edit gets its store op, whatever this hub's rows say: the file is read fresh under its lock, so
             // a row this run did not load (another copy saved it, or a command-line folder was approved Always) is
-            // found, and an absent path changes nothing (ID17). A failed op does not stop the rest.
+            // found, and an absent path changes nothing (ID17). A failed op does not stop the rest, except a
+            // failure that will repeat for every remaining edit (a held lock, an unsafe or corrupt file): then
+            // the rest are not tried, and are listed as failed with the same reason (G3, backend M1). Without
+            // this, 64 edits against a held lock file would keep the op lock for about 128 s.
+            let mut repeats = false;
             for edit in edits {
+                let shown = SafeText::path(&edit.path.to_string_lossy());
+                if repeats {
+                    if !store_failed.contains(&shown) {
+                        store_failed.push(shown);
+                    }
+                    continue;
+                }
                 let op = match edit.change {
                     DirChange::Remove => StoreOp::Remove {
                         path: edit.path.clone(),
@@ -719,7 +746,10 @@ impl ToolsHub {
                 if let Err(why) = file.apply(op, &AtomicBool::new(false)) {
                     // the first failure is the one the note names; every failed folder is listed
                     store = store.and(Err(why));
-                    let shown = SafeText::path(&edit.path.to_string_lossy());
+                    repeats = matches!(
+                        why,
+                        StoreError::Locked | StoreError::Unsafe | StoreError::Corrupt
+                    );
                     if !store_failed.contains(&shown) {
                         store_failed.push(shown);
                     }
@@ -735,6 +765,7 @@ impl ToolsHub {
             still_covered,
             store,
             store_failed,
+            outcome_unknown: false,
         }
     }
 
@@ -807,8 +838,17 @@ impl ToolsHub {
                 hook();
             }
         }
-        // the synchronous tail: no `.await` from here to the return
-        self.save_tail(saved, start).map_err(SaveError::into_sink)
+        // The tail takes the op lock too, which other holders keep across file I/O and a 2 s lock poll, so it
+        // runs in `spawn_blocking` as well (G3, backend M2): a runtime worker never waits on it. `saved` goes
+        // with it: if the closure is dropped unrun (the pool is closed), the guard puts the row back. The
+        // check and the live change stay in one critical section under the op lock, so the tail is still
+        // atomic against the fence. A save dropped while the tail waits is abandoned: no live entry is added.
+        let hub = Arc::clone(&self);
+        let flag = Arc::clone(&abandoned);
+        tokio::task::spawn_blocking(move || hub.save_tail(saved, start, &flag))
+            .await
+            .map_err(|_| GrantSinkError::new(SAVE_FAILED))?
+            .map_err(SaveError::into_sink)
     }
 
     /// The blocking part of a save, under the op lock (TRD §3.6 step 2).
@@ -851,7 +891,7 @@ impl ToolsHub {
             }
         }
         // the future was dropped after the row was written: put the row back here, still under the lock
-        if applied.persisted && abandoned.load(Ordering::SeqCst) {
+        if applied.wrote && abandoned.load(Ordering::SeqCst) {
             self.undo(
                 &mut state,
                 canonical.path().to_path_buf(),
@@ -866,19 +906,28 @@ impl ToolsHub {
             canonical,
             access,
             persisted: applied.persisted,
+            wrote: applied.wrote,
             previous: applied.previous,
             start,
             armed: true,
         })
     }
 
-    /// The synchronous tail of a save: re-check, add the live entry, return (TRD §3.6 step 3).
-    fn save_tail(self: &Arc<Self>, mut saved: Saved, start: u64) -> Result<(), SaveError> {
+    /// The tail of a save: re-check, add the live entry, return (TRD §3.6 step 3). Takes the op lock: call it only
+    /// inside `spawn_blocking`. `abandoned` is the save future's flag. It is read after the lock is taken, in the
+    /// same critical section as the live change, so a future dropped while this waited for the lock adds no entry
+    /// and its stored row is put back (G3, backend M2).
+    fn save_tail(
+        self: &Arc<Self>,
+        mut saved: Saved,
+        start: u64,
+        abandoned: &AtomicBool,
+    ) -> Result<(), SaveError> {
         // from here the tail answers for the row itself
         saved.armed = false;
         let mut state = locked(&self.state);
         let folder = saved.canonical.path().to_path_buf();
-        let refused = if !saved.persisted {
+        let refused = if !saved.persisted || abandoned.load(Ordering::SeqCst) {
             Some(SaveError::Store(StoreError::Abandoned))
         } else if state.refuses(&folder, saved.access, start) {
             Some(SaveError::Edited)
@@ -916,7 +965,8 @@ impl ToolsHub {
         match refused {
             None => Ok(()),
             Some(why) => {
-                if saved.persisted {
+                // an op that wrote nothing is never undone: it could erase another process's change
+                if saved.wrote {
                     self.compensate(folder, saved.previous.take(), start);
                 }
                 Err(why)
@@ -984,6 +1034,8 @@ struct Saved {
     canonical: CanonicalDir,
     access: Access,
     persisted: bool,
+    /// The op changed the file: only then is there anything to put back (security L2).
+    wrote: bool,
     previous: Option<StoredEntry>,
     start: u64,
     armed: bool,
@@ -991,7 +1043,7 @@ struct Saved {
 
 impl Drop for Saved {
     fn drop(&mut self) {
-        if !(self.armed && self.persisted) {
+        if !(self.armed && self.wrote) {
             return;
         }
         let folder = self.canonical.path().to_path_buf();

@@ -164,6 +164,7 @@ pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Sty
     let inner_width = usize::from(rect.width.saturating_sub(2));
     let inner_height = usize::from(rect.height.saturating_sub(2));
     let mut keep_in_view = None;
+    let mut dirs_footer = None;
     let (name, lines) = if modal == Modal::Dirs {
         // The folders: the selected row stays in view; its own footer is part of the lines.
         let why = match app.chat.as_ref().map(|c| *c.tools_state()) {
@@ -172,6 +173,7 @@ pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Sty
         };
         let rendered = dirs::lines(&app.dirs.view(why.as_deref()), styles, inner_width);
         keep_in_view = rendered.selected_at;
+        dirs_footer = rendered.footer;
         (copy::DIRS_TITLE, rendered.lines)
     } else {
         modal_rows(modal, app, styles, inner_width)
@@ -190,9 +192,12 @@ pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Sty
         name.to_owned()
     };
     let block = Block::bordered().title(Line::styled(title, styles.title(true)));
-    // the folders' own footer is among their lines
+    // the folders' keys sit in the border, so they stay on screen while the rows scroll (G3, UX)
     let block = if modal == Modal::Dirs {
-        block
+        match dirs_footer {
+            Some(footer) => block.title_bottom(footer),
+            None => block,
+        }
     } else {
         block.title_bottom(view::MODAL_FOOTER)
     };
@@ -242,9 +247,17 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     }
     let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
     // a note from a refused `y` replaces the footer while it lasts
+    // the footer is built from the prompt: the scopes it offers, or the Always confirm's own keys (UX H2)
+    let built = match prompt {
+        Some(p) if p.confirming() => copy::VIEWER_CONFIRM_FOOTER.to_owned(),
+        Some(p) => {
+            copy::viewer_footer(&p.view.offered(), usize::from(rect.width.saturating_sub(2)))
+        }
+        None => copy::VIEWER_FOOTER.to_owned(),
+    };
     let footer = chat
         .and_then(|c| c.flash(app.now))
-        .unwrap_or(copy::VIEWER_FOOTER);
+        .map_or(built, str::to_owned);
     let block = Block::bordered()
         .title(Line::styled(name, styles.title(true)))
         .title(Line::styled(copy::line_of(first + 1, total.max(1)), styles.dim()).right_aligned())

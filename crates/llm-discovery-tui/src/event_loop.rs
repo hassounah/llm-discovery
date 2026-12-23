@@ -327,6 +327,7 @@ where
     // Conversations that take no more turns until `/new`, after a revoke failed (ID25).
     let mut refused: HashSet<(String, String)> = HashSet::new();
     let mut chat_run: Option<ChatRun> = None;
+    let mut last_dirs: Option<crate::chat::DirsSnapshot> = None;
     let mut conversations = Conversations::new();
     let mut handle: Option<ScanHandle> = None;
     let mut stats = Stats { draws: 0 };
@@ -335,6 +336,7 @@ where
         () => {
             dirs_job::Ctx {
                 refused: &mut refused,
+                last_dirs: &mut last_dirs,
                 app: &mut *app,
                 backend: hooks.chat(),
                 conversations: &mut conversations,

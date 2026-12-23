@@ -360,6 +360,9 @@ pub fn draw_footer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         // A question the prompt shows cut says nothing of `y`: it is answered in the viewer (ID12).
         let text = if prompt.confirming() && !chat.confirm_cut() {
             copy::ALWAYS_CONFIRM_KEYS
+        } else if chat.ask_gated() {
+            // the approve keys do nothing now: the footer must not list them (UX H1)
+            copy::FOOTER_ASK_GATED
         } else {
             copy::FOOTER_ASK
         };

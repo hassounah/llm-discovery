@@ -39,8 +39,63 @@ pub const FLASH_TOO_TALL: &str =
 pub const FLASH_DENIED_STOP: &str = "denied · x stops the reply";
 /// The footer while a prompt is open.
 pub const FOOTER_ASK: &str = "o approve · n deny · x deny and stop · v details · Alt-H help";
-/// The footer of the details viewer.
+/// The footer while the cut-arguments gate holds the approve keys, or the prompt is the fallback (G3, UX H1).
+pub const FOOTER_ASK_GATED: &str = "v read details first · n deny · x deny and stop · Alt-H help";
+/// The flash when an approve key is refused because the gate is closed (G3, UX H1).
+pub const FLASH_READ_FIRST: &str =
+    "Press v to read the details first; then o, t, s or a will work.";
+/// The flash after `x`: the reply is already stopped (G3, UX M5).
+pub const FLASH_DENY_STOPPED: &str = "denied · reply stopped";
+/// The transcript note after `x` (G3, UX M5).
+pub const NOTE_DENY_STOPPED: &str = "you stopped the reply (deny and stop)";
+/// The footer of the details viewer when no prompt is open.
 pub const VIEWER_FOOTER: &str = "n deny · x deny and stop · Esc back · the prompt is still waiting";
+/// The viewer footer while the Always question is open (G3, UX H2): `n` goes back there, it does not deny.
+pub const VIEWER_CONFIRM_FOOTER: &str =
+    "y confirm Always · any other key goes back · x deny and stop";
+
+/// The viewer footer of an open prompt, built from the scopes it offers (G3, UX H2). The long form names each
+/// scope; a narrower border gets the short form, then the keys alone.
+#[must_use]
+pub fn viewer_footer(offered: &[Scope], width: usize) -> String {
+    let keys = |long: bool| -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for (scope, long_text, short_text) in [
+            (Scope::Once, "o this call", "o once"),
+            (Scope::Turn, "t this turn", "t turn"),
+            (Scope::Session, "s session", "s session"),
+            (Scope::Always, "a always", "a always"),
+        ] {
+            if offered.contains(&scope) {
+                parts.push(if long { long_text } else { short_text });
+            }
+        }
+        parts.extend(if long {
+            ["n deny", "x deny and stop", "Esc back"]
+        } else {
+            ["n deny", "x deny+stop", "Esc back"]
+        });
+        parts.join(" · ")
+    };
+    let letters: String = [
+        (Scope::Once, 'o'),
+        (Scope::Turn, 't'),
+        (Scope::Session, 's'),
+        (Scope::Always, 'a'),
+    ]
+    .iter()
+    .filter(|(scope, _)| offered.contains(scope))
+    .map(|(_, c)| format!("{c} "))
+    .collect();
+    [
+        keys(true),
+        keys(false),
+        format!("{letters}· n deny · x stop · Esc"),
+    ]
+    .into_iter()
+    .find(|text| text.chars().count() <= width)
+    .unwrap_or_else(|| "n deny · Esc back".to_owned())
+}
 /// The hint for a key that does not answer the prompt.
 pub const ASK_KEY_HINT: &str =
     "answer the approval first: o approve · n deny · v details · Alt-H help";
@@ -202,10 +257,6 @@ pub const STAGED_REMOVE: &str = "(will remove)";
 pub const STAGED_READ_ONLY: &str = "(will become read-only)";
 /// Staged: becomes read and write.
 pub const STAGED_WRITE: &str = "(will become read+write)";
-/// The modal footer.
-pub const DIRS_FOOTER: &str = "d remove · m mode · s apply · Esc close. Applying stops a running reply. Other chats' session grants for these folders are removed too.";
-/// The empty state.
-pub const DIRS_EMPTY: &str = "No folders are allowed yet. Start with --allow-dir <PATH>, or choose a longer scope in an approval.";
 /// The confirm when Esc would discard staged edits.
 pub const DIRS_DISCARD: &str = "Discard the staged changes? y/n";
 /// The line before a second `s`, when the apply would also remove an ancestor grant has no fixed text:
@@ -258,7 +309,7 @@ pub const fn status_tag(s: DirStatus) -> &'static str {
         DirStatus::Missing => "missing",
         // one tag for a saved folder that changed since it was saved and for one the app now refuses: either
         // way it is no longer what was allowed
-        DirStatus::Changed => "changed",
+        DirStatus::Changed => TAG_CHANGED_SINCE_SAVED,
         DirStatus::ActiveAtNextStart => "active at next start",
     }
 }
@@ -299,6 +350,10 @@ fn grant_words(g: &AncestorGrant) -> String {
 #[must_use]
 pub fn applied_note(note: &ApplyNote) -> String {
     let r = &note.result;
+    // a lost apply step: nothing is known about the live hub, so no "nothing was saved" and no list (G3)
+    if r.outcome_unknown {
+        return NOTE_APPLY_UNKNOWN.to_owned();
+    }
     let mut parts: Vec<String> = Vec::new();
     for folder in &r.removed {
         parts.push(format!("removed {}", folder.as_str()));
@@ -427,14 +482,14 @@ pub fn off_why(reason: &OffReason) -> String {
 pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
     let candidates: Vec<String> = match state {
         ToolsState::On { folders: 0 } => vec![
-            "file tools: on · no folder allowed yet (/dirs, Alt-W)".to_owned(),
+            "file tools: on · no folder allowed yet · /dirs or Alt-W to add".to_owned(),
             "file tools: on · no folder allowed yet".to_owned(),
             "file tools: on".to_owned(),
         ],
         ToolsState::On { folders } => {
             let noun = if *folders == 1 { "folder" } else { "folders" };
             vec![
-                format!("file tools: on · {folders} {noun} (/dirs, Alt-W)"),
+                format!("file tools: on · {folders} {noun} · /dirs or Alt-W to change"),
                 format!("file tools: on · {folders} {noun}"),
                 "file tools: on".to_owned(),
             ]
@@ -454,19 +509,16 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
 // ---- G3 strings for lane A (UX M1, M3, M4, M6; security M1): the old items above stay until the call sites switch ----
 
 /// The note when the last step of an apply was lost or panicked, so the live change is unknown (G3, security M1).
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 pub const NOTE_APPLY_UNKNOWN: &str =
-    "the folder change may not have taken effect; start a new chat with /new";
+    "the folder change may not have taken effect for this run; start a new chat with /new";
 
 /// A path an allow flag named does not exist. `flag` is the flag as typed.
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 #[must_use]
 pub fn cli_missing_for(flag: &str, arg: &str) -> String {
     format!("{flag}: {arg} does not exist.")
 }
 
 /// A path an allow flag named is a file.
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 #[must_use]
 pub fn cli_not_a_folder_for(flag: &str, arg: &str) -> String {
     format!("{flag}: {arg} is a file; give its folder.")
@@ -475,7 +527,6 @@ pub fn cli_not_a_folder_for(flag: &str, arg: &str) -> String {
 /// An allow flag named a folder that cannot be allowed whole. The flags exit with code 2, so there is no chat to
 /// answer in: the advice is a folder, or a start without the flag.
 #[cfg(feature = "chat")]
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 #[must_use]
 pub fn cli_refused_for(flag: &str, arg: &str, why: &WideRefusal) -> String {
     format!(
@@ -485,58 +536,42 @@ pub fn cli_refused_for(flag: &str, arg: &str, why: &WideRefusal) -> String {
 }
 
 /// The same folder was given as read-only and as read+write (UX M6).
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 #[must_use]
 pub fn merge_note_for(folder: &str) -> String {
     format!("{folder} was given as read-only and as read+write; using read+write")
 }
 
 /// The warning when the allow flags have no chat to apply to (UX M6).
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 pub const HEADLESS_ALLOW_DIR: &str = "--allow-dir and --allow-dir-read-only do nothing without the chat (this run is headless or this build has no chat)";
 
 /// The empty `/dirs` list (UX M6).
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 pub const DIRS_NO_FOLDERS: &str = "No folders are allowed yet. Restart with --allow-dir <PATH>, or choose [a] Always in an approval to save one.";
 
 /// The `/dirs` key footer, keys only, pinned to the border (UX M4).
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 pub const DIRS_KEYS_FOOTER: &str = "↑/↓ select · d remove · m mode · s apply · Esc close";
 
 /// What an apply also does, shown only in the preview step after the first `s` (UX M4).
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 pub const DIRS_PREVIEW_CONSEQUENCES: &str = "Applying stops a running reply. Other chats' session grants for these folders are removed too.";
 
 /// The status tag for a folder that is no longer the one that was approved (UX M3). It replaces "changed".
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
 pub const TAG_CHANGED_SINCE_SAVED: &str = "changed since saved";
 
 /// The note when the folder list could not be read; the previous rows stay (backend L3).
-#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
-pub const DIRS_LOAD_LOST: &str = "could not read the folder list";
+pub const DIRS_LOAD_LOST: &str = "could not read the folder list; showing the last rows";
 
-/// A path the allow flags named does not exist.
-#[must_use]
-pub fn cli_missing(arg: &str) -> String {
-    format!("--allow-dir: {arg} does not exist.")
-}
+/// The note when the file tools' own note task was lost (G3, backend L4): a note may be missing.
+pub const NOTE_NOTES_LOST: &str = "a note from the file tools was lost";
 
-/// A path the allow flags named is a file.
+/// What a status tag means, for the legend under the `/dirs` rows (G3, UX M3).
 #[must_use]
-pub fn cli_not_a_folder(arg: &str) -> String {
-    format!("--allow-dir: {arg} is a file; give its folder.")
-}
-
-/// The same folder was given as read and as read-write.
-#[must_use]
-pub fn merge_note(folder: &str) -> String {
-    format!("{folder}: read and write")
-}
-
-/// The warning when the allow flags have no chat to apply to.
-#[must_use]
-pub const fn headless_tools_ignored() -> &'static str {
-    "--allow-dir is only used in the chat"
+pub const fn tag_meaning(s: DirStatus) -> &'static str {
+    match s {
+        DirStatus::Missing => "the folder is not on disk now",
+        DirStatus::Changed => {
+            "not the folder that was approved (moved, replaced or refused), so it is not used"
+        }
+        DirStatus::ActiveAtNextStart => "saved, but not live in this run",
+    }
 }
 
 #[cfg(feature = "chat")]
@@ -548,16 +583,6 @@ fn refusal_clause(why: &WideRefusal) -> String {
         ),
         other => other.describe().to_owned(),
     }
-}
-
-/// An allow flag named a folder that cannot be allowed whole. `arg` is the path as typed.
-#[cfg(feature = "chat")]
-#[must_use]
-pub fn cli_refused(arg: &str, why: &WideRefusal) -> String {
-    format!(
-        "--allow-dir: {arg} cannot be allowed as a whole: {}. Use a folder under your home, or answer \"This call\" in the chat.",
-        refusal_clause(why)
-    )
 }
 
 /// The first-run note, once per process (D332, D333). `refusal` is the cwd's `wide_grant_refusal`.
@@ -602,7 +627,7 @@ mod rows {
         let on = ToolsState::On { folders: 3 };
         assert_eq!(
             status_line(&on, 80).as_deref(),
-            Some("file tools: on · 3 folders (/dirs, Alt-W)")
+            Some("file tools: on · 3 folders · /dirs or Alt-W to change")
         );
         assert_eq!(
             status_line(&on, 30).as_deref(),
@@ -626,6 +651,7 @@ mod rows {
                 still_covered: Vec::new(),
                 store: Ok(()),
                 store_failed: vec![st("/home/u/a"), st("/home/u/b")],
+                outcome_unknown: false,
             },
             ancestors: Vec::new(),
             stopped: false,
@@ -710,6 +736,7 @@ mod rows {
                 still_covered: Vec::new(),
                 store: Err(crate::chat::StoreError::Io),
                 store_failed: vec![st("/home/u/a")],
+                outcome_unknown: false,
             },
             ancestors: Vec::new(),
             stopped: false,
@@ -733,6 +760,7 @@ mod rows {
                 still_covered: Vec::new(),
                 store: Ok(()),
                 store_failed: Vec::new(),
+                outcome_unknown: false,
             },
             ancestors: Vec::new(),
             stopped: false,
@@ -740,6 +768,22 @@ mod rows {
             revoke_errors: 0,
         };
         assert_eq!(applied_note(&note), "no folder changed");
+    }
+
+    /// G3 (security M1): a lost apply says the change may not hold, and never "nothing was saved".
+    #[test]
+    fn a_lost_apply_says_the_change_may_not_hold() {
+        let note = ApplyNote {
+            result: ApplyResult::unknown(),
+            ancestors: Vec::new(),
+            stopped: false,
+            run: RunEndOutcome::Ended,
+            revoke_errors: 0,
+        };
+        let text = applied_note(&note);
+        assert_eq!(text, NOTE_APPLY_UNKNOWN);
+        assert!(text.contains("/new"), "{text}");
+        assert!(!text.contains("nothing was saved"), "{text}");
     }
 
     #[test]

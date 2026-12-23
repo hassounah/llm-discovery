@@ -95,6 +95,7 @@ impl ChatBackend for Backend {
                 still_covered: Vec::new(),
                 store: Ok(()),
                 store_failed: Vec::new(),
+                outcome_unknown: false,
             }
         })
     }
@@ -179,6 +180,7 @@ struct Rig {
     rx: mpsc::Receiver<DirsMsg>,
     job: Option<DirsJob>,
     refused: HashSet<(String, String)>,
+    last_dirs: Option<DirsSnapshot>,
     log: Log,
 }
 
@@ -201,6 +203,7 @@ impl Rig {
             rx,
             job: None,
             refused: HashSet::new(),
+            last_dirs: None,
             log,
         }
     }
@@ -223,10 +226,12 @@ impl Rig {
             tx,
             job,
             refused,
+            last_dirs,
             ..
         } = self;
         let mut cx = Ctx {
             refused,
+            last_dirs,
             app,
             backend,
             conversations,
@@ -245,10 +250,12 @@ impl Rig {
             tx,
             job,
             refused,
+            last_dirs,
             ..
         } = self;
         let mut cx = Ctx {
             refused,
+            last_dirs,
             app,
             backend,
             conversations,
@@ -377,10 +384,12 @@ async fn an_empty_apply_starts_no_job_and_takes_no_ticket() {
         tx,
         job,
         refused,
+        last_dirs,
         ..
     } = &mut rig;
     let mut cx = Ctx {
         refused,
+        last_dirs,
         app,
         backend,
         conversations,
@@ -673,6 +682,67 @@ async fn id25_a_lost_round_two_step_is_an_error_and_refuses_the_conversations() 
         "a lost revoke may have left a grant live"
     );
     assert!(!rig.applying());
+}
+
+/// G3 (security M1): a lost apply step may have changed the live hub before it died, or not at all: every
+/// conversation takes no more turns until `/new`, and the flag is clear.
+#[tokio::test]
+async fn a_lost_apply_refuses_the_conversations_and_says_the_change_may_not_hold() {
+    let mut rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    rig.add(Conv::new("a", &log));
+    rig.add(Conv::new("b", &log));
+    rig.begin();
+    // fence, round 1, run end, round 2: the apply is now running, and its task is lost
+    for _ in 0..4 {
+        let msg = rig.next("a step").await;
+        rig.deliver(msg);
+    }
+    rig.deliver(DirsMsg::StepLost { step: STEP_APPLY });
+    rig.pump().await;
+    for name in ["a", "b"] {
+        assert!(
+            rig.refused.contains(&(name.to_owned(), "model".to_owned())),
+            "a lost apply may have left a removed folder live: {name}"
+        );
+    }
+    assert!(!rig.applying());
+    assert!(ApplyResult::unknown().outcome_unknown);
+    assert!(!ApplyResult::failed(StoreError::Io).outcome_unknown);
+}
+
+/// G3 (backend L3): a lost load keeps the last good rows and their `read_only`, not an empty list; with nothing
+/// loaded before, it shows none.
+#[tokio::test]
+async fn g3_a_lost_load_keeps_the_last_rows() {
+    let mut rig = Rig::new();
+    let good = DirsSnapshot {
+        rows: vec![DirRow {
+            raw: PathBuf::from("/a"),
+            path: SafeText::path("/a"),
+            mode: GrantAction::Write,
+            lifetime: DirLifetime::Saved,
+            status: Vec::new(),
+        }],
+        read_only: Some("locked".to_owned()),
+        ..DirsSnapshot::default()
+    };
+    // nothing loaded before: a lost load shows no rows
+    rig.deliver(DirsMsg::StepLost { step: STEP_LOAD });
+    assert!(rig.app.dirs.view(None).rows.is_empty());
+    assert!(rig.last_dirs.is_none(), "an empty answer is not remembered");
+    rig.deliver(DirsMsg::Loaded(good.clone()));
+    assert_eq!(rig.app.dirs.view(None).rows.len(), 1);
+    // lost by the step, and failed in the backend: either way the rows stay
+    rig.deliver(DirsMsg::StepLost { step: STEP_LOAD });
+    assert_eq!(rig.app.dirs.view(None).rows.len(), 1);
+    assert_eq!(rig.app.dirs.view(None).read_only, Some("locked"));
+    rig.deliver(DirsMsg::Loaded(DirsSnapshot {
+        load_failed: true,
+        ..DirsSnapshot::default()
+    }));
+    assert_eq!(rig.app.dirs.view(None).rows.len(), 1);
+    assert_eq!(rig.last_dirs, Some(good));
 }
 
 /// ID25: a clean apply refuses nothing.

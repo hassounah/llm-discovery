@@ -518,12 +518,15 @@ impl ChatState {
         let Some(prompt) = self.ask.take() else {
             return Outcome::None;
         };
-        if matches!(answer, AskAnswer::Deny | AskAnswer::DenyAndStop) {
-            self.set_flash(copy::FLASH_DENIED_STOP, now);
+        match answer {
+            AskAnswer::Deny => self.set_flash(copy::FLASH_DENIED_STOP, now),
+            // the reply is already stopped: the flash must not tell the user to press `x` again (UX M5)
+            AskAnswer::DenyAndStop => self.set_flash(copy::FLASH_DENY_STOPPED, now),
+            AskAnswer::Scope(_) => {}
         }
         if answer == AskAnswer::DenyAndStop {
             // The loop ends the run; the state stops it too, so no event of this turn lands after.
-            self.halt(Some("stopped"));
+            self.halt(Some(copy::NOTE_DENY_STOPPED));
         }
         // The question is answered: the tool line no longer says it waits for the user (it ran or was refused,
         // and `ToolFinished` says which).
@@ -543,8 +546,27 @@ impl ChatState {
         if ok {
             self.answer(AskAnswer::Scope(scope), now)
         } else {
+            self.flash_if_gated(scope, now);
             Outcome::None
         }
+    }
+
+    /// An approve key was refused. When the only reason is the closed gate (armed, offered, gated), says so, so
+    /// the key is not silently ignored (G3, UX H1). The same predicates as `approve` decide.
+    fn flash_if_gated(&mut self, scope: Scope, now: Instant) {
+        let refused_by_gate = self
+            .ask
+            .as_ref()
+            .is_some_and(|p| self.ask_was_armed && p.view.offers(scope) && self.gated(p));
+        if refused_by_gate {
+            self.set_flash(copy::FLASH_READ_FIRST, now);
+        }
+    }
+
+    /// Whether the cut-arguments gate holds the approve keys of the open prompt (the footer reads it).
+    #[must_use]
+    pub fn ask_gated(&self) -> bool {
+        self.ask.as_ref().is_some_and(|p| self.gated(p))
     }
 
     /// A key while a prompt is open. `None` means the key is not the prompt's and goes on as usual (chords
@@ -630,6 +652,7 @@ impl ChatState {
                     self.ask_was_armed && p.view.offers(Scope::Always) && !self.gated(p)
                 });
                 if !open {
+                    self.flash_if_gated(Scope::Always, now);
                     return Some(Outcome::None);
                 }
                 self.ask_confirm(true);

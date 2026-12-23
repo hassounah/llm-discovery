@@ -25,4 +25,4 @@ expression: "render(app, &plain(), w, h)"
 │arguments (from the model):                                                   │
 │  path: notes.md                                                              │
 │  mode: overwrite                                                             │
-└n deny · x deny and stop · Esc back · the prompt is still waiting─────────────┘
+└y confirm Always · any other key goes back · x deny and stop──────────────────┘

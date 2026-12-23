@@ -6,6 +6,7 @@
 //! fields, numbers, environment variable names and the library's already-scrubbed messages. Strings stay
 //! as they are: [`forward`](super::task::forward) is the one place that makes them safe to draw (D59).
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -190,28 +191,70 @@ fn action_of(action: SubjectAction) -> GrantAction {
     }
 }
 
-/// The call's arguments, one top-level key per row, cut at [`ARGUMENTS_CAP`] bytes (TRD §3.4). A value is
-/// compact JSON, so a newline in it stays on its row as `\n`. The flag says the text was cut.
+/// A writer that takes at most [`ARGUMENTS_CAP`] bytes and fails the write that would pass it, so a huge value
+/// is never copied whole (G3, backend L6).
+#[derive(Default)]
+struct Capped {
+    buf: Vec<u8>,
+    cut: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let room = ARGUMENTS_CAP.saturating_sub(self.buf.len());
+        if data.len() > room {
+            self.buf.extend_from_slice(&data[..room]);
+            self.cut = true;
+            return Err(std::io::Error::other("the arguments cap"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the rows into `out`; fails when the cap is passed.
+fn write_arguments(out: &mut Capped, arguments: &serde_json::Value) -> std::io::Result<()> {
+    match arguments {
+        serde_json::Value::Object(map) => {
+            for (index, (key, value)) in map.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b"\n")?;
+                }
+                serde_json::to_writer(&mut *out, key.as_str())?;
+                out.write_all(b": ")?;
+                serde_json::to_writer(&mut *out, value)?;
+            }
+        }
+        serde_json::Value::Null => {}
+        other => serde_json::to_writer(&mut *out, other)?,
+    }
+    Ok(())
+}
+
+/// The call's arguments, one top-level key per row, cut at [`ARGUMENTS_CAP`] bytes (TRD §3.4). A key is a JSON
+/// string and a value is compact JSON, so a newline, a quote or a colon in either shows as escaped text and
+/// cannot forge a row (G3, security L1). The flag says the text was cut.
 #[must_use]
 pub fn arguments_text(arguments: &serde_json::Value) -> (String, bool) {
-    let mut text = match arguments {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .map(|(key, value)| format!("{key}: {value}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        serde_json::Value::Null => String::new(),
-        other => other.to_string(),
+    let mut out = Capped::default();
+    // an error here is the cap, which `cut` records
+    let _ = write_arguments(&mut out, arguments);
+    let Capped { buf, cut } = out;
+    // the cut may fall inside a character: keep what is valid
+    let text = match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
     };
-    if text.len() <= ARGUMENTS_CAP {
-        return (text, false);
-    }
-    let mut end = ARGUMENTS_CAP;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    (text, true)
+    (text, cut)
 }
 
 /// The folder an ask's subject would cover, from its key: the key is the folder's path.

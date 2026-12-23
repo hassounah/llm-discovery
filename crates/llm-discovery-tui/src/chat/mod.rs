@@ -66,6 +66,9 @@ pub struct DirsSnapshot {
     pub read_only: Option<String>,
     /// Why the working folder cannot be allowed whole, in `WideRefusal::describe` words.
     pub cwd_refusal: Option<&'static str>,
+    /// The load task was lost or panicked: the rows are empty, and the loop keeps the previous rows and
+    /// `read_only` and shows `NOTE_DIRS_LOAD_LOST` (G3, backend L3).
+    pub load_failed: bool,
 }
 
 /// Why the allow store could not be read or written.
@@ -148,6 +151,9 @@ pub struct ApplyResult {
     pub store: Result<(), StoreError>,
     /// Every edited folder whose change could not be made, live or in the file (ID17). The note names them.
     pub store_failed: Vec<SafeText>,
+    /// The apply step was lost or panicked: the live change may not have taken effect, so the note says so
+    /// and every conversation is refused (G3, security M1).
+    pub outcome_unknown: bool,
 }
 
 impl ApplyResult {
@@ -160,6 +166,16 @@ impl ApplyResult {
             still_covered: Vec::new(),
             store: Err(why),
             store_failed: Vec::new(),
+            outcome_unknown: false,
+        }
+    }
+
+    /// The apply step was lost or panicked, so nothing is known about the live hub or the store.
+    #[must_use]
+    pub fn unknown() -> Self {
+        Self {
+            outcome_unknown: true,
+            ..Self::failed(StoreError::Io)
         }
     }
 }

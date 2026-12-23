@@ -499,7 +499,7 @@ mod rows {
         assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
         assert_eq!(
             text(&o.stderr),
-            "--allow-dir is only used in the chat\n",
+            "--allow-dir and --allow-dir-read-only do nothing without the chat (this run is headless or this build has no chat)\n",
             "exactly one line"
         );
         assert_eq!(last_json_line(&text(&o.stdout))["event"], "finished");
@@ -518,8 +518,17 @@ mod rows {
         );
         assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
         let err = text(&o.stderr);
-        assert_eq!(err.matches("is only used in the chat").count(), 1, "{err}");
-        assert!(err.contains(&format!("{path}: read and write")), "{err}");
+        assert_eq!(
+            err.matches("do nothing without the chat").count(),
+            1,
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "{path} was given as read-only and as read+write; using read+write"
+            )),
+            "{err}"
+        );
         assert_eq!(err.lines().count(), 2, "{err}");
     }
 }

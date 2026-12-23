@@ -5,12 +5,12 @@
 //! title over a prompt come from there). Every text comes from `chat::copy`.
 
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 use crate::chat::ask::{AncestorGrant, DirChange, DirRow, DirStatus, GrantAction};
 use crate::chat::copy;
 use crate::style::Styles;
-use crate::view::{render_safe, wrap};
+use crate::view::render_safe;
 
 /// Below this many columns a row drops its lifetime, keeping the mode, the tags and the staged edit.
 const NARROW: usize = 50;
@@ -54,10 +54,66 @@ pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     /// The first line of the selected row, when there is one.
     pub selected_at: Option<usize>,
+    /// The key footer, pinned to the window's border so it never scrolls away with a long list. `None` when
+    /// the list is empty, where `d`, `m` and `s` do nothing (G3, UX M4).
+    pub footer: Option<&'static str>,
+}
+
+/// The columns `text` takes on screen: a fullwidth or CJK character takes two, a combining mark none. Every row
+/// here is measured and cut by this, never by characters, so the mode, the tags and a staged edit cannot be
+/// pushed past the edge by a wide path (G3, security L3; the same class ID23 fixed for the prompt).
+fn cols(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// `word` cut into pieces of at most `width` columns, each holding whole grapheme clusters. A cluster wider than
+/// the row still gets a row of its own.
+fn split_cols(word: &str, width: usize) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    for grapheme in Span::raw(word).styled_graphemes(Style::default()) {
+        let before = piece.len();
+        piece.push_str(grapheme.symbol);
+        if cols(&piece) > width && before > 0 {
+            let cluster = piece.split_off(before);
+            pieces.push(std::mem::replace(&mut piece, cluster));
+        }
+    }
+    pieces.push(piece);
+    pieces
+}
+
+/// `text` wrapped to rows of at most `width` columns, at spaces where possible; a word wider than a row is
+/// continued on the next rows.
+fn wrap_cols(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        if !current.is_empty() && cols(&current) + 1 + cols(word) <= width {
+            current.push(' ');
+            current.push_str(word);
+            continue;
+        }
+        if !current.is_empty() {
+            rows.push(std::mem::take(&mut current));
+        }
+        if cols(word) > width {
+            let mut pieces = split_cols(word, width);
+            current = pieces.pop().unwrap_or_default();
+            rows.extend(pieces);
+        } else {
+            current = word.to_owned();
+        }
+    }
+    if !current.is_empty() || rows.is_empty() {
+        rows.push(current);
+    }
+    rows
 }
 
 fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
-    wrap(text, width)
+    wrap_cols(text, width)
         .into_iter()
         .map(|row| Line::styled(row, style))
         .collect()
@@ -104,18 +160,19 @@ fn row_lines(
     let text = detail(row, staged, loading, width < NARROW);
     let path = row.path.as_str();
     let one = format!("{mark}{path}  {text}");
-    let rows: Vec<String> = if one.chars().count() <= width {
+    let rows: Vec<String> = if cols(&one) <= width {
         vec![one]
     } else {
-        let room = width.saturating_sub(mark.chars().count()).max(1);
-        let mut out: Vec<String> = wrap(path, room)
+        // the detail goes on its own line, so a long path never hides the mode, the tags or the staged edit
+        let room = width.saturating_sub(cols(mark)).max(1);
+        let mut out: Vec<String> = wrap_cols(path, room)
             .into_iter()
             .enumerate()
             .map(|(i, part)| format!("{}{part}", if i == 0 { mark } else { NO_MARK }))
             .collect();
-        let inner = width.saturating_sub(INDENT.chars().count()).max(1);
+        let inner = width.saturating_sub(cols(INDENT)).max(1);
         out.extend(
-            wrap(&text, inner)
+            wrap_cols(&text, inner)
                 .into_iter()
                 .map(|part| format!("{INDENT}{part}")),
         );
@@ -152,7 +209,7 @@ pub fn lines(view: &DirsView<'_>, styles: &Styles, width: usize) -> Rendered {
     }
 
     if view.rows.is_empty() {
-        out.extend(wrapped(copy::DIRS_EMPTY, width, Style::default()));
+        out.extend(wrapped(copy::DIRS_NO_FOLDERS, width, Style::default()));
         if let Some(why) = view.cwd_refusal {
             out.extend(wrapped(
                 &copy::cwd_refusal_line(&render_safe(why)),
@@ -177,6 +234,27 @@ pub fn lines(view: &DirsView<'_>, styles: &Styles, width: usize) -> Rendered {
         ));
     }
 
+    // What each tag on screen means, once each, below the rows (G3, UX M3).
+    if !view.loading {
+        let mut seen: Vec<DirStatus> = Vec::new();
+        for status in view.rows.iter().flat_map(|r| r.status.iter().copied()) {
+            if !seen.contains(&status) {
+                seen.push(status);
+            }
+        }
+        if !seen.is_empty() {
+            out.push(Line::raw(""));
+            for status in seen {
+                let legend = format!(
+                    "[{}] {}",
+                    copy::status_tag(status),
+                    copy::tag_meaning(status)
+                );
+                out.extend(wrapped(&legend, width, styles.dim()));
+            }
+        }
+    }
+
     let mut guidance: Vec<Line<'static>> = Vec::new();
     if view.confirm_discard {
         guidance.extend(wrapped(copy::DIRS_DISCARD, width, styles.warn()));
@@ -185,6 +263,12 @@ pub fn lines(view: &DirsView<'_>, styles: &Styles, width: usize) -> Rendered {
         for grant in view.also_removed {
             guidance.extend(wrapped(&copy::also_removed(grant), width, styles.warn()));
         }
+        // the consequences are shown where they are about to happen, not on every screen of the list
+        guidance.extend(wrapped(
+            copy::DIRS_PREVIEW_CONSEQUENCES,
+            width,
+            Style::default(),
+        ));
         guidance.extend(wrapped(copy::PREVIEW_AGAIN, width, Style::default()));
     }
     if view.applying {
@@ -197,11 +281,10 @@ pub fn lines(view: &DirsView<'_>, styles: &Styles, width: usize) -> Rendered {
         out.push(Line::raw(""));
         out.extend(guidance);
     }
-    out.push(Line::raw(""));
-    out.extend(wrapped(copy::DIRS_FOOTER, width, styles.dim()));
     Rendered {
         lines: out,
         selected_at,
+        footer: (!view.rows.is_empty()).then_some(copy::DIRS_KEYS_FOOTER),
     }
 }
 
@@ -273,11 +356,15 @@ mod tests {
     /// The modal as the screen shows it: a bordered window of `w` x `h`, the rows cut at the window.
     fn screen(view: &DirsView<'_>, w: u16, h: u16) -> String {
         let width = usize::from(w.saturating_sub(2));
-        let lines = lines(view, &plain(), width).lines;
+        let rendered = lines(view, &plain(), width);
+        let lines = rendered.lines;
         let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
         terminal
             .draw(|frame| {
-                let block = Block::bordered().title(copy::DIRS_TITLE);
+                let mut block = Block::bordered().title(copy::DIRS_TITLE);
+                if let Some(footer) = rendered.footer {
+                    block = block.title_bottom(footer);
+                }
                 frame.render_widget(Paragraph::new(lines).block(block), frame.area());
             })
             .expect("draw");
@@ -328,8 +415,10 @@ mod tests {
             insta::assert_snapshot!("s11_empty_refusal_80x24".to_owned(), screen(&view, 80, 24));
             view.cwd_refusal = None;
             let plain = texts(&view, 78);
-            assert_eq!(plain[0], copy::DIRS_EMPTY.split_at(78).0.trim_end());
+            assert_eq!(plain.join(" "), copy::DIRS_NO_FOLDERS);
             assert!(!plain.iter().any(|l| l.contains("working folder")));
+            // with no folders the keys do nothing, so no key footer is offered (G3, UX M4)
+            assert_eq!(lines(&view, &super::plain(), 78).footer, None);
         }
 
         /// S11: cached rows say "checking…" until the load comes back.
@@ -430,7 +519,7 @@ mod tests {
             assert!(wide[0].contains("this run (--allow-dir)"), "{wide:?}");
             let narrow = texts(&view, 40);
             assert!(
-                narrow.iter().all(|l| l.chars().count() <= 40),
+                narrow.iter().all(|l| cols(l) <= 40),
                 "a row is wider than the window: {narrow:?}"
             );
             assert!(
@@ -445,6 +534,104 @@ mod tests {
             assert!(joined.contains("deeply/nested/"), "{narrow:?}");
             assert!(narrow.iter().any(|l| l.contains(copy::STAGED_REMOVE)));
             insta::assert_snapshot!("s12_narrow_40x16".to_owned(), screen(&view, 40, 16));
+        }
+
+        /// G3 (security L3): a path of wide characters is measured in columns. A row that "fits" by character
+        /// count but not by columns puts the detail on its own line, so the mode, the tags and the staged edit
+        /// are always on screen, and no row is wider than the window.
+        #[test]
+        fn g3_a_wide_character_path_keeps_its_detail_on_screen() {
+            let wide = format!("/home/u/{}", "漢字".repeat(10));
+            let rows = vec![
+                row(
+                    &wide,
+                    GrantAction::Write,
+                    DirLifetime::Saved,
+                    &[DirStatus::Missing],
+                ),
+                row("/home/u/ascii", GrantAction::Read, DirLifetime::Run, &[]),
+            ];
+            let staged = [Some(DirChange::Remove), None];
+            let view = base(&rows, &staged);
+            // the whole row is 76 characters, so a count of characters says it fits in 78; it is 96 columns
+            assert!(
+                format!(
+                    "> {}  {}",
+                    rows[0].path.as_str(),
+                    detail(&rows[0], staged[0], false, false)
+                )
+                .chars()
+                .count()
+                    <= 78
+            );
+            let drawn = texts(&view, 78);
+            assert!(
+                drawn.iter().all(|l| Span::raw(l.as_str()).width() <= 78),
+                "a row is wider than the window: {drawn:?}"
+            );
+            let joined = drawn.join("\n");
+            for needle in [
+                copy::mode(GrantAction::Write),
+                "[missing]",
+                copy::STAGED_REMOVE,
+            ] {
+                assert!(joined.contains(needle), "{needle} is cut: {joined}");
+            }
+            // the same path in a narrow window wraps by columns too
+            let narrow = texts(&view, 30);
+            assert!(
+                narrow.iter().all(|l| Span::raw(l.as_str()).width() <= 30),
+                "a row is wider than the window: {narrow:?}"
+            );
+            assert!(
+                narrow.join("\n").contains(copy::STAGED_REMOVE),
+                "{narrow:?}"
+            );
+            insta::assert_snapshot!("g3_wide_path_80x24".to_owned(), screen(&view, 80, 24));
+        }
+
+        /// G3 (UX M3): each tag on screen is explained once, and no tag means nothing is explained; the
+        /// consequences of an apply show only in the preview.
+        #[test]
+        fn g3_the_tags_are_explained_and_the_consequences_wait_for_the_preview() {
+            let rows = rows();
+            let view = base(&rows, &[]);
+            let text = texts(&view, 78).join("\n");
+            for status in [
+                DirStatus::Missing,
+                DirStatus::Changed,
+                DirStatus::ActiveAtNextStart,
+            ] {
+                // a long meaning wraps, so its row is found by its start: the tag and the meaning's first words
+                let words: Vec<&str> = copy::tag_meaning(status).split(' ').take(3).collect();
+                let start = format!("[{}] {}", copy::status_tag(status), words.join(" "));
+                let found = text.lines().filter(|l| l.starts_with(&start)).count();
+                assert_eq!(found, 1, "{start}: {text}");
+            }
+            assert!(
+                !text.contains(copy::DIRS_PREVIEW_CONSEQUENCES),
+                "not before the preview: {text}"
+            );
+            assert_eq!(
+                lines(&view, &plain(), 78).footer,
+                Some(copy::DIRS_KEYS_FOOTER)
+            );
+            let plain_rows = vec![row("/a", GrantAction::Write, DirLifetime::Run, &[])];
+            let untagged = texts(&base(&plain_rows, &[]), 78).join("\n");
+            assert!(!untagged.contains("] the folder"), "{untagged}");
+            let grants = [AncestorGrant {
+                folder: SafeText::path("/home/u/src"),
+                covers: SafeText::path("/home/u/src/app"),
+                lifetime: DirLifetime::Session,
+                action: GrantAction::Write,
+            }];
+            let mut previewing = base(&rows, &[]);
+            previewing.also_removed = &grants;
+            assert!(
+                texts(&previewing, 200)
+                    .iter()
+                    .any(|l| l == copy::DIRS_PREVIEW_CONSEQUENCES)
+            );
         }
 
         /// S12: the selected row is marked, and its first line is reported for the scroll.

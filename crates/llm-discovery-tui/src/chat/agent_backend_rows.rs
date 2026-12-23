@@ -1108,3 +1108,17 @@ async fn l03i_a_removal_revokes_the_ancestor_read_grant_too() {
     let events = turn(&mut conversation, "two", &[AskAnswer::Deny]).await;
     assert_eq!(asks(&events).len(), 1, "the read asks again: {events:?}");
 }
+
+/// G3 (backend L3 and L4): a lost load is marked, not shown as an empty list, and a lost notes task becomes one
+/// fixed line, not nothing. A real `JoinError` comes from a task that panicked.
+#[tokio::test]
+async fn g3_a_lost_load_and_a_lost_notes_task_are_not_silent() {
+    let lost = || async { tokio::spawn(async { panic!("lost") }).await.unwrap_err() };
+    assert!(snapshot_of(Err(lost().await)).load_failed);
+    assert!(!snapshot_of(Ok(DirsSnapshot::default())).load_failed);
+    assert_eq!(
+        notes_of(Err(lost().await)),
+        vec![copy::NOTE_NOTES_LOST.to_owned()]
+    );
+    assert_eq!(notes_of(Ok(vec!["a".to_owned()])), vec!["a".to_owned()]);
+}

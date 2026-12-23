@@ -265,6 +265,21 @@ fn tools_for<'a>(card: &ModelCard, hub: Option<&'a Arc<ToolsHub>>) -> Option<&'a
         .flatten()
 }
 
+/// The rows of a load. A lost task is `load_failed`, so the loop keeps the last good rows and says so, and does
+/// not show an empty list (G3, backend L3).
+fn snapshot_of(joined: Result<DirsSnapshot, tokio::task::JoinError>) -> DirsSnapshot {
+    joined.unwrap_or_else(|_| DirsSnapshot {
+        load_failed: true,
+        ..DirsSnapshot::default()
+    })
+}
+
+/// The hub's notes. A lost task must not hide a note the user needs, so it becomes one fixed line (G3,
+/// backend L4).
+fn notes_of(joined: Result<Vec<String>, tokio::task::JoinError>) -> Vec<String> {
+    joined.unwrap_or_else(|_| vec![copy::NOTE_NOTES_LOST.to_owned()])
+}
+
 impl ChatBackend for AgentBackend {
     fn open(&self, model: &DiscoveredModel, key: Option<String>) -> Box<dyn Conversation> {
         Box::new(AgentConversation::new(self.clone(), model.clone(), key))
@@ -273,9 +288,7 @@ impl ChatBackend for AgentBackend {
     fn dirs(&self) -> Option<DirsFuture> {
         let hub = Arc::clone(self.tools.as_ref()?);
         Some(Box::pin(async move {
-            tokio::task::spawn_blocking(move || hub.dirs_snapshot())
-                .await
-                .unwrap_or_else(|_| DirsSnapshot::default())
+            snapshot_of(tokio::task::spawn_blocking(move || hub.dirs_snapshot()).await)
         }))
     }
 
@@ -302,7 +315,8 @@ impl ChatBackend for AgentBackend {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || hub.apply_blocking(&edits))
                 .await
-                .unwrap_or_else(|_| ApplyResult::failed(StoreError::Io))
+                // a panicked or lost closure may have changed the live hub before it died (G3, security M1)
+                .unwrap_or_else(|_| ApplyResult::unknown())
         })
     }
 
@@ -310,11 +324,9 @@ impl ChatBackend for AgentBackend {
         let Some(hub) = self.tools.as_ref().map(Arc::clone) else {
             return Box::pin(std::future::ready(Vec::new()));
         };
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || hub.take_notes())
-                .await
-                .unwrap_or_default()
-        })
+        Box::pin(
+            async move { notes_of(tokio::task::spawn_blocking(move || hub.take_notes()).await) },
+        )
     }
 
     fn tools_state(&self, model: &DiscoveredModel) -> ToolsState {

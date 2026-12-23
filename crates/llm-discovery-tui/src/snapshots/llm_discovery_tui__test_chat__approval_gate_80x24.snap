@@ -25,4 +25,4 @@ llm-discovery  done
 ││[a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details            ││
 │└────────────────────────────────────────────────────────────────────────────┘│
 └──────────────────────────────────────────────────────────────────────────────┘
-o approve · n deny · x deny and stop · v details · Alt-H help
+v read details first · n deny · x deny and stop · Alt-H help

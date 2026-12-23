@@ -9,12 +9,12 @@ expression: "screen(&view, 40, 16)"
 │  ested/deeply/nested/                │
 │    read · [missing] (will remove)    │
 │                                      │
-│d remove · m mode · s apply · Esc     │
-│close. Applying stops a running reply.│
-│Other chats' session grants for these │
-│folders are removed too.              │
+│[missing] the folder is not on disk   │
+│now                                   │
 │                                      │
 │                                      │
 │                                      │
 │                                      │
-└──────────────────────────────────────┘
+│                                      │
+│                                      │
+└↑/↓ select · d remove · m mode · s app┘

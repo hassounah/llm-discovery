@@ -156,14 +156,19 @@ llm-discovery-tui --allow-dir .
 Then press Enter on a model.
 
 - **Folders.** `--allow-dir PATH` lets the tools read and write PATH, `--allow-dir-read-only PATH` only read it
-  (both repeatable; your shell expands `~`). `/dirs` (or Alt-W) in the chat lists the folders and edits them.
-  `--no-tools` offers no tools at all.
+  (both repeatable; your shell expands `~`). A folder that is missing, is a file, or cannot be allowed whole
+  (your home folder, `/`, a system or temp folder) stops the start with exit code 2, so `--allow-dir ~` is
+  refused. `/dirs` (or Alt-W) in the chat lists the folders and edits them. `--no-tools` offers no tools at all.
 - **Approvals.** A read or write outside the folders you allowed asks first; inside a folder allowed with
   `--allow-dir` the tools read and write without asking. A write into a folder allowed with
   `--allow-dir-read-only` asks first, like one outside the folders. The prompt keys are
   `o` or Enter (this call only), `t` (this turn), `s` (this session), `a` then `y` (always), `n` or Esc (deny)
-  and `x` (deny and stop). They do nothing for the first second after a prompt opens, so a key you were
-  already typing cannot answer it.
+  and `x` (deny and stop). The approve keys count only after one second with no key pressed (every key
+  restarts the wait, and the title says "keys ready in 1 s"); `n`, Esc and `x` always work, so a key you were
+  already typing cannot approve anything. At a prompt Esc denies the call and does not stop the reply (the
+  Esc row of the key table below is for when no prompt is open); `x` denies and stops.
+  A turn asks at most 10 times; more are denied and the model is told. The chat needs a window of at least
+  80x24; on a smaller screen an open prompt can only be denied.
 - **Always.** An "always" answer is saved as a folder in `allowed-dirs.json`, in the `llm-discovery` folder of
   your config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS,
   `%APPDATA%` on Windows). A saved folder covers the whole folder and what is under it, which is more than the
@@ -215,8 +220,15 @@ send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwi
 | y, n | Answer the question that is open |
 | Esc | Close (asks first when changes are staged) |
 
-Esc does nothing while an apply runs. Applying stops a running reply, and removes the same folders' session grants from your other chats. When the
-saved file cannot be written, changes last for this run only and the Always prompt says so.
+Pressing d or m a second time on the same row un-stages it. Each row ends with tags that say what is wrong with it:
+
+- `[missing]`: the folder is not on disk now.
+- `[changed since saved]`: it is not the folder that was approved (moved, replaced, or now refused), so it is not used.
+- `[active at next start]`: it is saved, but not live in this run.
+
+While an apply runs, Esc shows a note and the apply goes on. Applying stops a running reply, and removes the same
+folders' session grants from your other chats. When the saved file cannot be written, changes last for this run
+only and the Always prompt says so.
 
 ## Packaging
 

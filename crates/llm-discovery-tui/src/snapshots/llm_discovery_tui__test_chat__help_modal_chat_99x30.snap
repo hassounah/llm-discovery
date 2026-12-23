@@ -22,12 +22,12 @@ llm-discovery  done
 │        │If Alt does not reach the TUI, type /reasoning, /retry, /new, /dirs or /help  │         │
 │        │as the whole line.                                                            │         │
 │        │Input is one line. The model's file tools work only in the folders you allow, │         │
-│        │and a prompt asks before it reads or writes anywhere new. /dirs lists them.   │         │
+│        │and a prompt asks before it reads or writes anywhere new. /dirs lists and     │         │
+│        │changes them.                                                                 │         │
 │        │At an approval prompt: o or Enter this call only, t this turn, s this session,│         │
 │        │a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│         │
 │        │after one second without typing; capitals work the same.                      │         │
-│        │Ollama truncates silently at its context size, so a long chat can forget its  │         │
-│┌Message│start.                                                                        │────────┐│
+│┌Message│Ollama truncates silently at its context size, so a long chat can forget its  │────────┐│
 ││>      └↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘        ││
 │└───────────────────────────────────────────────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘

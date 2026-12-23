@@ -24,5 +24,5 @@ llm-discovery  done
 │  [x] PortSweep             ││┌Message───────────────────────────────────────┐│
 │  [x] Identify              │││>                                             ││
 │  [x] Enrich                ││└──────────────────────────────────────────────┘│
-└────────────────────────────┘└───────file tools: on · 2 folders (/dirs, Alt-W)┘
+└────────────────────────────┘└──────────────────────file tools: on · 2 folders┘
 Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit

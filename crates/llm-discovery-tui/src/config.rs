@@ -168,6 +168,10 @@ pub enum StoreOp {
 pub struct Applied {
     /// Whether the file was written. `false` when the caller's `abandoned` flag was set first.
     pub persisted: bool,
+    /// Whether this call changed the file on disk. `false` for an op that changed nothing (it is still
+    /// `persisted`) and for an abandoned one. A compensating undo must run only for an op that wrote: undoing
+    /// one that wrote nothing could erase another process's change (security L2).
+    pub wrote: bool,
     /// The row for that path before the op, for a compensating `Restore`.
     pub previous: Option<StoredEntry>,
 }
@@ -576,6 +580,7 @@ impl AllowStore {
         if doc.entries == rows_before {
             return Ok(Applied {
                 persisted: true,
+                wrote: false,
                 previous,
             });
         }
@@ -601,6 +606,7 @@ impl AllowStore {
         if abandoned.load(Ordering::SeqCst) {
             return Ok(Applied {
                 persisted: false,
+                wrote: false,
                 previous,
             });
         }
@@ -612,6 +618,7 @@ impl AllowStore {
         }
         Ok(Applied {
             persisted: true,
+            wrote: true,
             previous,
         })
     }
@@ -1072,7 +1079,7 @@ mod rows {
                 &abandoned,
             )
             .unwrap();
-        assert!(!done.persisted);
+        assert!(!done.persisted && !done.wrote);
         assert_eq!(done.previous, Some(entry("/a", GrantAction::Read)));
         assert_eq!(
             seen.load(Ordering::SeqCst),
@@ -1400,9 +1407,16 @@ mod rows {
         let writes = || synced.load(Ordering::SeqCst);
         let gone = remove(&store, "/nope").unwrap();
         assert!(gone.persisted && gone.previous.is_none());
+        assert!(!gone.wrote, "nothing was written, so nothing may be undone");
         assert!(!file_of(tmp.path()).exists(), "no file is made for nothing");
         assert_eq!(writes(), 0);
-        upsert(&store, "/a", GrantAction::Write).unwrap();
+        assert!(upsert(&store, "/a", GrantAction::Write).unwrap().wrote);
+        assert_eq!(writes(), 1);
+        let repeat = upsert(&store, "/a", GrantAction::Write).unwrap();
+        assert!(
+            repeat.persisted && !repeat.wrote,
+            "the same row again is no write"
+        );
         assert_eq!(writes(), 1);
         let same = upsert(&store, "/a", GrantAction::Read).unwrap();
         assert!(same.persisted);

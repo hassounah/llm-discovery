@@ -208,7 +208,7 @@ mod rows {
         assert!(
             hub.take_notes()
                 .iter()
-                .any(|n| n.contains("read and write"))
+                .any(|n| n.contains("read-only and as read+write"))
         );
     }
 
@@ -278,10 +278,13 @@ mod rows {
         let missing = rig.p("nope");
         assert_eq!(
             check(&missing),
-            copy::cli_missing(missing.to_str().unwrap())
+            copy::cli_missing_for("--allow-dir", missing.to_str().unwrap())
         );
         let file = rig.p("proj/f.txt");
-        assert_eq!(check(&file), copy::cli_not_a_folder(file.to_str().unwrap()));
+        assert_eq!(
+            check(&file),
+            copy::cli_not_a_folder_for("--allow-dir", file.to_str().unwrap())
+        );
         let root = Path::new("/");
         assert!(check(root).contains("cannot be allowed as a whole"));
 
@@ -303,7 +306,23 @@ mod rows {
         assert!(matches!(why, WideRefusal::Home));
         assert_eq!(
             check(&home),
-            copy::cli_refused(home.to_str().unwrap(), &why)
+            copy::cli_refused_for("--allow-dir", home.to_str().unwrap(), &why)
+        );
+        // G3 (UX M1): a read-only flag is named by its own name, in every error
+        let named = |arg: &Path| validate_with(&input, &[], &[arg.to_path_buf()]).unwrap_err();
+        assert_eq!(
+            named(&missing),
+            copy::cli_missing_for("--allow-dir-read-only", missing.to_str().unwrap())
+        );
+        assert_eq!(
+            named(&file),
+            copy::cli_not_a_folder_for("--allow-dir-read-only", file.to_str().unwrap())
+        );
+        let refused = named(&home);
+        assert!(refused.starts_with("--allow-dir-read-only:"), "{refused}");
+        assert!(
+            refused.contains("start without --allow-dir-read-only"),
+            "{refused}"
         );
 
         // an unreadable working folder
@@ -864,7 +883,9 @@ mod rows {
             (
                 DirChange::SetMode(GrantAction::Read),
                 "read_write",
-                Some("read"),
+                // the save wrote nothing (the row was read+write already), so there is nothing to undo, and
+                // `/dirs` writes its own change to the file when it applies (security L2)
+                Some("read_write"),
             ),
         ] {
             let rig = Rig::new();
@@ -901,7 +922,7 @@ mod rows {
         let saved = hub
             .save_blocking(&rig.p("docs"), Access::ReadWrite, start, &flag)
             .unwrap_or_else(|why| panic!("saved: {why:?}"));
-        hub.save_tail(saved, start)
+        hub.save_tail(saved, start, &flag)
             .unwrap_or_else(|why| panic!("tail: {why:?}"));
         assert_eq!(rig.file_paths().len(), 1);
         let result = hub.apply_blocking(&[DirEdit {
@@ -994,6 +1015,53 @@ mod rows {
         );
     }
 
+    /// G3 (backend M1): a held lock, an unsafe file or a corrupt one fails every remaining op the same way, so the
+    /// rest are not tried (each would wait out the lock) and are listed as failed with the same reason.
+    #[tokio::test]
+    async fn g3_a_store_failure_that_repeats_stops_the_loop_and_lists_every_folder() {
+        for why in [StoreError::Locked, StoreError::Unsafe, StoreError::Corrupt] {
+            let rig = Rig::new();
+            rig.saved(&json!([]));
+            let hub = rig.hub();
+            let flag = AtomicBool::new(false);
+            let store = hub.store().expect("a store");
+            for dir in ["work", "other"] {
+                store
+                    .apply(
+                        StoreOp::Upsert {
+                            path: rig.p(dir),
+                            mode: GrantAction::Write,
+                        },
+                        &flag,
+                    )
+                    .expect("a saved row");
+            }
+            store.fail_nth_apply(1, why);
+            let result = hub.apply_blocking(&[
+                DirEdit {
+                    path: rig.p("work"),
+                    change: DirChange::Remove,
+                },
+                DirEdit {
+                    path: rig.p("other"),
+                    change: DirChange::Remove,
+                },
+            ]);
+            assert_eq!(result.store, Err(why));
+            assert_eq!(
+                result.store_failed.len(),
+                2,
+                "both folders are listed: {why:?}"
+            );
+            // the second op never ran, so its row is still in the file (a run op would have removed it)
+            assert_eq!(
+                rig.file_paths().len(),
+                2,
+                "no op ran after the failure: {why:?}"
+            );
+        }
+    }
+
     /// ID17: the first store op fails, the second still runs, and the result names the first failure.
     #[tokio::test]
     async fn a3_a_failed_store_op_does_not_stop_the_next_one() {
@@ -1013,7 +1081,8 @@ mod rows {
                 )
                 .expect("a saved row");
         }
-        store.fail_nth_apply(1, StoreError::Locked);
+        // an error that is about this one write, not the file: the next op is still tried
+        store.fail_nth_apply(1, StoreError::Io);
         let result = hub.apply_blocking(&[
             DirEdit {
                 path: rig.p("work"),
@@ -1024,7 +1093,7 @@ mod rows {
                 change: DirChange::Remove,
             },
         ]);
-        assert_eq!(result.store, Err(StoreError::Locked));
+        assert_eq!(result.store, Err(StoreError::Io));
         assert_eq!(
             result.store_failed,
             vec![SafeText::path(&rig.p("work").to_string_lossy())],
@@ -1088,6 +1157,135 @@ mod rows {
         assert_eq!(status("work"), Some(RowStatus::Active));
     }
 
+    /// G3 (backend M2): a save whose tail waits for the op lock does not park the runtime worker: on a runtime with
+    /// one worker, another task keeps running while the lock is held elsewhere.
+    #[tokio::test(flavor = "current_thread")]
+    async fn g3_a_tail_waiting_for_the_op_lock_does_not_park_the_worker() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let me = Arc::clone(&hub);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let locked_rx = Mutex::new(locked_rx);
+        // after the blocking step, another holder takes the op lock for 400 ms (an undo that waits on the file lock)
+        *locked(&hub.after_store) = Some(Arc::new(move || {
+            let hub = Arc::clone(&me);
+            let tx = locked_tx.clone();
+            std::thread::spawn(move || {
+                let _held = locked(&hub.state);
+                let _ = tx.send(());
+                std::thread::sleep(Duration::from_millis(400));
+            });
+            locked(&locked_rx)
+                .recv()
+                .expect("the other holder has the lock");
+        }));
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let sink = TuiSink::new(Arc::clone(&hub));
+        sink.save_grant(always(&rig.p("work"), SubjectAction::Write))
+            .await
+            .expect("the save went through");
+        ticker.abort();
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 5,
+            "the worker was free while the tail waited: {} ticks",
+            ticks.load(Ordering::SeqCst)
+        );
+    }
+
+    /// G3 (security L2): a save that changed nothing on disk (the row was there already, same mode) is not undone
+    /// when it is dropped or refused: undoing it could erase another process's change.
+    #[tokio::test]
+    async fn g3_a_save_that_wrote_nothing_is_never_undone() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let flag = AtomicBool::new(false);
+        let start = hub.epoch();
+        let first = hub
+            .save_blocking(&rig.p("docs"), Access::ReadWrite, start, &flag)
+            .unwrap_or_else(|why| panic!("first: {why:?}"));
+        assert!(first.wrote);
+        hub.save_tail(first, start, &flag)
+            .unwrap_or_else(|why| panic!("tail: {why:?}"));
+        let again = hub
+            .save_blocking(&rig.p("docs"), Access::ReadWrite, hub.epoch(), &flag)
+            .unwrap_or_else(|why| panic!("again: {why:?}"));
+        assert!(again.persisted && !again.wrote);
+        // dropped unused: nothing is handed to the undo
+        drop(again);
+        assert!(locked(&hub.compensations).is_empty());
+        // and a refused tail does not undo it either
+        let again = hub
+            .save_blocking(&rig.p("docs"), Access::ReadWrite, start, &flag)
+            .unwrap_or_else(|why| panic!("again: {why:?}"));
+        assert!(!again.wrote);
+        let refused = hub.save_tail(again, start, &AtomicBool::new(true));
+        assert!(refused.is_err());
+        assert!(locked(&hub.compensations).is_empty());
+        assert_eq!(rig.file_paths().len(), 1);
+    }
+
+    /// G3 (backend M2, review of the tail): a save future dropped while its tail waits for the op lock must not add
+    /// the live entry or keep the stored row. The flag is read under the lock, in the same critical section as
+    /// the live change.
+    #[tokio::test]
+    async fn g3_a_save_dropped_while_its_tail_waits_adds_no_entry_and_no_row() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let me = Arc::clone(&hub);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let held_rx = Mutex::new(held_rx);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // after the blocking step, another holder takes the op lock and keeps it until the test lets go
+        *locked(&hub.after_store) = Some(Arc::new({
+            let release_rx = Mutex::new(Some(release_rx));
+            move || {
+                let hub = Arc::clone(&me);
+                let tx = held_tx.clone();
+                let release = locked(&release_rx).take();
+                std::thread::spawn(move || {
+                    let _held = locked(&hub.state);
+                    let _ = tx.send(());
+                    if let Some(release) = release {
+                        // bounded: a row that goes wrong fails, it does not hang
+                        let _ = release.recv_timeout(Duration::from_secs(10));
+                    }
+                });
+                locked(&held_rx)
+                    .recv()
+                    .expect("the other holder has the lock");
+            }
+        }));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let grant = always(&rig.p("work"), SubjectAction::Write);
+        let save = tokio::spawn(async move { sink.save_grant(grant).await });
+        // the save has written its row and its tail is waiting for the lock
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rig.file_paths().len(), 1, "the row is written first");
+        save.abort();
+        let _ = save.await;
+        release_tx.send(()).expect("let go of the lock");
+        // the tail runs now, finds the flag set, adds nothing and puts the row back
+        for _ in 0..100 {
+            finish_compensations(&hub).await;
+            if rig.file_paths().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rig.file_paths().is_empty(), "{:?}", rig.file_paths());
+        assert!(
+            !entries_of(&hub).iter().any(|(p, _)| *p == rig.p("work")),
+            "no live entry was added"
+        );
+    }
+
     /// T28c (ID14): a tail that is refused, entered after the pool has shut down, does not deadlock on the op lock
     /// and leaves the previous row.
     #[test]
@@ -1117,7 +1315,7 @@ mod rows {
             let hub = Arc::clone(&hub);
             std::thread::spawn(move || {
                 let _entered = handle.enter();
-                let result = hub.save_tail(saved, start);
+                let result = hub.save_tail(saved, start, &AtomicBool::new(false));
                 let _ = done.send(result.is_err());
             })
         };

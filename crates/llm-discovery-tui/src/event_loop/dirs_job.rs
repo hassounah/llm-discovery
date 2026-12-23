@@ -46,6 +46,8 @@ const STEP_APPLY: u8 = 5;
 pub(super) struct Ctx<'a> {
     /// The conversations that take no more turns until `/new` (ID25).
     pub refused: &'a mut HashSet<(String, String)>,
+    /// The last rows that loaded well, kept for a load that is lost (G3, backend L3).
+    pub last_dirs: &'a mut Option<DirsSnapshot>,
     pub app: &'a mut App,
     pub backend: &'a dyn ChatBackend,
     pub conversations: &'a mut Conversations,
@@ -274,21 +276,37 @@ pub(super) fn begin(job: &mut Option<DirsJob>, edits: Vec<DirEdit>, cx: &mut Ctx
     });
 }
 
+/// The rows arrived. Every good load tells the chat whether saved folders can change, so a read-only store shows
+/// in the Always prompt without `/dirs` being opened. A load that was lost keeps the last good rows and the last
+/// `read_only`, and says so: an empty list would read as "no folders" and drop the read-only notice (G3).
+fn loaded(cx: &mut Ctx<'_>, snapshot: DirsSnapshot) {
+    let snapshot = if snapshot.load_failed {
+        cx.app.push_chat_note(copy::DIRS_LOAD_LOST);
+        cx.last_dirs.clone().unwrap_or_default()
+    } else {
+        *cx.last_dirs = Some(snapshot.clone());
+        snapshot
+    };
+    cx.app.set_store_read_only(snapshot.read_only.clone());
+    cx.app.dirs_loaded(snapshot);
+}
+
 /// One message from the dirs arm.
 pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
     match msg {
-        DirsMsg::Loaded(snapshot) => {
-            // every load tells the chat whether saved folders can change, so a read-only store shows in the Always
-            // prompt without /dirs being opened
-            cx.app.set_store_read_only(snapshot.read_only.clone());
-            cx.app.dirs_loaded(snapshot);
-        }
+        DirsMsg::Loaded(snapshot) => loaded(cx, snapshot),
         DirsMsg::Notes(notes) => {
             for note in &notes {
                 cx.app.push_chat_note(note);
             }
         }
-        DirsMsg::StepLost { step: STEP_LOAD } => cx.app.dirs_loaded(DirsSnapshot::default()),
+        DirsMsg::StepLost { step: STEP_LOAD } => loaded(
+            cx,
+            DirsSnapshot {
+                load_failed: true,
+                ..DirsSnapshot::default()
+            },
+        ),
         DirsMsg::StepLost { step } => {
             // The lost step is replaced by an empty answer, so the job still reaches the hub change and the guard.
             // A lost revoke is an error, never a success: it may have left a grant live (ID25).
@@ -324,7 +342,8 @@ pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) 
                     round: 2,
                     report: lost,
                 },
-                STEP_APPLY => DirsMsg::Applied(ApplyResult::failed(StoreError::Io)),
+                // the closure may have changed the live hub before it was lost: say so, and refuse (G3, M1)
+                STEP_APPLY => DirsMsg::Applied(ApplyResult::unknown()),
                 _ => return,
             };
             advance(job, stand_in, cx);
@@ -402,6 +421,7 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
             );
         }
         (Step::Applying, DirsMsg::Applied(result)) => {
+            let result_unknown = result.outcome_unknown;
             let note = ApplyNote {
                 result,
                 ancestors: unique(std::mem::take(&mut state.ancestors)),
@@ -409,7 +429,8 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
                 run: state.run,
                 revoke_errors: state.round2_errors,
             };
-            let unrevoked = state.round2_errors > 0;
+            // a lost apply refuses like a failed round 2: a removed folder may still be live
+            let unrevoked = state.round2_errors > 0 || result_unknown;
             // dropping the job drops the ticket, which clears the applying flag
             *job = None;
             if unrevoked {

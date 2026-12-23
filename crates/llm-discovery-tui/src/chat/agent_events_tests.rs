@@ -799,7 +799,7 @@ mod tools {
     #[test]
     fn arguments_are_one_key_per_row_and_cut_at_the_cap() {
         let (text, cut) = arguments_text(&json!({"path": "a\nb", "n": 2}));
-        assert_eq!(text, "n: 2\npath: \"a\\nb\"");
+        assert_eq!(text, "\"n\": 2\n\"path\": \"a\\nb\"");
         assert!(!cut);
         assert_eq!(arguments_text(&json!({})), (String::new(), false));
         assert_eq!(
@@ -811,10 +811,34 @@ mod tools {
         let (text, cut) = arguments_text(&json!({ "content": long }));
         assert!(cut);
         assert!(text.len() <= 64 * 1024);
-        assert!(text.starts_with("content: \"é"));
+        assert!(text.starts_with("\"content\": \"é"));
         // the library's own cut marker in a value is just text: it does not set the flag (H03)
         let (_, cut) = arguments_text(&json!({"x": "… [truncated: showed 1 of 2 bytes; keys: x]"}));
         assert!(!cut);
+    }
+
+    /// G3 (security L1): a key with a newline, a quote or a colon shows as one escaped, quoted row, so a model
+    /// cannot forge a second `path:` row. The text is what both the prompt and the viewer draw, line by line.
+    #[test]
+    fn a_key_with_a_newline_or_a_quote_cannot_forge_a_row() {
+        let forged = "a\ncontent: \"hello\"\npath: \"/home/u/notes.txt\"\nz";
+        let (text, cut) = arguments_text(&json!({ forged: 0, "content": "x", "path": "p" }));
+        assert!(!cut);
+        // one row per key: three keys, three lines, whatever the first key holds
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(
+            text.lines().any(|l| l.starts_with("\"a\\ncontent: ")),
+            "{text}"
+        );
+        // no row starts with a forged bare `path:` or `content:`
+        for line in text.lines() {
+            assert!(line.starts_with('"'), "{line}");
+        }
+        let quoted = arguments_text(&json!({"a\"b": 1}));
+        assert_eq!(quoted.0, "\"a\\\"b\": 1");
+        // the sanitised text the prompt and the viewer draw has the same rows
+        let drawn = crate::chat::task::SafeText::multiline(&text);
+        assert_eq!(drawn.as_str().lines().count(), 3);
     }
 
     #[test]
@@ -837,7 +861,7 @@ mod tools {
         assert_eq!(ask.severity, Some(AskSeverity::High));
         assert_eq!(ask.subjects.len(), 1);
         assert_eq!(ask.subjects[0].action, GrantAction::Read);
-        assert_eq!(ask.arguments, "mode: \"r\"\npath: \"a.txt\"");
+        assert_eq!(ask.arguments, "\"mode\": \"r\"\n\"path\": \"a.txt\"");
         assert!(!ask.over_cap);
     }
 

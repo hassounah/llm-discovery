@@ -177,7 +177,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     let headless = !stdout().is_terminal() || cli.json.is_some();
     // The flags mean nothing without a chat: say so once and go on (PU-H3).
     if has_allow_flags(&cli) && (headless || cfg!(not(feature = "chat"))) {
-        eprintln!("{}", chat::copy::headless_tools_ignored());
+        eprintln!("{}", chat::copy::HEADLESS_ALLOW_DIR);
     }
     #[cfg(feature = "chat")]
     if headless {
