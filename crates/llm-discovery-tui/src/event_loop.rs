@@ -172,6 +172,26 @@ fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations
     }
 }
 
+/// `/new`: the run is aborted and the chat starts a fresh session. A refused conversation (ID25) is dropped
+/// whole, because its agent still holds the session grant a failed revoke left; the next turn builds a new
+/// one with none.
+fn clear_chat(
+    app: &mut App,
+    run: &mut Option<ChatRun>,
+    conversations: &mut Conversations,
+    refused: &mut HashSet<(String, String)>,
+) {
+    end_run(app, run, conversations, Stop::Abort);
+    let Some(id) = app.chat_key().cloned() else {
+        return;
+    };
+    if refused.remove(&id) {
+        conversations.remove(&id);
+    } else if let Some(conversation) = conversations.get_mut(&id) {
+        conversation.clear();
+    }
+}
+
 /// What a refused chat says when the user sends again. STUB(0009): move to copy.rs at B4.
 const REFUSED_AFTER_FOLDER_CHANGE: &str =
     "a folder change could not be applied; start a new chat with /new";
@@ -353,14 +373,7 @@ where
                         end_run(app, &mut chat_run, &mut conversations, Stop::Stop);
                     }
                     Effect::ClearChat => {
-                        end_run(app, &mut chat_run, &mut conversations, Stop::Abort);
-                        if let Some(id) = app.chat_key() {
-                            // a fresh conversation takes turns again (ID25)
-                            refused.remove(id);
-                            if let Some(conversation) = conversations.get_mut(id) {
-                                conversation.clear();
-                            }
-                        }
+                        clear_chat(app, &mut chat_run, &mut conversations, &mut refused);
                     }
                     Effect::ToggleReasoning => {}
                     Effect::AnswerAsk => {
@@ -1074,6 +1087,46 @@ mod chat_tests {
             "no second turn started"
         );
         assert!(conversations.is_empty(), "no conversation was even opened");
+    }
+
+    /// ID25: `/new` on a refused conversation drops it whole, so the next turn runs on a fresh agent.
+    #[tokio::test]
+    async fn new_on_a_refused_conversation_drops_it_and_the_next_turn_runs() {
+        let mut keys = open_and_send();
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let mut hooks = ChatHooks(Scripted::new());
+        let mut app = play_with(&mut hooks, keys).await;
+        let counts = Arc::clone(&hooks.0.0);
+        let key = app.chat_key().cloned().expect("a chat key");
+        let (tx, _rx) = mpsc::channel(8);
+        let mut run = None;
+        let mut conversations = Conversations::new();
+        open_chat(&mut app, &hooks, &mut conversations);
+        assert!(conversations.contains_key(&key));
+        let opens = counts.opens.load(Ordering::SeqCst);
+        let mut refused: HashSet<(String, String)> = std::iter::once(key.clone()).collect();
+        clear_chat(&mut app, &mut run, &mut conversations, &mut refused);
+        assert!(refused.is_empty(), "the refusal is lifted");
+        assert!(
+            !conversations.contains_key(&key),
+            "the old agent, and the grant it holds, is gone"
+        );
+        let starts = counts.starts.load(Ordering::SeqCst);
+        start_turn(
+            &mut app,
+            &hooks,
+            &tx,
+            &mut run,
+            &mut conversations,
+            &refused,
+            false,
+        );
+        assert_eq!(counts.starts.load(Ordering::SeqCst), starts + 1);
+        assert_eq!(
+            counts.opens.load(Ordering::SeqCst),
+            opens + 1,
+            "a new conversation was opened"
+        );
     }
 
     #[tokio::test]
