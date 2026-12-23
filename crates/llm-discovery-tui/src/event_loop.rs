@@ -353,7 +353,9 @@ where
                 Some(Err(e)) => {
                     return finish(app, handle, chat_run, &mut conversations, Err(e));
                 }
-                Some(Ok(event @ (Event::Key(_) | Event::Paste(_) | Event::FocusGained))) => match input_effect(app, &event) {
+                Some(Ok(event @ (Event::Key(_) | Event::Paste(_) | Event::FocusGained))) => {
+                    let had_run = chat_run.is_some();
+                    match input_effect(app, &event) {
                     Effect::Quit => break,
                     Effect::OpenChat if !hooks.chat().available() => {
                         app.chat_unavailable(DISABLED_MESSAGE);
@@ -417,7 +419,13 @@ where
                         ),
                     },
                     Effect::None => {}
-                },
+                    }
+                    // a run that this key ended (Esc, close, /new, deny and stop): the notes its tools made show
+                    // now, not at the next open or apply (ID37, M1)
+                    if had_run && chat_run.is_none() {
+                        dirs_job::take_notes(&mut dirs_cx!());
+                    }
+                }
                 Some(Ok(Event::Resize(width, height))) => {
                     app.stamp(Instant::now());
                     app.resize(width, height);
@@ -439,7 +447,7 @@ where
                 app.stamp(Instant::now());
                 // the turn ended (done, stopped or failed): the notes the tools made during it show now, not at
                 // the next reopen (ID37, M1)
-                let ended = matches!(envelope.msg, ChatMsg::Done { .. });
+                let ended = matches!(envelope.msg, ChatMsg::Done { .. } | ChatMsg::Error(_));
                 app.on_chat_msg(envelope);
                 if ended {
                     dirs_job::take_notes(&mut dirs_cx!());
@@ -925,6 +933,8 @@ mod chat_tests {
         has_note: std::sync::atomic::AtomicBool,
         /// Whether a turn makes the tools hold a note and then ends.
         note_during_turn: std::sync::atomic::AtomicBool,
+        /// Whether a turn makes the tools hold a note and then keeps running until it is stopped.
+        note_and_hold: std::sync::atomic::AtomicBool,
     }
 
     /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
@@ -984,6 +994,9 @@ mod chat_tests {
             let task = tokio::spawn(async move {
                 let _guard = guard;
                 let _ = tx.send(RawEvent::Text("partial".into())).await;
+                if counts_in.note_and_hold.load(Ordering::SeqCst) {
+                    counts_in.has_note.store(true, Ordering::SeqCst);
+                }
                 if counts_in.note_during_turn.load(Ordering::SeqCst) {
                     // the hub gets a note while the turn runs, and the turn ends
                     counts_in.has_note.store(true, Ordering::SeqCst);
@@ -1299,6 +1312,25 @@ mod chat_tests {
         scripted.0.note_during_turn.store(true, Ordering::SeqCst);
         let mut hooks = ChatHooks(scripted);
         let app = play_with(&mut hooks, open_and_send()).await;
+        let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
+        assert_eq!(
+            shown.matches("the same folder was given twice").count(),
+            1,
+            "{shown}"
+        );
+    }
+
+    /// ID37 (M1): a note the hub got during a turn that the user stops with Esc shows at once, once.
+    #[tokio::test]
+    async fn a_note_made_during_a_turn_that_esc_stops_shows() {
+        let scripted = Scripted::new();
+        scripted.0.note_and_hold.store(true, Ordering::SeqCst);
+        let mut hooks = ChatHooks(scripted);
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Esc));
+        // one more event after Esc, so the loop has run the note task before it ends
+        keys.push(plain(KeyCode::Char('x')));
+        let app = play_with(&mut hooks, keys).await;
         let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
         assert_eq!(
             shown.matches("the same folder was given twice").count(),
