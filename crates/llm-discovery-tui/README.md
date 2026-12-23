@@ -200,6 +200,22 @@ send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwi
 | PgUp/PgDn, End | Scroll the transcript; End follows the newest text |
 | Backspace, Delete, ←/→, Home | Edit the message |
 
+### /dirs modal
+
+`/dirs` (or Alt-W) lists the folders the model may use. Edits are staged, and nothing changes until you apply them.
+
+| Key | Action |
+|---|---|
+| ↑/↓ | Move between folders |
+| d | Stage removing the folder |
+| m | Stage switching it between read-write and read-only |
+| s | Apply the staged edits; when a wider grant would also be removed, the first `s` shows it and a second `s` applies |
+| y / n | Answer the question "discard staged edits?" |
+| Esc | Close (asks first when edits are staged); does nothing while an apply runs |
+
+Applying stops a running reply, and removes the same folders' session grants from your other chats. When the
+saved file cannot be written, changes last for this run only and the Always prompt says so.
+
 ## Packaging
 
 The published `.crate` holds the sources and licences only. It leaves out `tests/` (the pty smoke
