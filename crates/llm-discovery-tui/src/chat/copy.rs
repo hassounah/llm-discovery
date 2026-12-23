@@ -483,6 +483,8 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
     let candidates: Vec<String> = match state {
         ToolsState::On { folders: 0 } => vec![
             "file tools: on · no folder allowed yet · /dirs or Alt-W to add".to_owned(),
+            "file tools: on · no folder allowed yet · /dirs to add".to_owned(),
+            "file tools: on · no folder allowed yet (/dirs, Alt-W)".to_owned(),
             "file tools: on · no folder allowed yet".to_owned(),
             "file tools: on".to_owned(),
         ],
@@ -490,6 +492,8 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
             let noun = if *folders == 1 { "folder" } else { "folders" };
             vec![
                 format!("file tools: on · {folders} {noun} · /dirs or Alt-W to change"),
+                format!("file tools: on · {folders} {noun} · /dirs to change"),
+                format!("file tools: on · {folders} {noun} (/dirs, Alt-W)"),
                 format!("file tools: on · {folders} {noun}"),
                 "file tools: on".to_owned(),
             ]
@@ -509,8 +513,10 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
 // ---- G3 strings for lane A (UX M1, M3, M4, M6; security M1): the old items above stay until the call sites switch ----
 
 /// The note when the last step of an apply was lost or panicked, so the live change is unknown (G3, security M1).
-pub const NOTE_APPLY_UNKNOWN: &str =
-    "the folder change may not have taken effect for this run; start a new chat with /new";
+pub const NOTE_APPLY_UNKNOWN: &str = "the folder change may not have taken effect; file tools are off until /dirs is applied again or the app restarts";
+
+/// The error a turn start returns while a lost apply is unconfirmed (G3b), like [`APPLYING_NOTE`].
+pub const APPLY_UNCONFIRMED_NOTE: &str = "the last /dirs apply may not have taken effect, so file tools are off until you apply /dirs again or restart";
 
 /// A path an allow flag named does not exist. `flag` is the flag as typed.
 #[must_use]
@@ -634,6 +640,24 @@ mod rows {
             Some("file tools: on · 3 folders")
         );
         assert_eq!(status_line(&on, 20).as_deref(), Some("file tools: on"));
+    }
+
+    /// G3: a pointer to /dirs survives every width that has room for any of its forms (80x24 is the common size).
+    #[test]
+    fn the_status_line_keeps_a_dirs_pointer_as_long_as_one_form_fits() {
+        let on = ToolsState::On { folders: 2 };
+        for width in [41, 44, 50, 53, 60] {
+            let line = status_line(&on, width).expect("a line");
+            assert!(line.contains("/dirs"), "{width}: {line}");
+        }
+        assert_eq!(
+            status_line(&on, 44).as_deref(),
+            Some("file tools: on · 2 folders · /dirs to change")
+        );
+        assert_eq!(
+            status_line(&on, 41).as_deref(),
+            Some("file tools: on · 2 folders (/dirs, Alt-W)")
+        );
     }
 
     #[test]
@@ -782,7 +806,7 @@ mod rows {
         };
         let text = applied_note(&note);
         assert_eq!(text, NOTE_APPLY_UNKNOWN);
-        assert!(text.contains("/new"), "{text}");
+        assert!(text.contains("applied again") && !text.contains("/new"), "{text}");
         assert!(!text.contains("nothing was saved"), "{text}");
     }
 

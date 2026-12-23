@@ -2885,6 +2885,13 @@ mod rows {
         app.set_tools_state(ToolsState::On { folders: 2 });
         assert!(screen(&app, 100, 30).contains("file tools: on · 2 folders"));
         snap("status_line_on_100x30", &app, 100, 30);
+        // the common size keeps a pointer to /dirs (G3)
+        let at_80 = screen(&app, 80, 24);
+        assert!(at_80.contains("file tools: on · 2 folders"), "{at_80}");
+        assert!(
+            at_80.contains("/dirs"),
+            "the 80x24 line points to /dirs: {at_80}"
+        );
         snap("status_line_on_80x24", &app, 80, 24);
         app.set_tools_state(ToolsState::On { folders: 0 });
         assert!(screen(&app, 100, 30).contains("no folder allowed yet"));
