@@ -239,6 +239,8 @@ pub enum DirsMsg {
         /// Which step.
         step: u8,
     },
+    /// The tools' notes for the user, from [`ChatBackend::take_notes`] (ID35).
+    Notes(Vec<String>),
 }
 
 // Compile-time checks (PB-L4): the loop moves a handle into its run, and the pane compares messages.
