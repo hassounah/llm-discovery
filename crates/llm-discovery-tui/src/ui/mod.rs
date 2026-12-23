@@ -1,5 +1,7 @@
 //! Drawing. Reads the state, never changes it.
 
+pub mod approval;
+pub mod dirs;
 pub mod header;
 pub mod modals;
 pub mod mode;

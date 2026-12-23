@@ -4,6 +4,9 @@ use std::io::{self, Stdout, stdout};
 use std::panic;
 
 use crossterm::cursor::Show;
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -14,15 +17,18 @@ use ratatui::backend::CrosstermBackend;
 /// The terminal type of the interactive mode.
 pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 
-/// Leaves raw mode and the alternate screen and shows the cursor. Safe to call more than once.
+/// Leaves raw mode, bracketed paste, focus reporting and the alternate screen, and shows the cursor.
+/// Safe to call more than once.
 ///
 /// # Errors
 ///
 /// Returns the first terminal error; every step is attempted regardless.
 pub fn restore() -> io::Result<()> {
     let raw = disable_raw_mode();
+    let paste = execute!(stdout(), DisableBracketedPaste);
+    let focus = execute!(stdout(), DisableFocusChange);
     let screen = execute!(stdout(), LeaveAlternateScreen, Show);
-    raw.and(screen)
+    raw.and(paste).and(focus).and(screen)
 }
 
 /// Installs a panic hook that restores the terminal before the message is printed, so the message
@@ -51,7 +57,13 @@ impl TerminalGuard {
         let setup = execute!(stdout(), EnterAlternateScreen)
             .and_then(|()| Terminal::new(CrosstermBackend::new(stdout())));
         match setup {
-            Ok(terminal) => Ok(Self { terminal }),
+            Ok(terminal) => {
+                // Best effort: without them a paste arrives as fast keys, and the approval prompt's
+                // quiet period still holds (PU-H5). Each has its own call, so one failing skips no other.
+                let _ = execute!(stdout(), EnableBracketedPaste);
+                let _ = execute!(stdout(), EnableFocusChange);
+                Ok(Self { terminal })
+            }
             Err(e) => {
                 let _ = restore();
                 Err(e)

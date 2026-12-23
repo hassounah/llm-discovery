@@ -39,7 +39,8 @@ pub const FOOTER_ASK: &str = "o approve · n deny · x deny and stop · v detail
 /// The footer of the details viewer.
 pub const VIEWER_FOOTER: &str = "Esc back · the prompt is still waiting";
 /// The hint for a key that does not answer the prompt.
-pub const ASK_KEY_HINT: &str = "answer the approval first: o approve · n deny · v details · Alt-H help";
+pub const ASK_KEY_HINT: &str =
+    "answer the approval first: o approve · n deny · v details · Alt-H help";
 /// The notice added to the too-small screen while a prompt is open.
 pub const TOO_SMALL_ASK: &str = "an approval is waiting: Esc denies it, Ctrl-C quits";
 /// The title text until the prompt is armed.
@@ -65,7 +66,8 @@ pub const KEY_ONCE: &str = "[o/Enter]";
 /// The deny and detail buttons.
 pub const KEYS_TAIL: &str = "[n/Esc] Deny  [x] Deny and stop  [v] Details";
 /// The note on the Always row when the store is read-only (D331).
-pub const ALWAYS_THIS_SESSION_ONLY: &str = "this session only (saved folders cannot be changed this run)";
+pub const ALWAYS_THIS_SESSION_ONLY: &str =
+    "this session only (saved folders cannot be changed this run)";
 /// The Always confirm's last line (D357).
 pub const ALWAYS_ENTRY_LINE: &str =
     "Like --allow-dir, this also covers sub-folders that a session approval would ask about again.";
@@ -179,7 +181,9 @@ pub const fn status_tag(s: DirStatus) -> &'static str {
 /// The header of a read-only store: why saved folders cannot change this run.
 #[must_use]
 pub fn read_only_header(reason: &str) -> String {
-    format!("Saved folders cannot be changed this run ({reason}). Removing one removes it until you restart.")
+    format!(
+        "Saved folders cannot be changed this run ({reason}). Removing one removes it until you restart."
+    )
 }
 
 /// One grant that an edit also removes, named by its folder, lifetime and action (D347).
@@ -229,7 +233,11 @@ pub fn applied_note(note: &ApplyNote) -> String {
         parts.push(format!("{} is now read-only", folder.as_str()));
     }
     for (folder, by) in &r.still_covered {
-        parts.push(format!("{} is still allowed through {}", folder.as_str(), by.as_str()));
+        parts.push(format!(
+            "{} is still allowed through {}",
+            folder.as_str(),
+            by.as_str()
+        ));
     }
     for g in &note.ancestors {
         parts.push(also_removed(g));
@@ -398,7 +406,10 @@ mod rows {
 
     #[test]
     fn no_backend_draws_nothing() {
-        assert_eq!(status_line(&ToolsState::Off(OffReason::NoBackend), 80), None);
+        assert_eq!(
+            status_line(&ToolsState::Off(OffReason::NoBackend), 80),
+            None
+        );
     }
 
     #[test]
@@ -408,7 +419,10 @@ mod rows {
             status_line(&on, 80).as_deref(),
             Some("file tools: on · 3 folders (/dirs, Alt-W)")
         );
-        assert_eq!(status_line(&on, 30).as_deref(), Some("file tools: on · 3 folders"));
+        assert_eq!(
+            status_line(&on, 30).as_deref(),
+            Some("file tools: on · 3 folders")
+        );
         assert_eq!(status_line(&on, 20).as_deref(), Some("file tools: on"));
     }
 

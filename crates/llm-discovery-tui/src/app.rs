@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use llm_discovery::{
     Capabilities, Capability, DiscoveredEndpoint, DiscoveredModel, ModelAccumulator, Progress,
     ProviderId, Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, StageStats, Target,
@@ -14,6 +14,8 @@ use llm_discovery::{
 
 use crate::advice;
 use crate::cache::{Cache, CacheEntry};
+use crate::chat::DirsSnapshot;
+use crate::chat::ask::{AncestorGrant, AskAnswer, AskId, DirEdit};
 use crate::chat::state::{ChatState, Outcome};
 use crate::chat::task::ChatEnvelope;
 use crate::clipboard::Toast;
@@ -59,6 +61,10 @@ pub enum Modal {
     Help,
     /// The scan's warnings.
     Warnings,
+    /// The allowed folders (`/dirs`).
+    Dirs,
+    /// The details of the approval prompt that is open.
+    AskDetails,
 }
 
 /// The input mode, carrying the text being edited.
@@ -655,6 +661,48 @@ impl App {
         self.dirty = true;
         self.apply(action)
     }
+
+    /// Handles pasted text. STUB(0009): B2 drops it while an ask is pending and limits it to the text
+    /// inputs; until then it falls through to the key path (PU-H5). Every control character and newline
+    /// becomes a space, so a pasted newline never submits. Returns the first effect a key has.
+    pub fn on_paste(&mut self, text: &str) -> Effect {
+        for c in text.chars() {
+            let c = if c.is_control() { ' ' } else { c };
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            let effect = self.on_key(&key);
+            if effect != Effect::None {
+                return effect;
+            }
+        }
+        Effect::None
+    }
+
+    /// The terminal gained focus. STUB(0009): B2 restarts the approval quiet period.
+    pub fn on_focus(&mut self) -> Effect {
+        Effect::None
+    }
+
+    /// The answer to the open ask, once. STUB(0009): B2.
+    pub fn take_ask_answer(&mut self) -> Option<(AskId, AskAnswer)> {
+        None
+    }
+
+    /// The staged `/dirs` edits, once. STUB(0009): B4.
+    pub fn take_dir_edits(&mut self) -> Vec<DirEdit> {
+        Vec::new()
+    }
+
+    /// The rows for the `/dirs` modal arrived. STUB(0009): B4.
+    pub fn dirs_loaded(&mut self, _snapshot: DirsSnapshot) {}
+
+    /// The advisory preview of what an apply would also revoke. STUB(0009): B4 returns
+    /// `Effect::ApplyDirs` for an empty list.
+    pub fn dirs_preview(&mut self, _list: Vec<AncestorGrant>) -> Effect {
+        Effect::None
+    }
+
+    /// The result note of a `/dirs` apply. STUB(0009): B4.
+    pub fn dirs_applied(&mut self, _note: String) {}
 
     fn apply(&mut self, action: Action) -> Effect {
         if action == Action::Quit {
