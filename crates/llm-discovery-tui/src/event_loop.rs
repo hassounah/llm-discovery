@@ -16,8 +16,8 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::app::{App, CopyPayload, Effect};
 use crate::chat::task::{ChatEnvelope, forward as forward_chat};
 use crate::chat::{
-    ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DisabledBackend, Rebound, TurnRequest,
-    key_choice,
+    ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DirsMsg, DisabledBackend, Rebound,
+    TurnRequest, key_choice,
 };
 use crate::clipboard::Toast;
 use crate::forwarder::TICK;
@@ -56,6 +56,9 @@ pub trait Hooks {
 
 /// How many chat messages can wait for the loop.
 pub const CHAT_CHANNEL_CAPACITY: usize = 64;
+
+/// How many `/dirs` job messages can wait for the loop.
+pub const DIRS_CHANNEL_CAPACITY: usize = 16;
 
 /// A running chat turn: the backend's handle, and the task that sanitizes and forwards its events.
 struct ChatRun {
@@ -240,6 +243,8 @@ where
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (chat_tx, mut chat_rx) = mpsc::channel(CHAT_CHANNEL_CAPACITY);
+    // STUB(0009): I1 spawns the `/dirs` job steps with this sender; until then it only keeps the arm alive.
+    let (_dirs_tx, mut dirs_rx) = mpsc::channel::<DirsMsg>(DIRS_CHANNEL_CAPACITY);
     let mut chat_run: Option<ChatRun> = None;
     let mut conversations = Conversations::new();
     let mut handle: Option<ScanHandle> = None;
@@ -311,6 +316,8 @@ where
                 }
             }
             Some(envelope) = chat_rx.recv() => app.on_chat_msg(envelope),
+            // STUB(0009): I1 drives the `/dirs` state machine from these messages.
+            Some(_msg) = dirs_rx.recv() => {}
             _ = tick.tick() => {
                 app.chat_tick(Instant::now());
                 app.expire_toast(app.now);
