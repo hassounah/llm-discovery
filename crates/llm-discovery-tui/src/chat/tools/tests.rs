@@ -902,6 +902,46 @@ mod rows {
         assert!(rig.file_paths().is_empty(), "{:?}", rig.file_paths());
     }
 
+    /// TRD l.401: with a store that cannot be written the live hub still has the change, and the apply reports the
+    /// store as read only. The file is left as it was.
+    #[tokio::test]
+    async fn a3_a_read_only_store_still_changes_the_live_hub() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.cfg()).unwrap();
+        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        let file = rig.cfg().join(crate::config::FILE);
+        fs::write(&file, br#"{"version":9,"entries":[]}"#).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::read(&file).unwrap();
+        for dir in ["docs", "more"] {
+            fs::create_dir_all(rig.p(dir)).unwrap();
+        }
+        let hub = ToolsHub::build(rig.input_with(&["docs", "more"], &[])).expect("a hub");
+        assert_eq!(entries_of(&hub).len(), 2);
+        let result = hub.apply_blocking(&[
+            DirEdit {
+                path: rig.p("docs"),
+                change: DirChange::Remove,
+            },
+            DirEdit {
+                path: rig.p("more"),
+                change: DirChange::SetMode(GrantAction::Read),
+            },
+        ]);
+        assert_eq!(result.store, Err(StoreError::ReadOnly));
+        assert_eq!(result.removed.len(), 1, "{result:?}");
+        assert_eq!(result.downgraded.len(), 1, "{result:?}");
+        assert_eq!(
+            entries_of(&hub)
+                .into_iter()
+                .map(|(_, access)| access)
+                .collect::<Vec<_>>(),
+            [Access::Read],
+            "the live hub has both changes"
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
     /// ID17: a row another copy of the app saved after this one loaded is found and removed, and every edit gets
     /// its op.
     #[tokio::test]
