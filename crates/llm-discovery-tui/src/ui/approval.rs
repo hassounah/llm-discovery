@@ -308,6 +308,21 @@ pub fn args_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     total <= usize::from(budget)
 }
 
+/// Whether every row that says what the call touches (the path, the folder it covers, the flags and the text
+/// from a file) is shown whole at `inner_width` within `budget` rows, a marker row for the cut arguments
+/// included. A Normal ask is gated only by this, never by its arguments, so `fit` can never drop its folder
+/// unseen (M4). Pure, and used by both the render and the state.
+#[must_use]
+pub fn subjects_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
+    let width = usize::from(inner_width).max(1);
+    let mut rows = Vec::new();
+    for subject in &view.subjects {
+        subject_rows(&mut rows, subject, width);
+    }
+    let total = 1 + rows.len() + 1 + worst_tail(view, width) + 2;
+    total <= usize::from(budget)
+}
+
 /// The rows a prompt gets in a pane `inner_height` rows tall with `avail` rows free: half the pane, at least
 /// [`MIN_ROWS`], never more than what is free. Borders included. Used by the render and by the state.
 #[must_use]
@@ -538,11 +553,21 @@ pub fn viewer_rows(view: &AskView, width: usize) -> Vec<Row> {
 /// [`viewer_rows`], with the Always question first when `confirm` is set: the viewer is where it is shown
 /// whole when the prompt has no room for it (ID12), so it is the first thing read, not the last.
 #[must_use]
-pub fn viewer_rows_with(view: &AskView, width: usize, confirm: Option<&Opts<'_>>) -> Vec<Row> {
+pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -> Vec<Row> {
     let mut out = Vec::new();
-    if let Some(opts) = confirm {
+    if let Some(opts) = opts.filter(|o| o.confirm) {
         out.extend(confirm_rows(view, opts, width).0);
         out.push(row("", Kind::Plain));
+    }
+    // The viewer shows everything the prompt shows: the taint line and the read-only words too (M5).
+    if opts.is_some_and(|o| o.tainted || view.tainted)
+        && view.subjects.iter().any(|s| s.action == GrantAction::Write)
+    {
+        out.push(row(copy::TAINT_LINE, Kind::Plain));
+    }
+    if opts.is_some_and(|o| o.read_only.is_some() && !o.confirm) && view.offers(Scope::Always) {
+        let text = format!("Always: {}", copy::ALWAYS_THIS_SESSION_ONLY);
+        hang(&mut out, "", &text, width, Kind::Plain);
     }
     if let Some(why) = &view.only_once_why {
         hang(
@@ -571,15 +596,26 @@ pub fn viewer_rows_with(view: &AskView, width: usize, confirm: Option<&Opts<'_>>
     out
 }
 
+/// How many rows at the top of the viewer are the Always question (with its blank row), or 0 when it is not
+/// open. The viewer tells the state when the last of them was on screen (ID23 S28b).
+#[must_use]
+pub fn viewer_confirm_len(view: &AskView, opts: &Opts<'_>, width: usize) -> usize {
+    if opts.confirm {
+        confirm_rows(view, opts, width).0.len() + 1
+    } else {
+        0
+    }
+}
+
 /// The viewer's rows as styled lines.
 #[must_use]
 pub fn viewer_lines(
     view: &AskView,
     width: usize,
     styles: &Styles,
-    confirm: Option<&Opts<'_>>,
+    opts: Option<&Opts<'_>>,
 ) -> Vec<Line<'static>> {
-    viewer_rows_with(view, width, confirm)
+    viewer_rows_with(view, width, opts)
         .into_iter()
         .map(|r| Line::styled(r.text, style_of(r.kind, styles)))
         .collect()

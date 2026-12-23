@@ -258,6 +258,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
             inner.height,
             inner.height.saturating_sub(notice_height),
         );
+        // the first draw starts the quiet period (ID23)
+        chat.note_drawn(app.now);
         (p, opts, built)
     });
     let bottom = prompt

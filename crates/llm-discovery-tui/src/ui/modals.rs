@@ -188,6 +188,7 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     let inner_height = usize::from(rect.height.saturating_sub(2));
     let chat = app.chat.as_ref();
     let prompt = chat.and_then(|c| c.ask());
+    let mut confirm_len = 0;
     let (name, lines) = match (chat, prompt) {
         (Some(chat), Some(prompt)) => {
             // The Always question, when it is open, is shown whole here and answered here (ID12).
@@ -196,16 +197,12 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
                 ready: chat.ask_ready(app.now),
                 armed: prompt.armed(app.now),
                 read_only: chat.store_read_only(),
-                tainted: false,
+                tainted: chat.read_text_this_turn(),
             };
+            confirm_len = approval::viewer_confirm_len(&prompt.view, &opts, inner_width);
             (
                 format!("{} · {}", copy::VIEWER_TITLE, prompt.view.tool.as_str()),
-                approval::viewer_lines(
-                    &prompt.view,
-                    inner_width,
-                    styles,
-                    opts.confirm.then_some(&opts),
-                ),
+                approval::viewer_lines(&prompt.view, inner_width, styles, Some(&opts)),
             )
         }
         _ => (copy::VIEWER_TITLE.to_owned(), Vec::new()),
@@ -214,6 +211,10 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     let limit = total.saturating_sub(inner_height);
     app.modal_limit.set(limit);
     let first = app.modal_scroll.min(limit);
+    // The state accepts the Always question in the viewer only once its last row has been on screen (S28b).
+    if let Some(chat) = chat {
+        chat.note_viewer_drawn(first + inner_height >= confirm_len);
+    }
     let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
     let block = Block::bordered()
         .title(Line::styled(name, styles.title(true)))

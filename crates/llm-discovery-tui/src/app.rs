@@ -748,7 +748,14 @@ impl App {
         self.chat.as_mut().and_then(ChatState::take_ask_answer)
     }
 
-    /// The staged `/dirs` edits, once. STUB(0009): B4.
+    /// The staged `/dirs` edits, without taking them: the loop reads them for the preview (first `s`) and takes
+    /// them for the apply (second `s`) (ID24). STUB(0009): B4.
+    #[allow(dead_code)] // STUB(0009): used in I1
+    pub fn dir_edits(&self) -> &[DirEdit] {
+        &[]
+    }
+
+    /// The staged `/dirs` edits, once, for the apply only. STUB(0009): B4.
     #[allow(dead_code)] // STUB(0009): used in I1
     pub fn take_dir_edits(&mut self) -> Vec<DirEdit> {
         Vec::new()
@@ -874,11 +881,12 @@ impl App {
                     Effect::AnswerAsk
                 } else {
                     // a question that just opened is the first thing to read
-                    if self
-                        .chat
-                        .as_ref()
-                        .and_then(ChatState::ask)
-                        .is_some_and(AskPrompt::confirming)
+                    if matches!(action, Action::Insert('a' | 'A'))
+                        && self
+                            .chat
+                            .as_ref()
+                            .and_then(ChatState::ask)
+                            .is_some_and(AskPrompt::confirming)
                     {
                         self.modal_scroll = 0;
                     }

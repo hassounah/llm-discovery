@@ -58,7 +58,9 @@ pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
 fn draw_too_small(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     let mut lines = vec![Line::styled(view::TOO_SMALL, styles.warn())];
     // A prompt that is open stays open: say what Esc does, since the pane cannot show it.
-    if app.chat.as_ref().is_some_and(|c| c.ask_open()) {
+    if let Some(chat) = app.chat.as_ref().filter(|c| c.ask_open()) {
+        // nothing of the prompt is on screen: only the deny keys work until it is drawn again (ID23)
+        chat.note_hidden();
         lines.push(Line::styled(copy::TOO_SMALL_ASK, styles.warn()));
     }
     frame.render_widget(

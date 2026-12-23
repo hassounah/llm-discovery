@@ -435,12 +435,6 @@ pub fn first_run_note(refusal: Option<&WideRefusal>) -> String {
     }
 }
 
-/// The "why only This call" line of a prompt, from `WideRefusal::describe()` words.
-#[must_use]
-pub fn only_once(why: &str) -> String {
-    format!("Only \"This call\": {why}")
-}
-
 /// A model-facing or user-facing text made safe to draw, for tests and callers that hold a `&str`.
 #[must_use]
 pub fn safe(text: &str) -> SafeText {

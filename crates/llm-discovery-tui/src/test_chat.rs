@@ -587,6 +587,8 @@ mod rows {
         app.on_chat_msg(started);
         let ask = msg(&app, ChatMsg::Ask(view("a1", "c1", scopes)));
         app.on_chat_msg(ask);
+        // the prompt is on screen from its open: its quiet period starts at the first draw (ID23)
+        render(&app, &plain(), 100, 30);
         app
     }
 
@@ -623,6 +625,8 @@ mod rows {
     fn feed(chat: &mut ChatState, msg: ChatMsg, now: Instant) {
         let generation = chat.generation();
         chat.on_msg(ChatEnvelope { generation, msg }, now);
+        // a prompt that opened is drawn at once (its quiet period starts at the first draw, ID23)
+        chat.note_drawn(now);
     }
 
     fn tool_lines(chat: &ChatState) -> Vec<&crate::chat::state::ToolLine> {
@@ -1416,16 +1420,52 @@ mod rows {
         let ask = msg(&app, ChatMsg::Ask(view("a1", "c1", &ALL)));
         app.on_chat_msg(ask);
         app.chat_tick(t0 + ms(5000));
-        assert_eq!(
-            press(&mut app, 'o'),
-            Effect::None,
-            "0.1 s of quiet, not 5 s"
-        );
+        // the prompt is drawn at the tick: its quiet period starts there
+        render(&app, &plain(), 100, 30);
+        assert_eq!(press(&mut app, 'o'), Effect::None, "0 s of quiet, not 5 s");
         // a stale stamp moves nothing
         app.stamp(t0 + ms(10));
         assert_eq!(app.now, t0 + ms(5000));
         app.stamp(t0 + ms(7100));
         assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
+    }
+
+    /// S27b (ID23): the quiet period starts at the first draw. Keys typed while nothing was drawn, even with
+    /// stamps long after the open, arm nothing.
+    #[test]
+    fn s27b_the_quiet_period_starts_at_the_first_draw() {
+        let mut app = asked(100, 30, "hi");
+        let t0 = app.now;
+        let c1 = msg(&app, started("c1"));
+        app.on_chat_msg(c1);
+        let ask = msg(&app, ChatMsg::Ask(view("a1", "c1", &ALL)));
+        app.on_chat_msg(ask);
+        // a loop stall: no draw. The keys that come after it are stamped 2 s after the open.
+        app.stamp(t0 + ms(2000));
+        assert_eq!(press(&mut app, 'o'), Effect::None, "never drawn");
+        app.stamp(t0 + ms(3500));
+        assert_eq!(press(&mut app, 'o'), Effect::None, "still never drawn");
+        // the first draw, then a quiet second
+        render(&app, &plain(), 100, 30);
+        app.stamp(t0 + ms(3600));
+        assert_eq!(press(&mut app, 'o'), Effect::None, "just drawn");
+        app.stamp(t0 + ms(4700));
+        assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
+
+        // A replacement prompt starts over: it has not been drawn.
+        let mut app = with_ask(&ALL);
+        let t0 = app.now;
+        at(&mut app, t0, 3000);
+        let c = msg(&app, started("c2"));
+        app.on_chat_msg(c);
+        let ask = msg(&app, ChatMsg::Ask(view("a2", "c2", &ALL)));
+        app.on_chat_msg(ask);
+        at(&mut app, t0, 6000);
+        assert_eq!(
+            press(&mut app, 'o'),
+            Effect::None,
+            "the new prompt is undrawn"
+        );
     }
 
     // ---- B3: the prompt and the viewer ----
@@ -1450,6 +1490,8 @@ mod rows {
         app.on_chat_msg(s);
         let a = msg(&app, ChatMsg::Ask(v));
         app.on_chat_msg(a);
+        // drawn at its open: the quiet period starts at the first draw (ID23)
+        render(&app, &plain(), w, h);
         app
     }
 
@@ -1821,6 +1863,14 @@ mod rows {
         let t0 = app.now;
         screen(&app, 80, 24);
         at(&mut app, t0, 2000);
+        // the folder is cut on this prompt, so the keys wait for `v` (M4)
+        assert_eq!(press(&mut app, 'a'), Effect::None);
+        assert_eq!(app.mode, InputMode::Chat, "gated until the viewer was read");
+        press(&mut app, 'v');
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Chat);
+        let t0 = t0 + ms(2000);
+        at(&mut app, t0, 2000);
         assert_eq!(press(&mut app, 'a'), Effect::None);
         assert_eq!(
             app.mode,
@@ -1849,7 +1899,12 @@ mod rows {
         let t0 = app.now;
         screen(&app, 80, 24);
         at(&mut app, t0, 2000);
+        press(&mut app, 'v');
+        app.on_key(&code(KeyCode::Esc));
+        let t0 = t0 + ms(2000);
+        at(&mut app, t0, 2000);
         press(&mut app, 'a');
+        assert_eq!(app.mode, InputMode::Modal(Modal::AskDetails));
         app.on_key(&code(KeyCode::Esc));
         assert_eq!(app.mode, InputMode::Chat);
         assert!(!chat(&app).ask().expect("open").confirming());
@@ -1942,6 +1997,144 @@ mod rows {
         assert!(!approval::args_fit(&capped, 200, 60));
         let rows = approval::viewer_rows(&capped, 76);
         assert!(rows.iter().any(|r| r.text.contains(copy::OVER_CAP_NOTE)));
+    }
+
+    /// An ask whose Always question is taller than the viewer is: a very long folder.
+    fn endless_confirm() -> AskView {
+        let mut v = anchored();
+        v.subjects[0].covers = Some(SafeText::path(&format!("/home/u/{}", "deep/".repeat(400))));
+        v
+    }
+
+    /// S28b (ID23): the viewer scrolls, so `y` there is accepted only once the last row of the question was on
+    /// screen.
+    #[test]
+    fn s28b_in_the_viewer_y_waits_until_the_whole_question_was_on_screen() {
+        let mut app = app_with(80, 24, endless_confirm());
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        press(&mut app, 'v');
+        app.on_key(&code(KeyCode::Esc));
+        let t0 = t0 + ms(2000);
+        at(&mut app, t0, 2000);
+        press(&mut app, 'a');
+        assert_eq!(app.mode, InputMode::Modal(Modal::AskDetails));
+        let top = screen(&app, 80, 24);
+        assert!(
+            !top.contains("Press y to confirm"),
+            "the end is below: {top}"
+        );
+        at(&mut app, t0, 4000);
+        assert_eq!(
+            press(&mut app, 'y'),
+            Effect::None,
+            "not scrolled to the end"
+        );
+        assert_eq!(answer(&mut app), None);
+        // scroll to the end, draw, wait a quiet second: now it is accepted
+        app.on_key(&code(KeyCode::PageDown));
+        for _ in 0..4 {
+            app.on_key(&code(KeyCode::PageDown));
+        }
+        let end = screen(&app, 80, 24);
+        assert!(end.contains("Press y to confirm"), "{end}");
+        at(&mut app, t0, 4500);
+        assert_eq!(
+            press(&mut app, 'y'),
+            Effect::None,
+            "the quiet second after the keys"
+        );
+        at(&mut app, t0, 6500);
+        assert_eq!(press(&mut app, 'y'), Effect::AnswerAsk);
+        assert_eq!(
+            answer(&mut app),
+            Some((AskId("a1".into()), AskAnswer::Scope(Scope::Always)))
+        );
+    }
+
+    /// ID23 (4, 5): while the too-small screen is up over an ask, only the deny keys work, even after `v`, and
+    /// the keys work again once the prompt is drawn.
+    #[test]
+    fn fx_id23_too_small_leaves_only_the_deny_keys() {
+        let mut app = app_with(100, 30, view("a1", "c1", &ALL));
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        press(&mut app, 'v');
+        app.on_key(&code(KeyCode::Esc));
+        let t0 = t0 + ms(2000);
+        at(&mut app, t0, 2000);
+        app.resize(20, 6);
+        let small = screen(&app, 20, 6);
+        assert!(small.contains("too small") || !small.is_empty(), "{small}");
+        at(&mut app, t0, 4000);
+        assert_eq!(press(&mut app, 'o'), Effect::None, "too small");
+        assert_eq!(press(&mut app, 't'), Effect::None);
+        assert!(chat(&app).ask_open());
+        // drawn again at a usable size: the keys come back after a quiet second
+        app.resize(100, 30);
+        screen(&app, 100, 30);
+        at(&mut app, t0, 6000);
+        assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
+
+        // `n` works while it is too small
+        let mut app = app_with(100, 30, view("a1", "c1", &ALL));
+        app.resize(20, 6);
+        screen(&app, 20, 6);
+        assert_eq!(press(&mut app, 'n'), Effect::AnswerAsk);
+    }
+
+    /// M4 and over_cap: a Normal ask is gated when its folder is cut or its arguments were cut at the cap,
+    /// and `v` opens the gate.
+    #[test]
+    fn fx_m4_a_normal_ask_is_gated_when_its_folder_or_arguments_are_cut() {
+        for cut in [false, true] {
+            let mut v = if cut { endless_confirm() } else { anchored() };
+            v.severity = Some(AskSeverity::Normal);
+            let mut app = app_with(80, 24, v);
+            let t0 = app.now;
+            at(&mut app, t0, 2000);
+            let fits = !cut;
+            assert_eq!(
+                press(&mut app, 'o') == Effect::AnswerAsk,
+                fits,
+                "cut: {cut}"
+            );
+        }
+        let mut v = anchored();
+        v.severity = Some(AskSeverity::Normal);
+        v.over_cap = true;
+        let mut app = app_with(100, 30, v);
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        assert_eq!(press(&mut app, 'o'), Effect::None, "over the cap");
+        press(&mut app, 'v');
+        app.on_key(&code(KeyCode::Esc));
+        let t0 = t0 + ms(2000);
+        at(&mut app, t0, 2000);
+        assert_eq!(
+            press(&mut app, 'o'),
+            Effect::AnswerAsk,
+            "read in the viewer"
+        );
+    }
+
+    /// M5: the viewer shows what the prompt shows: the taint line and the read-only words.
+    #[test]
+    fn fx_m5_the_viewer_shows_the_taint_line_and_the_read_only_words() {
+        let mut v = anchored();
+        v.tainted = true;
+        let mut app = app_with(100, 30, v);
+        app.chat
+            .as_mut()
+            .expect("chat")
+            .set_store_read_only(Some("no config folder"));
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        screen(&app, 100, 30);
+        press(&mut app, 'v');
+        let s = screen(&app, 100, 30);
+        assert!(s.contains(copy::TAINT_LINE), "{s}");
+        assert!(s.contains(copy::ALWAYS_THIS_SESSION_ONLY), "{s}");
     }
 
     #[test]
