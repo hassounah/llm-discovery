@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 use super::agent_events::{self, Ctx};
 use super::task::RawEvent;
+use super::tools::ToolsHub;
 use super::{ChatBackend, ChatHandle, Conversation, Rebound, TurnRequest};
 
 /// The cap on one streamed reply, smaller than the library's default: a pane has no use for 32 MiB.
@@ -49,6 +50,9 @@ pub struct AgentBackend {
     insecure: bool,
     ca_file: Option<PathBuf>,
     context_length: Option<u64>,
+    /// The process's file tools, or `None` with `--no-tools` or when no folder can anchor them.
+    #[allow(dead_code)] // STUB(0009): used in A3
+    tools: Option<Arc<ToolsHub>>,
     #[cfg(test)]
     models: Option<ModelFactory>,
 }
@@ -66,13 +70,20 @@ impl std::fmt::Debug for AgentBackend {
 impl AgentBackend {
     /// A backend. `insecure` is `--insecure`: it accepts an invalid certificate only for a record whose
     /// scan did not verify one. `ca_file` is `--ca-file`. `context_length` is `--context-length`: the
-    /// model's window in tokens, for a server that does not report it (D129).
+    /// model's window in tokens, for a server that does not report it (D129). `tools` is the process's one
+    /// file-tools hub (PB-L5).
     #[must_use]
-    pub fn new(insecure: bool, ca_file: Option<PathBuf>, context_length: Option<u64>) -> Self {
+    pub fn new(
+        insecure: bool,
+        ca_file: Option<PathBuf>,
+        context_length: Option<u64>,
+        tools: Option<Arc<ToolsHub>>,
+    ) -> Self {
         Self {
             insecure,
             ca_file,
             context_length,
+            tools,
             #[cfg(test)]
             models: None,
         }

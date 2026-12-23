@@ -1,0 +1,939 @@
+//! The rows of A2 (TRD §8.3): the hub, the approver, the sink and the checks of the command line.
+
+use std::fs::{self, File};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::time::Duration;
+
+use futures_util::FutureExt;
+use llm_discovery_agent::fs_sandbox::Access;
+use llm_discovery_agent::fs_tools::{AllowListPolicy, WideRefusal, dir_key};
+use llm_discovery_agent::testing::turn_context;
+use llm_discovery_agent::{
+    ApprovalId, ApprovalRequest, Approver, GrantKey, SubjectAction, SubjectKind, ToolCall,
+    ToolPolicy, ToolSpec, TurnId, Verdict,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::*;
+use crate::test_support::eligible_tmp;
+
+/// A work area under a folder where a wide grant is possible: the working folder, a home, the config and
+/// cache folders (not made), and a few folders to allow.
+struct Rig {
+    _tmp: TempDir,
+    root: PathBuf,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let tmp = eligible_tmp();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["proj/src", "home", "work/sub", "docs", "other"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("proj/src/a.rs"), "a").unwrap();
+        fs::write(root.join("proj/f.txt"), "f").unwrap();
+        Self { _tmp: tmp, root }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn cfg(&self) -> PathBuf {
+        self.p("cfg")
+    }
+
+    fn input(&self) -> HubInput {
+        HubInput {
+            cwd: self.p("proj"),
+            cli: CliDirs::default(),
+            home: Some(self.p("home")),
+            config_dir: Some(self.cfg()),
+            cache_dir: Some(self.p("cache")),
+        }
+    }
+
+    fn input_with(&self, rw: &[&str], ro: &[&str]) -> HubInput {
+        let mut input = self.input();
+        let rw: Vec<PathBuf> = rw.iter().map(|d| self.p(d)).collect();
+        let ro: Vec<PathBuf> = ro.iter().map(|d| self.p(d)).collect();
+        input.cli = validate_with(&input, &rw, &ro).unwrap();
+        input
+    }
+
+    fn hub(&self) -> Arc<ToolsHub> {
+        ToolsHub::build(self.input()).expect("a hub")
+    }
+
+    /// A config folder the way the app makes it, with `entries` as the saved rows.
+    fn saved(&self, entries: &Value) {
+        fs::create_dir_all(self.cfg()).unwrap();
+        fs::set_permissions(self.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        let file = self.cfg().join(crate::config::FILE);
+        let doc = json!({"version": 1, "entries": entries});
+        fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn file(&self) -> Option<Value> {
+        let bytes = fs::read(self.cfg().join(crate::config::FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn file_paths(&self) -> Vec<(String, String)> {
+        let Some(doc) = self.file() else {
+            return Vec::new();
+        };
+        doc["entries"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| {
+                        (
+                            r["path"].as_str().unwrap_or("").to_owned(),
+                            r["mode"].as_str().unwrap_or("").to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn assert_eligible(hub: &ToolsHub, dir: &Path) {
+    assert!(
+        wide_grant_eligible(&hub.access().sandbox(), dir),
+        "the rig's folder must be eligible"
+    );
+}
+
+/// An Always grant for `dir`, as the library would hand the sink.
+fn always(dir: &Path, action: SubjectAction) -> Grant {
+    scoped(dir, action, GrantScope::Always)
+}
+
+fn scoped(dir: &Path, action: SubjectAction, scope: GrantScope) -> Grant {
+    let dir = CanonicalDir::new(dir).unwrap();
+    Grant::seed(
+        dir_key(&dir),
+        action,
+        scope,
+        dir.display(),
+        SubjectKind::Path,
+    )
+}
+
+fn entries_of(hub: &ToolsHub) -> Vec<(PathBuf, Access)> {
+    hub.access()
+        .sandbox()
+        .entries()
+        .iter()
+        .map(|e| (PathBuf::from(e.dir().display()), e.access()))
+        .collect()
+}
+
+fn spec_of(name: &str) -> ToolSpec {
+    ToolSpec::new(name, "test", json!({"type": "object"}))
+}
+
+/// The policy's verdict for a `read_file` of `path`.
+async fn read_verdict(hub: &ToolsHub, path: &Path) -> Verdict {
+    let policy = AllowListPolicy::new(hub.access().clone());
+    let call = ToolCall::new("c1", "read_file", json!({"path": path.to_str().unwrap()}));
+    let cx = turn_context(());
+    ToolPolicy::<()>::check(&policy, &call, &spec_of("read_file"), &cx).await
+}
+
+fn request() -> ApprovalRequest {
+    ApprovalRequest::new(
+        TurnId::generate(),
+        ToolCall::new("c1", "read_file", json!({"path": "x"})),
+        spec_of("read_file"),
+        "test",
+    )
+}
+
+mod rows {
+    use super::*;
+
+    // ---- hub rows ----
+
+    /// T01: the flags give read-write and read-only entries in an eligible folder; the launch folder is never one.
+    #[test]
+    fn t01_flags_become_entries_and_the_launch_folder_is_not_one() {
+        let rig = Rig::new();
+        let input = rig.input_with(&["work"], &["docs"]);
+        assert_eq!(
+            input.cli.rows,
+            vec![
+                (rig.p("work"), GrantAction::Write),
+                (rig.p("docs"), GrantAction::Read)
+            ]
+        );
+        let hub = ToolsHub::build(input).unwrap();
+        assert_eligible(&hub, &rig.p("work"));
+        let entries = entries_of(&hub);
+        assert!(
+            entries.contains(&(rig.p("work"), Access::ReadWrite)),
+            "{entries:?}"
+        );
+        assert!(
+            entries.contains(&(rig.p("docs"), Access::Read)),
+            "{entries:?}"
+        );
+        assert!(!entries.iter().any(|(p, _)| *p == rig.p("proj")));
+        assert_eq!(hub.anchor().display(), rig.p("proj").to_str().unwrap());
+
+        // the same folder twice: the widest, and one note
+        let both = rig.input_with(&["work"], &["work"]);
+        assert_eq!(both.cli.rows, vec![(rig.p("work"), GrantAction::Write)]);
+        assert_eq!(both.cli.merged.len(), 1);
+        assert!(both.cli.merged[0].contains(rig.p("work").to_str().unwrap()));
+        let hub = ToolsHub::build(both).unwrap();
+        assert!(
+            hub.take_notes()
+                .iter()
+                .any(|n| n.contains("read and write"))
+        );
+    }
+
+    /// T02: an empty list is valid; a read in the working folder asks; a folder that cannot carry a wide grant
+    /// offers `Once` only; started in home, a folder inside it names its own folder with every scope.
+    #[tokio::test]
+    async fn t02_an_empty_list_asks_and_never_always_folders_offer_once_only() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        assert!(entries_of(&hub).is_empty());
+        let got = read_verdict(&hub, &rig.p("proj/f.txt")).await;
+        let Verdict::Ask {
+            detail: Some(detail),
+            ..
+        } = &got
+        else {
+            panic!("expected an ask, got {got:?}");
+        };
+        assert!(detail.scopes().contains(&GrantScope::Always));
+
+        // a file directly in home: its own folder is never-always
+        fs::write(rig.p("home/h.txt"), "h").unwrap();
+        let got = read_verdict(&hub, &rig.p("home/h.txt")).await;
+        let Verdict::Ask {
+            detail: Some(detail),
+            ..
+        } = &got
+        else {
+            panic!("expected an ask, got {got:?}");
+        };
+        assert_eq!(detail.scopes(), [GrantScope::Once]);
+
+        // started in home: a file in an eligible folder inside it
+        fs::create_dir_all(rig.p("home/proj/x")).unwrap();
+        fs::write(rig.p("home/proj/x.txt"), "x").unwrap();
+        let mut input = rig.input();
+        input.cwd = rig.p("home");
+        let hub = ToolsHub::build(input).unwrap();
+        let got = read_verdict(&hub, &rig.p("home/proj/x.txt")).await;
+        let Verdict::Ask {
+            detail: Some(detail),
+            ..
+        } = &got
+        else {
+            panic!("expected an ask, got {got:?}");
+        };
+        let own = CanonicalDir::new(rig.p("home/proj")).unwrap();
+        assert_eq!(detail.subjects()[0].key(), &dir_key(&own));
+        assert_eq!(detail.scopes().len(), 4);
+    }
+
+    /// T03: the texts of the checks, per refusal, a missing folder and a file; an unreadable working folder with
+    /// no flags turns tools off; with a flag the flag's folder is the anchor.
+    #[test]
+    fn t03_the_checks_and_the_anchor_fallbacks() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.cfg()).unwrap();
+        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        let input = rig.input();
+        let check = |arg: &Path| validate_with(&input, &[arg.to_path_buf()], &[]).unwrap_err();
+
+        let home = rig.p("home");
+        let text = check(&home);
+        assert!(text.starts_with("--allow-dir:"), "{text}");
+        assert!(text.contains("home folder"), "{text}");
+
+        let missing = rig.p("nope");
+        assert_eq!(
+            check(&missing),
+            copy::cli_missing(missing.to_str().unwrap())
+        );
+        let file = rig.p("proj/f.txt");
+        assert_eq!(check(&file), copy::cli_not_a_folder(file.to_str().unwrap()));
+        let root = Path::new("/");
+        assert!(check(root).contains("cannot be allowed as a whole"));
+
+        // PS-L4: the config folder and the cache folder are refused, even before the cache folder exists
+        let cfg = rig.cfg();
+        assert!(check(&cfg).contains("cannot be allowed as a whole"));
+        fs::create_dir_all(rig.p("cache")).unwrap();
+        assert!(check(&rig.p("cache")).contains("cannot be allowed as a whole"));
+
+        // the refusal texts are the library's words
+        let sandbox = validation_sandbox(
+            CanonicalDir::new(rig.p("proj")).unwrap(),
+            input.home.clone(),
+            input.config_dir.clone(),
+            input.cache_dir.clone(),
+        )
+        .unwrap();
+        let why = wide_grant_refusal(&sandbox, &home).unwrap();
+        assert!(matches!(why, WideRefusal::Home));
+        assert_eq!(
+            check(&home),
+            copy::cli_refused(home.to_str().unwrap(), &why)
+        );
+
+        // an unreadable working folder
+        let mut gone = rig.input();
+        gone.cwd = rig.p("gone");
+        assert!(ToolsHub::build(gone.clone()).is_none());
+        gone.cli = validate_with(&gone, &[rig.p("work")], &[]).unwrap();
+        let hub = ToolsHub::build(gone).unwrap();
+        assert_eq!(hub.anchor().display(), rig.p("work").to_str().unwrap());
+    }
+
+    /// T04: the config and cache folders are protected, including before the config folder exists.
+    #[test]
+    fn t04_config_and_cache_are_protected_before_they_exist() {
+        let rig = Rig::new();
+        assert!(!rig.cfg().exists());
+        let hub = rig.hub();
+        let sandbox = hub.access().sandbox();
+        for dir in [rig.cfg(), rig.p("cache")] {
+            for name in [crate::config::FILE, "hints.json"] {
+                let target = dir.join(name);
+                assert!(
+                    sandbox
+                        .check(target.to_str().unwrap(), Access::Read)
+                        .is_err(),
+                    "{}",
+                    target.display()
+                );
+            }
+        }
+    }
+
+    // ---- approver and book ----
+
+    fn answer_of(scope: Scope) -> AskAnswer {
+        AskAnswer::Scope(scope)
+    }
+
+    /// T05: `decide` parks in its body, before the future is polled; answering `Once` approves.
+    #[tokio::test]
+    async fn t05_decide_parks_before_it_is_polled() {
+        let book = AskBook::new();
+        let approver = TuiApprover::new(Arc::clone(&book));
+        let cx = turn_context(());
+        let req = request();
+        let id = req.approval_id.as_str().to_owned();
+        let fut = approver.decide(req, &cx);
+        assert_eq!(book.len(), 1, "the slot exists before the first poll");
+        book.answer(&id, answer_of(Scope::Once));
+        assert_eq!(fut.await, ApprovalDecision::approve());
+        assert!(book.is_empty());
+    }
+
+    /// T06: every scope maps to its decision; a Session grant writes nothing.
+    #[tokio::test]
+    async fn t06_scopes_map_to_decisions_and_session_writes_nothing() {
+        assert_eq!(
+            decision_of(answer_of(Scope::Once)),
+            ApprovalDecision::approve()
+        );
+        for (scope, theirs) in [
+            (Scope::Turn, GrantScope::Turn),
+            (Scope::Session, GrantScope::Session),
+            (Scope::Always, GrantScope::Always),
+        ] {
+            assert_eq!(
+                decision_of(answer_of(scope)),
+                ApprovalDecision::approve_for(theirs)
+            );
+        }
+        assert_eq!(
+            decision_of(AskAnswer::Deny),
+            ApprovalDecision::deny(copy::DENY_DECLINED)
+        );
+        assert_eq!(
+            decision_of(AskAnswer::DenyAndStop),
+            ApprovalDecision::deny(copy::DENY_DECLINED)
+        );
+        let rig = Rig::new();
+        let sink = TuiSink::new(rig.hub());
+        let grant = scoped(&rig.p("work"), SubjectAction::Write, GrantScope::Session);
+        sink.save_grant(grant).await.unwrap();
+        assert!(!rig.cfg().exists(), "nothing was written");
+    }
+
+    /// T07: a closed book denies at once with the closed text.
+    #[tokio::test]
+    async fn t07_a_closed_book_denies_at_once() {
+        let book = AskBook::new();
+        book.close();
+        let approver = TuiApprover::new(Arc::clone(&book));
+        let cx = turn_context(());
+        let decision = approver.decide(request(), &cx).now_or_never();
+        assert_eq!(decision, Some(ApprovalDecision::deny(copy::DENY_CLOSED)));
+        assert!(book.is_empty());
+        // closing a book with a parked ask denies it
+        let open = AskBook::new();
+        let approver = TuiApprover::new(Arc::clone(&open));
+        let fut = approver.decide(request(), &cx);
+        open.close();
+        assert_eq!(fut.await, ApprovalDecision::deny(copy::DENY_CLOSED));
+    }
+
+    /// T19: an answer that came first is kept (at most 4) and `decide` returns at once; a closed book ignores one.
+    #[tokio::test]
+    async fn t19_early_answers_are_kept_four_at_a_time() {
+        let book = AskBook::new();
+        let approver = TuiApprover::new(Arc::clone(&book));
+        let cx = turn_context(());
+        let req = request();
+        book.answer(req.approval_id.as_str(), answer_of(Scope::Session));
+        let decision = approver.decide(req, &cx).now_or_never();
+        assert_eq!(
+            decision,
+            Some(ApprovalDecision::approve_for(GrantScope::Session))
+        );
+
+        let ids: Vec<String> = (0..5).map(|_| ApprovalId::generate().to_string()).collect();
+        for id in &ids {
+            book.answer(id, AskAnswer::Deny);
+        }
+        assert_eq!(book.len(), 4, "only 4 are kept");
+        // the oldest went first: its ask parks instead of returning
+        let early_id = ids[0].clone();
+        assert!(book.park(&early_id).is_waiting());
+        book.close();
+        book.answer("ap_late", AskAnswer::Deny);
+        assert!(book.is_empty());
+    }
+
+    /// The approver's future, dropped, removes its slot.
+    #[tokio::test]
+    async fn a_dropped_decide_removes_its_slot() {
+        let book = AskBook::new();
+        let approver = TuiApprover::new(Arc::clone(&book));
+        let cx = turn_context(());
+        let fut = approver.decide(request(), &cx);
+        assert_eq!(book.len(), 1);
+        drop(fut);
+        assert!(book.is_empty());
+    }
+
+    // ---- sink ----
+
+    /// T09: Always makes a live entry and a file row; a second hub from the same file reads with no ask.
+    #[tokio::test]
+    async fn t09_always_gives_an_entry_and_a_row() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        assert_eligible(&hub, &rig.p("work"));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        sink.save_grant(always(&rig.p("work"), SubjectAction::Write))
+            .await
+            .unwrap();
+        assert!(entries_of(&hub).contains(&(rig.p("work"), Access::ReadWrite)));
+        assert_eq!(
+            rig.file_paths(),
+            vec![(
+                rig.p("work").to_str().unwrap().to_owned(),
+                "read_write".to_owned()
+            )]
+        );
+        fs::write(rig.p("work/n.txt"), "n").unwrap();
+        // the next process: the saved row is live and a read in it asks nothing
+        let next = rig.hub();
+        let got = read_verdict(&next, &rig.p("work/n.txt")).await;
+        assert!(matches!(got, Verdict::Allow), "{got:?}");
+    }
+
+    /// T10: with a store that cannot be written, an Always grant is refused and no entry appears.
+    #[tokio::test]
+    async fn t10_a_read_only_store_saves_nothing_and_adds_no_entry() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.cfg()).unwrap();
+        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        let file = rig.cfg().join(crate::config::FILE);
+        fs::write(&file, br#"{"version":9,"entries":[]}"#).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::read(&file).unwrap();
+        let hub = rig.hub();
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let err = sink
+            .save_grant(always(&rig.p("work"), SubjectAction::Write))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(StoreError::ReadOnly.reason()),
+            "{err}"
+        );
+        assert!(entries_of(&hub).is_empty());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    /// T11: an Always grant that is not a folder grant is refused.
+    #[tokio::test]
+    async fn t11_an_always_grant_of_another_kind_is_refused() {
+        let rig = Rig::new();
+        let sink = TuiSink::new(rig.hub());
+        let identity = GrantKey::new("other", "thing", "x").unwrap();
+        let grant = Grant::seed(
+            identity,
+            SubjectAction::Read,
+            GrantScope::Always,
+            "x",
+            SubjectKind::Path,
+        );
+        let err = sink.save_grant(grant).await.unwrap_err();
+        assert!(err.to_string().contains(SAVE_NOT_A_FOLDER), "{err}");
+        assert!(!rig.cfg().exists());
+    }
+
+    /// T12: a revoke changes neither the file nor the live entries.
+    #[tokio::test]
+    async fn t12_a_revoke_changes_nothing() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let grant = always(&rig.p("work"), SubjectAction::Write);
+        sink.save_grant(grant.clone()).await.unwrap();
+        let file = fs::read(rig.cfg().join(crate::config::FILE)).unwrap();
+        let live = entries_of(&hub);
+        sink.revoke_grant(&grant).await.unwrap();
+        assert_eq!(fs::read(rig.cfg().join(crate::config::FILE)).unwrap(), file);
+        assert_eq!(entries_of(&hub), live);
+    }
+
+    /// Holds the store's lock file from the test, so a save's blocking step waits for it.
+    fn hold_store_lock(rig: &Rig) -> File {
+        fs::create_dir_all(rig.cfg()).unwrap();
+        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(rig.cfg().join(crate::config::LOCK_FILE))
+            .unwrap();
+        fs::set_permissions(
+            rig.cfg().join(crate::config::LOCK_FILE),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        file.lock().unwrap();
+        file
+    }
+
+    /// T17: the save future is dropped while its blocking step waits: no live entry, the file is not written.
+    #[tokio::test]
+    async fn t17_a_dropped_save_leaves_no_entry_and_no_row() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        assert_eligible(&hub, &rig.p("work"));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let held = hold_store_lock(&rig);
+        let grant = always(&rig.p("work"), SubjectAction::Write);
+        // the blocking step is stuck on the lock when the timeout drops the save (the turn's cancel)
+        let timed = tokio::time::timeout(Duration::from_millis(150), sink.save_grant(grant)).await;
+        assert!(timed.is_err(), "the save was waiting");
+        drop(held);
+        // the blocking step gets the lock now and must skip the write
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if hub.state.try_lock().is_ok() {
+                break;
+            }
+        }
+        assert!(entries_of(&hub).is_empty());
+        assert!(rig.file_paths().is_empty(), "{:?}", rig.file());
+        let leftovers: Vec<_> = fs::read_dir(rig.cfg())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".allowed-dirs."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// T18: the sink's time budget runs out while the blocking step waits for the op lock: the same drop, the same
+    /// result. (The paused clock of the plan needs tokio's `test-util`, which the manifest does not enable yet;
+    /// a short real timeout drops the future the same way.)
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the test holds the op lock on purpose, to stall the save
+    async fn t18_a_budget_that_runs_out_leaves_no_entry_and_no_row() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        assert_eligible(&hub, &rig.p("work"));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let op_lock = locked(&hub.state);
+        let grant = always(&rig.p("work"), SubjectAction::Write);
+        let budget = Duration::from_millis(150);
+        let timed = tokio::time::timeout(budget, sink.save_grant(grant)).await;
+        assert!(timed.is_err(), "the save was waiting for the op lock");
+        drop(op_lock);
+        // the blocking step takes the lock now and must skip the write
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if rig.cfg().join(crate::config::LOCK_FILE).exists() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(entries_of(&hub).is_empty());
+        assert!(rig.file_paths().is_empty(), "{:?}", rig.file());
+    }
+
+    /// T20: a save in flight for X while X is removed in `/dirs`: the tail refuses, X is not live, the file has no X.
+    #[tokio::test]
+    async fn t20_a_removal_between_the_write_and_the_tail_refuses_the_save() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let me = Arc::clone(&hub);
+        let x = rig.p("work");
+        let edit = DirEdit {
+            path: x.clone(),
+            change: DirChange::Remove,
+        };
+        *locked(&hub.after_store) =
+            Some(Arc::new(move || me.fence_now(std::slice::from_ref(&edit))));
+        let err = sink
+            .save_grant(always(&x, SubjectAction::Write))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(SAVE_EDITED), "{err}");
+        finish_compensations(&hub).await;
+        assert!(entries_of(&hub).is_empty());
+        assert!(rig.file_paths().is_empty(), "{:?}", rig.file());
+    }
+
+    async fn finish_compensations(hub: &ToolsHub) {
+        let handles: Vec<_> = locked(&hub.compensations).drain(..).collect();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
+
+    /// T20b-i: a fence that lands before the save's blocking step refuses the folder, its parent and its child;
+    /// an unrelated sibling goes through; a downgrade refuses `read_write` only; a save that starts later goes through.
+    #[test]
+    fn t20b_i_related_tombstones_refuse_a_save_that_started_earlier() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let x = rig.p("work");
+        let sub = rig.p("work/sub");
+        let parent = rig.root.clone();
+        let sibling = rig.p("docs");
+        let flag = AtomicBool::new(false);
+        let start = hub.epoch();
+        hub.fence_now(&[DirEdit {
+            path: x.clone(),
+            change: DirChange::Remove,
+        }]);
+        for (folder, why) in [(&x, "the folder"), (&sub, "below"), (&parent, "above")] {
+            let err = hub
+                .save_blocking(folder, Access::Read, start, &flag)
+                .err()
+                .unwrap_or_else(|| panic!("{why} must be refused"));
+            assert!(
+                matches!(err, SaveError::Edited | SaveError::NotEligible),
+                "{why}: {err:?}"
+            );
+        }
+        assert!(matches!(
+            hub.save_blocking(&sub, Access::Read, start, &flag).err(),
+            Some(SaveError::Edited)
+        ));
+        assert!(matches!(
+            hub.save_blocking(&x, Access::ReadWrite, start, &flag).err(),
+            Some(SaveError::Edited)
+        ));
+        assert!(rig.file_paths().is_empty());
+        // an unrelated sibling goes through
+        assert!(
+            hub.save_blocking(&sibling, Access::Read, start, &flag)
+                .is_ok()
+        );
+        // a save that starts after the removal goes through (a new approval)
+        let later = hub.epoch();
+        assert!(
+            hub.save_blocking(&sub, Access::ReadWrite, later, &flag)
+                .is_ok()
+        );
+
+        // a downgrade tombstone: a read save goes through, a read_write save does not
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let start = hub.epoch();
+        hub.fence_now(&[DirEdit {
+            path: rig.p("work"),
+            change: DirChange::SetMode(GrantAction::Read),
+        }]);
+        assert!(matches!(
+            hub.save_blocking(&rig.p("work/sub"), Access::ReadWrite, start, &flag)
+                .err(),
+            Some(SaveError::Edited)
+        ));
+        assert!(
+            hub.save_blocking(&rig.p("work/sub"), Access::Read, start, &flag)
+                .is_ok()
+        );
+    }
+
+    /// T20b-ii: the fence lands between the write and the tail: the tail refuses and the compensating op puts the
+    /// row back. A parent row that was new is gone; an existing one has its old mode; a failing compensation
+    /// leaves a note.
+    #[tokio::test]
+    async fn t20b_ii_the_compensating_op_restores_the_row() {
+        // a new row is gone again
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let me = Arc::clone(&hub);
+        let edit = DirEdit {
+            path: rig.p("work"),
+            change: DirChange::Remove,
+        };
+        *locked(&hub.after_store) =
+            Some(Arc::new(move || me.fence_now(std::slice::from_ref(&edit))));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let parent = rig.p("work");
+        sink.save_grant(always(&parent, SubjectAction::Read))
+            .await
+            .unwrap_err();
+        finish_compensations(&hub).await;
+        assert!(rig.file_paths().is_empty(), "{:?}", rig.file());
+        assert!(entries_of(&hub).is_empty());
+
+        // an existing row has its old mode back
+        let rig = Rig::new();
+        rig.saved(&json!([{"path": rig.p("work").to_str().unwrap(), "mode": "read"}]));
+        let hub = rig.hub();
+        let me = Arc::clone(&hub);
+        let edit = DirEdit {
+            path: rig.p("work"),
+            change: DirChange::SetMode(GrantAction::Read),
+        };
+        *locked(&hub.after_store) =
+            Some(Arc::new(move || me.fence_now(std::slice::from_ref(&edit))));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        sink.save_grant(always(&rig.p("work"), SubjectAction::Write))
+            .await
+            .unwrap_err();
+        finish_compensations(&hub).await;
+        assert_eq!(
+            rig.file_paths(),
+            vec![(
+                rig.p("work").to_str().unwrap().to_owned(),
+                "read".to_owned()
+            )]
+        );
+
+        // a compensation that fails leaves the residual note
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let me = Arc::clone(&hub);
+        let cfg = rig.cfg();
+        let edit = DirEdit {
+            path: rig.p("work"),
+            change: DirChange::Remove,
+        };
+        *locked(&hub.after_store) = Some(Arc::new(move || {
+            me.fence_now(std::slice::from_ref(&edit));
+            fs::set_permissions(&cfg, fs::Permissions::from_mode(0o500)).unwrap();
+        }));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        sink.save_grant(always(&rig.p("work"), SubjectAction::Write))
+            .await
+            .unwrap_err();
+        finish_compensations(&hub).await;
+        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        let notes = hub.take_notes();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(copy::status_tag(DirStatus::ActiveAtNextStart))),
+            "{notes:?}"
+        );
+    }
+
+    /// T21: concurrent Read and ReadWrite saves of one folder end ReadWrite, live and in the file.
+    #[tokio::test]
+    async fn t21_concurrent_saves_never_downgrade() {
+        for order in 0..2 {
+            let rig = Rig::new();
+            let hub = rig.hub();
+            let sink = TuiSink::new(Arc::clone(&hub));
+            let read = sink.save_grant(always(&rig.p("work"), SubjectAction::Read));
+            let write = sink.save_grant(always(&rig.p("work"), SubjectAction::Write));
+            let (a, b) = if order == 0 {
+                tokio::join!(read, write)
+            } else {
+                let (b, a) = tokio::join!(write, read);
+                (a, b)
+            };
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(entries_of(&hub), vec![(rig.p("work"), Access::ReadWrite)]);
+            assert_eq!(
+                rig.file_paths(),
+                vec![(
+                    rig.p("work").to_str().unwrap().to_owned(),
+                    "read_write".to_owned()
+                )]
+            );
+        }
+    }
+
+    /// T22: a grant whose path is not the folder's canonical form is refused: no entry, no row.
+    #[tokio::test]
+    async fn t22_a_path_that_is_not_canonical_is_refused() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        symlink(rig.p("work"), rig.p("lnk")).unwrap();
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let identity = GrantKey::new("fs", "dir", rig.p("lnk").to_str().unwrap()).unwrap();
+        let grant = Grant::seed(
+            identity,
+            SubjectAction::Write,
+            GrantScope::Always,
+            rig.p("lnk").to_str().unwrap(),
+            SubjectKind::Path,
+        );
+        let err = sink.save_grant(grant).await.unwrap_err();
+        assert!(err.to_string().contains(SAVE_CHANGED), "{err}");
+        assert!(entries_of(&hub).is_empty());
+        assert!(rig.file_paths().is_empty());
+    }
+
+    /// H08: a folder swapped for a link out of the allowed area is not the folder that was approved.
+    #[test]
+    fn h08_a_swapped_folder_is_not_the_approved_one() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.p("proj/a")).unwrap();
+        fs::write(rig.p("proj/a/notes.md"), "n").unwrap();
+        let hub = rig.hub();
+        let sandbox = hub.access().sandbox();
+        let approved = sandbox
+            .check("a/notes.md", Access::Read)
+            .unwrap()
+            .dir()
+            .display()
+            .to_owned();
+        fs::remove_dir_all(rig.p("proj/a")).unwrap();
+        symlink("/etc", rig.p("proj/a")).unwrap();
+        match sandbox.check("a/notes.md", Access::Read) {
+            Err(_) => {}
+            Ok(now) => {
+                assert_ne!(now.dir().display(), approved);
+                assert!(wide_grant_refusal(&sandbox, now.dir().path()).is_some());
+            }
+        }
+    }
+
+    /// H08b: a prompt open, the folder swapped for a link to another eligible folder, the answer Always: no entry,
+    /// no row, a refusal.
+    #[tokio::test]
+    async fn h08b_a_swap_before_an_always_answer_saves_nothing() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        fs::create_dir_all(rig.p("proj/a")).unwrap();
+        let approved = rig.p("proj/a");
+        let grant = always(&approved, SubjectAction::Write);
+        fs::remove_dir_all(&approved).unwrap();
+        symlink(rig.p("other"), &approved).unwrap();
+        assert_eligible(&hub, &rig.p("other"));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let err = sink.save_grant(grant).await.unwrap_err();
+        assert!(err.to_string().contains(SAVE_CHANGED), "{err}");
+        assert!(entries_of(&hub).is_empty());
+        assert!(rig.file_paths().is_empty());
+    }
+
+    /// H11: a hand-edited file that lists `/`, home and `/etc` gives inactive rows; the sink refuses home.
+    #[tokio::test]
+    async fn h11_a_hand_edited_file_gives_inactive_rows() {
+        let rig = Rig::new();
+        let home = rig.p("home");
+        rig.saved(&json!([
+            {"path": "/", "mode": "read"},
+            {"path": home.to_str().unwrap(), "mode": "read_write"},
+            {"path": "/etc", "mode": "read"},
+            {"path": rig.p("docs").to_str().unwrap(), "mode": "read"},
+        ]));
+        let hub = rig.hub();
+        let rows = hub.rows();
+        let status = |p: &Path| rows.iter().find(|r| r.path == p).map(|r| r.status);
+        assert_eq!(status(Path::new("/")), Some(RowStatus::Refused));
+        assert_eq!(status(&home), Some(RowStatus::Refused));
+        assert_eq!(status(Path::new("/etc")), Some(RowStatus::Refused));
+        assert_eq!(status(&rig.p("docs")), Some(RowStatus::Active));
+        let live = entries_of(&hub);
+        assert_eq!(live, vec![(rig.p("docs"), Access::Read)]);
+        let sandbox = hub.access().sandbox();
+        assert!(matches!(
+            wide_grant_refusal(&sandbox, &home),
+            Some(WideRefusal::Home)
+        ));
+        let sink = TuiSink::new(Arc::clone(&hub));
+        let err = sink
+            .save_grant(always(&home, SubjectAction::Write))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(SAVE_NOT_ELIGIBLE), "{err}");
+    }
+
+    // ---- the apply gate ----
+
+    /// The guard clears the flag on every path: a drop, an error return and an aborted task (PB-H5).
+    #[tokio::test]
+    async fn the_apply_guard_drops_on_every_path() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let guard = hub.begin_apply().expect("the first guard");
+        assert!(hub.applying());
+        assert!(hub.begin_apply().is_none(), "a second apply cannot begin");
+        drop(guard);
+        assert!(!hub.applying());
+
+        let failing = |hub: &ToolsHub| -> Result<(), ()> {
+            let _guard = hub.begin_apply().ok_or(())?;
+            Err(())
+        };
+        assert!(failing(&hub).is_err());
+        assert!(!hub.applying(), "an error path clears the flag");
+
+        let held = Arc::clone(&hub);
+        let task = tokio::spawn(async move {
+            let _guard = held.begin_apply().expect("a guard");
+            std::future::pending::<()>().await;
+        });
+        while !hub.applying() {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert!(!hub.applying(), "an aborted task clears the flag");
+    }
+
+    /// `related` is component-wise: `/a/b` is not related to `/a/bc`.
+    #[test]
+    fn related_is_component_wise() {
+        assert!(related(Path::new("/a/b"), Path::new("/a/b")));
+        assert!(related(Path::new("/a"), Path::new("/a/b")));
+        assert!(related(Path::new("/a/b"), Path::new("/a")));
+        assert!(!related(Path::new("/a/b"), Path::new("/a/bc")));
+        assert!(!related(Path::new("/a/b"), Path::new("/c")));
+    }
+}

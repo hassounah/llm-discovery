@@ -1,42 +1,486 @@
 //! The file tools of the chat pane (0009): one [`ToolsHub`] per process, the approver and the grant sink the
 //! agent calls, and the book of open asks (TRD §3.2, §3.3, §3.6).
 //!
-//! Step 0 freezes the seams. Every body that is not final is a fail-closed stub marked `STUB(0009)`; A2
-//! replaces them.
-// STUB(0009): nothing calls the hub until A2 and A3, so the dead-code lint stays quiet until then.
+//! - **The hub** owns the live sandbox (one anchor, the allowed folders), the saved-folders store and the op
+//!   lock. The op lock is a `std::sync::Mutex` that is taken **only inside `spawn_blocking` closures**, or in a
+//!   synchronous tail that does no I/O and has no `.await` (PS-M5). It is never held across an `.await`.
+//! - **The approver** parks an ask in the [`AskBook`] and waits for the user's answer. It never times out.
+//! - **The sink** saves an "Always" folder grant cancel-safely: a dropped save leaves no live entry (D325).
+//!
+// STUB(0009): some items have no caller until A3 and I1, so the dead-code lint stays quiet until then.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use llm_discovery_agent::fs_sandbox::{CanonicalDir, Sandbox, SandboxBuildError};
-use llm_discovery_agent::fs_tools::FsAccess;
-use llm_discovery_agent::{
-    ApprovalDecision, ApprovalRequest, Approver, BoxFuture, Grant, GrantSink, GrantSinkError,
-    SinkContext, TurnContext,
+use llm_discovery_agent::fs_sandbox::{
+    Access, AllowedEntry, CanonicalDir, Sandbox, SandboxBuildError,
 };
+use llm_discovery_agent::fs_tools::{FsAccess, entry_of, wide_grant_eligible, wide_grant_refusal};
+use llm_discovery_agent::{
+    ApprovalDecision, ApprovalRequest, Approver, BoxFuture, Grant, GrantScope, GrantSink,
+    GrantSinkError, SinkContext, TurnContext,
+};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
+use super::StoreError;
+use super::ask::{AskAnswer, DirChange, DirEdit, DirStatus, GrantAction, Scope};
 use super::copy;
+use super::task::SafeText;
+use crate::config::{AllowStore, RowState, StoreOp, StoredEntry};
 
-/// The one hub of a process: the live sandbox and the state of a `/dirs` apply.
+/// The most allowed folders the hub holds live.
+const MAX_ROWS: usize = 64;
+/// The most answers that may arrive before their ask is parked (B-M2).
+const MAX_EARLY_ANSWERS: usize = 4;
+
+// The reasons a save is refused. They go to the library's `GrantNotSaved` warning, so they hold no path.
+const SAVE_NOT_A_FOLDER: &str = "this app keeps only folder grants";
+const SAVE_CHANGED: &str = "the folder changed since it was approved";
+const SAVE_NOT_ELIGIBLE: &str = "this folder cannot be saved as a whole";
+const SAVE_EDITED: &str = "the allowed folders were changed while this was waiting";
+const SAVE_TOO_MANY: &str = "too many allowed folders";
+const SAVE_FAILED: &str = "the save did not finish";
+/// The note when no config folder can be worked out (B4's copy review settles the wording).
+const NO_CONFIG_DIR: &str = "saved folders are off: no config folder on this system";
+
+/// Locks `mutex`, ignoring poison: a panic in one holder must not stop every later save (B-L7).
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const fn access_of(mode: GrantAction) -> Access {
+    match mode {
+        GrantAction::Read => Access::Read,
+        GrantAction::Write => Access::ReadWrite,
+    }
+}
+
+const fn mode_of(access: Access) -> GrantAction {
+    match access {
+        Access::ReadWrite => GrantAction::Write,
+        // `Access` may grow; an access this build does not know is read-only (the narrower)
+        _ => GrantAction::Read,
+    }
+}
+
+/// The wider of two modes.
+const fn widest(a: GrantAction, b: GrantAction) -> GrantAction {
+    if matches!(a, GrantAction::Write) || matches!(b, GrantAction::Write) {
+        GrantAction::Write
+    } else {
+        GrantAction::Read
+    }
+}
+
+/// Whether two folders are the same, or one is below the other, component by component. Related folders share
+/// a tombstone (D355).
+#[must_use]
+pub fn related(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Where a row of the hub came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSource {
+    /// `--allow-dir` or `--allow-dir-read-only`: a floor for this run.
+    Cli,
+    /// `allowed-dirs.json`.
+    Saved,
+}
+
+/// What a row is on disk and to the rule, for `/dirs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowStatus {
+    /// Live: the sandbox allows it.
+    Active,
+    /// The folder is gone, or is not a folder.
+    Missing,
+    /// The folder's canonical form is not the saved path.
+    Changed,
+    /// The folder cannot carry a wide grant, or there are too many rows.
+    Refused,
+}
+
+/// One allowed folder the hub knows, live or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubRow {
+    /// The folder, canonical when `status` is `Active`.
+    pub path: PathBuf,
+    /// What it allows.
+    pub mode: GrantAction,
+    /// Where it came from.
+    pub source: RowSource,
+    /// Whether it is live.
+    pub status: RowStatus,
+}
+
+/// What `/dirs` took from a folder in this run (D355).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TombKind {
+    /// Removed: no access of any kind may come back through a save.
+    Removed,
+    /// Lowered to read-only: a `read_write` save is refused, a `read` save goes through.
+    Downgraded,
+}
+
+#[derive(Debug, Clone)]
+struct Tombstone {
+    path: PathBuf,
+    epoch: u64,
+    kind: TombKind,
+}
+
+/// The state the op lock guards.
+#[derive(Debug, Default)]
+struct HubState {
+    rows: Vec<HubRow>,
+    tombstones: Vec<Tombstone>,
+    notes: Vec<String>,
+}
+
+impl HubState {
+    /// Whether a tombstone newer than `start` is related to `folder` and refuses `access` (D355).
+    fn refuses(&self, folder: &Path, access: Access, start: u64) -> bool {
+        self.tombstones.iter().any(|t| {
+            t.epoch > start
+                && related(&t.path, folder)
+                && match t.kind {
+                    TombKind::Removed => true,
+                    TombKind::Downgraded => access == Access::ReadWrite,
+                }
+        })
+    }
+
+    fn row_mut(&mut self, path: &Path) -> Option<&mut HubRow> {
+        self.rows.iter_mut().find(|r| r.path == path)
+    }
+}
+
+/// `--allow-dir` and `--allow-dir-read-only`, after `main.rs` canonicalised and checked them (D338).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliDirs {
+    /// One row per canonical folder, in the order given, with the widest mode.
+    pub rows: Vec<(PathBuf, GrantAction)>,
+    /// One note for each folder given more than once ([`copy::merge_note`]).
+    pub merged: Vec<String>,
+}
+
+impl CliDirs {
+    /// Whether no allow flag was given.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// What the hub is built from. [`HubInput::from_env`] fills the folders from the environment.
+#[derive(Debug, Clone)]
+pub struct HubInput {
+    /// The working folder; it becomes the anchor.
+    pub cwd: PathBuf,
+    /// The command line's folders.
+    pub cli: CliDirs,
+    /// The home folder, or `None` for the sandbox's own default.
+    pub home: Option<PathBuf>,
+    /// The config folder (it holds `allowed-dirs.json`), protected from every tool.
+    pub config_dir: Option<PathBuf>,
+    /// The cache folder, protected from every tool.
+    pub cache_dir: Option<PathBuf>,
+}
+
+impl HubInput {
+    /// The input for this process: the platform's config and cache folders and the user's home.
+    #[must_use]
+    pub fn from_env(cwd: PathBuf, cli: CliDirs) -> Self {
+        Self {
+            cwd,
+            cli,
+            home: std::env::home_dir(),
+            config_dir: crate::config::default_dir(),
+            cache_dir: crate::cache::default_dir(),
+        }
+    }
+}
+
+/// The ticket of a fence: it ends when the epoch is bumped and the tombstones are written.
+pub type FenceFuture = JoinHandle<()>;
+
+/// The one hub of a process: the live sandbox, the saved folders and the state of a `/dirs` apply.
 pub struct ToolsHub {
     access: FsAccess,
+    anchor: CanonicalDir,
+    store: Option<AllowStore>,
+    /// The op epoch. Read without the lock when a save starts; written under it.
+    epoch: AtomicU64,
+    state: Mutex<HubState>,
     applying: Arc<AtomicBool>,
+    #[cfg(test)]
+    compensations: Mutex<Vec<JoinHandle<()>>>,
+    #[cfg(test)]
+    after_store: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for ToolsHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolsHub")
+            .field("applying", &self.applying())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The sandbox that `main.rs` validates the command line against and the hub is built from (PS-L4): the hub's
+/// home, and the config and cache folders protected whether or not they exist yet.
+///
+/// # Errors
+///
+/// The sandbox builder's.
+pub fn validation_sandbox(
+    anchor: CanonicalDir,
+    home: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+) -> Result<Sandbox, SandboxBuildError> {
+    let mut builder = Sandbox::builder(anchor);
+    if let Some(home) = home {
+        builder = builder.home(home);
+    }
+    for dir in [config_dir, cache_dir].into_iter().flatten() {
+        builder = builder.protect(dir);
+    }
+    builder.build()
+}
+
+/// Checks the command line's folders and returns them canonical (D338, PS-L4). `sandbox` is
+/// [`validation_sandbox`]. The first folder that cannot be used gives the text for stderr.
+///
+/// # Errors
+///
+/// The user-facing text for a folder that is missing, is a file, or cannot be allowed whole.
+pub fn validate_cli_dirs(
+    sandbox: &Sandbox,
+    read_write: &[PathBuf],
+    read_only: &[PathBuf],
+) -> Result<CliDirs, String> {
+    let mut out = CliDirs::default();
+    let all = read_write
+        .iter()
+        .map(|p| (p, GrantAction::Write))
+        .chain(read_only.iter().map(|p| (p, GrantAction::Read)));
+    for (arg, mode) in all {
+        let typed = SafeText::line(&arg.to_string_lossy());
+        let canonical = match fs::canonicalize(arg) {
+            Ok(path) => path,
+            Err(_) => return Err(copy::cli_missing(typed.as_str())),
+        };
+        let dir = match CanonicalDir::new(&canonical) {
+            Ok(dir) => dir,
+            Err(_) if !canonical.is_dir() => {
+                return Err(copy::cli_not_a_folder(typed.as_str()));
+            }
+            Err(_) => return Err(copy::cli_missing(typed.as_str())),
+        };
+        if let Some(why) = wide_grant_refusal(sandbox, dir.path()) {
+            return Err(copy::cli_refused(typed.as_str(), &why));
+        }
+        let path = PathBuf::from(dir.display());
+        if let Some(seen) = out.rows.iter_mut().find(|(p, _)| *p == path) {
+            seen.1 = widest(seen.1, mode);
+            let note = copy::merge_note(SafeText::path(&path.to_string_lossy()).as_str());
+            if !out.merged.contains(&note) {
+                out.merged.push(note);
+            }
+        } else {
+            out.rows.push((path, mode));
+        }
+    }
+    Ok(out)
+}
+
+/// [`validate_cli_dirs`] against the folders `input` names (its `cli` is not read). With no flag it does
+/// nothing. With an unreadable working folder the first flag's folder stands in as the anchor.
+///
+/// # Errors
+///
+/// See [`validate_cli_dirs`]; also when no folder can anchor the check.
+pub fn validate_with(
+    input: &HubInput,
+    read_write: &[PathBuf],
+    read_only: &[PathBuf],
+) -> Result<CliDirs, String> {
+    let Some(first) = read_write.first().or_else(|| read_only.first()) else {
+        return Ok(CliDirs::default());
+    };
+    let missing = || copy::cli_missing(SafeText::line(&first.to_string_lossy()).as_str());
+    let anchor = CanonicalDir::new(&input.cwd)
+        .or_else(|_| CanonicalDir::new(first))
+        .map_err(|_| missing())?;
+    let sandbox = validation_sandbox(
+        anchor,
+        input.home.clone(),
+        input.config_dir.clone(),
+        input.cache_dir.clone(),
+    )
+    .map_err(|_| missing())?;
+    validate_cli_dirs(&sandbox, read_write, read_only)
+}
+
+/// The allow flags of this process, checked against its own home, config and cache folders (D338).
+///
+/// # Errors
+///
+/// See [`validate_with`].
+pub fn validate_flags(
+    cwd: &Path,
+    read_write: &[PathBuf],
+    read_only: &[PathBuf],
+) -> Result<CliDirs, String> {
+    validate_with(
+        &HubInput::from_env(cwd.to_path_buf(), CliDirs::default()),
+        read_write,
+        read_only,
+    )
 }
 
 impl ToolsHub {
-    /// Builds the hub for `cwd`, or `None` when tools are off for the whole process.
+    /// Builds the hub, or `None` when tools are off for the whole process: there is no anchor (the working
+    /// folder cannot be read and no folder can stand in, D310) or the sandbox cannot be built.
     #[must_use]
-    pub fn build(_cwd: &Path) -> Option<Arc<ToolsHub>> {
-        // STUB(0009): A2 builds the store, the anchor, the protection and the entries.
-        None
+    pub fn build(input: HubInput) -> Option<Arc<ToolsHub>> {
+        let HubInput {
+            cwd,
+            cli,
+            home,
+            config_dir,
+            cache_dir,
+        } = input;
+        let store = config_dir.as_deref().map(AllowStore::load);
+        let mut notes = cli.merged.clone();
+        if store.is_none() {
+            notes.push(NO_CONFIG_DIR.to_owned());
+        }
+        let cwd_dir = CanonicalDir::new(&cwd).ok();
+
+        // the saved rows as they are on disk now (blocking, but this runs once before the terminal is busy)
+        let saved: Vec<(StoredEntry, RowState)> = store
+            .as_ref()
+            .map(|s| s.entries().iter().map(|e| (e.clone(), e.state())).collect())
+            .unwrap_or_default();
+
+        // any folder will do to ask the rule: it does not depend on the anchor
+        let probe = cwd_dir.clone().or_else(|| {
+            cli.rows
+                .iter()
+                .map(|(p, _)| p.clone())
+                .chain(saved.iter().filter_map(|(_, state)| match state {
+                    RowState::Active(p) => Some(p.clone()),
+                    _ => None,
+                }))
+                .find_map(|p| CanonicalDir::new(p).ok())
+        })?;
+        let gate =
+            validation_sandbox(probe, home.clone(), config_dir.clone(), cache_dir.clone()).ok()?;
+
+        let mut rows: Vec<HubRow> = Vec::new();
+        let mut add = |path: PathBuf, mode: GrantAction, source: RowSource, status: RowStatus| {
+            if let Some(seen) = rows.iter_mut().find(|r| r.path == path) {
+                seen.mode = widest(seen.mode, mode);
+                if seen.status != RowStatus::Active && status == RowStatus::Active {
+                    seen.status = RowStatus::Active;
+                }
+                return;
+            }
+            rows.push(HubRow {
+                path,
+                mode,
+                source,
+                status,
+            });
+        };
+        for (path, mode) in &cli.rows {
+            let status = match CanonicalDir::new(path) {
+                Ok(dir) if wide_grant_refusal(&gate, dir.path()).is_none() => RowStatus::Active,
+                Ok(_) => RowStatus::Refused,
+                Err(_) => RowStatus::Missing,
+            };
+            add(path.clone(), *mode, RowSource::Cli, status);
+        }
+        for (entry, state) in &saved {
+            let (path, status) = match state {
+                RowState::Active(p) => match CanonicalDir::new(p) {
+                    Ok(dir) if wide_grant_refusal(&gate, dir.path()).is_none() => {
+                        (p.clone(), RowStatus::Active)
+                    }
+                    _ => (p.clone(), RowStatus::Refused),
+                },
+                RowState::Missing => (entry.path.clone(), RowStatus::Missing),
+                RowState::Changed => (entry.path.clone(), RowStatus::Changed),
+            };
+            add(path, entry.mode, RowSource::Saved, status);
+        }
+        // at most 64 live rows; the rest wait as refused
+        let mut live = 0_usize;
+        for row in &mut rows {
+            if row.status == RowStatus::Active {
+                live += 1;
+                if live > MAX_ROWS {
+                    row.status = RowStatus::Refused;
+                }
+            }
+        }
+
+        // the anchor: the working folder, never an entry (D309); else the first live folder (D310)
+        let anchor = cwd_dir.or_else(|| {
+            rows.iter()
+                .filter(|r| r.status == RowStatus::Active)
+                .find_map(|r| CanonicalDir::new(&r.path).ok())
+        })?;
+        let mut sandbox = validation_sandbox(anchor.clone(), home, config_dir, cache_dir).ok()?;
+        for row in rows.iter().filter(|r| r.status == RowStatus::Active) {
+            let dir = CanonicalDir::new(&row.path).ok()?;
+            sandbox = sandbox
+                .with_entry(AllowedEntry::new(dir, access_of(row.mode)))
+                .ok()?;
+        }
+        let access = FsAccess::new(sandbox).with_anchor_asks(true);
+        Some(Arc::new(ToolsHub {
+            access,
+            anchor,
+            store,
+            epoch: AtomicU64::new(0),
+            state: Mutex::new(HubState {
+                rows,
+                tombstones: Vec::new(),
+                notes,
+            }),
+            applying: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            compensations: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            after_store: Mutex::new(None),
+        }))
     }
 
     /// The shared file-tools access.
     #[must_use]
     pub fn access(&self) -> &FsAccess {
         &self.access
+    }
+
+    /// The anchor: the working folder, or the folder that stood in for it.
+    #[must_use]
+    pub fn anchor(&self) -> &CanonicalDir {
+        &self.anchor
+    }
+
+    /// The saved folders' store, or `None` when there is no config folder.
+    #[must_use]
+    pub fn store(&self) -> Option<&AllowStore> {
+        self.store.as_ref()
     }
 
     /// Whether a `/dirs` apply is running. No turn starts while it is (D352).
@@ -55,6 +499,244 @@ impl ToolsHub {
                 flag: Arc::clone(&self.applying),
             })
     }
+
+    /// The op epoch now.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// A copy of the hub's rows, live or not. Takes the op lock: call it only inside `spawn_blocking`.
+    #[must_use]
+    pub fn rows(&self) -> Vec<HubRow> {
+        locked(&self.state).rows.clone()
+    }
+
+    /// The notes the hub holds (a merged folder, a note about the store) and clears them. Takes the op lock:
+    /// call it only inside `spawn_blocking`.
+    #[must_use]
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut locked(&self.state).notes)
+    }
+
+    /// Bumps the op epoch and writes a tombstone for every edit, in a `spawn_blocking` (D326, D351). The caller
+    /// awaits it before it revokes anything, so a save that started earlier is refused from here on.
+    #[must_use]
+    pub fn fence(self: &Arc<Self>, edits: Vec<DirEdit>) -> FenceFuture {
+        let hub = Arc::clone(self);
+        tokio::task::spawn_blocking(move || hub.fence_now(&edits))
+    }
+
+    /// The fence itself, under the op lock.
+    fn fence_now(&self, edits: &[DirEdit]) {
+        let mut state = locked(&self.state);
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        for edit in edits {
+            let kind = match edit.change {
+                DirChange::Remove => TombKind::Removed,
+                DirChange::SetMode(GrantAction::Read) => TombKind::Downgraded,
+                // an upgrade takes nothing away
+                DirChange::SetMode(GrantAction::Write) => continue,
+            };
+            state.tombstones.push(Tombstone {
+                path: edit.path.clone(),
+                epoch,
+                kind,
+            });
+        }
+    }
+
+    /// Saves an "Always" folder grant. See [`TuiSink`].
+    async fn save_always(self: Arc<Self>, grant: Grant) -> Result<(), GrantSinkError> {
+        let Some((path, access)) = entry_of(&grant) else {
+            return Err(GrantSinkError::new(SAVE_NOT_A_FOLDER));
+        };
+        let start = self.epoch();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        // a drop of this future, at any await, tells the blocking step not to persist
+        let _abandon = AbandonOnDrop(Arc::clone(&abandoned));
+        let hub = Arc::clone(&self);
+        let flag = Arc::clone(&abandoned);
+        let saved =
+            tokio::task::spawn_blocking(move || hub.save_blocking(&path, access, start, &flag))
+                .await
+                .map_err(|_| GrantSinkError::new(SAVE_FAILED))?
+                .map_err(SaveError::into_sink)?;
+        #[cfg(test)]
+        {
+            let hook = locked(&self.after_store).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // the synchronous tail: no `.await` from here to the return
+        self.save_tail(saved, start).map_err(SaveError::into_sink)
+    }
+
+    /// The blocking part of a save, under the op lock (TRD §3.6 step 2).
+    fn save_blocking(
+        &self,
+        path: &Path,
+        access: Access,
+        start: u64,
+        abandoned: &AtomicBool,
+    ) -> Result<Saved, SaveError> {
+        let state = locked(&self.state);
+        let canonical = CanonicalDir::new(path).map_err(|_| SaveError::Changed)?;
+        if Path::new(canonical.display()) != path {
+            return Err(SaveError::Changed);
+        }
+        if !wide_grant_eligible(&self.access.sandbox(), canonical.path()) {
+            return Err(SaveError::NotEligible);
+        }
+        if state.refuses(canonical.path(), access, start) {
+            return Err(SaveError::Edited);
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(SaveError::Store(StoreError::Unavailable))?;
+        let applied = store
+            .apply(
+                StoreOp::Upsert {
+                    path: canonical.path().to_path_buf(),
+                    mode: mode_of(access),
+                },
+                abandoned,
+            )
+            .map_err(SaveError::Store)?;
+        drop(state);
+        Ok(Saved {
+            canonical,
+            access,
+            persisted: applied.persisted,
+            previous: applied.previous,
+        })
+    }
+
+    /// The synchronous tail of a save: re-check, add the live entry, return (TRD §3.6 step 3).
+    fn save_tail(self: &Arc<Self>, saved: Saved, start: u64) -> Result<(), SaveError> {
+        let mut state = locked(&self.state);
+        let folder = saved.canonical.path().to_path_buf();
+        let refused = if !saved.persisted {
+            Some(SaveError::Store(StoreError::Abandoned))
+        } else if state.refuses(&folder, saved.access, start) {
+            Some(SaveError::Edited)
+        } else {
+            let merged = state
+                .rows
+                .iter()
+                .find(|r| r.path == folder && r.status == RowStatus::Active)
+                .map_or(mode_of(saved.access), |r| {
+                    widest(r.mode, mode_of(saved.access))
+                });
+            match self.access.add_entry(AllowedEntry::new(
+                saved.canonical.clone(),
+                access_of(merged),
+            )) {
+                Ok(()) => {
+                    if let Some(row) = state.row_mut(&folder) {
+                        row.mode = merged;
+                        row.status = RowStatus::Active;
+                    } else {
+                        state.rows.push(HubRow {
+                            path: folder.clone(),
+                            mode: merged,
+                            source: RowSource::Saved,
+                            status: RowStatus::Active,
+                        });
+                    }
+                    None
+                }
+                Err(_) => Some(SaveError::TooMany),
+            }
+        };
+        match refused {
+            None => Ok(()),
+            Some(why) => {
+                if saved.persisted {
+                    self.compensate(folder, saved.previous);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Puts the saved row back as it was, in a `spawn_blocking` the save does not wait for (PS-H4). If that
+    /// fails the hub keeps a note: the row is saved and will be live at the next start.
+    fn compensate(self: &Arc<Self>, folder: PathBuf, previous: Option<StoredEntry>) {
+        let hub = Arc::clone(self);
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut state = locked(&hub.state);
+            let undone = hub.store.as_ref().is_some_and(|store| {
+                store
+                    .apply(
+                        StoreOp::Restore {
+                            path: folder.clone(),
+                            previous,
+                        },
+                        &AtomicBool::new(false),
+                    )
+                    .is_ok()
+            });
+            if !undone {
+                let shown = SafeText::path(&folder.to_string_lossy());
+                state.notes.push(format!(
+                    "{} ({})",
+                    shown.as_str(),
+                    copy::status_tag(DirStatus::ActiveAtNextStart)
+                ));
+            }
+        });
+        #[cfg(test)]
+        locked(&self.compensations).push(handle);
+        #[cfg(not(test))]
+        drop(handle);
+    }
+}
+
+/// What the blocking part of a save leaves for the tail.
+struct Saved {
+    canonical: CanonicalDir,
+    access: Access,
+    persisted: bool,
+    previous: Option<StoredEntry>,
+}
+
+/// Why a save was refused.
+#[derive(Debug)]
+enum SaveError {
+    /// The folder is no longer what was approved.
+    Changed,
+    /// The folder cannot carry a wide grant.
+    NotEligible,
+    /// `/dirs` took access away from a related folder while the save waited.
+    Edited,
+    /// The live sandbox could not hold one more folder.
+    TooMany,
+    /// The store said no.
+    Store(StoreError),
+}
+
+impl SaveError {
+    fn into_sink(self) -> GrantSinkError {
+        GrantSinkError::new(match self {
+            Self::Changed => SAVE_CHANGED,
+            Self::NotEligible => SAVE_NOT_ELIGIBLE,
+            Self::Edited => SAVE_EDITED,
+            Self::TooMany => SAVE_TOO_MANY,
+            Self::Store(why) => why.reason(),
+        })
+    }
+}
+
+/// Sets the flag when it drops: the future that holds it was cancelled or ended.
+struct AbandonOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Holds the `applying` flag. Dropping it clears the flag, on every path (PB-H5).
@@ -69,67 +751,252 @@ impl Drop for ApplyGuard {
     }
 }
 
-/// The sandbox that `main.rs` validates the command line against and the hub is built from (PS-L4).
-///
-/// # Errors
-///
-/// The sandbox builder's.
-pub fn validation_sandbox(
-    anchor: CanonicalDir,
-    _home: Option<PathBuf>,
-    _config_dir: Option<PathBuf>,
-    _cache_dir: Option<PathBuf>,
-) -> Result<Sandbox, SandboxBuildError> {
-    // STUB(0009): A2 adds the home and protects the config and cache dirs.
-    Sandbox::builder(anchor).build()
+/// One place an ask can be.
+#[derive(Debug)]
+enum Slot {
+    /// The approver is waiting for the answer.
+    Waiting(oneshot::Sender<AskAnswer>),
+    /// The answer came first.
+    Answered(AskAnswer),
 }
 
-/// Whether two folders are the same, or one is below the other, component by component. Related folders share
-/// a tombstone (D355).
-#[must_use]
-pub fn related(_a: &Path, _b: &Path) -> bool {
-    // STUB(0009): every in-flight save is refused until A2.
-    true
+#[derive(Debug, Default)]
+struct BookState {
+    slots: HashMap<String, Slot>,
+    /// The ids of the `Answered` slots, oldest first.
+    early: VecDeque<String>,
+    closed: bool,
+}
+
+/// What `decide` finds in the book.
+enum Parked {
+    Closed,
+    Answered(AskAnswer),
+    Waiting(oneshot::Receiver<AskAnswer>),
+}
+
+#[cfg(test)]
+impl Parked {
+    fn is_waiting(&self) -> bool {
+        matches!(self, Self::Waiting(_))
+    }
 }
 
 /// The asks that are waiting for an answer, and the answers that came early (D323).
 #[derive(Debug, Default)]
-pub struct AskBook;
+pub struct AskBook {
+    state: Mutex<BookState>,
+}
+
+impl AskBook {
+    /// An open, empty book.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Clears the book and opens it, at the start of a turn.
+    pub fn reopen(&self) {
+        let mut state = locked(&self.state);
+        state.slots.clear();
+        state.early.clear();
+        state.closed = false;
+    }
+
+    /// Clears the book and keeps it as it is, open or closed, at the end of a turn.
+    pub fn clear(&self) {
+        let mut state = locked(&self.state);
+        state.slots.clear();
+        state.early.clear();
+    }
+
+    /// Closes the book: every waiting ask is denied at once and every later ask is denied before it parks.
+    pub fn close(&self) {
+        let mut state = locked(&self.state);
+        state.closed = true;
+        state.slots.clear();
+        state.early.clear();
+    }
+
+    /// Gives `answer` to the ask `id`. A waiting ask gets it; with no ask yet it is kept, at most 4, the
+    /// oldest going first; a closed book ignores it.
+    pub fn answer(&self, id: &str, answer: AskAnswer) {
+        let mut state = locked(&self.state);
+        if state.closed {
+            return;
+        }
+        match state.slots.remove(id) {
+            Some(Slot::Waiting(tx)) => {
+                let _ = tx.send(answer);
+            }
+            Some(Slot::Answered(_)) | None => {
+                state.early.retain(|e| e != id);
+                state.slots.insert(id.to_owned(), Slot::Answered(answer));
+                state.early.push_back(id.to_owned());
+                while state.early.len() > MAX_EARLY_ANSWERS {
+                    if let Some(old) = state.early.pop_front() {
+                        state.slots.remove(&old);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The step `decide` takes, in its body and before the future exists (B-M2).
+    fn park(&self, id: &str) -> Parked {
+        let mut state = locked(&self.state);
+        if state.closed {
+            return Parked::Closed;
+        }
+        if let Some(Slot::Answered(answer)) = state.slots.remove(id) {
+            state.early.retain(|e| e != id);
+            return Parked::Answered(answer);
+        }
+        let (tx, rx) = oneshot::channel();
+        state.slots.insert(id.to_owned(), Slot::Waiting(tx));
+        Parked::Waiting(rx)
+    }
+
+    /// Removes a waiting slot: the ask was dropped before it was answered.
+    fn forget(&self, id: &str) {
+        let mut state = locked(&self.state);
+        if matches!(state.slots.get(id), Some(Slot::Waiting(_))) {
+            state.slots.remove(id);
+        }
+    }
+
+    /// How many slots the book holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        locked(&self.state).slots.len()
+    }
+
+    /// Whether the book holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Removes the ask's slot when the `decide` future is dropped.
+struct ForgetOnDrop {
+    book: Arc<AskBook>,
+    id: String,
+}
+
+impl Drop for ForgetOnDrop {
+    fn drop(&mut self) {
+        self.book.forget(&self.id);
+    }
+}
+
+/// The library's decision for the user's answer (TRD §3.3).
+#[must_use]
+pub fn decision_of(answer: AskAnswer) -> ApprovalDecision {
+    match answer {
+        AskAnswer::Scope(Scope::Once) => ApprovalDecision::approve(),
+        AskAnswer::Scope(Scope::Turn) => ApprovalDecision::approve_for(GrantScope::Turn),
+        AskAnswer::Scope(Scope::Session) => ApprovalDecision::approve_for(GrantScope::Session),
+        AskAnswer::Scope(Scope::Always) => ApprovalDecision::approve_for(GrantScope::Always),
+        AskAnswer::Deny | AskAnswer::DenyAndStop => ApprovalDecision::deny(copy::DENY_DECLINED),
+    }
+}
 
 /// Answers every approval from the pane.
-#[derive(Debug, Default)]
-pub struct TuiApprover;
+#[derive(Debug, Clone)]
+pub struct TuiApprover {
+    book: Arc<AskBook>,
+}
+
+impl TuiApprover {
+    /// An approver over `book`.
+    #[must_use]
+    pub fn new(book: Arc<AskBook>) -> Self {
+        Self { book }
+    }
+}
 
 impl Approver for TuiApprover {
     fn decide<'a>(
         &'a self,
-        _request: ApprovalRequest,
+        request: ApprovalRequest,
         _cx: &'a TurnContext<()>,
     ) -> BoxFuture<'a, ApprovalDecision> {
-        // STUB(0009): A2 parks the ask and waits for the user's answer.
-        Box::pin(async { ApprovalDecision::deny(copy::DENY_CLOSED) })
+        let id = request.approval_id.as_str().to_owned();
+        // parked here, before the future exists: once the library has this call, an answer finds the slot
+        match self.book.park(&id) {
+            Parked::Closed => Box::pin(async { ApprovalDecision::deny(copy::DENY_CLOSED) }),
+            Parked::Answered(answer) => Box::pin(async move { decision_of(answer) }),
+            Parked::Waiting(rx) => {
+                let guard = ForgetOnDrop {
+                    book: Arc::clone(&self.book),
+                    id,
+                };
+                Box::pin(async move {
+                    let answer = rx.await;
+                    drop(guard);
+                    match answer {
+                        Ok(answer) => decision_of(answer),
+                        Err(_) => ApprovalDecision::deny(copy::DENY_CLOSED),
+                    }
+                })
+            }
+        }
     }
 }
 
 /// Saves the Session and Always grants the user made (D325).
-#[derive(Debug, Default)]
-pub struct TuiSink;
+#[derive(Debug, Clone)]
+pub struct TuiSink {
+    hub: Arc<ToolsHub>,
+}
+
+impl TuiSink {
+    /// A sink over `hub`.
+    #[must_use]
+    pub fn new(hub: Arc<ToolsHub>) -> Self {
+        Self { hub }
+    }
+}
+
+impl TuiSink {
+    /// What `save` does, without the library's context (which only the library can make).
+    pub async fn save_grant(&self, grant: Grant) -> Result<(), GrantSinkError> {
+        match grant.scope() {
+            // a Session grant lives in the library's own set; nothing is written
+            GrantScope::Session => Ok(()),
+            GrantScope::Always => Arc::clone(&self.hub).save_always(grant).await,
+            // the library calls the sink for neither; refuse rather than keep what was not asked
+            _ => Err(GrantSinkError::new(SAVE_NOT_A_FOLDER)),
+        }
+    }
+}
 
 impl GrantSink for TuiSink {
     fn save<'a>(
         &'a self,
-        _grant: &'a Grant,
+        grant: &'a Grant,
         _cx: &'a SinkContext,
     ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
-        // STUB(0009): A2 checks, persists and adds the entry.
-        Box::pin(async { Err(GrantSinkError::new("not saved")) })
+        Box::pin(self.save_grant(grant.clone()))
     }
 
     fn revoke<'a>(
         &'a self,
-        _grant: &'a Grant,
+        grant: &'a Grant,
         _cx: &'a SinkContext,
     ) -> BoxFuture<'a, Result<(), GrantSinkError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(self.revoke_grant(grant))
     }
 }
+
+impl TuiSink {
+    /// What `revoke` does: nothing. A revoke never changes the file or the live entries (D289).
+    #[allow(clippy::unused_async)] // the trait's future shape
+    pub async fn revoke_grant(&self, _grant: &Grant) -> Result<(), GrantSinkError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

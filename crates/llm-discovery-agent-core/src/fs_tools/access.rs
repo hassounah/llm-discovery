@@ -326,10 +326,9 @@ impl FsAccess {
     }
 
     /// Name the anchor (the working folder) in an ask for a call on a folder below it, so one approval can cover
-    /// the whole project (D317; default false). The policy ignores this until C1.
+    /// the whole project (D317; default false).
     #[must_use]
     pub fn with_anchor_asks(self, yes: bool) -> Self {
-        // STUB(0009): the policy ignores the flag until C1.
         let (seen, warned) = self.carried();
         Self::with_inner(
             self.sandbox(),

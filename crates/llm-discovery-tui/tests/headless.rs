@@ -431,3 +431,95 @@ fn sigint_flushes_the_rest_prints_scan_cancelled_and_exits_1() {
     assert_eq!(finished["event"], "finished");
     assert_eq!(finished["cancelled"], true);
 }
+
+/// The allow flags (0009 A2): checked before anything starts, warned about when there is no chat.
+#[cfg(feature = "chat")]
+mod rows {
+    use super::*;
+
+    /// A folder where a wide grant is possible (not under `/tmp`), made for one row.
+    fn eligible_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp folder")
+    }
+
+    /// HL01: a folder that cannot be allowed, a missing one and a file each exit 2 with the text of the
+    /// check on stderr and nothing on stdout; `--no-tools` with an allow flag is clap's conflict error.
+    #[cfg(feature = "chat")]
+    #[test]
+    fn hl01_a_bad_allow_flag_exits_2_with_its_text_and_an_empty_stdout() {
+        let file = env!("CARGO_BIN_EXE_llm-discovery-tui");
+        let cases: [(&str, &str); 3] = [
+            ("/etc", "--allow-dir: /etc cannot be allowed as a whole"),
+            (
+                "/definitely/not/here",
+                "--allow-dir: /definitely/not/here does not exist.",
+            ),
+            (file, "is a file; give its folder."),
+        ];
+        for (arg, expected) in cases {
+            for headless in [true, false] {
+                let mut args = vec!["--no-cache", "--allow-dir", arg];
+                if headless {
+                    args.push("--json");
+                }
+                let o = run(&args, &[]);
+                assert_eq!(o.status.code(), Some(2), "{arg}: {}", text(&o.stderr));
+                assert_eq!(text(&o.stdout), "", "{arg}");
+                assert!(
+                    text(&o.stderr).contains(expected),
+                    "{arg}: {}",
+                    text(&o.stderr)
+                );
+            }
+        }
+        let dir = eligible_dir();
+        let path = dir.path().to_str().expect("utf8 path");
+        let o = run(&["--allow-dir", path, "--no-tools"], &[]);
+        assert_eq!(o.status.code(), Some(2));
+        assert_eq!(text(&o.stdout), "");
+        assert!(
+            text(&o.stderr).contains("cannot be used with"),
+            "{}",
+            text(&o.stderr)
+        );
+    }
+
+    /// HL02: a headless run with an allow flag says once that the flag is only for the chat and goes on with
+    /// exit 0; the same folder given twice also prints the merge note.
+    #[cfg(feature = "chat")]
+    #[test]
+    fn hl02_headless_runs_warn_once_and_merge_notes_are_printed() {
+        let dir = eligible_dir();
+        let path = std::fs::canonicalize(dir.path()).expect("canonical");
+        let path = path.to_str().expect("utf8 path");
+        let o = run(
+            &["127.0.0.1", "--no-cache", "--json", "--allow-dir", path],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        assert_eq!(
+            text(&o.stderr),
+            "--allow-dir is only used in the chat\n",
+            "exactly one line"
+        );
+        assert_eq!(last_json_line(&text(&o.stdout))["event"], "finished");
+
+        let o = run(
+            &[
+                "127.0.0.1",
+                "--no-cache",
+                "--json",
+                "--allow-dir",
+                path,
+                "--allow-dir-read-only",
+                path,
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        let err = text(&o.stderr);
+        assert_eq!(err.matches("is only used in the chat").count(), 1, "{err}");
+        assert!(err.contains(&format!("{path}: read and write")), "{err}");
+        assert_eq!(err.lines().count(), 2, "{err}");
+    }
+}
