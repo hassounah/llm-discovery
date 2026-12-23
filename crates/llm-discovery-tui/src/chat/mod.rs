@@ -8,17 +8,237 @@
 pub mod agent_backend;
 #[cfg(feature = "chat")]
 pub mod agent_events;
+pub mod ask;
 pub mod key_choice;
 pub mod keys;
 pub mod state;
 pub mod task;
 pub mod view;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
 use llm_discovery::DiscoveredModel;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
-use task::RawEvent;
+use ask::{AncestorGrant, AskAnswer, AskId, DirEdit, DirRow, OffReason, ToolsState};
+use task::{RawEvent, SafeText};
+
+/// A boxed future that owns everything it needs, so the event loop can spawn it (0009).
+pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+/// What [`Conversation::revoke_dir`] returns.
+pub type RevokeFuture = BoxFut<RevokeReport>;
+/// What [`ChatBackend::dirs`] returns.
+pub type DirsFuture = BoxFut<DirsSnapshot>;
+/// The `/dirs` fence: the epoch bump and the tombstones, written before any revoke (D351).
+pub type FenceFuture = BoxFut<()>;
+/// What [`ChatBackend::apply_dirs`] returns.
+pub type ApplyFuture = BoxFut<ApplyResult>;
+
+/// How long the `/dirs` job waits for a running reply to end before it aborts it (D351, PS-H1).
+pub const RUN_END_BOUND: Duration = Duration::from_secs(10);
+/// How long it waits again after the abort, for the run's drop guard to fire.
+pub const RUN_ABORT_GRACE: Duration = Duration::from_secs(1);
+
+/// What one revoke round of a `/dirs` apply did in one conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevokeReport {
+    /// How many grants were revoked.
+    pub revoked: usize,
+    /// Every grant on an ancestor of an edited folder that was revoked (D347). The note names these.
+    pub ancestors: Vec<AncestorGrant>,
+    /// How many revokes failed.
+    pub errors: usize,
+}
+
+/// What `/dirs` shows: the rows, canonicalised off the loop thread (D328).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirsSnapshot {
+    /// One row per canonical folder.
+    pub rows: Vec<DirRow>,
+    /// Why the store cannot be saved, when it is read-only.
+    pub read_only: Option<String>,
+    /// Why the working folder cannot be allowed whole, in `WideRefusal::describe` words.
+    pub cwd_refusal: Option<&'static str>,
+}
+
+/// Why the allow store could not be read or written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// The store is read-only for this run.
+    ReadOnly,
+    /// Reading or writing the file failed.
+    Io,
+    /// Another process holds the store's lock.
+    Locked,
+    /// The config folder or the file is not safe to use (a symlink, open to others, another owner).
+    Unsafe,
+    /// The file is not a store this version can read.
+    Corrupt,
+    /// The save was dropped before it was written (D325).
+    Abandoned,
+    /// There is no store: file tools are off.
+    Unavailable,
+}
+
+impl StoreError {
+    /// A short, path-free reason.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "the allowed-folders file is read-only for this run",
+            Self::Io => "the allowed-folders file could not be read or written",
+            Self::Locked => "another copy of the app is using the allowed-folders file",
+            Self::Unsafe => "the config folder is not safe to use",
+            Self::Corrupt => "the allowed-folders file is not one this version can read",
+            Self::Abandoned => "the save was cancelled",
+            Self::Unavailable => "file tools are off",
+        }
+    }
+}
+
+/// The right to run one `/dirs` apply. While a ticket lives, no turn starts and no second apply begins
+/// (D352, PS-M1). Dropping it clears the flag, on every path.
+pub struct ApplyTicket {
+    _guard: Box<dyn Send>,
+    fence: Option<FenceFuture>,
+}
+
+impl std::fmt::Debug for ApplyTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplyTicket")
+            .field("fence", &self.fence.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApplyTicket {
+    /// A ticket over `guard`, whose drop clears the applying flag, with the fence to run first.
+    #[must_use]
+    pub fn new(guard: Box<dyn Send>, fence: FenceFuture) -> Self {
+        Self {
+            _guard: guard,
+            fence: Some(fence),
+        }
+    }
+
+    /// The fence, once. The job runs it before any revoke.
+    pub fn take_fence(&mut self) -> Option<FenceFuture> {
+        self.fence.take()
+    }
+}
+
+/// What the store and the live hub did in a `/dirs` apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyResult {
+    /// Folders removed.
+    pub removed: Vec<SafeText>,
+    /// Folders set to read only.
+    pub downgraded: Vec<SafeText>,
+    /// An edited folder still covered by another row, and that row.
+    pub still_covered: Vec<(SafeText, SafeText)>,
+    /// Whether the store write worked. On `Err` the change holds for this run only.
+    pub store: Result<(), StoreError>,
+}
+
+impl ApplyResult {
+    /// A result that changed nothing, because `why`.
+    #[must_use]
+    pub fn failed(why: StoreError) -> Self {
+        Self {
+            removed: Vec::new(),
+            downgraded: Vec::new(),
+            still_covered: Vec::new(),
+            store: Err(why),
+        }
+    }
+}
+
+/// How the wait for a running reply ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEndOutcome {
+    /// It ended by itself.
+    Ended,
+    /// It did not end within [`RUN_END_BOUND`] and was aborted.
+    Aborted,
+}
+
+/// Everything the `/dirs` note says after an apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyNote {
+    /// What the store and the hub did.
+    pub result: ApplyResult,
+    /// The ancestor grants that were revoked, from both rounds' reports.
+    pub ancestors: Vec<AncestorGrant>,
+    /// Whether a running reply was stopped.
+    pub stopped: bool,
+    /// How the wait for it ended.
+    pub run: RunEndOutcome,
+}
+
+/// The end of a conversation's latest run, to wait on (D351, PS-H2). It lives on the conversation, so
+/// a stop elsewhere cannot drop it.
+#[derive(Debug, Clone)]
+pub struct RunEnd {
+    /// Becomes `true` when the run ends; its sender is dropped with the run.
+    pub rx: watch::Receiver<bool>,
+    /// Aborts the run's task.
+    pub abort: Option<AbortHandle>,
+}
+
+impl RunEnd {
+    /// Waits for the run to end, up to `bound`. A dropped sender counts as ended. On timeout it aborts
+    /// the run, waits up to [`RUN_ABORT_GRACE`] more for the drop guard, and returns `Aborted`.
+    pub async fn wait(mut self, bound: Duration) -> RunEndOutcome {
+        let ended = tokio::time::timeout(bound, self.rx.wait_for(|ended| *ended))
+            .await
+            .is_ok();
+        if ended {
+            return RunEndOutcome::Ended;
+        }
+        if let Some(abort) = &self.abort {
+            abort.abort();
+        }
+        let _ = tokio::time::timeout(RUN_ABORT_GRACE, self.rx.wait_for(|ended| *ended)).await;
+        RunEndOutcome::Aborted
+    }
+}
+
+/// The messages between a `/dirs` apply job and the event loop, which owns every step (PU-C1, PB-H2).
+#[derive(Debug)]
+pub enum DirsMsg {
+    /// The rows for the modal.
+    Loaded(DirsSnapshot),
+    /// The fence is written.
+    Fenced,
+    /// A revoke round finished in one conversation.
+    Revoked {
+        /// 1 or 2.
+        round: u8,
+        /// What it revoked.
+        report: RevokeReport,
+    },
+    /// The wait for the running replies ended.
+    RunEnded(RunEndOutcome),
+    /// The store and the hub were changed.
+    Applied(ApplyResult),
+    /// A step's task was lost; the loop still reaches the hub change and drops the guard.
+    StepLost {
+        /// Which step.
+        step: u8,
+    },
+}
+
+// Compile-time checks (PB-L4): the loop moves a handle into its run, and the pane compares messages.
+const _: () = {
+    const fn send<T: Send>() {}
+    const fn clone_eq<T: Clone + Eq>() {}
+    send::<ChatHandle>();
+    clone_eq::<task::ChatMsg>();
+};
 
 /// What to start a turn with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +360,34 @@ pub trait Conversation: Send {
     fn rebind(&mut self, _model: &DiscoveredModel, _key: Option<String>) -> Rebound {
         Rebound::Kept
     }
+
+    /// Answers the open ask `id`. An unknown or closed id is ignored.
+    fn answer(&mut self, _id: &AskId, _answer: AskAnswer) {} // STUB(0009)
+
+    /// Closes the ask book: every open and later ask of this run is denied (D351).
+    fn close_book(&mut self) {} // STUB(0009)
+
+    /// The session grants of this conversation, as `/dirs` rows.
+    fn dir_rows(&self) -> Vec<DirRow> {
+        Vec::new() // STUB(0009)
+    }
+
+    /// The grants on ancestors of the edited folders that an apply would also revoke: the advisory
+    /// preview of the first `s` (D347).
+    fn related_grants(&self, _edits: &[DirEdit]) -> Vec<AncestorGrant> {
+        Vec::new() // STUB(0009)
+    }
+
+    /// Revokes every grant related to the edited folders. Lazy: the set is computed when the future is
+    /// first polled, so a round built after the run ended sees the grants it recorded.
+    fn revoke_dir(&self, _edits: &[DirEdit]) -> RevokeFuture {
+        Box::pin(std::future::ready(RevokeReport::default())) // STUB(0009)
+    }
+
+    /// The end of the latest run, or `None` when nothing ever ran.
+    fn run_end(&self) -> Option<RunEnd> {
+        None // STUB(0009)
+    }
 }
 
 /// What a [`Conversation::rebind`] did with the history.
@@ -197,6 +445,29 @@ pub trait ChatBackend: Send + Sync {
     /// opening a pane that could never answer.
     fn available(&self) -> bool {
         true
+    }
+
+    /// The `/dirs` rows, canonicalised in `spawn_blocking`; `None` when the backend has no tools.
+    fn dirs(&self) -> Option<DirsFuture> {
+        None // STUB(0009)
+    }
+
+    /// Begins a `/dirs` apply: sets the applying flag synchronously, on the loop thread, before
+    /// anything is spawned (D352). `None` when tools are off or another apply holds the flag.
+    fn begin_apply(&self, _edits: &[DirEdit]) -> Option<ApplyTicket> {
+        None // STUB(0009)
+    }
+
+    /// Changes the live hub, then writes the store, for `edits`.
+    fn apply_dirs(&self, _ticket: &ApplyTicket, _edits: &[DirEdit]) -> ApplyFuture {
+        Box::pin(std::future::ready(ApplyResult::failed(
+            StoreError::Unavailable,
+        ))) // STUB(0009)
+    }
+
+    /// Whether a chat with `model` has file tools, and why not.
+    fn tools_state(&self, _model: &DiscoveredModel) -> ToolsState {
+        ToolsState::Off(OffReason::NoBackend) // STUB(0009)
     }
 }
 
