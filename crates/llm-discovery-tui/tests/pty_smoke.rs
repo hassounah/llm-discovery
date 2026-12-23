@@ -451,17 +451,18 @@ fn tool_stub() -> u16 {
                         text.len()
                     )
                 };
-                let sse = |chunks: &[String]| {
-                    let mut out = format!("{OK}content-type: text/event-stream\r\n\r\n");
-                    for chunk in chunks {
-                        out.push_str(&format!("data: {chunk}\n\n"));
+                // Ollama's own chat answers with one JSON object per line.
+                let ndjson = |lines: &[String]| {
+                    let mut out = format!("{OK}content-type: application/x-ndjson\r\n\r\n");
+                    for line in lines {
+                        out.push_str(line);
+                        out.push('\n');
                     }
-                    out.push_str("data: [DONE]\n\n");
                     out
                 };
                 let reply = match path.as_str() {
                     "/" => format!(
-                        "{OK}content-type: text/plain\r\ncontent-length: 18\r\n\r\nOllama is running"
+                        "{OK}content-type: text/plain\r\ncontent-length: 17\r\n\r\nOllama is running"
                     ),
                     "/api/version" => json(r#"{"version":"0.5.0"}"#),
                     "/api/tags" => json(
@@ -471,31 +472,20 @@ fn tool_stub() -> u16 {
                     "/api/show" => json(
                         r#"{"capabilities":["completion","tools"],"model_info":{"stub.context_length":32768}}"#,
                     ),
-                    p if p.ends_with("/chat/completions") => {
+                    "/api/chat" => {
                         // Spaces are dropped so the check does not depend on the client's JSON layout.
                         let compact: String = String::from_utf8_lossy(&body)
                             .chars()
                             .filter(|c| !c.is_whitespace())
                             .collect();
                         if compact.contains(r#""role":"tool""#) {
-                            sse(&[
-                                format!(
-                                    r#"{{"choices":[{{"index":0,"delta":{{"content":"{STUB_FINAL}"}},"finish_reason":null}}]}}"#
-                                ),
-                                r#"{"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}"#
-                                    .to_owned(),
-                            ])
+                            ndjson(&[format!(
+                                r#"{{"model":"stub-model","message":{{"role":"assistant","content":"{STUB_FINAL}"}},"done":true,"done_reason":"stop"}}"#
+                            )])
                         } else {
-                            let args = format!(
-                                r#"{{\"path\":\"{STUB_FILE}\",\"content\":\"{STUB_CONTENT}\"}}"#
-                            );
-                            sse(&[
-                                format!(
-                                    r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":0,"id":"call_1","type":"function","function":{{"name":"write_file","arguments":"{args}"}}}}]}},"finish_reason":null}}]}}"#
-                                ),
-                                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#
-                                    .to_owned(),
-                            ])
+                            ndjson(&[format!(
+                                r#"{{"model":"stub-model","message":{{"role":"assistant","content":"","tool_calls":[{{"function":{{"name":"write_file","arguments":{{"path":"{STUB_FILE}","content":"{STUB_CONTENT}"}}}}}}]}},"done":true,"done_reason":"stop"}}"#
+                            )])
                         }
                     }
                     _ => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -567,13 +557,13 @@ fn open_chat(s: &mut Session) {
 /// P01: a write the user approves once is done, and the terminal comes back clean.
 #[cfg(feature = "chat")]
 #[test]
-#[ignore = "STUB(0009): needs I1"]
 fn an_approved_write_is_done_and_the_terminal_is_restored() {
     let (home, cwd) = tool_folders();
     let spec = format!("ollama={}", tool_stub());
     assert_eligible(cwd.path(), home.path(), &spec);
-    let folder = cwd.path().to_str().expect("a UTF-8 folder");
-    let args = tool_args(&spec, &["--allow-dir", folder]);
+    // No `--allow-dir`: a write in an allowed read-write folder asks nothing, so the working folder is left
+    // as the anchor, and a write there asks.
+    let args = tool_args(&spec, &[]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut s = Session::spawn_in(cwd.path(), home.path(), &args, &[]);
     open_chat(&mut s);
@@ -581,8 +571,14 @@ fn an_approved_write_is_done_and_the_terminal_is_restored() {
     s.expect("Approval needed");
     // The keys do nothing while the prompt arms; wait for the notice to go.
     s.expect_gone("keys ready");
+    // The temp folder's path is long, so the prompt cannot show it whole and holds the approve keys back
+    // until the details are open (M4): open them, let the prompt arm again, then approve there.
+    s.send(b"v");
+    s.expect("Approval details");
+    thread::sleep(Duration::from_millis(1500));
     s.send(b"o");
-    s.expect("approved \u{b7} this call");
+    // The line says how the call ended, from the library's exchange only (D345): the written file's size.
+    s.expect("ok \u{b7}");
     s.expect(STUB_FINAL);
     let written =
         std::fs::read_to_string(cwd.path().join(STUB_FILE)).expect("the file was written");
@@ -596,7 +592,6 @@ fn an_approved_write_is_done_and_the_terminal_is_restored() {
 /// refusal writes nothing and leaves the program running.
 #[cfg(feature = "chat")]
 #[test]
-#[ignore = "STUB(0009): needs I1"]
 fn a_denied_write_in_a_temp_folder_offers_only_once_and_writes_nothing() {
     let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp folder");
     let cwd = tempfile::tempdir_in("/tmp").expect("a /tmp folder");

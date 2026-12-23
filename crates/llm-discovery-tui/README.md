@@ -158,7 +158,8 @@ Then press Enter on a model.
 - **Folders.** `--allow-dir PATH` lets the tools read and write PATH, `--allow-dir-read-only PATH` only read it
   (both repeatable; your shell expands `~`). `/dirs` (or Alt-W) in the chat lists the folders and edits them.
   `--no-tools` offers no tools at all.
-- **Approvals.** Every write, and every read outside an allowed folder, asks first. The prompt keys are
+- **Approvals.** A read or write outside the folders you allowed asks first; inside a folder allowed with
+  `--allow-dir` the tools read and write without asking. The prompt keys are
   `o` or Enter (this call only), `t` (this turn), `s` (this session), `a` then `y` (always), `n` or Esc (deny)
   and `x` (deny and stop). They do nothing for the first second after a prompt opens, so a key you were
   already typing cannot answer it.
