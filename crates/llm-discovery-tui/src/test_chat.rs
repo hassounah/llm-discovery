@@ -2288,6 +2288,26 @@ mod rows {
         assert_eq!(press(&mut app, 's'), Effect::ApplyDirs);
     }
 
+    /// An apply that never started keeps the rows and the staged edits and lets `s` try again; it never draws a
+    /// removal that did not happen.
+    #[test]
+    fn s11k_an_apply_that_never_started_changes_no_row() {
+        let mut app = with_dirs(two_dirs());
+        press(&mut app, 'd');
+        assert_eq!(press(&mut app, 's'), Effect::PreviewDirs);
+        assert_eq!(app.dirs_preview(Vec::new()), Effect::ApplyDirs);
+        app.dirs_not_applied("the saved folders are not available".into());
+        let shown = screen(&app, 100, 30);
+        assert!(shown.contains("/home/u/a"), "{shown}");
+        assert!(shown.contains("not available"), "{shown}");
+        assert_eq!(app.dir_edits().len(), 1, "still staged");
+        assert_eq!(
+            press(&mut app, 's'),
+            Effect::PreviewDirs,
+            "not stuck applying"
+        );
+    }
+
     /// S11k: Esc with edits staged asks first; y discards, anything else goes back.
     #[test]
     fn s11k_esc_with_staged_edits_asks_before_it_discards() {

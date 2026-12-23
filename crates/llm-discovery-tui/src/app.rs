@@ -919,6 +919,17 @@ impl App {
         Effect::None
     }
 
+    /// An apply that never started (tools off, no store, a job already running): the rows and the staged edits
+    /// stay as they are, `applying` is cleared, and the note says why. Unlike [`App::dirs_applied`], it never
+    /// draws a change that did not happen.
+    #[allow(dead_code)] // STUB(0009): used in I1
+    pub fn dirs_not_applied(&mut self, note: String) {
+        let d = &mut self.dirs;
+        d.applying = false;
+        d.note = Some(note);
+        self.dirty = true;
+    }
+
     /// The result note of a `/dirs` apply: the staged edits are done, and the rows show them.
     #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_applied(&mut self, note: String) {
