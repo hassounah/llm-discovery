@@ -484,6 +484,12 @@ pub trait ChatBackend: Send + Sync {
     fn tools_state(&self, _model: &DiscoveredModel) -> ToolsState {
         ToolsState::Off(OffReason::NoBackend)
     }
+
+    /// The notes the tools hold for the user (a folder given twice, a store problem, a revoke that failed
+    /// to undo), taken once, off the loop thread (TRD §4.0, ID35). The loop shows each as a chat note.
+    fn take_notes(&self) -> BoxFut<Vec<String>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
 }
 
 /// The backend used when the `chat` feature is off.
