@@ -840,8 +840,8 @@ impl SandboxBuilder {
 
 /// The `f6ad1b2` eligibility rule, copied token for token (0009 C1, D348, PS-H3), so that WR01 compares the
 /// refactored rule with the one that shipped. It calls only the frozen helpers (`eligible_components` and what it
-/// reads), never `refusal_lexical`. Delete it once 0.1.4 is published.
-#[cfg(test)]
+/// reads), never `refusal_lexical`. Delete it once 0.1.4 is published. Only the unix rows use it.
+#[cfg(all(test, unix))]
 impl Sandbox {
     /// The `f6ad1b2` body of `path_always_eligible`, calling the legacy rule.
     pub(crate) fn legacy_path_always_eligible(&self, dir: &std::path::Path) -> bool {

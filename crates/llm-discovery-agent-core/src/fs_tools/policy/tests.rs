@@ -1015,6 +1015,7 @@ mod rows {
         std::fs::write(long.join("f.txt"), "x").unwrap();
         std::fs::create_dir_all(rig.anchor.join(".git/hooks")).unwrap();
         std::fs::write(rig.anchor.join(".git/hooks/h"), "x").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))] // the link case below is unix only
         let mut cases = vec![
             (".git/hooks/h".to_owned(), rig.anchor.join(".git/hooks")),
             (long.join("f.txt").to_str().unwrap().to_owned(), long),

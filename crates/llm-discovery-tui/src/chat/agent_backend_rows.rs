@@ -2,7 +2,6 @@
 //! methods the loop calls, and the end of a run.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -905,6 +904,18 @@ async fn apply_through(
     (reports, result)
 }
 
+/// Sets a unix permission mode. Other platforms have no such modes, so nothing is set there.
+fn chmod(path: impl AsRef<std::path::Path>, mode: u32) {
+    #[cfg(unix)]
+    fs::set_permissions(
+        path,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
+    )
+    .unwrap();
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 fn saved_file(world: &World) -> String {
     fs::read_to_string(world.p("cfg").join(crate::config::FILE)).unwrap_or_default()
 }
@@ -1009,10 +1020,10 @@ async fn l03c_a_removal_revokes_a_session_grant_below_it_and_keeps_a_sibling() {
 async fn l03f_a_failed_store_write_still_removes_the_folder_for_this_run() {
     let world = World::new();
     fs::create_dir_all(world.p("cfg")).unwrap();
-    fs::set_permissions(world.p("cfg"), fs::Permissions::from_mode(0o700)).unwrap();
+    chmod(world.p("cfg"), 0o700);
     let file = world.p("cfg").join(crate::config::FILE);
     fs::write(&file, br#"{"version":9,"entries":[]}"#).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    chmod(&file, 0o600);
     let hub = world.hub_allowing(&["docs"]);
     let inside = world.p("docs/a.md").to_string_lossy().into_owned();
     let mock = mock_of(vec![read("f1", &inside), read("f2", &inside)]);

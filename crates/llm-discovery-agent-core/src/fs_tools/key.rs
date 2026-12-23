@@ -912,7 +912,8 @@ mod tests {
 
     /// The `f6ad1b2` body of [`wide_grant_eligible`], copied token for token (0009 C1, D348, PS-H3). It differs
     /// in one place: it calls the sandbox's legacy rule, not `path_always_eligible`. It reads the frozen helpers
-    /// only, never a predicate that C1 added. Delete it once 0.1.4 is published.
+    /// only, never a predicate that C1 added. Delete it once 0.1.4 is published. Only the unix rows use it.
+    #[cfg(unix)]
     fn legacy_wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
         let Some(comps) = components_of(dir) else {
             return false;
@@ -931,6 +932,7 @@ mod tests {
 
         /// Every path of 1 to 3 components over `alphabet`, and one in `stride` of those with 4, as absolute
         /// paths, plus the root and the relative forms of the shorter ones.
+        #[cfg(unix)]
         fn corpus(alphabet: &[Vec<String>], stride: usize) -> Vec<PathBuf> {
             let join = |picked: &[&Vec<String>]| -> String {
                 picked
@@ -967,10 +969,12 @@ mod tests {
             paths
         }
 
+        #[cfg(unix)]
         fn token(parts: &[&str]) -> Vec<String> {
             parts.iter().map(|p| (*p).to_owned()).collect()
         }
 
+        #[cfg(unix)]
         fn comps_of_dir(dir: &Path) -> Vec<String> {
             components_of(dir).unwrap()
         }

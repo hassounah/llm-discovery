@@ -1,7 +1,8 @@
 //! The rows of A2 (TRD §8.3): the hub, the approver, the sink and the checks of the command line.
 
 use std::fs::{self, File};
-use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -17,6 +18,18 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::test_support::eligible_tmp;
+
+/// Sets a unix permission mode. Other platforms have no such modes, so nothing is set there.
+fn chmod(path: impl AsRef<Path>, mode: u32) {
+    #[cfg(unix)]
+    fs::set_permissions(
+        path,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
+    )
+    .unwrap();
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
 
 /// A work area under a folder where a wide grant is possible: the working folder, a home, the config and
 /// cache folders (not made), and a few folders to allow.
@@ -70,11 +83,11 @@ impl Rig {
     /// A config folder the way the app makes it, with `entries` as the saved rows.
     fn saved(&self, entries: &Value) {
         fs::create_dir_all(self.cfg()).unwrap();
-        fs::set_permissions(self.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(self.cfg(), 0o700);
         let file = self.cfg().join(crate::config::FILE);
         let doc = json!({"version": 1, "entries": entries});
         fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        chmod(&file, 0o600);
     }
 
     fn file(&self) -> Option<Value> {
@@ -253,7 +266,7 @@ mod rows {
     fn t03_the_checks_and_the_anchor_fallbacks() {
         let rig = Rig::new();
         fs::create_dir_all(rig.cfg()).unwrap();
-        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(rig.cfg(), 0o700);
         let input = rig.input();
         let check = |arg: &Path| validate_with(&input, &[arg.to_path_buf()], &[]).unwrap_err();
 
@@ -507,10 +520,10 @@ mod rows {
     async fn t10_a_read_only_store_saves_nothing_and_adds_no_entry() {
         let rig = Rig::new();
         fs::create_dir_all(rig.cfg()).unwrap();
-        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(rig.cfg(), 0o700);
         let file = rig.cfg().join(crate::config::FILE);
         fs::write(&file, br#"{"version":9,"entries":[]}"#).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        chmod(&file, 0o600);
         let before = fs::read(&file).unwrap();
         let hub = rig.hub();
         let sink = TuiSink::new(Arc::clone(&hub));
@@ -562,18 +575,14 @@ mod rows {
     /// Holds the store's lock file from the test, so a save's blocking step waits for it.
     fn hold_store_lock(rig: &Rig) -> File {
         fs::create_dir_all(rig.cfg()).unwrap();
-        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(rig.cfg(), 0o700);
         let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(rig.cfg().join(crate::config::LOCK_FILE))
             .unwrap();
-        fs::set_permissions(
-            rig.cfg().join(crate::config::LOCK_FILE),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        chmod(rig.cfg().join(crate::config::LOCK_FILE), 0o600);
         file.lock().unwrap();
         file
     }
@@ -772,6 +781,7 @@ mod rows {
     /// T20b-ii: the fence lands between the write and the tail: the tail refuses and the compensating op puts the
     /// row back. A parent row that was new is gone; an existing one has its old mode; a failing compensation
     /// leaves a note.
+    #[cfg(unix)] // a read-only config folder makes the compensation fail
     #[tokio::test]
     async fn t20b_ii_the_compensating_op_restores_the_row() {
         // a new row is gone again
@@ -828,14 +838,14 @@ mod rows {
         };
         *locked(&hub.after_store) = Some(Arc::new(move || {
             me.fence_now(std::slice::from_ref(&edit));
-            fs::set_permissions(&cfg, fs::Permissions::from_mode(0o500)).unwrap();
+            chmod(&cfg, 0o500);
         }));
         let sink = TuiSink::new(Arc::clone(&hub));
         sink.save_grant(always(&rig.p("work"), SubjectAction::Write))
             .await
             .unwrap_err();
         finish_compensations(&hub).await;
-        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(rig.cfg(), 0o700);
         let notes = hub.take_notes();
         assert!(
             notes
@@ -908,10 +918,10 @@ mod rows {
     async fn a3_a_read_only_store_still_changes_the_live_hub() {
         let rig = Rig::new();
         fs::create_dir_all(rig.cfg()).unwrap();
-        fs::set_permissions(rig.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(rig.cfg(), 0o700);
         let file = rig.cfg().join(crate::config::FILE);
         fs::write(&file, br#"{"version":9,"entries":[]}"#).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        chmod(&file, 0o600);
         let before = fs::read(&file).unwrap();
         for dir in ["docs", "more"] {
             fs::create_dir_all(rig.p(dir)).unwrap();
@@ -1054,6 +1064,7 @@ mod rows {
 
     /// ID20: a folder swapped for a link to an ineligible folder between the gate and the sandbox loop is never
     /// added; its row is changed, and the other folder stays.
+    #[cfg(unix)]
     #[test]
     fn a2_build_swap_after_gate_is_never_added() {
         let rig = Rig::new();
@@ -1225,6 +1236,7 @@ mod rows {
     }
 
     /// T22: a grant whose path is not the folder's canonical form is refused: no entry, no row.
+    #[cfg(unix)]
     #[tokio::test]
     async fn t22_a_path_that_is_not_canonical_is_refused() {
         let rig = Rig::new();
@@ -1246,6 +1258,7 @@ mod rows {
     }
 
     /// H08: a folder swapped for a link out of the allowed area is not the folder that was approved.
+    #[cfg(unix)]
     #[test]
     fn h08_a_swapped_folder_is_not_the_approved_one() {
         let rig = Rig::new();
@@ -1272,6 +1285,7 @@ mod rows {
 
     /// H08b: a prompt open, the folder swapped for a link to another eligible folder, the answer Always: no entry,
     /// no row, a refusal.
+    #[cfg(unix)]
     #[tokio::test]
     async fn h08b_a_swap_before_an_always_answer_saves_nothing() {
         let rig = Rig::new();
