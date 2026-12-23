@@ -829,6 +829,70 @@ mod rows {
         }
     }
 
+    /// ID17: a command-line folder approved "Always" has a row in the file although its source stays the command
+    /// line; `/dirs` Remove takes the row out too.
+    #[tokio::test]
+    async fn a3_remove_cli_folder_saved_always_leaves_no_row() {
+        let rig = Rig::new();
+        let hub = ToolsHub::build(rig.input_with(&["docs"], &[])).expect("a hub");
+        let flag = AtomicBool::new(false);
+        let start = hub.epoch();
+        let saved = hub
+            .save_blocking(&rig.p("docs"), Access::ReadWrite, start, &flag)
+            .unwrap_or_else(|why| panic!("saved: {why:?}"));
+        hub.save_tail(saved, start)
+            .unwrap_or_else(|why| panic!("tail: {why:?}"));
+        assert_eq!(rig.file_paths().len(), 1);
+        let result = hub.apply_blocking(&[DirEdit {
+            path: rig.p("docs"),
+            change: DirChange::Remove,
+        }]);
+        assert_eq!(result.store, Ok(()));
+        assert!(rig.file_paths().is_empty(), "{:?}", rig.file_paths());
+    }
+
+    /// ID17: a row another copy of the app saved after this one loaded is found and removed, and every edit gets
+    /// its op.
+    #[tokio::test]
+    async fn a3_remove_row_saved_elsewhere_deletes_it() {
+        let rig = Rig::new();
+        rig.saved(&json!([]));
+        let hub = rig.hub();
+        let other = crate::config::AllowStore::load(&rig.cfg());
+        let flag = AtomicBool::new(false);
+        for dir in ["work", "other"] {
+            other
+                .apply(
+                    StoreOp::Upsert {
+                        path: rig.p(dir),
+                        mode: GrantAction::Write,
+                    },
+                    &flag,
+                )
+                .expect("the other copy saves");
+        }
+        assert_eq!(rig.file_paths().len(), 2);
+        let result = hub.apply_blocking(&[
+            DirEdit {
+                path: rig.p("work"),
+                change: DirChange::Remove,
+            },
+            DirEdit {
+                path: rig.p("other"),
+                change: DirChange::SetMode(GrantAction::Read),
+            },
+        ]);
+        assert_eq!(result.store, Ok(()));
+        let rows = rig.file_paths();
+        assert_eq!(
+            rows,
+            vec![(
+                rig.p("other").to_str().unwrap().to_owned(),
+                "read".to_owned()
+            )]
+        );
+    }
+
     /// T28b (ID14): a compensation sent to a pool that has shut down is not lost: the guard the closure owns
     /// runs the undo when the closure is dropped unrun.
     #[test]

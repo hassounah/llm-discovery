@@ -587,11 +587,29 @@ impl Conversation for AgentConversation {
     fn revoke_dir(&self, edits: &[DirEdit]) -> RevokeFuture {
         let session = self.session.clone();
         let agent = self.agent.clone();
+        let rebuild = (self.backend.clone(), self.model.clone(), self.key.clone());
+        let book = Arc::clone(&self.book);
         let edits = edits.to_vec();
         Box::pin(async move {
             let mut report = RevokeReport::default();
-            let Some(agent) = agent else {
-                return report;
+            // After a rebind that kept the session the agent is gone, but the session's grants are not, and only an
+            // agent can revoke them. Nothing to revoke needs no agent; otherwise one is built for the purpose, and
+            // if it cannot be built the grants stay and the report says so (ID16, D351).
+            let agent = match agent {
+                Some(agent) => agent,
+                None => {
+                    if related_grants(folder_grants(&session, None), &edits).is_empty() {
+                        return report;
+                    }
+                    let (backend, model, key) = rebuild;
+                    match backend.build_agent(&model, key.as_deref(), &book) {
+                        Ok((agent, _)) => agent,
+                        Err(_) => {
+                            report.errors += 1;
+                            return report;
+                        }
+                    }
+                }
             };
             for related in related_grants(folder_grants(&session, Some(&agent)), &edits) {
                 let id = related.grant.id();

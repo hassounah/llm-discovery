@@ -639,6 +639,40 @@ fn text_of(events: &[RawEvent]) -> String {
         .collect()
 }
 
+/// ID16: a rebind that keeps the session drops the agent, not the session's grants. A `/dirs` removal still
+/// revokes them, and the next read asks again.
+#[tokio::test]
+async fn a3_revoke_after_rebind_removes_the_session_grant() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(calls(vec![read("c1", "src/main.rs")]))
+            .reply(text_reply("one"))
+            .reply(calls(vec![read("c2", "src/main.rs")]))
+            .reply(text_reply("two")),
+    );
+    let mut conversation = backend_over(&mock, Some(&hub)).open(&tools_record(), None);
+    let events = turn(&mut conversation, "a", &[AskAnswer::Scope(Scope::Session)]).await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    assert_eq!(conversation.dir_rows().len(), 1);
+
+    assert_eq!(
+        conversation.rebind(&tools_record(), Some("sk-new-key-123".into())),
+        Rebound::Kept
+    );
+    let report = conversation
+        .revoke_dir(&[DirEdit {
+            path: world.p("proj"),
+            change: DirChange::Remove,
+        }])
+        .await;
+    assert_eq!((report.revoked, report.errors), (1, 0), "{report:?}");
+    assert!(conversation.dir_rows().is_empty());
+    let events = turn(&mut conversation, "b", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "the read asks again: {events:?}");
+}
+
 /// The end of a run fires after a cooperative stop and after an abort, and a dropped sender counts as ended.
 #[tokio::test]
 async fn a3_run_end_fires_on_stop_and_abort() {

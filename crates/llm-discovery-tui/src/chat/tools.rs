@@ -607,17 +607,6 @@ impl ToolsHub {
     #[must_use]
     pub fn apply_blocking(&self, edits: &[DirEdit]) -> ApplyResult {
         let mut state = locked(&self.state);
-        let in_store = |path: &Path, state: &HubState| {
-            state
-                .rows
-                .iter()
-                .any(|r| r.path == path && r.source == RowSource::Saved)
-                || self
-                    .store
-                    .as_ref()
-                    .is_some_and(|s| s.entries().iter().any(|e| e.path == path))
-        };
-        let stored: Vec<bool> = edits.iter().map(|e| in_store(&e.path, &state)).collect();
         let mut removed = Vec::new();
         let mut downgraded = Vec::new();
         let mut still_covered = Vec::new();
@@ -665,10 +654,10 @@ impl ToolsHub {
         }
         let mut store = Ok(());
         if let Some(file) = &self.store {
-            for (edit, stored) in edits.iter().zip(&stored) {
-                if !stored {
-                    continue;
-                }
+            // every edit gets its store op, whatever this hub's rows say: the file is read fresh under its lock, so
+            // a row this run did not load (another copy saved it, or a command-line folder was approved Always) is
+            // found, and an absent path changes nothing (ID17). A failed op does not stop the rest.
+            for edit in edits {
                 let op = match edit.change {
                     DirChange::Remove => StoreOp::Remove {
                         path: edit.path.clone(),
@@ -679,12 +668,10 @@ impl ToolsHub {
                     },
                 };
                 if let Err(why) = file.apply(op, &AtomicBool::new(false)) {
-                    store = Err(why);
-                    break;
+                    // the first failure is the one the note names
+                    store = store.and(Err(why));
                 }
             }
-        } else if stored.iter().any(|s| *s) {
-            store = Err(StoreError::Unavailable);
         }
         ApplyResult {
             removed,
