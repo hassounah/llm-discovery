@@ -7,10 +7,12 @@
 //! The steps, in order:
 //!
 //! 1. **Fence.** [`begin`] takes the right to apply ([`ChatBackend::begin_apply`]) on the loop, before anything is
-//!    spawned and before the next event is read, so no turn starts in the gap. The fence runs first.
+//!    spawned and before the next event is read, so no turn starts in the gap. It collects the run ends of every
+//!    conversation, then stops the running turn, which closes its book, so no prompt is open and no Always can be
+//!    answered once the fence moves the epoch (PS-H2, ID37). The fence runs first.
 //! 2. **Revoke, round 1,** in every conversation, awaited.
-//! 3. **Stop the running turn** and wait for the end of every conversation's latest run, up to
-//!    [`RUN_END_BOUND`]; a run that does not end is aborted.
+//! 3. **Wait for the end of every conversation's latest run,** up to [`RUN_END_BOUND`]; a run that does not end
+//!    is aborted.
 //! 4. **Revoke, round 2,** built only now, so the grants a run recorded in the window are found.
 //! 5. **Change the hub, then the store** ([`ChatBackend::apply_dirs`]).
 //! 6. **Note.** Dropping the ticket clears the applying flag, on every path.
@@ -68,6 +70,8 @@ pub(super) struct DirsJob {
     ticket: ApplyTicket,
     ancestors: Vec<AncestorGrant>,
     stopped: bool,
+    /// The run ends collected before the running turn was stopped. They are kept, so a lost wait can abort them.
+    ends: Vec<RunEnd>,
     run: RunEndOutcome,
     /// Revokes that failed or were lost in the second round, which is the one that decides whether a grant may
     /// still be live (ID25). A failure in the first round is made good by the second.
@@ -82,9 +86,25 @@ impl DirsJob {
             ticket,
             ancestors: Vec::new(),
             stopped: false,
+            ends: Vec::new(),
             run: RunEndOutcome::Ended,
             round2_errors: 0,
         }
+    }
+}
+
+/// Collects every conversation's latest run end, then stops the running turn, which closes its book. Called before
+/// the fence is spawned: once the epoch moves, no prompt is open, so no Always can be answered and saved after the
+/// tombstones (PS-H2 keeps the order: the ends are collected before the stop).
+fn stop_the_run(state: &mut DirsJob, cx: &mut Ctx<'_>) {
+    state.ends = cx
+        .conversations
+        .values()
+        .filter_map(|c| c.run_end())
+        .collect();
+    if cx.chat_run.is_some() {
+        super::end_run(cx.app, cx.chat_run, cx.conversations, super::Stop::Stop);
+        state.stopped = true;
     }
 }
 
@@ -235,16 +255,22 @@ pub(super) fn begin(job: &mut Option<DirsJob>, edits: Vec<DirEdit>, cx: &mut Ctx
             .dirs_not_applied(StoreError::Unavailable.reason().to_owned());
         return;
     };
-    let Some(fence) = ticket.take_fence() else {
+    let fence = ticket.take_fence();
+    let mut state = DirsJob::new(edits, ticket);
+    stop_the_run(&mut state, cx);
+    *job = Some(state);
+    let Some(fence) = fence else {
         // A ticket without a fence has nothing to order: go straight to the revoke.
-        *job = Some(DirsJob::new(edits, ticket));
         advance(job, DirsMsg::Fenced, cx);
         return;
     };
-    *job = Some(DirsJob::new(edits, ticket));
     spawn_step(cx.tx, STEP_FENCE, async move {
-        fence.await;
-        DirsMsg::Fenced
+        if fence.await {
+            DirsMsg::Fenced
+        } else {
+            // a fence that failed is a fence that was lost: the same stand-in and the same count (ID37)
+            DirsMsg::StepLost { step: STEP_FENCE }
+        }
     });
 }
 
@@ -271,12 +297,29 @@ pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) 
                 ..RevokeReport::default()
             };
             let stand_in = match step {
-                STEP_FENCE => DirsMsg::Fenced,
+                STEP_FENCE => {
+                    // no tombstones, no epoch: a save that started earlier may still land, so it counts like a
+                    // failed round-2 revoke: every conversation is refused and the note says so (ID37, L1)
+                    if let Some(state) = job.as_mut() {
+                        state.round2_errors += 1;
+                    }
+                    DirsMsg::Fenced
+                }
                 STEP_REVOKE_1 => DirsMsg::Revoked {
                     round: 1,
                     report: lost,
                 },
-                STEP_RUN_END => DirsMsg::RunEnded(RunEndOutcome::Aborted),
+                STEP_RUN_END => {
+                    // the wait is gone, so nothing bounds the runs any more: abort them here, so `Aborted` is true
+                    if let Some(state) = job.as_ref() {
+                        for end in &state.ends {
+                            if let Some(abort) = &end.abort {
+                                abort.abort();
+                            }
+                        }
+                    }
+                    DirsMsg::RunEnded(RunEndOutcome::Aborted)
+                }
                 STEP_REVOKE_2 => DirsMsg::Revoked {
                     round: 2,
                     report: lost,
@@ -336,18 +379,9 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
         }
         (Step::Revoking1, DirsMsg::Revoked { round: 1, report }) => {
             state.ancestors.extend(report.ancestors);
-            // every conversation's latest run, collected before the running turn is stopped (PS-H2)
-            let ends: Vec<RunEnd> = cx
-                .conversations
-                .values()
-                .filter_map(|c| c.run_end())
-                .collect();
-            if cx.chat_run.is_some() {
-                super::end_run(cx.app, cx.chat_run, cx.conversations, super::Stop::Stop);
-                state.stopped = true;
-            }
+            // the ends were collected and the turn stopped in `begin`; the job keeps its own copies for an abort
             state.step = Step::AwaitingRunEnd;
-            spawn_step(cx.tx, STEP_RUN_END, wait_all(ends));
+            spawn_step(cx.tx, STEP_RUN_END, wait_all(state.ends.clone()));
         }
         (Step::AwaitingRunEnd, DirsMsg::RunEnded(outcome)) => {
             state.run = outcome;

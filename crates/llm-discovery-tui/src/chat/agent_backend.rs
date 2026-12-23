@@ -286,7 +286,8 @@ impl ChatBackend for AgentBackend {
         let edits = edits.to_vec();
         // lazy: the fence is spawned when the job polls it
         let fence = Box::pin(async move {
-            let _ = fence_hub.fence(edits).await;
+            // false: the fence task failed, so no tombstone or epoch is there and the job says so (ID37)
+            fence_hub.fence(edits).await.is_ok()
         });
         Some(ApplyTicket::new(Box::new(guard), fence))
     }

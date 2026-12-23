@@ -58,6 +58,8 @@ struct Backend {
     applying: Arc<AtomicBool>,
     /// The fence panics instead of finishing.
     lose_fence: bool,
+    /// The fence finishes and says it failed.
+    fail_fence: bool,
     /// No ticket: tools are off.
     off: bool,
 }
@@ -71,9 +73,11 @@ impl ChatBackend for Backend {
         self.applying.store(true, Ordering::SeqCst);
         let log = Arc::clone(&self.log);
         let lose = self.lose_fence;
+        let fail = self.fail_fence;
         let fence: FenceFuture = Box::pin(async move {
             assert!(!lose, "the fence task is lost");
             note(&log, "fence");
+            !fail
         });
         Some(ApplyTicket::new(
             Box::new(Flag(Arc::clone(&self.applying))),
@@ -188,6 +192,7 @@ impl Rig {
                 log: Arc::clone(&log),
                 applying: Arc::default(),
                 lose_fence: false,
+                fail_fence: false,
                 off: false,
             },
             conversations: Conversations::new(),
@@ -502,6 +507,82 @@ async fn a_lost_fence_still_reaches_the_apply_and_clears_the_flag() {
     assert_eq!(seen.last().map(String::as_str), Some("apply"), "{seen:?}");
     assert!(!seen.contains(&"fence".to_owned()));
     assert!(!rig.applying());
+    // no tombstones were written: the conversation takes no more turns until /new (ID37, L1)
+    assert!(
+        rig.refused.contains(&("a".to_owned(), "model".to_owned())),
+        "{:?}",
+        rig.refused
+    );
+}
+
+/// ID37 (L1): a fence that finishes and says it failed counts the same as a lost one.
+#[tokio::test]
+async fn a_failed_fence_refuses_the_conversations_too() {
+    let mut rig = Rig::new();
+    rig.backend.fail_fence = true;
+    let log = Arc::clone(&rig.log);
+    rig.add(Conv::new("a", &log));
+    rig.begin();
+    rig.pump().await;
+    assert_eq!(lines(&log).last().map(String::as_str), Some("apply"));
+    assert!(rig.refused.contains(&("a".to_owned(), "model".to_owned())));
+    assert!(!rig.applying());
+}
+
+/// ID37 (L3): the run is stopped, and its ends are collected, on the loop before the fence is spawned, so no ask
+/// is open and no Always can be answered once the epoch moves.
+#[tokio::test]
+async fn l03n_the_run_is_stopped_before_the_fence_is_spawned() {
+    let mut rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    let mut conv = Conv::new("a", &log);
+    let (tx, rx) = watch::channel(false);
+    conv.end = Some(RunEnd { rx, abort: None });
+    let books = Arc::clone(&conv.books);
+    rig.add(conv);
+    rig.chat_run = Some(run_of(&("a".to_owned(), "model".to_owned())));
+    rig.begin();
+    // synchronously, before any spawned step ran: the ends were taken, the book is closed, the run is gone
+    assert_eq!(lines(&log), ["begin_apply", "run_end:a"]);
+    assert_eq!(books.load(Ordering::SeqCst), 1);
+    assert!(rig.chat_run.is_none());
+    tx.send_replace(true);
+    rig.pump().await;
+    assert_eq!(
+        lines(&log),
+        [
+            "begin_apply",
+            "run_end:a",
+            "fence",
+            "revoke:a",
+            "revoke:a",
+            "apply"
+        ]
+    );
+}
+
+/// ID37 (L2): a lost wait for the run ends does not claim an abort that nothing did: the stand-in aborts the runs.
+#[tokio::test]
+async fn a_lost_run_end_wait_aborts_the_runs() {
+    let mut rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    let mut conv = Conv::new("a", &log);
+    let (end, task, aborted) = stubborn_run();
+    conv.end = Some(end);
+    rig.add(conv);
+    rig.begin();
+    for what in ["fenced", "round 1"] {
+        let msg = rig.next(what).await;
+        rig.deliver(msg);
+    }
+    assert!(!aborted.load(Ordering::SeqCst), "the run is still going");
+    rig.deliver(DirsMsg::StepLost { step: STEP_RUN_END });
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the run task ended")
+        .expect_err("it was aborted");
+    assert!(cancelled.is_cancelled());
+    assert!(aborted.load(Ordering::SeqCst));
 }
 
 /// A load that comes back is merged with the conversations' session rows: one row per path.

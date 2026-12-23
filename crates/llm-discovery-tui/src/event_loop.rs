@@ -15,7 +15,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{App, CopyPayload, Effect};
 use crate::chat::ask::AskAnswer;
-use crate::chat::task::{ChatEnvelope, forward as forward_chat};
+use crate::chat::task::{ChatEnvelope, ChatMsg, forward as forward_chat};
 use crate::chat::{
     ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DirsMsg, DisabledBackend, Rebound,
     TurnRequest, copy, key_choice,
@@ -437,7 +437,13 @@ where
             Some(envelope) = chat_rx.recv() => {
                 // an ask is armed from the time it arrived, not from the last tick (ID9)
                 app.stamp(Instant::now());
+                // the turn ended (done, stopped or failed): the notes the tools made during it show now, not at
+                // the next reopen (ID37, M1)
+                let ended = matches!(envelope.msg, ChatMsg::Done { .. });
                 app.on_chat_msg(envelope);
+                if ended {
+                    dirs_job::take_notes(&mut dirs_cx!());
+                }
             }
             Some(msg) = dirs_rx.recv() => {
                 dirs_job::on_msg(&mut dirs_job, msg, &mut dirs_cx!());
@@ -917,6 +923,8 @@ mod chat_tests {
         slow_dirs: std::sync::atomic::AtomicBool,
         /// Whether the tools hold a note for the user.
         has_note: std::sync::atomic::AtomicBool,
+        /// Whether a turn makes the tools hold a note and then ends.
+        note_during_turn: std::sync::atomic::AtomicBool,
     }
 
     /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
@@ -972,9 +980,20 @@ mod chat_tests {
             let guard = Guard(Arc::clone(&self.0));
             let stopped = Arc::new(tokio::sync::Notify::new());
             let wait = Arc::clone(&stopped);
+            let counts_in = Arc::clone(&self.0);
             let task = tokio::spawn(async move {
                 let _guard = guard;
                 let _ = tx.send(RawEvent::Text("partial".into())).await;
+                if counts_in.note_during_turn.load(Ordering::SeqCst) {
+                    // the hub gets a note while the turn runs, and the turn ends
+                    counts_in.has_note.store(true, Ordering::SeqCst);
+                    let done = RawEvent::Done {
+                        stop: crate::chat::task::RawStop::Completed,
+                        usage: None,
+                    };
+                    let _ = tx.send(done).await;
+                    return;
+                }
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(3600)) => {}
                     () = wait.notified() => {}
@@ -1263,6 +1282,21 @@ mod chat_tests {
     async fn opening_the_chat_shows_the_notes_the_tools_hold() {
         let scripted = Scripted::new();
         scripted.0.has_note.store(true, Ordering::SeqCst);
+        let mut hooks = ChatHooks(scripted);
+        let app = play_with(&mut hooks, open_and_send()).await;
+        let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
+        assert_eq!(
+            shown.matches("the same folder was given twice").count(),
+            1,
+            "{shown}"
+        );
+    }
+
+    /// ID37 (M1): a note the hub gets during a turn shows when the turn ends, once, without reopening the chat.
+    #[tokio::test]
+    async fn a_note_made_during_a_turn_shows_when_the_turn_ends() {
+        let scripted = Scripted::new();
+        scripted.0.note_during_turn.store(true, Ordering::SeqCst);
         let mut hooks = ChatHooks(scripted);
         let app = play_with(&mut hooks, open_and_send()).await;
         let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());

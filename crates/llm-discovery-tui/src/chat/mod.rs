@@ -35,8 +35,9 @@ pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub type RevokeFuture = BoxFut<RevokeReport>;
 /// What [`ChatBackend::dirs`] returns.
 pub type DirsFuture = BoxFut<DirsSnapshot>;
-/// The `/dirs` fence: the epoch bump and the tombstones, written before any revoke (D351).
-pub type FenceFuture = BoxFut<()>;
+/// The `/dirs` fence: the epoch bump and the tombstones, written before any revoke (D351). `true` when the
+/// fence was written; `false` when its task failed, which the job counts as a round-2 error (ID37).
+pub type FenceFuture = BoxFut<bool>;
 /// What [`ChatBackend::apply_dirs`] returns.
 pub type ApplyFuture = BoxFut<ApplyResult>;
 
