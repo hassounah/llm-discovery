@@ -477,6 +477,7 @@ impl ToolResult {
                             ("available", &available.join(", ")),
                         ],
                     ),
+                    // STUB(0009): C1 renders `denied_repeat` and `denied_approval_limit` here, verbatim.
                     ToolError::Denied { reason } => {
                         render(&notices.denied, &[("reason", &reason.to_string())])
                     }

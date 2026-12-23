@@ -960,6 +960,14 @@ pub struct Notices {
     pub unknown_tool_search: String,
     /// What the model sees for a denied call (D26).
     pub denied: String,
+    /// What the model sees for a call denied because the same call was denied before (`RepeatDenied`). `None`
+    /// keeps the `denied` text with its reason. Set, it is used verbatim: no placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_repeat: Option<String>,
+    /// What the model sees for a call denied because the approval limit was reached (`ApprovalLimit`). `None`
+    /// keeps the `denied` text with its reason. Set, it is used verbatim: no placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_approval_limit: Option<String>,
     /// What the model sees for a call whose outcome is unknown (D84).
     pub outcome_unknown: String,
     /// The synthetic reply that closes an interrupted turn (D84).
@@ -1117,6 +1125,20 @@ impl Notices {
         self
     }
 
+    /// Sets the text for a repeated denied call, used verbatim.
+    #[must_use]
+    pub fn with_denied_repeat(mut self, t: impl Into<String>) -> Self {
+        self.denied_repeat = Some(t.into());
+        self
+    }
+
+    /// Sets the text for a call denied by the approval limit, used verbatim.
+    #[must_use]
+    pub fn with_denied_approval_limit(mut self, t: impl Into<String>) -> Self {
+        self.denied_approval_limit = Some(t.into());
+        self
+    }
+
     /// Sets the outcome-unknown text.
     #[must_use]
     pub fn with_outcome_unknown(mut self, t: impl Into<String>) -> Self {
@@ -1210,6 +1232,8 @@ impl Default for Notices {
                                   {search}"
                 .to_owned(),
             denied: "this call was not allowed: {reason}".to_owned(),
+            denied_repeat: None,
+            denied_approval_limit: None,
             outcome_unknown: "this call was interrupted; it may have taken effect. Check before you repeat it."
                 .to_owned(),
             turn_interrupted: "[the previous turn was interrupted]".to_owned(),

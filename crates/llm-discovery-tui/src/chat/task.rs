@@ -48,6 +48,26 @@ impl SafeText {
         Self(sanitize_display(&marked).into_owned())
     }
 
+    /// A path or a folder name, drawn on one line. Every character that [`sanitize_display`] would strip or
+    /// that is a control character (`Cc`, `Cf`, zero-width, line separators, newlines) is shown as
+    /// `⟨U+XXXX⟩`, never dropped silently, so a name that hides something looks different from the plain one.
+    /// There is no cap: the caller shortens the line for its width.
+    #[must_use]
+    #[allow(dead_code)] // STUB(0009): no caller until B3; remove the attribute then.
+    pub fn path(raw: &str) -> Self {
+        let mut out = String::with_capacity(raw.len());
+        let mut one = [0_u8; 4];
+        for c in raw.chars() {
+            let shown: &str = c.encode_utf8(&mut one);
+            if c.is_control() || sanitize_display(shown).is_empty() {
+                out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+            } else {
+                out.push(c);
+            }
+        }
+        Self(out)
+    }
+
     /// Appends other safe text. Two safe strings joined are still safe: no character is created.
     pub fn push(&mut self, other: &SafeText) {
         self.0.push_str(&other.0);

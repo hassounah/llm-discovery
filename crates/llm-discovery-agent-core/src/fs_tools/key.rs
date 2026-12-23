@@ -466,6 +466,74 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
         && key_round_trips(dir)
 }
 
+/// Why a folder cannot carry a wider-than-Once grant. Returned by [`wide_grant_refusal`].
+///
+/// `SystemOrTemp` holds a path. Log [`describe`](Self::describe), never the `Debug` form, so no path reaches a log.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WideRefusal {
+    /// `/` or a drive root.
+    Root,
+    /// The home folder itself.
+    Home,
+    /// A folder above home (`/home`, `/Users`, `C:\Users`).
+    AboveHome,
+    /// Home is not known and the folder is too shallow to tell.
+    UnknownHome,
+    /// `~/bin`, which is on the user's PATH.
+    HomeBin,
+    /// On or under a system or temp folder; `folder` is that folder (`/mnt`, `/tmp`, `C:\Windows`, `%TEMP%`).
+    #[non_exhaustive]
+    SystemOrTemp {
+        /// The system or temp folder the refused folder is on or under.
+        folder: PathBuf,
+    },
+    /// Above a system or temp folder (`/private`, `<home>\AppData`).
+    AboveSystem,
+    /// In or under a protected, secret or auto-run folder.
+    Protected,
+    /// A name with unusual characters, a display too long to show whole, or a path too long for a grant key.
+    UnusualName,
+    /// A network (UNC) path, or one with no drive letter. Windows only.
+    Network,
+    /// Not a canonical absolute path (relative, `..`, not UTF-8).
+    NotCanonical,
+}
+
+impl WideRefusal {
+    /// A short, path-free English sentence for logs and UIs ("inside a system or temp folder").
+    #[must_use]
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Root => "the root of a drive",
+            Self::Home => "your home folder",
+            Self::AboveHome => "a folder above your home folder",
+            Self::UnknownHome => "too close to the top to tell where your home folder is",
+            Self::HomeBin => "your bin folder, which is on the search path for programs",
+            Self::SystemOrTemp { .. } => "inside a system or temp folder",
+            Self::AboveSystem => "above a system or temp folder",
+            Self::Protected => "inside a protected, secret or auto-run folder",
+            Self::UnusualName => "its name has unusual characters or is too long",
+            Self::Network => "a network path, or one with no drive letter",
+            Self::NotCanonical => "cannot be allowed as a whole",
+        }
+    }
+}
+
+/// `None` when [`wide_grant_eligible`] holds, else the first of its rules that fails, in the order it checks them.
+/// Both functions are built from the same five named predicates (D348).
+///
+/// Log [`WideRefusal::describe`], never the `Debug` form.
+#[must_use]
+pub fn wide_grant_refusal(sandbox: &Sandbox, dir: &Path) -> Option<WideRefusal> {
+    // STUB(0009): replaced in C1 by the first failing predicate.
+    if wide_grant_eligible(sandbox, dir) {
+        None
+    } else {
+        Some(WideRefusal::NotCanonical)
+    }
+}
+
 /// Whether the key of the dir `dir` decodes back to it: a path too long for a key, or one a key cannot spell (a
 /// Windows UNC path), never carries a wide grant.
 fn key_round_trips(dir: &Path) -> bool {
