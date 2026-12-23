@@ -188,6 +188,7 @@ impl AgentBackend {
         model: &DiscoveredModel,
         key: Option<&str>,
         book: &Arc<AskBook>,
+        record: bool,
     ) -> Result<(ChatAgent, bool), AgentError> {
         let Some(hub) = tools_for(&model.card, self.tools.as_ref()) else {
             return Ok((self.assemble(model, key, None)?, false));
@@ -196,6 +197,17 @@ impl AgentBackend {
         let too_small = agent.toolkit_costs().iter().any(|cost| {
             cost.name.as_str() == TOOLKIT && cost.room.is_some_and(|r| cost.tokens > r)
         });
+        if !record {
+            // a throw-away agent (a revoke) does not touch what the status line shows (L4)
+            return Ok((
+                if too_small {
+                    self.assemble(model, key, None)?
+                } else {
+                    agent
+                },
+                !too_small,
+            ));
+        }
         let mut off = self
             .window_off
             .lock()
@@ -381,7 +393,7 @@ impl AgentConversation {
         }
         let (agent, tools_on) = self
             .backend
-            .build_agent(&self.model, self.key.as_deref(), &self.book)
+            .build_agent(&self.model, self.key.as_deref(), &self.book, true)
             .map_err(|error| agent_events::describe_error(&error, &self.ctx))?;
         self.agent = Some(agent.clone());
         self.tools_on = tools_on;
@@ -500,7 +512,7 @@ impl Conversation for AgentConversation {
             return Err(copy::APPLYING_NOTE.to_owned());
         }
         let agent = self.agent()?;
-        self.book.reopen();
+        let generation = self.book.reopen();
         let first_note = match (&self.backend.tools, self.tools_on) {
             (Some(hub), true) => hub.first_run_note(),
             _ => None,
@@ -519,6 +531,7 @@ impl Conversation for AgentConversation {
             ended: RunEndGuard {
                 tx: end_tx,
                 book: Arc::clone(&self.book),
+                generation,
             },
             first_note,
         }));
@@ -602,7 +615,7 @@ impl Conversation for AgentConversation {
                         return report;
                     }
                     let (backend, model, key) = rebuild;
-                    match backend.build_agent(&model, key.as_deref(), &book) {
+                    match backend.build_agent(&model, key.as_deref(), &book, false) {
                         Ok((agent, _)) => agent,
                         Err(_) => {
                             report.errors += 1;
@@ -690,11 +703,13 @@ struct Turn {
 struct RunEndGuard {
     tx: watch::Sender<bool>,
     book: Arc<AskBook>,
+    /// The run this guard ends: a late drop must not clear a newer run's asks (ID26).
+    generation: u64,
 }
 
 impl Drop for RunEndGuard {
     fn drop(&mut self) {
-        self.book.clear();
+        self.book.clear(self.generation);
         self.tx.send_replace(true);
     }
 }

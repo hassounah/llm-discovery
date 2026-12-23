@@ -394,6 +394,29 @@ mod rows {
         assert_eq!(fut.await, ApprovalDecision::deny(copy::DENY_CLOSED));
     }
 
+    /// ID26: the end of an old run, arriving after `/new` reopened the book, leaves the new run's ask parked.
+    #[tokio::test]
+    async fn id26_a_late_run_end_does_not_clear_the_next_runs_ask() {
+        let book = AskBook::new();
+        let old = book.reopen();
+        let new = book.reopen();
+        let approver = TuiApprover::new(Arc::clone(&book));
+        let req = request();
+        let id = req.approval_id.as_str().to_owned();
+        let task = tokio::spawn(async move {
+            let cx = turn_context(());
+            approver.decide(req, &cx).await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(book.len(), 1, "the new run's ask is parked");
+        book.clear(old);
+        assert_eq!(book.len(), 1, "the old run's end left it alone");
+        book.answer(&id, answer_of(Scope::Once));
+        assert_eq!(task.await.unwrap(), ApprovalDecision::approve());
+        book.clear(new);
+        assert!(book.is_empty());
+    }
+
     /// T08: the approver has no timeout: a day of paused time with an ask open leaves it parked, and the
     /// answer still works.
     #[tokio::test(start_paused = true)]

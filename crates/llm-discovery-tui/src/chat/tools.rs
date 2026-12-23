@@ -1090,6 +1090,8 @@ struct BookState {
     /// The ids of the `Answered` slots, oldest first.
     early: VecDeque<String>,
     closed: bool,
+    /// Counts the runs that reopened the book (ID26).
+    generation: u64,
 }
 
 /// What `decide` finds in the book.
@@ -1119,17 +1121,23 @@ impl AskBook {
         Arc::new(Self::default())
     }
 
-    /// Clears the book and opens it, at the start of a turn.
-    pub fn reopen(&self) {
+    /// Clears the book and opens it, at the start of a turn. The number it returns names this run (ID26).
+    pub fn reopen(&self) -> u64 {
         let mut state = locked(&self.state);
         state.slots.clear();
         state.early.clear();
         state.closed = false;
+        state.generation += 1;
+        state.generation
     }
 
-    /// Clears the book and keeps it as it is, open or closed, at the end of a turn.
-    pub fn clear(&self) {
+    /// Clears the book and keeps it as it is, open or closed, at the end of the run `generation`. A later run
+    /// has reopened the book since when the numbers differ, and its asks are left alone (ID26).
+    pub fn clear(&self, generation: u64) {
         let mut state = locked(&self.state);
+        if state.generation != generation {
+            return;
+        }
         state.slots.clear();
         state.early.clear();
     }

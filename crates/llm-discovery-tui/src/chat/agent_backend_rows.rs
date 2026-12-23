@@ -673,6 +673,33 @@ async fn a3_revoke_after_rebind_removes_the_session_grant() {
     assert_eq!(asks(&events).len(), 1, "the read asks again: {events:?}");
 }
 
+/// L4: the throw-away agent a revoke builds writes nothing to the window record the status line reads.
+#[tokio::test]
+async fn a3_a_revoke_agent_leaves_the_window_record_alone() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let mut backend = backend_over(&mock, Some(&hub));
+    backend.context_length = Some(WINDOW);
+    let model = tools_record();
+    let book = AskBook::new();
+    let (_, tools) = backend
+        .build_agent(&model, None, &book, false)
+        .expect("an agent");
+    assert!(!tools, "the window is too small for the tools");
+    assert!(
+        matches!(backend.tools_state(&model), ToolsState::On { .. }),
+        "nothing was recorded"
+    );
+    backend
+        .build_agent(&model, None, &book, true)
+        .expect("an agent");
+    assert!(matches!(
+        backend.tools_state(&model),
+        ToolsState::Off(OffReason::Window { .. })
+    ));
+}
+
 /// The end of a run fires after a cooperative stop and after an abort, and a dropped sender counts as ended.
 #[tokio::test]
 async fn a3_run_end_fires_on_stop_and_abort() {
