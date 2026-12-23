@@ -1506,25 +1506,32 @@ mod rows {
     async fn h11_a_hand_edited_file_gives_inactive_rows() {
         let rig = Rig::new();
         let home = rig.p("home");
+        // a drive root and a system folder on Windows, where `/` and `/etc` are not absolute paths
+        let (top, system) = if cfg!(windows) {
+            (r"C:\", r"C:\Windows")
+        } else {
+            ("/", "/etc")
+        };
         rig.saved(&json!([
-            {"path": "/", "mode": "read"},
+            {"path": top, "mode": "read"},
             {"path": home.to_str().unwrap(), "mode": "read_write"},
-            {"path": "/etc", "mode": "read"},
+            {"path": system, "mode": "read"},
             {"path": rig.p("docs").to_str().unwrap(), "mode": "read"},
         ]));
         let hub = rig.hub();
         let rows = hub.rows();
         let status = |p: &Path| rows.iter().find(|r| r.path == p).map(|r| r.status);
-        assert_eq!(status(Path::new("/")), Some(RowStatus::Refused));
+        assert_eq!(status(Path::new(top)), Some(RowStatus::Refused));
         assert_eq!(status(&home), Some(RowStatus::Refused));
-        // where `/etc` is a link (macOS: `/private/etc`) the row is not the folder it names, so it is Changed
-        let etc_is_itself = fs::canonicalize("/etc").is_ok_and(|real| real == Path::new("/etc"));
-        let etc_status = if etc_is_itself || cfg!(windows) {
+        // where the system folder is a link (macOS: `/etc` is `/private/etc`) the row is not the folder it names,
+        // so it is Changed
+        let system_is_itself = fs::canonicalize(system).is_ok_and(|real| real == Path::new(system));
+        let system_status = if system_is_itself || cfg!(windows) {
             RowStatus::Refused
         } else {
             RowStatus::Changed
         };
-        assert_eq!(status(Path::new("/etc")), Some(etc_status));
+        assert_eq!(status(Path::new(system)), Some(system_status));
         assert_eq!(status(&rig.p("docs")), Some(RowStatus::Active));
         let live = entries_of(&hub);
         assert_eq!(live, vec![(rig.p("docs"), Access::Read)]);

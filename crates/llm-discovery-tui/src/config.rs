@@ -119,13 +119,33 @@ pub enum RowState {
     Changed,
 }
 
+/// `path` without a Windows verbatim prefix: `\\?\D:\x` is `D:\x` and `\\?\UNC\srv\share` is `\\srv\share`. Any
+/// other path, and every path on another platform, is returned as it is.
+fn without_verbatim(path: &Path) -> PathBuf {
+    match path.to_str().filter(|_| cfg!(windows)) {
+        Some(text) => PathBuf::from(verbatim_stripped(text)),
+        None => path.to_path_buf(),
+    }
+}
+
+/// The text rule of [`without_verbatim`], with no platform test so a row can run it anywhere.
+fn verbatim_stripped(text: &str) -> String {
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
+    }
+}
+
 impl StoredEntry {
     /// Looks the saved folder up on disk. Blocking: call it only inside `spawn_blocking`.
     #[must_use]
     pub fn state(&self) -> RowState {
         match fs::canonicalize(&self.path) {
             Ok(canonical) if !canonical.is_dir() => RowState::Missing,
-            Ok(canonical) if canonical == self.path => RowState::Active(canonical),
+            // on Windows `canonicalize` gives `\\?\D:\x` and a row is saved as `D:\x`: one folder
+            Ok(canonical) if without_verbatim(&canonical) == without_verbatim(&self.path) => {
+                RowState::Active(without_verbatim(&canonical))
+            }
             Ok(_) => RowState::Changed,
             Err(_) => RowState::Missing,
         }
@@ -1211,6 +1231,16 @@ mod rows {
             )
             .unwrap();
         assert!(AllowStore::load(tmp.path()).entries().is_empty());
+    }
+
+    /// A row saved as `D:\x` is the folder `canonicalize` calls `\\?\D:\x` (CI fix): the verbatim prefix is taken
+    /// off a drive path and a UNC path, and nothing else changes.
+    #[test]
+    fn a_verbatim_prefix_is_taken_off_a_drive_and_a_unc_path() {
+        assert_eq!(verbatim_stripped(r"\\?\D:\a\b"), r"D:\a\b");
+        assert_eq!(verbatim_stripped(r"\\?\UNC\srv\share"), r"\\srv\share");
+        assert_eq!(verbatim_stripped(r"D:\a\b"), r"D:\a\b");
+        assert_eq!(verbatim_stripped("/home/u"), "/home/u");
     }
 
     #[test]

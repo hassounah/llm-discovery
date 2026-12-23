@@ -381,10 +381,6 @@ fn never_entry(comps: &[String]) -> Option<&'static [&'static str]> {
     let drive = lower.first().is_some_and(|first| first.ends_with(':'));
     let (rest, list): (&[String], &[&'static [&'static str]]) = if drive {
         (&lower[1..], &NEVER_ALWAYS_WINDOWS)
-    } else if cfg!(windows) {
-        // no drive on Windows is a network path: the unix list does not apply (`\\srv\share` is not `/srv`); the
-        // key rule refuses it as `Network`
-        (&lower, &[])
     } else {
         (&lower, &NEVER_ALWAYS_UNIX)
     };
@@ -406,8 +402,6 @@ fn ancestor_of_never_always(comps: &[String]) -> bool {
     let drive = lower.first().is_some_and(|first| first.ends_with(':'));
     let (rest, list): (&[String], &[&'static [&'static str]]) = if drive {
         (&lower[1..], &NEVER_ALWAYS_WINDOWS)
-    } else if cfg!(windows) {
-        (&lower, &[])
     } else {
         (&lower, &NEVER_ALWAYS_UNIX)
     };
@@ -468,6 +462,7 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
     // The canonical home excuses the one entry it sits under, so `/home` linked to `/var/home` still works.
     let home = sandbox.home_path().and_then(|home| components_of(&home));
     p_lexical(sandbox, dir).is_none()
+        && p_not_network(dir).is_none()
         && p_not_never_always(&comps, home.as_deref()).is_none()
         && p_not_above_never_always(&comps).is_none()
         && p_not_windows_temp(&comps, home.as_deref()).is_none()
@@ -539,6 +534,7 @@ pub fn wide_grant_refusal(sandbox: &Sandbox, dir: &Path) -> Option<WideRefusal> 
     };
     let home = sandbox.home_path().and_then(|home| components_of(&home));
     p_lexical(sandbox, dir)
+        .or_else(|| p_not_network(dir))
         .or_else(|| p_not_never_always(&comps, home.as_deref()))
         .or_else(|| p_not_above_never_always(&comps))
         .or_else(|| p_not_windows_temp(&comps, home.as_deref()))
@@ -557,6 +553,23 @@ fn p_lexical(sandbox: &Sandbox, dir: &Path) -> Option<WideRefusal> {
         LexicalRefusal::UnusualName => WideRefusal::UnusualName,
         LexicalRefusal::NotCanonical => WideRefusal::NotCanonical,
     })
+}
+
+/// Whether the path is a Windows network path: `\\server\share` or the verbatim `\\?\UNC\server\share`. A verbatim
+/// drive path (`\\?\C:\x`) is local. Always `false` elsewhere, where a backslash is an ordinary character.
+fn is_unc(path: &Path) -> bool {
+    cfg!(windows) && unc_text(path.to_str().unwrap_or(""))
+}
+
+/// The text rule of [`is_unc`], with no platform test so a row can run it anywhere.
+fn unc_text(text: &str) -> bool {
+    text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\"))
+}
+
+/// Predicate 1b: not a network path. Checked before the never-always list, so `\\srv\share` is `Network` and not
+/// the unix `/srv` (the list is for paths with a drive or a root, and is unchanged for them).
+fn p_not_network(dir: &Path) -> Option<WideRefusal> {
+    is_unc(dir).then_some(WideRefusal::Network)
 }
 
 /// Predicate 2: not on the never-always list (unless excused). The refusal names the list entry.
@@ -1118,6 +1131,20 @@ mod tests {
                 wide_grant_refusal(&sandbox, &long),
                 Some(WideRefusal::UnusualName)
             );
+        }
+
+        /// WR05 (CI fix): a network path is told by its text, before the never-always list is read, so the list is
+        /// unchanged for every other path (`/etc`, `/var/log`, `\\?\C:\x` stay what they were).
+        #[test]
+        fn wr05_a_network_path_is_told_by_its_text() {
+            assert!(unc_text(r"\\srv\share"));
+            assert!(unc_text(r"\\?\UNC\srv\share\x"));
+            assert!(!unc_text(r"\\?\C:\x"));
+            assert!(!unc_text(r"C:\x"));
+            assert!(!unc_text("/etc"));
+            assert!(!unc_text("/var/log"));
+            assert_eq!(is_unc(Path::new(r"\\srv\share")), cfg!(windows));
+            assert_eq!(p_not_network(Path::new("/etc")), None);
         }
 
         /// WR04: `always_eligible` and `path_always_eligible` still answer as the `f6ad1b2` rule does.

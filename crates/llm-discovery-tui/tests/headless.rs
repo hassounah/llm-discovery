@@ -448,12 +448,17 @@ mod rows {
     #[test]
     fn hl01_a_bad_allow_flag_exits_2_with_its_text_and_an_empty_stdout() {
         let file = env!("CARGO_BIN_EXE_llm-discovery-tui");
+        // a system folder and a missing one that exist or not on this platform: `/etc` is no folder on Windows
+        let (system, missing) = if cfg!(windows) {
+            (r"C:\Windows", r"C:\definitely\not\here")
+        } else {
+            ("/etc", "/definitely/not/here")
+        };
+        let system_text = format!("--allow-dir: {system} cannot be allowed as a whole");
+        let missing_text = format!("--allow-dir: {missing} does not exist.");
         let cases: [(&str, &str); 3] = [
-            ("/etc", "--allow-dir: /etc cannot be allowed as a whole"),
-            (
-                "/definitely/not/here",
-                "--allow-dir: /definitely/not/here does not exist.",
-            ),
+            (system, &system_text),
+            (missing, &missing_text),
             (file, "is a file; give its folder."),
         ];
         for (arg, expected) in cases {
@@ -491,7 +496,9 @@ mod rows {
     fn hl02_headless_runs_warn_once_and_merge_notes_are_printed() {
         let dir = eligible_dir();
         let path = std::fs::canonicalize(dir.path()).expect("canonical");
+        // the note shows the folder as `D:\x`, not as the verbatim `\\?\D:\x` that `canonicalize` gives on Windows
         let path = path.to_str().expect("utf8 path");
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
         let o = run(
             &["127.0.0.1", "--no-cache", "--json", "--allow-dir", path],
             &[],
