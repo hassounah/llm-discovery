@@ -1384,6 +1384,43 @@ mod rows {
         }
     }
 
+    /// L07: gaining focus restarts the quiet period of an open prompt and never answers it.
+    #[test]
+    fn l07_focus_restarts_the_quiet_period_and_never_answers() {
+        let mut app = with_ask(&ALL);
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        assert!(
+            chat(&app).ask_ready(t0 + ms(2000)),
+            "armed before the focus"
+        );
+        assert_eq!(app.on_focus(), Effect::None);
+        assert!(!chat(&app).ask_ready(t0 + ms(2500)), "restarted");
+        assert_eq!(
+            press(&mut app, 'o'),
+            Effect::None,
+            "a key in the new quiet period"
+        );
+        assert!(chat(&app).ask().is_some(), "the prompt is still open");
+        assert_eq!(app.take_ask_answer(), None);
+        at(&mut app, t0, 4000);
+        assert!(chat(&app).ask().is_some(), "focus alone answered nothing");
+    }
+
+    /// L10: text still streaming when a prompt opens keeps arriving, and the prompt stays open and drawn.
+    #[test]
+    fn l10_text_keeps_streaming_into_the_pane_while_a_prompt_is_open() {
+        let mut app = with_ask(&ALL);
+        let t0 = app.now;
+        let more = msg(&app, text("still arriving words"));
+        app.on_chat_msg(more);
+        at(&mut app, t0, 300);
+        let shown = screen(&app, 100, 30);
+        assert!(shown.contains("still arriving words"), "{shown}");
+        assert!(shown.contains(copy::PROMPT_TITLE), "{shown}");
+        assert!(chat(&app).ask().is_some());
+    }
+
     /// S25 (the rest): every deny key flashes the stop hint, not only `n`.
     #[test]
     fn fx_s25_esc_and_x_flash_the_stop_hint_too() {

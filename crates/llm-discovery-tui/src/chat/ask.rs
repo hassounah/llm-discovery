@@ -3,7 +3,6 @@
 //! Every text field is a [`SafeText`], so a value of these types is always safe to draw (D324). The module
 //! has no dependency on the agent crate, so the pane's model builds without the `chat` feature.
 
-
 use std::path::PathBuf;
 
 use super::task::SafeText;
