@@ -1065,6 +1065,126 @@ mod chat_tests {
         );
     }
 
+    /// A backend whose first draw blocks for longer than the quiet period, and then has an approve key and
+    /// Ctrl-C waiting, as if they had been typed during the block.
+    struct BlockedDraw {
+        inner: TestBackend,
+        blocked: bool,
+        keys: mpsc::UnboundedSender<Event>,
+        /// The screen after the latest draw.
+        screen: Arc<std::sync::Mutex<String>>,
+    }
+
+    impl Backend for BlockedDraw {
+        type Error = std::convert::Infallible;
+
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.inner.draw(content)?;
+            *self.screen.lock().expect("lock") = self.inner.to_string();
+            if !self.blocked {
+                self.blocked = true;
+                std::thread::sleep(Duration::from_millis(1300));
+                self.keys.send(plain(KeyCode::Char('o'))).expect("send");
+                // the quit comes later, so the key is handled and drawn first
+                let quit = self.keys.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let _ = quit.send(Event::Key(KeyEvent::new(
+                        KeyCode::Char('c'),
+                        KeyModifiers::CONTROL,
+                    )));
+                });
+            }
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> Result<(), Self::Error> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.inner.clear()
+        }
+
+        fn clear_region(
+            &mut self,
+            clear_type: ratatui::backend::ClearType,
+        ) -> Result<(), Self::Error> {
+            self.inner.clear_region(clear_type)
+        }
+
+        fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.inner.flush()
+        }
+    }
+
+    /// ID23: a draw that blocks for more than the quiet period does not count as the prompt being shown
+    /// before it returned: an approve key that was waiting during the block answers nothing.
+    #[tokio::test]
+    async fn a_blocked_draw_does_not_arm_the_prompt_for_a_key_that_waited() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let screen = Arc::new(std::sync::Mutex::new(String::new()));
+        let backend = BlockedDraw {
+            inner: TestBackend::new(100, 30),
+            blocked: false,
+            keys: tx,
+            screen: Arc::clone(&screen),
+        };
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut app = crate::test_support::app_with_ask();
+        let mut starter = |_: &App, _: mpsc::Sender<Envelope>, _: u64| {
+            Err(StartError {
+                code: "start".to_owned(),
+                message: "not wired".to_owned(),
+            })
+        };
+        run(
+            &mut terminal,
+            &mut app,
+            Styles::new(ColorMode::Plain),
+            Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|e| (Ok(e), rx))
+            })),
+            &mut starter,
+            false,
+        )
+        .await
+        .expect("run");
+        // an answered prompt is gone from the next draw, so the approve footer still being on the last screen
+        // shows that the key answered nothing
+        let last = screen.lock().expect("lock").clone();
+        assert!(
+            last.contains("x deny and stop"),
+            "the key waited through the block; the quiet period starts when the draw returned:\n{last}"
+        );
+    }
+
     /// The status line and the `/dirs` header are fed from the backend when the chat opens.
     #[tokio::test]
     async fn opening_the_chat_feeds_the_tools_state_to_the_app() {
