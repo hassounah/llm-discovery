@@ -739,7 +739,7 @@ impl ToolsHub {
     }
 
     /// A copy of the hub's rows, live or not. Takes the op lock: call it only inside `spawn_blocking`.
-    #[allow(dead_code)] // STUB(0009): used in B4 (the /dirs rows)
+    #[cfg(test)]
     #[must_use]
     pub fn rows(&self) -> Vec<HubRow> {
         locked(&self.state).rows.clone()
@@ -747,7 +747,7 @@ impl ToolsHub {
 
     /// The notes the hub holds (a merged folder, a note about the store) and clears them. Takes the op lock:
     /// call it only inside `spawn_blocking`.
-    #[allow(dead_code)] // STUB(0009): used in B4 (the /dirs notes)
+    #[cfg(test)]
     #[must_use]
     pub fn take_notes(&self) -> Vec<String> {
         std::mem::take(&mut locked(&self.state).notes)
