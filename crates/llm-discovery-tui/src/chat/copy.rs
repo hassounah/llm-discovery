@@ -806,7 +806,10 @@ mod rows {
         };
         let text = applied_note(&note);
         assert_eq!(text, NOTE_APPLY_UNKNOWN);
-        assert!(text.contains("applied again") && !text.contains("/new"), "{text}");
+        assert!(
+            text.contains("applied again") && !text.contains("/new"),
+            "{text}"
+        );
         assert!(!text.contains("nothing was saved"), "{text}");
     }
 
