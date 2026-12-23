@@ -394,6 +394,25 @@ mod rows {
         assert_eq!(fut.await, ApprovalDecision::deny(copy::DENY_CLOSED));
     }
 
+    /// T08: the approver has no timeout: a day of paused time with an ask open leaves it parked, and the
+    /// answer still works.
+    #[tokio::test(start_paused = true)]
+    async fn t08_an_open_ask_never_times_out() {
+        let book = AskBook::new();
+        let approver = TuiApprover::new(Arc::clone(&book));
+        let req = request();
+        let id = req.approval_id.as_str().to_owned();
+        let task = tokio::spawn(async move {
+            let cx = turn_context(());
+            approver.decide(req, &cx).await
+        });
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        assert!(!task.is_finished(), "still parked after 24 h");
+        assert_eq!(book.len(), 1);
+        book.answer(&id, answer_of(Scope::Once));
+        assert_eq!(task.await.unwrap(), ApprovalDecision::approve());
+    }
+
     /// T19: an answer that came first is kept (at most 4) and `decide` returns at once; a closed book ignores one.
     #[tokio::test]
     async fn t19_early_answers_are_kept_four_at_a_time() {
@@ -568,9 +587,8 @@ mod rows {
     }
 
     /// T18: the sink's time budget runs out while the blocking step waits for the op lock: the same drop, the same
-    /// result. (The paused clock of the plan needs tokio's `test-util`, which the manifest does not enable yet;
-    /// a short real timeout drops the future the same way.)
-    #[tokio::test]
+    /// result. The clock is paused: the 5 s budget runs out at once, while the blocking step is stuck on a real lock.
+    #[tokio::test(start_paused = true)]
     #[allow(clippy::await_holding_lock)] // the test holds the op lock on purpose, to stall the save
     async fn t18_a_budget_that_runs_out_leaves_no_entry_and_no_row() {
         let rig = Rig::new();
@@ -579,18 +597,26 @@ mod rows {
         let sink = TuiSink::new(Arc::clone(&hub));
         let op_lock = locked(&hub.state);
         let grant = always(&rig.p("work"), SubjectAction::Write);
-        let budget = Duration::from_millis(150);
-        let timed = tokio::time::timeout(budget, sink.save_grant(grant)).await;
+        let budget = Duration::from_secs(5);
+        // a paused clock does not advance by itself while a blocking task is out, so the test advances it
+        let task =
+            tokio::spawn(async move { tokio::time::timeout(budget, sink.save_grant(grant)).await });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tokio::time::advance(budget + Duration::from_secs(1)).await;
+        let timed = task.await.unwrap();
         assert!(timed.is_err(), "the save was waiting for the op lock");
         drop(op_lock);
-        // the blocking step takes the lock now and must skip the write
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        // the blocking step takes the lock now and must skip the write; wait for it in real time
+        for _ in 0..100 {
             if rig.cfg().join(crate::config::LOCK_FILE).exists() {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::thread::sleep(Duration::from_millis(100));
         assert!(entries_of(&hub).is_empty());
         assert!(rig.file_paths().is_empty(), "{:?}", rig.file());
     }
