@@ -95,6 +95,33 @@ pub struct AskView {
     pub arguments: SafeText,
     /// The arguments were cut at the viewer's cap.
     pub over_cap: bool,
+    /// Why only "This call" is offered, in the rule's words, when nothing wider can be granted (ID10).
+    pub only_once_why: Option<SafeText>,
+    /// A subject of the ask comes from an untrusted source (ID10).
+    pub tainted: bool,
+}
+
+impl AskView {
+    /// The scopes the prompt offers: the library's, in its order, except that a subject whose name was
+    /// cut leaves only "This call" (H15).
+    #[must_use]
+    pub fn offered(&self) -> Vec<Scope> {
+        if self.subjects.iter().any(|s| s.truncated) {
+            self.scopes
+                .iter()
+                .copied()
+                .filter(|s| *s == Scope::Once)
+                .collect()
+        } else {
+            self.scopes.clone()
+        }
+    }
+
+    /// Whether `scope` is offered.
+    #[must_use]
+    pub fn offers(&self, scope: Scope) -> bool {
+        self.offered().contains(&scope)
+    }
 }
 
 /// The user's answer to an ask.

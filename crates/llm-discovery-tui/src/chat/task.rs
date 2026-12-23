@@ -216,6 +216,10 @@ pub struct RawAskView {
     pub arguments: String,
     /// The arguments were cut at that cap.
     pub over_cap: bool,
+    /// Why only "This call" is offered, when nothing wider can be granted (ID10).
+    pub only_once_why: Option<String>,
+    /// A subject of the ask comes from an untrusted source (ID10).
+    pub tainted: bool,
 }
 
 /// Why a call was denied, unsanitized.
@@ -415,6 +419,8 @@ impl RawAskView {
             severity: self.severity,
             arguments: SafeText::multiline(&self.arguments),
             over_cap: self.over_cap,
+            only_once_why: self.only_once_why.map(|w| SafeText::line(&w)),
+            tainted: self.tainted,
         }
     }
 }
@@ -599,6 +605,8 @@ mod tests {
             severity: Some(AskSeverity::High),
             arguments: format!("path: {hostile}\nline two"),
             over_cap: false,
+            only_once_why: Some(hostile.clone()),
+            tainted: true,
         })
         .sanitize();
         let ChatMsg::Ask(view) = ask else {
