@@ -897,7 +897,6 @@ impl App {
 
     /// Tells the open chat why saved folders cannot change this run, or `None` when they can: the Always
     /// prompt says "this session only" while it is set (D331).
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn set_store_read_only(&mut self, why: Option<String>) {
         if let Some(chat) = self.chat.as_mut() {
             chat.set_store_read_only(why.as_deref());
@@ -1176,7 +1175,7 @@ impl App {
                 self.scroll_modal(action);
                 // what was on screen is not any more: the next frame says what is
                 if let Some(chat) = self.chat.as_ref() {
-                    chat.note_viewer_drawn(false);
+                    chat.note_viewer_drawn(false, false);
                 }
                 Effect::None
             }

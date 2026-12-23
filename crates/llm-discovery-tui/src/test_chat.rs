@@ -2074,6 +2074,11 @@ mod rows {
             "not scrolled to the end"
         );
         assert_eq!(answer(&mut app), None);
+        let said = screen(&app, 80, 24);
+        assert!(
+            said.contains("Make the window taller"),
+            "a question taller than the viewer says what to do: {said}"
+        );
         // scrolled past the question to the bottom of the viewer: none of it is on screen, and `y` still waits
         app.on_key(&code(KeyCode::End));
         let bottom = screen(&app, 80, 24);

@@ -1241,4 +1241,9 @@ mod tests {
     fn the_readme_chat_table_matches_the_chat_keymap() {
         assert_readme_table_matches("### Chat mode", Mode::Chat);
     }
+
+    #[test]
+    fn the_readme_dirs_table_matches_the_dirs_keymap() {
+        assert_readme_table_matches("### /dirs modal", Mode::Dirs);
+    }
 }

@@ -245,6 +245,8 @@ pub struct ChatState {
     /// The viewer has had the last row of the Always question on screen since it opened or the pane changed
     /// (ID23, S28b). The viewer scrolls, so `y` there needs it.
     confirm_seen: Cell<bool>,
+    /// The viewer is shorter than the Always question, so scrolling can never show it whole.
+    confirm_too_tall: Cell<bool>,
     /// Why saved folders cannot change this run, when the store is read-only (D331).
     store_read_only: Option<String>,
     /// Whether the file tools are on for this chat, and with how many folders: the status line says it.
@@ -294,6 +296,7 @@ impl ChatState {
             visible: Cell::new(true),
             rendered: Cell::new(false),
             confirm_seen: Cell::new(false),
+            confirm_too_tall: Cell::new(false),
             store_read_only: None,
             tools: ToolsState::Off(OffReason::NoBackend),
         }
@@ -398,9 +401,10 @@ impl ChatState {
     }
 
     /// The viewer was drawn, and `seen_end` says the last row of the Always question was on screen.
-    pub fn note_viewer_drawn(&self, seen_end: bool) {
+    pub fn note_viewer_drawn(&self, seen_end: bool, too_tall: bool) {
         // from the current frame only: a question seen once and scrolled away is not seen (ID33)
         self.confirm_seen.set(seen_end);
+        self.confirm_too_tall.set(too_tall);
     }
 
     /// The rows the prompt gets at the last draw, borders included (the render's own number).
@@ -599,7 +603,13 @@ impl ChatState {
                     Some(Outcome::Details)
                 }
                 // `y` too early, or with the question cut: nothing happens, and nothing is accepted.
-                Action::Insert('y' | 'Y') => Some(Outcome::None),
+                Action::Insert('y' | 'Y') => {
+                    // a viewer shorter than the question can never show it whole: say what to do
+                    if self.viewing && self.confirm_too_tall.get() {
+                        self.set_flash(copy::FLASH_TOO_TALL, now);
+                    }
+                    Some(Outcome::None)
+                }
                 // Any other key goes back to the prompt: Esc and Enter included, never a deny.
                 Action::Insert(_) | Action::ChatStop | Action::ChatSend => {
                     self.ask_confirm(false);

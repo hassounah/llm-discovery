@@ -235,13 +235,20 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     if let Some(chat) = chat {
         // the whole question is on screen in THIS frame: its first row and its last row (a view scrolled
         // into it or past it shows only a part, and scrolling back does not remember an earlier frame)
-        chat.note_viewer_drawn(confirm_len > 0 && first == 0 && inner_height >= confirm_len);
+        chat.note_viewer_drawn(
+            confirm_len > 0 && first == 0 && inner_height >= confirm_len,
+            confirm_len > inner_height,
+        );
     }
     let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
+    // a note from a refused `y` replaces the footer while it lasts
+    let footer = chat
+        .and_then(|c| c.flash(app.now))
+        .unwrap_or(copy::VIEWER_FOOTER);
     let block = Block::bordered()
         .title(Line::styled(name, styles.title(true)))
         .title(Line::styled(copy::line_of(first + 1, total.max(1)), styles.dim()).right_aligned())
-        .title_bottom(copy::VIEWER_FOOTER);
+        .title_bottom(footer);
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(visible).block(block), rect);
 }

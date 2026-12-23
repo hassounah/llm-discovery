@@ -34,6 +34,9 @@ pub const MODEL_LIMIT: &str =
 pub const APPLYING_NOTE: &str = "applying folder changes…; send again in a moment";
 /// Added to the apply note when the reply had to be aborted.
 pub const APPLY_RUN_SLOW: &str = "the reply did not stop in time and was ended";
+/// `y` in a viewer that is shorter than the Always question: it can never be shown whole there.
+pub const FLASH_TOO_TALL: &str =
+    "Make the window taller to choose Always; o allows once, n denies.";
 /// The flash after a deny. It never mentions Esc: Esc denies the prompt, it does not stop the reply.
 pub const FLASH_DENIED_STOP: &str = "denied · x stops the reply";
 /// The footer while a prompt is open.
