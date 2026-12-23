@@ -5,6 +5,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const ENTER_ALT_SCREEN: &[u8] = b"\x1b[?1049h";
 const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+const DISABLE_PASTE: &[u8] = b"\x1b[?2004l";
+const DISABLE_FOCUS: &[u8] = b"\x1b[?1004l";
 /// Long enough for the program to read a lone Esc as Esc and not as the start of Alt-<key>.
 const ESC_GAP: Duration = Duration::from_millis(300);
 
@@ -37,6 +40,16 @@ impl Session {
     }
 
     fn spawn_with_args(args: &[&str], env: &[(&str, &str)]) -> Self {
+        Self::spawn_at(None, &std::env::temp_dir(), args, env)
+    }
+
+    /// Like `spawn_with_args`, with the program's working folder and `HOME` chosen by the test.
+    #[cfg(feature = "chat")]
+    fn spawn_in(cwd: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
+        Self::spawn_at(Some(cwd), home, args, env)
+    }
+
+    fn spawn_at(cwd: Option<&Path>, home: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -51,7 +64,10 @@ impl Session {
         cmd.env("TERM", "xterm-256color");
         cmd.env("NO_COLOR", "1");
         // An isolated home, so no cache or config of the machine running the test is read.
-        cmd.env("HOME", std::env::temp_dir());
+        cmd.env("HOME", home);
+        if let Some(cwd) = cwd {
+            cmd.cwd(cwd);
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -202,6 +218,14 @@ fn assert_terminal_restored(output: &[u8]) {
         show > enter,
         "cursor was never shown after entering:\n{text}"
     );
+    // Paste and focus reporting are turned off again (PU-H5), or the shell gets stray escapes.
+    for (name, off) in [("paste", DISABLE_PASTE), ("focus", DISABLE_FOCUS)] {
+        let at = rfind(output, off).unwrap_or_else(|| panic!("{name} mode not reset:\n{text}"));
+        assert!(
+            at > enter,
+            "{name} mode was reset before the terminal was entered:\n{text}"
+        );
+    }
 }
 
 #[test]
@@ -394,6 +418,215 @@ fn read_head(stream: &mut std::net::TcpStream) -> Option<(String, usize)> {
     Some((path, body_len))
 }
 
+/// The file the tool stub asks the program to write, and what it puts in it.
+#[cfg(feature = "chat")]
+const STUB_FILE: &str = "hello.txt";
+#[cfg(feature = "chat")]
+const STUB_CONTENT: &str = "hi";
+/// What the tool stub answers with once the request carries the tool result.
+#[cfg(feature = "chat")]
+const STUB_FINAL: &str = "all written";
+
+/// A stub that looks like Ollama and says its model can call tools. It picks a chat reply by the request:
+/// a `write_file` call while the request has no tool result, the final text once it has one.
+#[cfg(feature = "chat")]
+fn tool_stub() -> u16 {
+    use std::net::TcpListener;
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut stream = stream;
+                let Some((path, body_len)) = read_head(&mut stream) else {
+                    return;
+                };
+                let mut body = vec![0u8; body_len];
+                let _ = stream.read_exact(&mut body);
+                let json = |text: &str| {
+                    format!(
+                        "{OK}content-type: application/json\r\ncontent-length: {}\r\n\r\n{text}",
+                        text.len()
+                    )
+                };
+                let sse = |chunks: &[String]| {
+                    let mut out = format!("{OK}content-type: text/event-stream\r\n\r\n");
+                    for chunk in chunks {
+                        out.push_str(&format!("data: {chunk}\n\n"));
+                    }
+                    out.push_str("data: [DONE]\n\n");
+                    out
+                };
+                let reply = match path.as_str() {
+                    "/" => format!(
+                        "{OK}content-type: text/plain\r\ncontent-length: 18\r\n\r\nOllama is running"
+                    ),
+                    "/api/version" => json(r#"{"version":"0.5.0"}"#),
+                    "/api/tags" => json(
+                        r#"{"models":[{"name":"stub-model","size":1,"details":{"family":"stub","parameter_size":"1B","quantization_level":"Q4","format":"gguf"}}]}"#,
+                    ),
+                    "/api/ps" => json(r#"{"models":[]}"#),
+                    "/api/show" => json(
+                        r#"{"capabilities":["completion","tools"],"model_info":{"stub.context_length":32768}}"#,
+                    ),
+                    p if p.ends_with("/chat/completions") => {
+                        // Spaces are dropped so the check does not depend on the client's JSON layout.
+                        let compact: String = String::from_utf8_lossy(&body)
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
+                        if compact.contains(r#""role":"tool""#) {
+                            sse(&[
+                                format!(
+                                    r#"{{"choices":[{{"index":0,"delta":{{"content":"{STUB_FINAL}"}},"finish_reason":null}}]}}"#
+                                ),
+                                r#"{"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}"#
+                                    .to_owned(),
+                            ])
+                        } else {
+                            let args = format!(
+                                r#"{{\"path\":\"{STUB_FILE}\",\"content\":\"{STUB_CONTENT}\"}}"#
+                            );
+                            sse(&[
+                                format!(
+                                    r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":0,"id":"call_1","type":"function","function":{{"name":"write_file","arguments":"{args}"}}}}]}},"finish_reason":null}}]}}"#
+                                ),
+                                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#
+                                    .to_owned(),
+                            ])
+                        }
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_owned(),
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            });
+        }
+    });
+    port
+}
+
+/// Two fresh folders under `CARGO_TARGET_TMPDIR`: a `HOME` and a working folder. Neither holds the other,
+/// so the home is not an ancestor of the folder the tools are asked to write in.
+#[cfg(feature = "chat")]
+fn tool_folders() -> (tempfile::TempDir, tempfile::TempDir) {
+    let make = || tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp folder");
+    (make(), make())
+}
+
+/// The arguments that point the program at the tool stub with the cwd allowed.
+#[cfg(feature = "chat")]
+fn tool_args(spec: &str, extra: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "127.0.0.1",
+        "--provider",
+        "ollama",
+        "--add-port",
+        spec,
+        "--no-cache",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.extend(extra.iter().map(|a| (*a).to_owned()));
+    args
+}
+
+/// The folder passes the program's own check with this `HOME`: a refused `--allow-dir` exits 2 before
+/// any scan, so the run below is not a test of a refusal.
+#[cfg(feature = "chat")]
+fn assert_eligible(cwd: &Path, home: &Path, spec: &str) {
+    let folder = cwd.to_str().expect("a UTF-8 folder");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_llm-discovery-tui"))
+        .args(tool_args(spec, &["--json=models", "--allow-dir", folder]))
+        .env_clear()
+        .env("HOME", home)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run the program");
+    assert!(
+        status.success(),
+        "the folder is not eligible with this HOME: {status}"
+    );
+}
+
+/// Opens the chat on the stub's only model: the model is the second row (the endpoint is the first).
+#[cfg(feature = "chat")]
+fn open_chat(s: &mut Session) {
+    s.expect("done: 1 endpoint, 1 model");
+    s.send(b"\x1b[B");
+    s.send(b"\x1b[B");
+    thread::sleep(Duration::from_millis(100));
+    s.send(b"\r");
+    s.expect("Type a message and press Enter");
+}
+
+/// P01: a write the user approves once is done, and the terminal comes back clean.
+#[cfg(feature = "chat")]
+#[test]
+#[ignore = "STUB(0009): needs I1"]
+fn an_approved_write_is_done_and_the_terminal_is_restored() {
+    let (home, cwd) = tool_folders();
+    let spec = format!("ollama={}", tool_stub());
+    assert_eligible(cwd.path(), home.path(), &spec);
+    let folder = cwd.path().to_str().expect("a UTF-8 folder");
+    let args = tool_args(&spec, &["--allow-dir", folder]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut s = Session::spawn_in(cwd.path(), home.path(), &args, &[]);
+    open_chat(&mut s);
+    s.send(b"write it\r");
+    s.expect("Approval needed");
+    // The keys do nothing while the prompt arms; wait for the notice to go.
+    s.expect_gone("keys ready");
+    s.send(b"o");
+    s.expect("approved \u{b7} this call");
+    s.expect(STUB_FINAL);
+    let written =
+        std::fs::read_to_string(cwd.path().join(STUB_FILE)).expect("the file was written");
+    assert_eq!(written, STUB_CONTENT);
+    s.send(b"\x03");
+    assert_eq!(s.wait_exit(), 0);
+    assert_terminal_restored(&s.raw());
+}
+
+/// P02: in a folder that can never be saved as Always only "once" is offered, with the reason, and a
+/// refusal writes nothing and leaves the program running.
+#[cfg(feature = "chat")]
+#[test]
+#[ignore = "STUB(0009): needs I1"]
+fn a_denied_write_in_a_temp_folder_offers_only_once_and_writes_nothing() {
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp folder");
+    let cwd = tempfile::tempdir_in("/tmp").expect("a /tmp folder");
+    let spec = format!("ollama={}", tool_stub());
+    let args = tool_args(&spec, &[]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut s = Session::spawn_in(cwd.path(), home.path(), &args, &[]);
+    open_chat(&mut s);
+    s.send(b"write it\r");
+    s.expect("Approval needed");
+    s.expect_gone("keys ready");
+    s.expect("[o/Enter]");
+    assert!(
+        !s.screen().contains("[a]"),
+        "Always is offered for a /tmp folder:\n{}",
+        s.screen()
+    );
+    thread::sleep(ESC_GAP);
+    s.send(b"\x1b");
+    s.expect("denied \u{b7} you declined");
+    assert!(
+        !cwd.path().join(STUB_FILE).exists(),
+        "the denied write was done"
+    );
+    assert!(s.is_running(), "Esc quit the program");
+    s.send(b"\x03");
+    assert_eq!(s.wait_exit(), 0);
+    assert_terminal_restored(&s.raw());
+}
+
 #[cfg(feature = "chat")]
 #[test]
 fn a_chat_streams_a_reply_and_esc_stops_a_held_one() {
@@ -407,6 +640,8 @@ fn a_chat_streams_a_reply_and_esc_stops_a_held_one() {
             "--add-port",
             &spec,
             "--no-cache",
+            // So the run never writes a config folder under the shared temp HOME.
+            "--no-tools",
         ],
         &[],
     );

@@ -24,7 +24,7 @@ when nothing shows up.
 
 | Feature | Default | What it does |
 |---|---|---|
-| `chat` | yes | Press Enter on a model to chat with it, through [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent) (no tools). It adds an HTTP, TLS and JSON client stack to the binary, so the binary is noticeably larger. |
+| `chat` | yes | Press Enter on a model to chat with it, through [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent), with file tools for models that support them. It adds an HTTP, TLS and JSON client stack to the binary, so the binary is noticeably larger. |
 
 Install without it for a scan-and-browse binary: `cargo install --locked llm-discovery-tui --no-default-features`.
 With the feature off, Enter on a model opens no pane and shows "chat is not built in; reinstall with `cargo install llm-discovery-tui`".
@@ -143,9 +143,35 @@ certificate was not verified (the pane says so; pass `--ca-file PATH` to trust t
 the chat). `--insecure` accepts an unverified certificate only for servers the scan could not verify, and
 never lets a key go with it.
 
-The chat runs on [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent) with no tools: the
-model cannot run anything on your machine. Nothing is written to disk, and closing the program ends the
-conversation. Closing a chat with Ctrl-D keeps its conversation, so reopening it carries on.
+The chat runs on [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-agent). The conversation is
+never written to disk, and closing the program ends it. Closing a chat with Ctrl-D keeps its conversation,
+so reopening it carries on.
+
+### File tools
+
+A model that reports tool support can read, search and edit files in folders you allow. Quick start:
+
+```sh
+llm-discovery-tui --allow-dir .
+# then press Enter on a model
+```
+
+- **Folders.** `--allow-dir PATH` lets the tools read and write PATH, `--allow-dir-read-only PATH` only read it
+  (both repeatable; your shell expands `~`). `/dirs` (or Alt-W) in the chat lists the folders and edits them.
+  `--no-tools` offers no tools at all.
+- **Approvals.** Every write, and every read outside an allowed folder, asks first. The prompt keys are
+  `o` or Enter (this call only), `t` (this turn), `s` (this session), `a` then `y` (always), `n` or Esc (deny)
+  and `x` (deny and stop). They do nothing for the first second after a prompt opens, so a key you were
+  already typing cannot answer it.
+- **Always.** An "always" answer is saved as a folder in `allowed-dirs.json`, in the `llm-discovery` folder of
+  your config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS,
+  `%APPDATA%` on Windows). A saved folder covers the whole folder and what is under it, which is more than the
+  single call you approved would have; remove it in `/dirs`. Folders such as your home folder or `/tmp` are
+  offered "this call" only.
+- **Privacy.** Tool results, including file text, are sent to the model's server like any message. Over X11
+  the clipboard is readable by other programs, so copy with care.
+- **Tools are off?** The status line names the reason: the model does not report tool support, its context
+  window is too small for the tools (set `--context-length`), or the working folder cannot be read.
 
 - **Context window.** Older messages are left out of a request when the conversation outgrows the model's
   window, and the pane says so in a note the first time. A server that does not report its window is
