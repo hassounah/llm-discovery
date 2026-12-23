@@ -848,6 +848,8 @@ impl ToolsHub {
                 Err(_) => Some(SaveError::TooMany),
             }
         };
+        // `compensate` may run its undo inline (a closed pool drops the closure), and that takes the op lock
+        drop(state);
         match refused {
             None => Ok(()),
             Some(why) => {
@@ -861,6 +863,9 @@ impl ToolsHub {
 
     /// Puts the saved row back, in a `spawn_blocking` the save does not wait for (PS-H4). `start` is the save's
     /// epoch: what `/dirs` did since then is honoured ([`HubState::restore_target`]).
+    ///
+    /// Never call it with `self.state` held: if the pool is closed the undo runs inline, on the caller's thread,
+    /// and takes the op lock, which is a `std` mutex and would deadlock.
     fn compensate(self: &Arc<Self>, folder: PathBuf, previous: Option<StoredEntry>, start: u64) {
         let mut undo = Undo {
             hub: Arc::clone(self),

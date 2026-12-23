@@ -893,6 +893,47 @@ mod rows {
         );
     }
 
+    /// T28c (ID14): a tail that is refused, entered after the pool has shut down, does not deadlock on the op lock
+    /// and leaves the previous row.
+    #[test]
+    fn t28c_a_refused_tail_on_a_closed_pool_does_not_hold_the_lock() {
+        let rig = Rig::new();
+        rig.saved(&json!([{"path": rig.p("work").to_str().unwrap(), "mode": "read"}]));
+        let hub = rig.hub();
+        let flag = AtomicBool::new(false);
+        let start = hub.epoch();
+        let saved = hub
+            .save_blocking(&rig.p("work"), Access::ReadWrite, start, &flag)
+            .unwrap_or_else(|why| panic!("the write is done: {why:?}"));
+        // a removal lands after the write: the tail refuses
+        hub.fence_now(&[DirEdit {
+            path: rig.p("work"),
+            change: DirChange::SetMode(GrantAction::Read),
+        }]);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        rt.shutdown_background();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || {
+                let _entered = handle.enter();
+                let result = hub.save_tail(saved, start);
+                let _ = done.send(result.is_err());
+            })
+        };
+        let refused = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the tail returned: it does not hold the op lock");
+        assert!(refused);
+        worker.join().unwrap();
+        assert_eq!(rig.file_paths()[0].1, "read");
+    }
+
     /// T28b (ID14): a compensation sent to a pool that has shut down is not lost: the guard the closure owns
     /// runs the undo when the closure is dropped unrun.
     #[test]
