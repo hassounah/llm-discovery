@@ -9,10 +9,13 @@ pub mod agent_backend;
 #[cfg(feature = "chat")]
 pub mod agent_events;
 pub mod ask;
+pub mod copy;
 pub mod key_choice;
 pub mod keys;
 pub mod state;
 pub mod task;
+#[cfg(feature = "chat")]
+pub mod tools;
 pub mod view;
 
 use std::future::Future;

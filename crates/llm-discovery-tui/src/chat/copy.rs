@@ -1,0 +1,446 @@
+//! Every user-facing and model-facing text of the chat's file tools (0009, D344).
+//!
+//! Lane A calls these and never builds a sentence of its own. Some texts are final because tests compare
+//! them by equality (the deny texts, TRD §3.3 and §3.5); the rest are drafts that B4's copy review settles.
+
+#[cfg(feature = "chat")]
+use llm_discovery_agent::fs_tools::WideRefusal;
+
+use super::ApplyNote;
+use super::RunEndOutcome;
+use super::ask::{
+    AllowedBy, AncestorGrant, DeniedBy, DirLifetime, DirStatus, GrantAction, OffReason, Scope,
+    ToolOutcome, ToolsState,
+};
+use super::task::SafeText;
+
+// ---- Texts the model sees (final, compared by equality) ----
+
+/// The reason the model gets when the user declines one call.
+pub const DENY_DECLINED: &str = "The user declined this call. Do not repeat it. Continue without it, or ask the user what to do instead.";
+/// The reason the model gets when the chat closed before an answer.
+pub const DENY_CLOSED: &str = "The user closed the chat before answering. Do not repeat this call.";
+/// The notice for a call the model repeated after a deny.
+pub const MODEL_REPEAT: &str = "This call was already declined. Do not repeat it. Continue without it, or ask the user what to do instead.";
+/// The notice when the turn's approval limit is reached.
+pub const MODEL_LIMIT: &str =
+    "Too many approvals were asked this turn. Stop requesting files and answer with what you have.";
+
+// ---- Notes, flashes and footers ----
+
+/// Shown when a turn is refused, or `s` is pressed, while a `/dirs` apply runs.
+pub const APPLYING_NOTE: &str = "applying folder changes…; send again in a moment";
+/// Added to the apply note when the reply had to be aborted.
+pub const APPLY_RUN_SLOW: &str = "the reply did not stop in time and was ended";
+/// The flash after a deny. It never mentions Esc: Esc denies the prompt, it does not stop the reply.
+pub const FLASH_DENIED_STOP: &str = "denied · x stops the reply";
+/// The footer while a prompt is open.
+pub const FOOTER_ASK: &str = "o approve · n deny · x deny and stop · v details · Alt-H help";
+/// The footer of the details viewer.
+pub const VIEWER_FOOTER: &str = "Esc back · the prompt is still waiting";
+/// The hint for a key that does not answer the prompt.
+pub const ASK_KEY_HINT: &str = "answer the approval first: o approve · n deny · v details · Alt-H help";
+/// The notice added to the too-small screen while a prompt is open.
+pub const TOO_SMALL_ASK: &str = "an approval is waiting: Esc denies it, Ctrl-C quits";
+/// The title text until the prompt is armed.
+pub const ARMING_TITLE: &str = "keys ready in 1 s";
+/// The title of the prompt.
+pub const PROMPT_TITLE: &str = "Approval needed";
+/// The suffix of a modal title drawn over a prompt.
+pub const MODAL_OVER_ASK: &str = "approval waiting";
+/// The tool line suffix while its ask is open.
+pub const WAITING_FOR_YOU: &str = "waiting for you";
+/// Shown on the prompt when the flagged name has hidden or unusual characters.
+pub const FLAG_HIDDEN_CHARS: &str = "! the name has hidden or unusual characters";
+/// Shown on the prompt when the target changed since the ask.
+pub const FLAG_CHANGED: &str = "! the target changed since the ask was made";
+/// Shown on a write prompt after the model read file text this turn.
+pub const TAINT_LINE: &str = "The model read file text this turn. Check this is what you asked.";
+/// The header over text that came from the model or a file.
+pub const UNTRUSTED_HEADER: &str = "from the model or a file:";
+/// The header over the arguments.
+pub const ARGUMENTS_HEADER: &str = "arguments (from the model):";
+/// The label of the Once row's key.
+pub const KEY_ONCE: &str = "[o/Enter]";
+/// The deny and detail buttons.
+pub const KEYS_TAIL: &str = "[n/Esc] Deny  [x] Deny and stop  [v] Details";
+/// The note on the Always row when the store is read-only (D331).
+pub const ALWAYS_THIS_SESSION_ONLY: &str = "this session only (saved folders cannot be changed this run)";
+/// The Always confirm's last line (D357).
+pub const ALWAYS_ENTRY_LINE: &str =
+    "Like --allow-dir, this also covers sub-folders that a session approval would ask about again.";
+/// The Always confirm's footer.
+pub const ALWAYS_CONFIRM_KEYS: &str = "Press y to confirm, any other key to go back.";
+
+// ---- Tool line outcomes ----
+
+/// `stopped · you stopped the reply`.
+pub const OUTCOME_STOPPED: &str = "stopped · you stopped the reply";
+
+/// The outcome segment of a tool line, from the library's exchange only.
+#[must_use]
+pub fn outcome(o: &ToolOutcome) -> String {
+    match o {
+        ToolOutcome::Allowed(AllowedBy::Folder) => "allowed · allowed folder".to_owned(),
+        ToolOutcome::Allowed(AllowedBy::Grant(_)) => {
+            "allowed · this session (earlier approval)".to_owned()
+        }
+        ToolOutcome::Approved(scope) => format!("approved · {}", scope_words(*scope)),
+        ToolOutcome::Denied(DeniedBy::Declined) => "denied · you declined".to_owned(),
+        ToolOutcome::Denied(DeniedBy::Limit) => "denied · too many asks this turn".to_owned(),
+        ToolOutcome::Denied(DeniedBy::Repeat) => "denied · asked again after a deny".to_owned(),
+        ToolOutcome::Denied(DeniedBy::Other(text)) => format!("denied · {}", text.as_str()),
+        ToolOutcome::Blocked(text) => format!("blocked · {}", text.as_str()),
+        ToolOutcome::Error(text) => format!("error · {}", text.as_str()),
+        ToolOutcome::Ok { bytes } => format!("ok · {}", size(*bytes)),
+        ToolOutcome::Stopped => OUTCOME_STOPPED.to_owned(),
+    }
+}
+
+/// A scope in lower-case words, for a tool line.
+#[must_use]
+pub const fn scope_words(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Once => "this call",
+        Scope::Turn => "rest of this turn",
+        Scope::Session => "this session",
+        Scope::Always => "always",
+    }
+}
+
+fn size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else {
+        // Tenths of a KiB, so the text needs no float.
+        let tenths = bytes.saturating_mul(10) / KIB;
+        format!("{}.{} KiB", tenths / 10, tenths % 10)
+    }
+}
+
+// ---- The /dirs modal ----
+
+/// The modal title.
+pub const DIRS_TITLE: &str = "Allowed folders";
+/// A row's mode, read only.
+pub const MODE_READ: &str = "read";
+/// A row's mode, read and write.
+pub const MODE_WRITE: &str = "read+write";
+/// A row not loaded yet.
+pub const DIRS_CHECKING: &str = "checking…";
+/// Staged: remove.
+pub const STAGED_REMOVE: &str = "(will remove)";
+/// Staged: becomes read only.
+pub const STAGED_READ_ONLY: &str = "(will become read-only)";
+/// Staged: becomes read and write.
+pub const STAGED_WRITE: &str = "(will become read+write)";
+/// The modal footer.
+pub const DIRS_FOOTER: &str = "d remove · m mode · s apply · Esc close. Applying stops a running reply. Other chats' session grants for these folders are removed too.";
+/// The empty state.
+pub const DIRS_EMPTY: &str = "No folders are allowed yet. Start with --allow-dir <PATH>, or choose a longer scope in an approval.";
+/// The confirm when Esc would discard staged edits.
+pub const DIRS_DISCARD: &str = "Discard the staged changes? y/n";
+/// The line before a second `s`, when the apply would also remove an ancestor grant has no fixed text:
+/// see [`also_removed`] and [`PREVIEW_AGAIN`].
+pub const PREVIEW_AGAIN: &str = "s again to apply, Esc to go back";
+/// Prefix of the header when file tools are off.
+pub const DIRS_TOOLS_OFF: &str = "file tools are off";
+
+/// A lifetime in the vocabulary of the list.
+#[must_use]
+pub const fn lifetime(l: DirLifetime) -> &'static str {
+    match l {
+        DirLifetime::Saved => "saved",
+        DirLifetime::Run => "this run (--allow-dir)",
+        DirLifetime::Session => "this session",
+    }
+}
+
+/// A row's mode.
+#[must_use]
+pub const fn mode(a: GrantAction) -> &'static str {
+    match a {
+        GrantAction::Read => MODE_READ,
+        GrantAction::Write => MODE_WRITE,
+    }
+}
+
+/// A row's status tag.
+#[must_use]
+pub const fn status_tag(s: DirStatus) -> &'static str {
+    match s {
+        DirStatus::Missing => "missing",
+        DirStatus::Changed => "changed",
+        DirStatus::ActiveAtNextStart => "active at next start",
+    }
+}
+
+/// The header of a read-only store: why saved folders cannot change this run.
+#[must_use]
+pub fn read_only_header(reason: &str) -> String {
+    format!("Saved folders cannot be changed this run ({reason}). Removing one removes it until you restart.")
+}
+
+/// One grant that an edit also removes, named by its folder, lifetime and action (D347).
+#[must_use]
+pub fn also_removed(g: &AncestorGrant) -> String {
+    format!(
+        "also removed: {} for {} (it covered {})",
+        grant_words(g),
+        g.folder.as_str(),
+        g.covers.as_str()
+    )
+}
+
+fn grant_words(g: &AncestorGrant) -> String {
+    let what = match g.action {
+        GrantAction::Read => "read",
+        GrantAction::Write => "write",
+    };
+    let when = match g.lifetime {
+        DirLifetime::Saved => "saved",
+        DirLifetime::Run => "this run's",
+        DirLifetime::Session => "this session's",
+    };
+    format!("{when} {what} approval")
+}
+
+/// The advisory line before a second `s` (D347): the grant that the edit would also remove.
+#[must_use]
+pub fn preview_line(g: &AncestorGrant) -> String {
+    format!(
+        "This also removes {} for {}, which covers {}. {PREVIEW_AGAIN}.",
+        grant_words(g),
+        g.folder.as_str(),
+        g.covers.as_str()
+    )
+}
+
+/// The note after an apply, from what was really done (D347, D352).
+#[must_use]
+pub fn applied_note(note: &ApplyNote) -> String {
+    let r = &note.result;
+    let mut parts: Vec<String> = Vec::new();
+    for folder in &r.removed {
+        parts.push(format!("removed {}", folder.as_str()));
+    }
+    for folder in &r.downgraded {
+        parts.push(format!("{} is now read-only", folder.as_str()));
+    }
+    for (folder, by) in &r.still_covered {
+        parts.push(format!("{} is still allowed through {}", folder.as_str(), by.as_str()));
+    }
+    for g in &note.ancestors {
+        parts.push(also_removed(g));
+    }
+    if note.stopped {
+        parts.push("the reply was stopped because folder access changed".to_owned());
+    }
+    if note.run == RunEndOutcome::Aborted {
+        parts.push(APPLY_RUN_SLOW.to_owned());
+    }
+    if let Err(why) = r.store {
+        let what = if r.removed.is_empty() && !r.downgraded.is_empty() {
+            "read-only for this run"
+        } else {
+            "removed for this run"
+        };
+        parts.push(format!(
+            "{what} (could not save: {}). It comes back at the next start; change it again then.",
+            why.reason()
+        ));
+    }
+    if parts.is_empty() {
+        "no folder changed".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+// ---- The status line ----
+
+/// `file tools: off (--no-tools)`'s reason for the flag.
+pub const OFF_FLAG: &str = "off (--no-tools)";
+/// The reason when the card has no tool support.
+pub const OFF_NOT_REPORTED: &str = "off (this model does not report tool support)";
+/// The reason when there is no working folder.
+pub const OFF_CWD: &str = "off (the current folder cannot be read)";
+
+/// The off text for a window too small for the tool schemas (U-M9).
+#[must_use]
+pub fn window_off(tokens: usize) -> String {
+    format!(
+        "off (this model's context window, {tokens} tokens, is too small for them; pass --context-length <N> if the server allows more)"
+    )
+}
+
+/// The status line for the notice row, cut to `width` by dropping the parenthesis, then the count.
+/// `None` when there is nothing to say (the backend has no tools).
+#[must_use]
+pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
+    let candidates: Vec<String> = match state {
+        ToolsState::On { folders: 0 } => vec![
+            "file tools: on · no folder allowed yet (/dirs, Alt-W)".to_owned(),
+            "file tools: on · no folder allowed yet".to_owned(),
+            "file tools: on".to_owned(),
+        ],
+        ToolsState::On { folders } => {
+            let noun = if *folders == 1 { "folder" } else { "folders" };
+            vec![
+                format!("file tools: on · {folders} {noun} (/dirs, Alt-W)"),
+                format!("file tools: on · {folders} {noun}"),
+                "file tools: on".to_owned(),
+            ]
+        }
+        ToolsState::Off(OffReason::NoBackend) => return None,
+        ToolsState::Off(reason) => {
+            let why = match reason {
+                OffReason::Flag => OFF_FLAG.to_owned(),
+                OffReason::Window { tokens } => window_off(*tokens),
+                OffReason::CwdUnreadable => OFF_CWD.to_owned(),
+                _ => OFF_NOT_REPORTED.to_owned(),
+            };
+            vec![format!("file tools: {why}"), "file tools: off".to_owned()]
+        }
+    };
+    let fits = candidates.iter().find(|c| c.chars().count() <= width);
+    fits.or(candidates.last()).cloned()
+}
+
+// ---- CLI and notes (lane A calls these) ----
+
+/// A path the allow flags named does not exist.
+#[must_use]
+pub fn cli_missing(arg: &str) -> String {
+    format!("--allow-dir: {arg} does not exist.")
+}
+
+/// A path the allow flags named is a file.
+#[must_use]
+pub fn cli_not_a_folder(arg: &str) -> String {
+    format!("--allow-dir: {arg} is a file; give its folder.")
+}
+
+/// The same folder was given as read and as read-write.
+#[must_use]
+pub fn merge_note(folder: &str) -> String {
+    format!("{folder}: read and write")
+}
+
+/// The warning when the allow flags have no chat to apply to.
+#[must_use]
+pub const fn headless_tools_ignored() -> &'static str {
+    "--allow-dir is only used in the chat"
+}
+
+#[cfg(feature = "chat")]
+fn refusal_clause(why: &WideRefusal) -> String {
+    match why {
+        WideRefusal::SystemOrTemp { folder, .. } => format!(
+            "inside a system or temp folder ({})",
+            SafeText::line(&folder.to_string_lossy()).as_str()
+        ),
+        other => other.describe().to_owned(),
+    }
+}
+
+/// An allow flag named a folder that cannot be allowed whole. `arg` is the path as typed.
+#[cfg(feature = "chat")]
+#[must_use]
+pub fn cli_refused(arg: &str, why: &WideRefusal) -> String {
+    format!(
+        "--allow-dir: {arg} cannot be allowed as a whole: {}. Use a folder under your home, or answer \"This call\" in the chat.",
+        refusal_clause(why)
+    )
+}
+
+/// The first-run note, once per process (D332, D333). `refusal` is the cwd's `wide_grant_refusal`.
+#[cfg(feature = "chat")]
+#[must_use]
+pub fn first_run_note(refusal: Option<&WideRefusal>) -> String {
+    match refusal {
+        None => "No folder is allowed yet. The model will ask first. The first ask covers the current folder and everything below it. To skip the asks next time, start with --allow-dir . (Each turn allows 10 asks.)".to_owned(),
+        Some(why) => format!(
+            "This folder cannot be approved as a whole: {}. Each ask names the folder of the file instead, and a folder that cannot be approved as a whole is allowed one call at a time. Start the TUI in a project folder under your home, or use --allow-dir <project folder>.",
+            refusal_clause(why)
+        ),
+    }
+}
+
+/// The "why only This call" line of a prompt, from `WideRefusal::describe()` words.
+#[must_use]
+pub fn only_once(why: &str) -> String {
+    format!("Only \"This call\": {why}")
+}
+
+/// A model-facing or user-facing text made safe to draw, for tests and callers that hold a `&str`.
+#[must_use]
+pub fn safe(text: &str) -> SafeText {
+    SafeText::line(text)
+}
+
+#[cfg(test)]
+mod rows {
+    use super::*;
+    use crate::chat::ApplyResult;
+
+    fn st(s: &str) -> SafeText {
+        SafeText::line(s)
+    }
+
+    #[test]
+    fn the_deny_texts_are_final() {
+        assert!(DENY_DECLINED.starts_with("The user declined"));
+        assert!(DENY_CLOSED.starts_with("The user closed"));
+        assert!(!FLASH_DENIED_STOP.contains("Esc"));
+    }
+
+    #[test]
+    fn no_backend_draws_nothing() {
+        assert_eq!(status_line(&ToolsState::Off(OffReason::NoBackend), 80), None);
+    }
+
+    #[test]
+    fn the_status_line_drops_the_parenthesis_then_the_count() {
+        let on = ToolsState::On { folders: 3 };
+        assert_eq!(
+            status_line(&on, 80).as_deref(),
+            Some("file tools: on · 3 folders (/dirs, Alt-W)")
+        );
+        assert_eq!(status_line(&on, 30).as_deref(), Some("file tools: on · 3 folders"));
+        assert_eq!(status_line(&on, 20).as_deref(), Some("file tools: on"));
+    }
+
+    #[test]
+    fn the_window_text_names_the_flag_and_the_number() {
+        let text = window_off(4096);
+        assert!(text.contains("4096") && text.contains("--context-length"));
+    }
+
+    #[test]
+    fn an_empty_note_says_so() {
+        let note = ApplyNote {
+            result: ApplyResult {
+                removed: Vec::new(),
+                downgraded: Vec::new(),
+                still_covered: Vec::new(),
+                store: Ok(()),
+            },
+            ancestors: Vec::new(),
+            stopped: false,
+            run: RunEndOutcome::Ended,
+        };
+        assert_eq!(applied_note(&note), "no folder changed");
+    }
+
+    #[test]
+    fn outcomes_come_from_the_exchange() {
+        assert_eq!(outcome(&ToolOutcome::Stopped), OUTCOME_STOPPED);
+        assert_eq!(outcome(&ToolOutcome::Ok { bytes: 3277 }), "ok · 3.2 KiB");
+        assert_eq!(
+            outcome(&ToolOutcome::Denied(DeniedBy::Other(st("no")))),
+            "denied · no"
+        );
+    }
+}
