@@ -518,6 +518,8 @@ mod rows {
     use std::time::{Duration, Instant};
 
     use crossterm::event::KeyEventKind;
+    use ratatui::style::Style;
+    use ratatui::text::Line;
 
     use super::*;
     use crate::app::Modal;
@@ -1910,6 +1912,36 @@ mod rows {
                 }
             }
         }
+    }
+
+    /// ID23: rows are counted and cut by display width, and arguments cut at the cap are always gated.
+    #[test]
+    fn fx_id23_wide_text_is_measured_in_columns_and_an_over_cap_ask_is_gated() {
+        // Fullwidth text: two columns a character, so a 10-column row holds five of them.
+        let rows = crate::ui::modals::wrap_rows("漢字漢字漢字漢字漢字漢字", 10, Style::default());
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().all(|r| r.width() <= 10), "{rows:?}");
+        assert_eq!(crate::ui::modals::display_width("漢字"), 4);
+
+        // The prompt's own rows stay inside the width, too.
+        let mut v = anchored();
+        v.subjects[0].covers = Some(SafeText::path(&format!("/home/u/{}", "漢字".repeat(40))));
+        for width in [30_usize, 41, 76] {
+            let rows = approval::viewer_rows(&v, width);
+            assert!(
+                rows.iter()
+                    .all(|r| Line::raw(r.text.clone()).width() <= width),
+                "{width}: a row ran past its width"
+            );
+        }
+
+        // Cut at the cap: never fits, whatever the room; the note is drawn.
+        let mut capped = anchored();
+        assert!(approval::args_fit(&capped, 200, 60));
+        capped.over_cap = true;
+        assert!(!approval::args_fit(&capped, 200, 60));
+        let rows = approval::viewer_rows(&capped, 76);
+        assert!(rows.iter().any(|r| r.text.contains(copy::OVER_CAP_NOTE)));
     }
 
     #[test]

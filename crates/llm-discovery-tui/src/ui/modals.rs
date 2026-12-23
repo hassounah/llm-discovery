@@ -3,7 +3,7 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::{App, Modal};
@@ -51,7 +51,7 @@ pub(crate) fn wrap_rows(text: &str, width: usize, style: Style) -> Vec<Line<'sta
     let mut row = String::new();
     let mut row_len = 0;
     for (i, word) in text.split(' ').enumerate() {
-        let word_len = word.chars().count();
+        let word_len = display_width(word);
         if i > 0 && row_len + 1 + word_len <= width {
             row.push(' ');
             row.push_str(word);
@@ -62,15 +62,41 @@ pub(crate) fn wrap_rows(text: &str, width: usize, style: Style) -> Vec<Line<'sta
             rows.push(std::mem::take(&mut row));
         }
         // A word of its own row, cut when it is longer than the row.
-        let chars: Vec<char> = word.chars().collect();
-        let mut pieces = chars.chunks(width);
-        let last = pieces.next_back().unwrap_or(&[]);
-        rows.extend(pieces.map(|p| p.iter().collect::<String>()));
-        row = last.iter().collect();
-        row_len = last.len();
+        let mut pieces = split_by_width(word, width);
+        let last = pieces.pop().unwrap_or_default();
+        rows.extend(pieces);
+        row_len = display_width(&last);
+        row = last;
     }
     rows.push(row);
     rows.into_iter().map(|r| Line::styled(r, style)).collect()
+}
+
+/// The columns `text` takes on screen: a fullwidth or CJK character takes two, a combining mark none. Rows are
+/// counted and cut by this, never by characters, so wide text cannot run past its row unseen (ID23).
+#[must_use]
+pub(crate) fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// `word` cut into pieces of at most `width` columns, each holding whole characters. A character wider than
+/// the row still gets a row of its own.
+fn split_by_width(word: &str, width: usize) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut used = 0;
+    for c in word.chars() {
+        let mut buf = [0_u8; 4];
+        let columns = display_width(c.encode_utf8(&mut buf));
+        if used + columns > width && !piece.is_empty() {
+            pieces.push(std::mem::take(&mut piece));
+            used = 0;
+        }
+        piece.push(c);
+        used += columns;
+    }
+    pieces.push(piece);
+    pieces
 }
 
 /// The title and every row of `modal`, wrapped to `width`.

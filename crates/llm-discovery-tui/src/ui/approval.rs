@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::chat::ask::{AskView, GrantAction, Scope, SubjectView};
 use crate::chat::copy;
 use crate::style::Styles;
-use crate::ui::modals::wrap_rows;
+use crate::ui::modals::{display_width, wrap_rows};
 
 /// The fewest rows a prompt gets, borders included. Below this the fallback is drawn (D339).
 pub const MIN_ROWS: u16 = 7;
@@ -96,7 +96,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 /// `text` after `prefix`: the first row carries the prefix, the others a matching indent, so a row of
 /// model text never starts with `[`.
 fn hang(out: &mut Vec<Row>, prefix: &str, text: &str, width: usize, kind: Kind) {
-    let indent = prefix.chars().count();
+    let indent = display_width(prefix);
     let room = width.saturating_sub(indent).max(1);
     for (i, piece) in wrapped(text, room).into_iter().enumerate() {
         let lead = if i == 0 {
@@ -164,6 +164,10 @@ fn body_rows(view: &AskView, width: usize) -> Vec<Row> {
         out.push(row(copy::ARGUMENTS_HEADER, Kind::Dim));
         argument_rows(&mut out, view, width);
     }
+    // The arguments were cut at the cap: the prompt says so, as a flag that is never cut itself (ID23).
+    if view.over_cap {
+        out.push(row(copy::OVER_CAP_NOTE, Kind::Warn));
+    }
     out
 }
 
@@ -191,9 +195,9 @@ fn pack(items: &[String], width: usize, kind: Kind) -> Vec<Row> {
         } else {
             format!("{current}  {item}")
         };
-        if joined.chars().count() <= width || current.is_empty() {
+        if display_width(&joined) <= width || current.is_empty() {
             current = joined;
-            if current.chars().count() > width {
+            if display_width(&current) > width {
                 rows.extend(wrapped(&current, width).into_iter().map(|t| row(t, kind)));
                 current.clear();
             }
@@ -295,6 +299,10 @@ fn worst_tail(view: &AskView, width: usize) -> usize {
 /// is many rows. Pure, and used by both the render and the state.
 #[must_use]
 pub fn args_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
+    // Arguments cut at the cap never fit: part of them is not in the ask at all (ID23).
+    if view.over_cap {
+        return false;
+    }
     let width = usize::from(inner_width).max(1);
     let total = 1 + body_rows(view, width).len() + worst_tail(view, width) + 2;
     total <= usize::from(budget)
