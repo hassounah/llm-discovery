@@ -206,14 +206,14 @@ send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwi
 
 | Key | Action |
 |---|---|
-| ↑/↓ | Move between folders |
-| d | Stage removing the folder |
-| m | Stage switching it between read-write and read-only |
-| s | Apply the staged edits; when a wider grant would also be removed, the first `s` shows it and a second `s` applies |
-| y / n | Answer the question "discard staged edits?" |
-| Esc | Close (asks first when edits are staged); does nothing while an apply runs |
+| ↑/↓ k/j | Select a folder |
+| d | Remove the selected folder (staged until s) |
+| m | Switch the selected folder between read and read+write (staged until s) |
+| s | Apply the staged changes (a second s confirms what else would be removed) |
+| y, n | Answer the question that is open |
+| Esc | Close (asks first when changes are staged) |
 
-Applying stops a running reply, and removes the same folders' session grants from your other chats. When the
+Esc does nothing while an apply runs. Applying stops a running reply, and removes the same folders' session grants from your other chats. When the
 saved file cannot be written, changes last for this run only and the Always prompt says so.
 
 ## Packaging
