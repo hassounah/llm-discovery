@@ -852,6 +852,21 @@ async fn h04_a_write_to_a_shell_startup_file_is_refused_with_no_prompt() {
     );
 }
 
+/// ID35: the notes the hub holds (here, a folder given twice) come out of the backend once, and a backend with
+/// no tools has none.
+#[tokio::test]
+async fn id35_the_backend_hands_over_the_hubs_notes_once() {
+    let world = World::new();
+    let hub = world.hub_allowing(&["docs", "docs"]);
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
+    let first = backend.take_notes().await;
+    assert!(!first.is_empty(), "the merged folder is noted: {first:?}");
+    assert!(backend.take_notes().await.is_empty(), "taken once");
+    let bare = backend_over(&mock, None);
+    assert!(bare.take_notes().await.is_empty());
+}
+
 // ---- the /dirs apply against the real hub and agents (L03 family) ----
 
 fn write(id: &str, path: &str) -> ToolCall {

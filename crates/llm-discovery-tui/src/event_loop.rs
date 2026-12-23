@@ -363,6 +363,7 @@ where
                         // the rows also say whether the store is read only, so the Always prompt can say so before
                         // /dirs was ever opened
                         dirs_job::load(&mut dirs_cx!());
+                        dirs_job::take_notes(&mut dirs_cx!());
                     }
                     effect @ (Effect::SendChat | Effect::RetryChat) => {
                         start_turn(
@@ -914,6 +915,8 @@ mod chat_tests {
         restarting: std::sync::atomic::AtomicBool,
         /// Whether the `/dirs` rows never arrive (a folder that is slow to canonicalise).
         slow_dirs: std::sync::atomic::AtomicBool,
+        /// Whether the tools hold a note for the user.
+        has_note: std::sync::atomic::AtomicBool,
     }
 
     /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
@@ -935,6 +938,15 @@ mod chat_tests {
 
         fn tools_state(&self, _: &DiscoveredModel) -> crate::chat::ask::ToolsState {
             crate::chat::ask::ToolsState::Off(crate::chat::ask::OffReason::Flag)
+        }
+
+        fn take_notes(&self) -> crate::chat::BoxFut<Vec<String>> {
+            let note = self
+                .0
+                .has_note
+                .swap(false, Ordering::SeqCst)
+                .then(|| "the same folder was given twice and merged".to_owned());
+            Box::pin(std::future::ready(note.into_iter().collect()))
         }
 
         fn dirs(&self) -> Option<crate::chat::DirsFuture> {
@@ -1243,6 +1255,21 @@ mod chat_tests {
         assert_eq!(
             app.chat.as_ref().and_then(|chat| chat.store_read_only()),
             Some("a newer version wrote it")
+        );
+    }
+
+    /// ID35: a note the tools hold reaches the chat when it opens, and only once.
+    #[tokio::test]
+    async fn opening_the_chat_shows_the_notes_the_tools_hold() {
+        let scripted = Scripted::new();
+        scripted.0.has_note.store(true, Ordering::SeqCst);
+        let mut hooks = ChatHooks(scripted);
+        let app = play_with(&mut hooks, open_and_send()).await;
+        let shown = format!("{:?}", app.chat.as_ref().expect("open").entries());
+        assert_eq!(
+            shown.matches("the same folder was given twice").count(),
+            1,
+            "{shown}"
         );
     }
 

@@ -747,7 +747,6 @@ impl ToolsHub {
 
     /// The notes the hub holds (a merged folder, a note about the store) and clears them. Takes the op lock:
     /// call it only inside `spawn_blocking`.
-    #[cfg(test)]
     #[must_use]
     pub fn take_notes(&self) -> Vec<String> {
         std::mem::take(&mut locked(&self.state).notes)

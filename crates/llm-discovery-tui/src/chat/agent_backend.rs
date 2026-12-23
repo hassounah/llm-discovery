@@ -30,8 +30,9 @@ use super::ask::{
 use super::task::{RawEvent, SafeText};
 use super::tools::{AskBook, ToolsHub, TuiApprover, TuiSink, related};
 use super::{
-    ApplyFuture, ApplyResult, ApplyTicket, ChatBackend, ChatHandle, Conversation, DirsFuture,
-    DirsSnapshot, Rebound, RevokeFuture, RevokeReport, RunEnd, StoreError, TurnRequest, copy,
+    ApplyFuture, ApplyResult, ApplyTicket, BoxFut, ChatBackend, ChatHandle, Conversation,
+    DirsFuture, DirsSnapshot, Rebound, RevokeFuture, RevokeReport, RunEnd, StoreError, TurnRequest,
+    copy,
 };
 
 /// The cap on one streamed reply, smaller than the library's default: a pane has no use for 32 MiB.
@@ -301,6 +302,17 @@ impl ChatBackend for AgentBackend {
             tokio::task::spawn_blocking(move || hub.apply_blocking(&edits))
                 .await
                 .unwrap_or_else(|_| ApplyResult::failed(StoreError::Io))
+        })
+    }
+
+    fn take_notes(&self) -> BoxFut<Vec<String>> {
+        let Some(hub) = self.tools.as_ref().map(Arc::clone) else {
+            return Box::pin(std::future::ready(Vec::new()));
+        };
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || hub.take_notes())
+                .await
+                .unwrap_or_default()
         })
     }
 

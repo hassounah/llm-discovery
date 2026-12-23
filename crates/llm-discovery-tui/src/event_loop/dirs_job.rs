@@ -189,6 +189,19 @@ pub(super) fn load(cx: &mut Ctx<'_>) {
     });
 }
 
+/// Takes the notes the tools hold (a folder given twice, a store problem, a revoke that could not be undone) off
+/// the loop, and sends them back to be shown as chat notes (ID35). A lost task loses only the notes.
+pub(super) fn take_notes(cx: &mut Ctx<'_>) {
+    let notes = cx.backend.take_notes();
+    let tx = cx.tx.clone();
+    tokio::spawn(async move {
+        let notes = notes.await;
+        if !notes.is_empty() {
+            let _ = tx.send(DirsMsg::Notes(notes)).await;
+        }
+    });
+}
+
 /// Tells the open chat whether its file tools are on, for the status line and the `/dirs` header.
 pub(super) fn feed_tools_state(cx: &mut Ctx<'_>) {
     if let Some(model) = cx.app.chat_model.clone() {
@@ -245,6 +258,11 @@ pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) 
             // prompt without /dirs being opened
             cx.app.set_store_read_only(snapshot.read_only.clone());
             cx.app.dirs_loaded(snapshot);
+        }
+        DirsMsg::Notes(notes) => {
+            for note in &notes {
+                cx.app.push_chat_note(note);
+            }
         }
         DirsMsg::StepLost { step: STEP_LOAD } => cx.app.dirs_loaded(DirsSnapshot::default()),
         DirsMsg::StepLost { step } => {
@@ -378,6 +396,7 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
             // the rows come from the hub again, never from the staged edits (ID32), and the folder count in
             // the status line changed
             load(cx);
+            take_notes(cx);
             feed_tools_state(cx);
         }
         // a message for a step the job is no longer in
