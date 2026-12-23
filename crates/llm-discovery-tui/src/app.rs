@@ -316,6 +316,10 @@ pub struct App {
     pub chat_behind_modal: bool,
     /// The `/dirs` modal's state.
     pub dirs: DirsState,
+    /// Notes from the tools that came while no chat was open, shown in the next chat (ID38).
+    pending_notes: Vec<String>,
+    /// Older notes were dropped from `pending_notes`.
+    notes_dropped: bool,
     /// The time of the last tick, for the flash, the spinner and the loading label.
     pub now: Instant,
 }
@@ -325,6 +329,9 @@ pub const MAX_WARNINGS: usize = 1000;
 
 /// How far PgUp and PgDn move.
 const PAGE: usize = 5;
+
+/// The most notes kept for the next chat while none is open (ID38).
+const PENDING_NOTES_MAX: usize = 32;
 
 /// The capabilities the mode panel lists, in execution order.
 pub const CAPABILITY_ROWS: [Capability; 5] = [
@@ -549,6 +556,8 @@ impl App {
             chat_cache: HashMap::new(),
             chat_behind_modal: false,
             dirs: DirsState::default(),
+            pending_notes: Vec::new(),
+            notes_dropped: false,
             now: Instant::now(),
         }
     }
@@ -1268,10 +1277,19 @@ impl App {
     }
 
     /// Adds a note to the open chat's transcript.
+    ///
+    /// With no chat open the note is kept and shown in the next chat that opens, once (ID38): the tools hand
+    /// their notes over only once, so a note dropped here would be lost. The list is capped.
     pub fn push_chat_note(&mut self, note: &str) {
         if let Some(chat) = &mut self.chat {
             chat.push_note(note);
             self.dirty = true;
+        } else {
+            if self.pending_notes.len() >= PENDING_NOTES_MAX {
+                self.pending_notes.remove(0);
+                self.notes_dropped = true;
+            }
+            self.pending_notes.push(note.to_owned());
         }
     }
 
@@ -1376,7 +1394,15 @@ impl App {
             return Effect::None;
         };
         let key = (origin, id);
-        self.chat = Some(self.chat_cache.remove(&key).unwrap_or_default());
+        let mut chat = self.chat_cache.remove(&key).unwrap_or_default();
+        // notes that came while no chat was open show now, once
+        if std::mem::take(&mut self.notes_dropped) {
+            chat.push_note(copy::NOTES_DROPPED);
+        }
+        for note in self.pending_notes.drain(..) {
+            chat.push_note(&note);
+        }
+        self.chat = Some(chat);
         self.chat_model = Some(model);
         self.chat_key = Some(key);
         self.overlay_open = false;

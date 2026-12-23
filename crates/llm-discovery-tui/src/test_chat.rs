@@ -1384,6 +1384,36 @@ mod rows {
         }
     }
 
+    /// ID38: a note the tools hand over while no chat is open is kept, and shows once in the next chat that
+    /// opens; the kept list is capped.
+    #[test]
+    fn id38_a_note_that_comes_with_no_chat_open_shows_in_the_next_chat_once() {
+        let notes_in = |app: &App| format!("{:?}", chat(app).entries());
+        let mut app = opened(100, 30);
+        assert_eq!(app.on_key(&ctrl('d')), Effect::CloseChat);
+        app.push_chat_note("a folder is active at next start");
+        app.focus = Focus::Results;
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::OpenChat);
+        let shown = notes_in(&app);
+        assert_eq!(shown.matches("active at next start").count(), 1, "{shown}");
+        // closed and reopened again: not shown a second time
+        assert_eq!(app.on_key(&ctrl('d')), Effect::CloseChat);
+        app.focus = Focus::Results;
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::OpenChat);
+        assert_eq!(notes_in(&app).matches("active at next start").count(), 1);
+        // the cap: the oldest are dropped, with one line that says so
+        assert_eq!(app.on_key(&ctrl('d')), Effect::CloseChat);
+        for n in 0..40 {
+            app.push_chat_note(&format!("note-{n}-end"));
+        }
+        app.focus = Focus::Results;
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::OpenChat);
+        let shown = notes_in(&app);
+        assert!(shown.contains(copy::NOTES_DROPPED), "{shown}");
+        assert!(!shown.contains("note-0-end"), "the oldest went");
+        assert!(shown.contains("note-39-end"), "the newest stayed");
+    }
+
     /// L07: gaining focus restarts the quiet period of an open prompt and never answers it.
     #[test]
     fn l07_focus_restarts_the_quiet_period_and_never_answers() {

@@ -218,6 +218,8 @@ pub const DIRS_STILL_CHECKING: &str = "Still checking the folders; try again in 
 /// Esc while an apply runs.
 pub const DIRS_APPLY_CONTINUES: &str =
     "The change is being applied and cannot be cancelled; Esc closes the list when it is done.";
+/// Added before the kept notes when more came while no chat was open than could be kept.
+pub const NOTES_DROPPED: &str = "more notes from the file tools were dropped";
 /// `s` with nothing staged.
 pub const DIRS_NOTHING_STAGED: &str =
     "Nothing is staged. d removes the selected folder, m switches its mode.";
