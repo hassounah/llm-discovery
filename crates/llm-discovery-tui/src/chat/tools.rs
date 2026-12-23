@@ -52,6 +52,23 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The form of a folder the hub's rows, the store and the tombstones use: the display form, so a Windows verbatim
+/// `\\?\D:\x` (what `CanonicalDir::path` holds) is `D:\x` (G3d).
+fn shown_path(dir: &CanonicalDir) -> PathBuf {
+    PathBuf::from(dir.display())
+}
+
+/// Whether `dir` is the folder a row or an edit names. A row holds the display form, so it is compared to both
+/// forms: on Windows `\\?\D:\x` and `D:\x` are one folder (G3d).
+fn is_folder(dir: &CanonicalDir, path: &Path) -> bool {
+    dir.path() == path || Path::new(dir.display()) == path
+}
+
+/// Whether the folder `path` is `dir` or below it, in either form of `dir`.
+fn is_below(path: &Path, dir: &CanonicalDir) -> bool {
+    path.starts_with(dir.path()) || path.starts_with(dir.display())
+}
+
 const fn access_of(mode: GrantAction) -> Access {
     match mode {
         GrantAction::Read => Access::Read,
@@ -187,7 +204,7 @@ impl HubState {
 pub struct CliDirs {
     /// One row per canonical folder, in the order given, with the widest mode.
     pub rows: Vec<(PathBuf, GrantAction)>,
-    /// One note for each folder given more than once ([`copy::merge_note`]).
+    /// One note for each folder given more than once ([`copy::merge_note_for`]).
     pub merged: Vec<String>,
 }
 
@@ -472,7 +489,7 @@ impl ToolsHub {
         let mut gated: HashMap<PathBuf, CanonicalDir> = HashMap::new();
         for (path, mode) in &cli.rows {
             let status = match CanonicalDir::new(path) {
-                Ok(dir) if dir.path() != path.as_path() => RowStatus::Changed,
+                Ok(dir) if !is_folder(&dir, path) => RowStatus::Changed,
                 Ok(dir) if wide_grant_refusal(&gate, dir.path()).is_none() => {
                     gated.insert(path.clone(), dir);
                     RowStatus::Active
@@ -485,7 +502,7 @@ impl ToolsHub {
         for (entry, state) in &saved {
             let (path, status) = match state {
                 RowState::Active(p) => match CanonicalDir::new(p) {
-                    Ok(dir) if dir.path() != p.as_path() => (p.clone(), RowStatus::Changed),
+                    Ok(dir) if !is_folder(&dir, p) => (p.clone(), RowStatus::Changed),
                     Ok(dir) if wide_grant_refusal(&gate, dir.path()).is_none() => {
                         gated.insert(p.clone(), dir);
                         (p.clone(), RowStatus::Active)
@@ -629,7 +646,7 @@ impl ToolsHub {
             .map(|row| {
                 let status = match row.status {
                     RowStatus::Active => match CanonicalDir::new(&row.path) {
-                        Ok(dir) if dir.path() == row.path => Vec::new(),
+                        Ok(dir) if is_folder(&dir, &row.path) => Vec::new(),
                         Ok(_) => vec![DirStatus::Changed],
                         Err(_) => vec![DirStatus::Missing],
                     },
@@ -804,7 +821,7 @@ impl ToolsHub {
                 .sandbox()
                 .entries()
                 .iter()
-                .find(|e| e.dir().path() == edit.path)
+                .find(|e| is_folder(e.dir(), &edit.path))
                 .map(|e| e.dir().clone());
             match edit.change {
                 DirChange::Remove => {
@@ -817,7 +834,7 @@ impl ToolsHub {
                         .sandbox()
                         .entries()
                         .iter()
-                        .find(|e| edit.path.starts_with(e.dir().path()))
+                        .find(|e| is_below(&edit.path, e.dir()))
                     {
                         still_covered.push((shown.clone(), SafeText::path(wider.dir().display())));
                     }
@@ -965,7 +982,8 @@ impl ToolsHub {
         if !wide_grant_eligible(&self.access.sandbox(), canonical.path()) {
             return Err(SaveError::NotEligible);
         }
-        if state.refuses(canonical.path(), access, start) {
+        let folder = shown_path(&canonical);
+        if state.refuses(&folder, access, start) {
             return Err(SaveError::Edited);
         }
         let store = self
@@ -975,7 +993,7 @@ impl ToolsHub {
         let applied = store
             .apply(
                 StoreOp::Upsert {
-                    path: canonical.path().to_path_buf(),
+                    path: folder.clone(),
                     mode: mode_of(access),
                 },
                 abandoned,
@@ -990,12 +1008,7 @@ impl ToolsHub {
         }
         // the future was dropped after the row was written: put the row back here, still under the lock
         if applied.wrote && abandoned.load(Ordering::SeqCst) {
-            self.undo(
-                &mut state,
-                canonical.path().to_path_buf(),
-                applied.previous,
-                start,
-            );
+            self.undo(&mut state, folder, applied.previous, start);
             return Err(SaveError::Store(StoreError::Abandoned));
         }
         drop(state);
@@ -1024,7 +1037,7 @@ impl ToolsHub {
         // from here the tail answers for the row itself
         saved.armed = false;
         let mut state = locked(&self.state);
-        let folder = saved.canonical.path().to_path_buf();
+        let folder = shown_path(&saved.canonical);
         let refused = if !saved.persisted || abandoned.load(Ordering::SeqCst) {
             Some(SaveError::Store(StoreError::Abandoned))
         } else if state.refuses(&folder, saved.access, start) {
@@ -1164,7 +1177,7 @@ impl Drop for Saved {
         if !(self.armed && self.wrote) {
             return;
         }
-        let folder = self.canonical.path().to_path_buf();
+        let folder = shown_path(&self.canonical);
         let previous = self.previous.take();
         if tokio::runtime::Handle::try_current().is_ok() {
             self.hub.compensate(folder, previous, self.start);

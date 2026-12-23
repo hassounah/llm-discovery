@@ -381,6 +381,10 @@ fn never_entry(comps: &[String]) -> Option<&'static [&'static str]> {
     let drive = lower.first().is_some_and(|first| first.ends_with(':'));
     let (rest, list): (&[String], &[&'static [&'static str]]) = if drive {
         (&lower[1..], &NEVER_ALWAYS_WINDOWS)
+    } else if cfg!(windows) {
+        // no drive on Windows is a network path: the unix list does not apply (`\\srv\share` is not `/srv`); the
+        // key rule refuses it as `Network`
+        (&lower, &[])
     } else {
         (&lower, &NEVER_ALWAYS_UNIX)
     };
@@ -402,6 +406,8 @@ fn ancestor_of_never_always(comps: &[String]) -> bool {
     let drive = lower.first().is_some_and(|first| first.ends_with(':'));
     let (rest, list): (&[String], &[&'static [&'static str]]) = if drive {
         (&lower[1..], &NEVER_ALWAYS_WINDOWS)
+    } else if cfg!(windows) {
+        (&lower, &[])
     } else {
         (&lower, &NEVER_ALWAYS_UNIX)
     };

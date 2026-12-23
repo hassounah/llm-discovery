@@ -72,6 +72,25 @@ pub fn ask_view() -> AskView {
     }
 }
 
+/// The canonical path of `path` in the form the hub's rows and a tool call use: on Windows `D:\x`, not the
+/// verbatim `\\?\D:\x` that `std::fs::canonicalize` returns (a verbatim path as a tool argument is refused as a
+/// device path). A UNC share keeps its `\\server\share` form.
+///
+/// # Panics
+///
+/// When the path cannot be canonicalized. This is test-only code.
+#[cfg(feature = "chat")]
+pub fn plain_canonical(path: &std::path::Path) -> std::path::PathBuf {
+    let real = fs::canonicalize(path).expect("the folder can be canonicalized");
+    match real.to_str() {
+        Some(text) if cfg!(windows) => match text.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => std::path::PathBuf::from(format!(r"\\{rest}")),
+            None => std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
+        },
+        _ => real,
+    }
+}
+
 /// A temp folder where a wider-than-Once grant is possible: beside the test binary's build output, not
 /// under `/tmp`, which is on the never-always list (Δ9). A row that needs one asserts
 /// `wide_grant_eligible` first.

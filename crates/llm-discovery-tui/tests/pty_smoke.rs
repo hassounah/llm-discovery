@@ -616,7 +616,8 @@ fn a_denied_write_in_a_temp_folder_offers_only_once_and_writes_nothing() {
     );
     thread::sleep(ESC_GAP);
     s.send(b"\x1b");
-    s.expect("denied \u{b7} you declined");
+    // the tool row wraps when the folder is long (macOS: /private/tmp/...), so the phrase can split across lines
+    s.expect("declined");
     assert!(
         !cwd.path().join(STUB_FILE).exists(),
         "the denied write was done"

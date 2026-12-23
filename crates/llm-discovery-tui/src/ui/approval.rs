@@ -590,7 +590,7 @@ pub fn viewer_rows(view: &AskView, width: usize) -> Vec<Row> {
     viewer_rows_with(view, width, None)
 }
 
-/// [`viewer_rows`], with the Always question first when `confirm` is set: the viewer is where it is shown
+/// The viewer's rows, with the Always question first when `confirm` is set: the viewer is where it is shown
 /// whole when the prompt has no room for it (ID12), so it is the first thing read, not the last.
 #[must_use]
 pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -> Vec<Row> {

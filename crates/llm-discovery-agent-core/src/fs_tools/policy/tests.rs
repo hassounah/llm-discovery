@@ -899,8 +899,9 @@ mod rows {
         let src = CanonicalDir::new(rig.anchor.join("src")).unwrap();
         let expected = AskDetail::single(
             "read outside the allowed folders",
+            // joined by component: the label uses the platform's separator
             Subject::path(
-                rig.anchor.join("src/a.rs").to_str().unwrap(),
+                rig.anchor.join("src").join("a.rs").to_str().unwrap(),
                 SubjectAction::Read,
                 dir_key(&src),
             )

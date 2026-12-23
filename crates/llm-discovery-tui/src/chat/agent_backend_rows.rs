@@ -20,7 +20,7 @@ use crate::chat::ask::{AllowedBy, DeniedBy, Scope, ToolOutcome};
 use crate::chat::task::{RawDeniedBy, RawToolOutcome};
 use crate::chat::tools::{CliDirs, HubInput, validate_with};
 use crate::chat::{RUN_END_BOUND, RunEndOutcome};
-use crate::test_support::eligible_tmp;
+use crate::test_support::{eligible_tmp, plain_canonical};
 
 /// A work area: the working folder with a few files, a home, and the config and cache folders (not made).
 struct World {
@@ -31,7 +31,7 @@ struct World {
 impl World {
     fn new() -> Self {
         let tmp = eligible_tmp();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = plain_canonical(tmp.path());
         for dir in ["proj/src", "proj/tests", "home", "docs", "other"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }

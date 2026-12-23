@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
-use crate::test_support::eligible_tmp;
+use crate::test_support::{eligible_tmp, plain_canonical};
 
 /// Sets a unix permission mode. Other platforms have no such modes, so nothing is set there.
 fn chmod(path: impl AsRef<Path>, mode: u32) {
@@ -41,7 +41,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let tmp = eligible_tmp();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = plain_canonical(tmp.path());
         for dir in ["proj/src", "home", "work/sub", "docs", "other"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -1517,7 +1517,14 @@ mod rows {
         let status = |p: &Path| rows.iter().find(|r| r.path == p).map(|r| r.status);
         assert_eq!(status(Path::new("/")), Some(RowStatus::Refused));
         assert_eq!(status(&home), Some(RowStatus::Refused));
-        assert_eq!(status(Path::new("/etc")), Some(RowStatus::Refused));
+        // where `/etc` is a link (macOS: `/private/etc`) the row is not the folder it names, so it is Changed
+        let etc_is_itself = fs::canonicalize("/etc").is_ok_and(|real| real == Path::new("/etc"));
+        let etc_status = if etc_is_itself || cfg!(windows) {
+            RowStatus::Refused
+        } else {
+            RowStatus::Changed
+        };
+        assert_eq!(status(Path::new("/etc")), Some(etc_status));
         assert_eq!(status(&rig.p("docs")), Some(RowStatus::Active));
         let live = entries_of(&hub);
         assert_eq!(live, vec![(rig.p("docs"), Access::Read)]);
