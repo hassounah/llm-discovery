@@ -80,6 +80,7 @@ impl SafeText {
 
     /// Whether [`SafeText::path`] showed a character as `⟨U+XXXX⟩`. A structured flag, so a caller does not
     /// have to look for the marker in the text, which a name can also contain literally.
+    #[allow(dead_code)] // STUB(0009): used in B3 (ui/approval.rs hidden())
     #[must_use]
     pub const fn has_hidden(&self) -> bool {
         self.1
