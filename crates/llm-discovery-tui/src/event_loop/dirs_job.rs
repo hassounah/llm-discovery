@@ -189,6 +189,13 @@ pub(super) fn load(cx: &mut Ctx<'_>) {
     });
 }
 
+/// Tells the open chat whether its file tools are on, for the status line and the `/dirs` header.
+pub(super) fn feed_tools_state(cx: &mut Ctx<'_>) {
+    if let Some(model) = cx.app.chat_model.clone() {
+        cx.app.set_tools_state(cx.backend.tools_state(&model));
+    }
+}
+
 /// The first `s`: asks every conversation what else the edits would revoke and hands the list to the app, which
 /// answers with what to do next. The preview is advisory; the apply reads the real set again.
 pub(super) fn preview(cx: &mut Ctx<'_>, edits: &[DirEdit]) -> Effect {
@@ -203,15 +210,18 @@ pub(super) fn preview(cx: &mut Ctx<'_>, edits: &[DirEdit]) -> Effect {
 /// Starts an apply of `edits`, unless one runs. `applying` is set here, on the loop, before any spawn.
 pub(super) fn begin(job: &mut Option<DirsJob>, edits: Vec<DirEdit>, cx: &mut Ctx<'_>) {
     if job.is_some() {
-        cx.app.dirs_applied(copy::APPLYING_NOTE.to_owned());
+        // The app already refuses a second apply; a job that runs keeps `applying` set and shows nothing new.
         return;
     }
     if edits.is_empty() {
+        cx.app
+            .dirs_not_applied(copy::DIRS_NOTHING_STAGED.to_owned());
         return;
     }
     let Some(mut ticket) = cx.backend.begin_apply(&edits) else {
+        // nothing ran: no row is drawn as changed, and `applying` is cleared
         cx.app
-            .dirs_applied(StoreError::Unavailable.reason().to_owned());
+            .dirs_not_applied(StoreError::Unavailable.reason().to_owned());
         return;
     };
     let Some(fence) = ticket.take_fence() else {
@@ -360,6 +370,10 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
                 cx.refused.extend(cx.conversations.keys().cloned());
             }
             cx.app.dirs_applied(copy::applied_note(&note));
+            // the rows come from the hub again, never from the staged edits (ID32), and the folder count in
+            // the status line changed
+            load(cx);
+            feed_tools_state(cx);
         }
         // a message for a step the job is no longer in
         _ => {}

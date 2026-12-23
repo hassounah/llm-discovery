@@ -340,6 +340,49 @@ async fn l03j_a_second_apply_is_refused_and_tools_off_start_none() {
     assert!(!off.applying());
 }
 
+/// ID32: after the apply, the rows are loaded from the hub again, so the modal never shows the staged edits.
+#[tokio::test]
+async fn id32_the_apply_is_followed_by_a_reload_of_the_rows() {
+    let mut rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    rig.add(Conv::new("a", &log));
+    rig.begin();
+    rig.pump().await;
+    assert!(rig.job.is_none());
+    let msg = rig.rx.recv().await.expect("a message after the apply");
+    assert!(matches!(msg, DirsMsg::Loaded(_)), "{msg:?}");
+}
+
+/// Edits that are empty start nothing and take no ticket.
+#[tokio::test]
+async fn an_empty_apply_starts_no_job_and_takes_no_ticket() {
+    let mut rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    rig.add(Conv::new("a", &log));
+    let Rig {
+        app,
+        backend,
+        conversations,
+        chat_run,
+        tx,
+        job,
+        refused,
+        ..
+    } = &mut rig;
+    let mut cx = Ctx {
+        refused,
+        app,
+        backend,
+        conversations,
+        chat_run,
+        tx,
+    };
+    begin(job, Vec::new(), &mut cx);
+    assert!(rig.job.is_none());
+    assert!(lines(&log).is_empty(), "no begin_apply: {:?}", lines(&log));
+    assert!(!rig.applying());
+}
+
 /// L03k (PS-H1, paused time): a run that ignores the stop does not end; after the bound it is aborted, the
 /// second revoke is built after that and finds the grant the run recorded meanwhile, and the note says so.
 #[tokio::test(start_paused = true)]

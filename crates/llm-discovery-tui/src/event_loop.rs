@@ -157,6 +157,7 @@ fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations
     };
     let choice = key_choice::choose(&model, |name| hooks.env(name));
     app.set_chat_notice(choice.notice.as_deref());
+    app.set_tools_state(hooks.chat().tools_state(&model));
     let key = choice.key.map(key_choice::ChatKey::into_string);
     match conversations.get_mut(&id) {
         Some(conversation) if conversation.matches(&model, key.as_deref()) => {}
@@ -236,6 +237,10 @@ fn start_turn(
             });
         }
         Err(reason) => app.chat_start_failed(&reason),
+    }
+    // the agent was built (or not) for this turn: a window too small for the tools turns them off now
+    if let Some(model) = app.chat_model.clone() {
+        app.set_tools_state(hooks.chat().tools_state(&model));
     }
 }
 
@@ -910,6 +915,10 @@ mod chat_tests {
             self.0.opens.fetch_add(1, Ordering::SeqCst);
             Box::new(ScriptedChat(Arc::clone(&self.0)))
         }
+
+        fn tools_state(&self, _: &DiscoveredModel) -> crate::chat::ask::ToolsState {
+            crate::chat::ask::ToolsState::Off(crate::chat::ask::OffReason::Flag)
+        }
     }
 
     struct ScriptedChat(Arc<Counts>);
@@ -1053,6 +1062,21 @@ mod chat_tests {
             hooks.0.0.ended.load(Ordering::SeqCst),
             1,
             "the task is gone"
+        );
+    }
+
+    /// The status line and the `/dirs` header are fed from the backend when the chat opens.
+    #[tokio::test]
+    async fn opening_the_chat_feeds_the_tools_state_to_the_app() {
+        let mut hooks = ChatHooks(Scripted::new());
+        let app = play_with(&mut hooks, open_and_send()).await;
+        let state = app.chat.as_ref().map(|chat| *chat.tools_state());
+        assert_eq!(
+            state,
+            Some(crate::chat::ask::ToolsState::Off(
+                crate::chat::ask::OffReason::Flag
+            )),
+            "the backend's answer, not the default"
         );
     }
 
