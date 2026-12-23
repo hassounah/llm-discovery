@@ -6,9 +6,6 @@
 //!   synchronous tail that does no I/O and has no `.await` (PS-M5). It is never held across an `.await`.
 //! - **The approver** parks an ask in the [`AskBook`] and waits for the user's answer. It never times out.
 //! - **The sink** saves an "Always" folder grant cancel-safely: a dropped save leaves no live entry (D325).
-//!
-// STUB(0009): some items have no caller until A3 and I1, so the dead-code lint stays quiet until then.
-#![allow(dead_code)]
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -196,14 +193,6 @@ pub struct CliDirs {
     pub merged: Vec<String>,
 }
 
-impl CliDirs {
-    /// Whether no allow flag was given.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// Runs once on the building thread between the gate and the sandbox loop of [`ToolsHub::build`], so a
@@ -214,6 +203,20 @@ thread_local! {
 #[cfg(test)]
 fn run_before_sandbox() {
     if let Some(hook) = BEFORE_SANDBOX.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside [`ToolsHub::fence_now`], with the op lock held, after the tombstones are written and
+    /// before the epoch is published: the moment a save can read the old epoch (ID27).
+    static BEFORE_EPOCH_STORE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_epoch_store() {
+    if let Some(hook) = BEFORE_EPOCH_STORE.with(|h| h.borrow_mut().take()) {
         hook();
     }
 }
@@ -540,12 +543,14 @@ impl ToolsHub {
     }
 
     /// The anchor: the working folder, or the folder that stood in for it.
+    #[cfg(test)]
     #[must_use]
     pub fn anchor(&self) -> &CanonicalDir {
         &self.anchor
     }
 
     /// The saved folders' store, or `None` when there is no config folder.
+    #[cfg(test)]
     #[must_use]
     pub fn store(&self) -> Option<&AllowStore> {
         self.store.as_ref()
@@ -736,6 +741,7 @@ impl ToolsHub {
     }
 
     /// A copy of the hub's rows, live or not. Takes the op lock: call it only inside `spawn_blocking`.
+    #[allow(dead_code)] // STUB(0009): used in B4 (the /dirs rows)
     #[must_use]
     pub fn rows(&self) -> Vec<HubRow> {
         locked(&self.state).rows.clone()
@@ -743,6 +749,7 @@ impl ToolsHub {
 
     /// The notes the hub holds (a merged folder, a note about the store) and clears them. Takes the op lock:
     /// call it only inside `spawn_blocking`.
+    #[allow(dead_code)] // STUB(0009): used in B4 (the /dirs notes)
     #[must_use]
     pub fn take_notes(&self) -> Vec<String> {
         std::mem::take(&mut locked(&self.state).notes)
@@ -759,7 +766,9 @@ impl ToolsHub {
     /// The fence itself, under the op lock.
     fn fence_now(&self, edits: &[DirEdit]) {
         let mut state = locked(&self.state);
-        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        // The tombstones are written first and the epoch is published last, so a save that read the old epoch
+        // while this ran is older than every tombstone it must honour (ID27).
+        let epoch = self.epoch.load(Ordering::SeqCst) + 1;
         for edit in edits {
             let kind = match edit.change {
                 DirChange::Remove => TombKind::Removed,
@@ -773,6 +782,9 @@ impl ToolsHub {
                 kind,
             });
         }
+        #[cfg(test)]
+        run_before_epoch_store();
+        self.epoch.store(epoch, Ordering::SeqCst);
     }
 
     /// Saves an "Always" folder grant. See [`TuiSink`].
@@ -1203,13 +1215,22 @@ impl AskBook {
         }
     }
 
+    /// Whether the book is closed.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        locked(&self.state).closed
+    }
+
     /// How many slots the book holds.
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         locked(&self.state).slots.len()
     }
 
     /// Whether the book holds nothing.
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0

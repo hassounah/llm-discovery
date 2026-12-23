@@ -615,7 +615,9 @@ async fn a3_start_refused_while_applying() {
     let hub = world.hub();
     let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
     let backend = backend_over(&mock, Some(&hub));
-    let mut conversation = backend.open(&tools_record(), None);
+    let concrete = AgentConversation::new(backend.clone(), tools_record(), None);
+    let book = Arc::clone(&concrete.book);
+    let mut conversation: Box<dyn Conversation> = Box::new(concrete);
     conversation.close_book();
     let ticket = backend.begin_apply(&[]).expect("the flag is free");
     assert!(backend.begin_apply(&[]).is_none(), "a second apply waits");
@@ -624,6 +626,7 @@ async fn a3_start_refused_while_applying() {
         .expect_err("refused");
     assert_eq!(refused, copy::APPLYING_NOTE);
     assert!(mock.requests().is_empty(), "nothing was sent to the model");
+    assert!(book.is_closed(), "the refused start left the book closed");
     drop(ticket);
     let events = turn(&mut conversation, "hi", &[]).await;
     assert!(text_of(&events).contains("ok"), "{events:?}");
@@ -671,6 +674,58 @@ async fn a3_revoke_after_rebind_removes_the_session_grant() {
     assert!(conversation.dir_rows().is_empty());
     let events = turn(&mut conversation, "b", &[AskAnswer::Deny]).await;
     assert_eq!(asks(&events).len(), 1, "the read asks again: {events:?}");
+}
+
+/// A2/A3 review: a built agent carries no seeded grants, and the hub's access asks for no extra writes.
+#[tokio::test]
+async fn a3_the_built_agent_has_no_seed_grants_and_does_not_ask_every_write() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
+    let (agent, tools) = backend
+        .build_agent(&tools_record(), None, &AskBook::new(), true)
+        .expect("an agent");
+    assert!(tools);
+    assert!(
+        agent.standing_grants().is_empty(),
+        "nothing is granted before the user answers"
+    );
+    let shown = format!("{:?}", hub.access());
+    assert!(shown.contains("ask_writes: false"), "{shown}");
+}
+
+/// A downgrade revokes a write grant and leaves a read grant; a folder above the edited one is reported.
+#[tokio::test]
+async fn a3_revoke_dir_follows_the_action_rule_and_reports_the_ancestor() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(calls(vec![read("c1", "src/main.rs")]))
+            .reply(text_reply("one")),
+    );
+    let mut conversation = backend_over(&mock, Some(&hub)).open(&tools_record(), None);
+    let events = turn(&mut conversation, "a", &[AskAnswer::Scope(Scope::Session)]).await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    assert_eq!(conversation.dir_rows().len(), 1);
+    // a downgrade takes write grants only: this grant is read
+    let downgrade = DirEdit {
+        path: world.p("proj"),
+        change: DirChange::SetMode(GrantAction::Read),
+    };
+    let report = conversation.revoke_dir(&[downgrade]).await;
+    assert_eq!((report.revoked, report.errors), (0, 0), "{report:?}");
+    assert_eq!(conversation.dir_rows().len(), 1, "the read grant stays");
+    // removing a folder below the grant's folder takes the grant, and it is an ancestor
+    let below = DirEdit {
+        path: world.p("proj/src"),
+        change: DirChange::Remove,
+    };
+    let report = conversation.revoke_dir(&[below]).await;
+    assert_eq!((report.revoked, report.errors), (1, 0), "{report:?}");
+    assert_eq!(report.ancestors.len(), 1, "{report:?}");
+    assert!(conversation.dir_rows().is_empty());
 }
 
 /// L4: the throw-away agent a revoke builds writes nothing to the window record the status line reads.

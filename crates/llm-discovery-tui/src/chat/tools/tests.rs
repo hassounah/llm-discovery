@@ -675,6 +675,34 @@ mod rows {
         }
     }
 
+    /// ID27: a save that reads the epoch while the fence is between its tombstones and the epoch store is
+    /// older than the tombstones, so it is refused.
+    #[test]
+    fn id27_a_save_that_starts_inside_the_fence_is_refused() {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let x = rig.p("work");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let probe = std::rc::Rc::clone(&seen);
+        let reader = Arc::clone(&hub);
+        BEFORE_EPOCH_STORE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || probe.set(Some(reader.epoch()))));
+        });
+        hub.fence_now(&[DirEdit {
+            path: x.clone(),
+            change: DirChange::Remove,
+        }]);
+        let start = seen.get().expect("the hook ran inside the fence");
+        let flag = AtomicBool::new(false);
+        assert!(
+            matches!(
+                hub.save_blocking(&x, Access::Read, start, &flag).err(),
+                Some(SaveError::Edited)
+            ),
+            "the save that started inside the fence is refused"
+        );
+    }
+
     /// T20b-i: a fence that lands before the save's blocking step refuses the folder, its parent and its child;
     /// an unrelated sibling goes through; a downgrade refuses `read_write` only; a save that starts later goes through.
     #[test]
