@@ -14,7 +14,6 @@
 //!   mode 0700, at the first write.
 //! - **Eligibility is not checked here.** The hub applies `wide_grant_refusal`.
 
-
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
@@ -759,6 +758,7 @@ mod rows {
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    #[cfg(target_os = "linux")]
     use std::sync::mpsc;
 
     use super::*;
@@ -1308,7 +1308,8 @@ mod rows {
     }
 
     /// L4: a pipe at the store's path, or at the lock's, is refused at once and never waited on.
-    #[cfg(unix)]
+    // `mknodat` is not in rustix on macOS, so the pipe is made on Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn fx_l4_a_fifo_is_refused_not_waited_on() {
         let make = |path: PathBuf| {
