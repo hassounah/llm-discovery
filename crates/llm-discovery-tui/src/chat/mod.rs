@@ -348,7 +348,9 @@ impl Drop for ChatHandle {
 }
 
 /// One chat with one model: it owns the conversation's history between turns.
-#[allow(dead_code)] // STUB(0009): the 0009 methods have no caller until A3 and I1
+///
+/// The defaults of the tool methods fit a conversation with no file tools: it has no asks to answer, no
+/// grants to list or revoke, and no run to wait on.
 pub trait Conversation: Send {
     /// Starts a turn.
     ///
@@ -372,31 +374,31 @@ pub trait Conversation: Send {
     }
 
     /// Answers the open ask `id`. An unknown or closed id is ignored.
-    fn answer(&mut self, _id: &AskId, _answer: AskAnswer) {} // STUB(0009)
+    fn answer(&mut self, _id: &AskId, _answer: AskAnswer) {}
 
     /// Closes the ask book: every open and later ask of this run is denied (D351).
-    fn close_book(&mut self) {} // STUB(0009)
+    fn close_book(&mut self) {}
 
     /// The session grants of this conversation, as `/dirs` rows.
     fn dir_rows(&self) -> Vec<DirRow> {
-        Vec::new() // STUB(0009)
+        Vec::new()
     }
 
     /// The grants on ancestors of the edited folders that an apply would also revoke: the advisory
     /// preview of the first `s` (D347).
     fn related_grants(&self, _edits: &[DirEdit]) -> Vec<AncestorGrant> {
-        Vec::new() // STUB(0009)
+        Vec::new()
     }
 
     /// Revokes every grant related to the edited folders. Lazy: the set is computed when the future is
     /// first polled, so a round built after the run ended sees the grants it recorded.
     fn revoke_dir(&self, _edits: &[DirEdit]) -> RevokeFuture {
-        Box::pin(std::future::ready(RevokeReport::default())) // STUB(0009)
+        Box::pin(std::future::ready(RevokeReport::default()))
     }
 
     /// The end of the latest run, or `None` when nothing ever ran.
     fn run_end(&self) -> Option<RunEnd> {
-        None // STUB(0009)
+        None
     }
 }
 
@@ -439,7 +441,9 @@ impl Conversation for FailedConversation {
 }
 
 /// Starts chats against models.
-#[allow(dead_code)] // STUB(0009): the 0009 methods have no caller until A3 and I1
+///
+/// The defaults of the `/dirs` methods fail closed for a backend with no file tools: no rows, no apply,
+/// and tools off.
 pub trait ChatBackend: Send + Sync {
     /// A conversation with `model`. `key` is exactly what [`key_choice::choose`] allowed, and the
     /// backend never reads the environment itself. Infallible: a backend that builds its agent on the
@@ -460,25 +464,25 @@ pub trait ChatBackend: Send + Sync {
 
     /// The `/dirs` rows, canonicalised in `spawn_blocking`; `None` when the backend has no tools.
     fn dirs(&self) -> Option<DirsFuture> {
-        None // STUB(0009)
+        None
     }
 
     /// Begins a `/dirs` apply: sets the applying flag synchronously, on the loop thread, before
     /// anything is spawned (D352). `None` when tools are off or another apply holds the flag.
     fn begin_apply(&self, _edits: &[DirEdit]) -> Option<ApplyTicket> {
-        None // STUB(0009)
+        None
     }
 
     /// Changes the live hub, then writes the store, for `edits`.
     fn apply_dirs(&self, _ticket: &ApplyTicket, _edits: &[DirEdit]) -> ApplyFuture {
         Box::pin(std::future::ready(ApplyResult::failed(
             StoreError::Unavailable,
-        ))) // STUB(0009)
+        )))
     }
 
     /// Whether a chat with `model` has file tools, and why not.
     fn tools_state(&self, _model: &DiscoveredModel) -> ToolsState {
-        ToolsState::Off(OffReason::NoBackend) // STUB(0009)
+        ToolsState::Off(OffReason::NoBackend)
     }
 }
 
