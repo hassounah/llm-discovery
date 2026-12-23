@@ -207,6 +207,12 @@ pub const DIRS_DISCARD: &str = "Discard the staged changes? y/n";
 pub const PREVIEW_AGAIN: &str = "s again to apply, Esc to go back";
 /// Prefix of the header when file tools are off.
 pub const DIRS_TOOLS_OFF: &str = "file tools are off";
+/// `s` with nothing staged.
+pub const DIRS_NOTHING_STAGED: &str =
+    "Nothing is staged. d removes the selected folder, m switches its mode.";
+/// `d` or `m` on a saved folder while the saved folders cannot change this run.
+pub const DIRS_SAVED_LOCKED: &str =
+    "Saved folders cannot be changed this run, so this one cannot be edited here.";
 
 /// A lifetime in the vocabulary of the list.
 #[must_use]
@@ -232,6 +238,8 @@ pub const fn mode(a: GrantAction) -> &'static str {
 pub const fn status_tag(s: DirStatus) -> &'static str {
     match s {
         DirStatus::Missing => "missing",
+        // one tag for a saved folder that changed since it was saved and for one the app now refuses: either
+        // way it is no longer what was allowed
         DirStatus::Changed => "changed",
         DirStatus::ActiveAtNextStart => "active at next start",
     }
@@ -318,12 +326,59 @@ pub fn applied_note(note: &ApplyNote) -> String {
             why.reason()
         ));
     }
+    if !r.store_failed.is_empty() {
+        let names: Vec<&str> = r.store_failed.iter().map(SafeText::as_str).collect();
+        parts.push(format!(
+            "could not be saved, so the change holds for this run only: {}",
+            names.join(", ")
+        ));
+    }
+    if note.revoke_errors > 0 {
+        parts.push(NOTE_REVOKE_FAILED.to_owned());
+    }
     if parts.is_empty() {
         "no folder changed".to_owned()
     } else {
         parts.join(" · ")
     }
 }
+
+/// The words after a refused working folder, for the `/dirs` modal.
+#[must_use]
+pub fn cwd_refusal_line(why: &str) -> String {
+    format!("The working folder cannot be allowed whole: {why}.")
+}
+
+/// The note when a grant could not be revoked: some approvals may still be live.
+pub const NOTE_REVOKE_FAILED: &str = "Some approvals could not be removed, so this chat takes no more messages; start a new chat with /new.";
+/// What a refused chat says when the user sends again.
+pub const REFUSED_AFTER_FOLDER_CHANGE: &str =
+    "a folder change could not be applied; start a new chat with /new";
+
+// ---- Notes from the agent's events and tools ----
+
+/// The note when the toolkit is loaded.
+pub const NOTE_TOOLKIT_LOADED: &str = "loaded the toolkit";
+/// The note when a grant could not be saved.
+pub const NOTE_GRANT_NOT_SAVED: &str = "could not be saved; it is held for this session";
+/// The note when an approval was removed.
+pub const NOTE_GRANT_REVOKED: &str = "approval removed for";
+/// The note when a scope that was not offered was answered.
+pub const NOTE_SCOPE_REFUSED: &str = "that choice was not offered; approved for this call only";
+/// A save is refused: only folder grants are kept.
+pub const SAVE_NOT_A_FOLDER: &str = "this app keeps only folder grants";
+/// A save is refused: the folder changed since it was approved.
+pub const SAVE_CHANGED: &str = "the folder changed since it was approved";
+/// A save is refused: the folder cannot be saved as a whole.
+pub const SAVE_NOT_ELIGIBLE: &str = "this folder cannot be saved as a whole";
+/// A save is refused: the folders were edited while the prompt waited.
+pub const SAVE_EDITED: &str = "the allowed folders were changed while this was waiting";
+/// A save is refused: the list is full.
+pub const SAVE_TOO_MANY: &str = "too many allowed folders";
+/// A save is refused: the write did not finish.
+pub const SAVE_FAILED: &str = "the save did not finish";
+/// The note when no config folder can be worked out.
+pub const NO_CONFIG_DIR: &str = "saved folders are off: no config folder on this system";
 
 // ---- The status line ----
 
@@ -340,6 +395,17 @@ pub fn window_off(tokens: usize) -> String {
     format!(
         "off (this model's context window, {tokens} tokens, is too small for them; pass --context-length <N> if the server allows more)"
     )
+}
+
+/// Why the file tools are off, in the words after "file tools:".
+#[must_use]
+pub fn off_why(reason: &OffReason) -> String {
+    match reason {
+        OffReason::Flag => OFF_FLAG.to_owned(),
+        OffReason::Window { tokens } => window_off(*tokens),
+        OffReason::CwdUnreadable => OFF_CWD.to_owned(),
+        _ => OFF_NOT_REPORTED.to_owned(),
+    }
 }
 
 /// The status line for the notice row, cut to `width` by dropping the parenthesis, then the count.
@@ -362,12 +428,7 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
         }
         ToolsState::Off(OffReason::NoBackend) => return None,
         ToolsState::Off(reason) => {
-            let why = match reason {
-                OffReason::Flag => OFF_FLAG.to_owned(),
-                OffReason::Window { tokens } => window_off(*tokens),
-                OffReason::CwdUnreadable => OFF_CWD.to_owned(),
-                _ => OFF_NOT_REPORTED.to_owned(),
-            };
+            let why = off_why(reason);
             vec![format!("file tools: {why}"), "file tools: off".to_owned()]
         }
     };
@@ -483,6 +544,34 @@ mod rows {
     fn the_window_text_names_the_flag_and_the_number() {
         let text = window_off(4096);
         assert!(text.contains("4096") && text.contains("--context-length"));
+    }
+
+    #[test]
+    fn the_note_names_the_folders_that_were_not_saved_and_says_when_the_chat_needs_new() {
+        let note = ApplyNote {
+            result: ApplyResult {
+                removed: Vec::new(),
+                downgraded: Vec::new(),
+                still_covered: Vec::new(),
+                store: Ok(()),
+                store_failed: vec![st("/home/u/a"), st("/home/u/b")],
+            },
+            ancestors: Vec::new(),
+            stopped: false,
+            run: RunEndOutcome::Ended,
+            revoke_errors: 2,
+        };
+        let text = applied_note(&note);
+        assert!(text.contains("/home/u/a, /home/u/b"), "{text}");
+        assert!(
+            text.contains("could not be removed") && text.contains("/new"),
+            "{text}"
+        );
+        let clean = ApplyNote {
+            revoke_errors: 0,
+            ..note
+        };
+        assert!(!applied_note(&clean).contains("/new"));
     }
 
     #[test]
