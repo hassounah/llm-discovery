@@ -206,7 +206,6 @@ pub enum RawStop {
 
 /// What a backend sends, unsanitized.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // STUB(0009): the tool variants are built in A3.
 pub enum RawEvent {
     /// A piece of the answer.
     Text(String),
@@ -307,7 +306,6 @@ pub struct RawAskView {
 
 /// Why a call was denied, unsanitized.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // STUB(0009): built in A3.
 pub enum RawDeniedBy {
     /// The user declined.
     Declined,
@@ -321,7 +319,7 @@ pub enum RawDeniedBy {
 
 /// How a tool call ended, unsanitized.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // STUB(0009): built in A3.
+#[allow(dead_code)] // `Allowed` and `Approved` are never built: the outcome comes from the library's exchange only (D345)
 pub enum RawToolOutcome {
     /// It ran with no ask.
     Allowed(AllowedBy),
