@@ -39,15 +39,12 @@ const MAX_ROWS: usize = 64;
 /// The most answers that may arrive before their ask is parked (B-M2).
 const MAX_EARLY_ANSWERS: usize = 4;
 
-// The reasons a save is refused. They go to the library's `GrantNotSaved` warning, so they hold no path.
-const SAVE_NOT_A_FOLDER: &str = "this app keeps only folder grants"; // STUB(0009): move to copy.rs at B4
-const SAVE_CHANGED: &str = "the folder changed since it was approved"; // STUB(0009): move to copy.rs at B4
-const SAVE_NOT_ELIGIBLE: &str = "this folder cannot be saved as a whole"; // STUB(0009): move to copy.rs at B4
-const SAVE_EDITED: &str = "the allowed folders were changed while this was waiting"; // STUB(0009): move to copy.rs at B4
-const SAVE_TOO_MANY: &str = "too many allowed folders"; // STUB(0009): move to copy.rs at B4
-const SAVE_FAILED: &str = "the save did not finish"; // STUB(0009): move to copy.rs at B4
-/// The note when no config folder can be worked out (B4's copy review settles the wording).
-const NO_CONFIG_DIR: &str = "saved folders are off: no config folder on this system"; // STUB(0009): move to copy.rs at B4
+// The reasons a save is refused live in `copy` (they go to the library's `GrantNotSaved` warning, so they
+// hold no path).
+use super::copy::{
+    NO_CONFIG_DIR, SAVE_CHANGED, SAVE_EDITED, SAVE_FAILED, SAVE_NOT_A_FOLDER, SAVE_NOT_ELIGIBLE,
+    SAVE_TOO_MANY,
+};
 
 /// Locks `mutex`, ignoring poison: a panic in one holder must not stop every later save (B-L7).
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -616,6 +613,7 @@ impl ToolsHub {
                     RowStatus::Changed | RowStatus::Refused => vec![DirStatus::Changed],
                 };
                 DirRow {
+                    raw: row.path.clone(),
                     path: SafeText::path(&row.path.to_string_lossy()),
                     mode: row.mode,
                     lifetime: match row.source {

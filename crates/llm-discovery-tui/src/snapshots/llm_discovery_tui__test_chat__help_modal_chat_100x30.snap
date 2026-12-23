@@ -15,19 +15,19 @@ llm-discovery  done
 │  [x] vLL│Alt-A                          Retry the last message                         │         │
 │  [x] LM │Alt-X                          New conversation (asks first)                  │         │
 │  [x] Oll│Alt-H                          This help                                      │         │
-│  [x] Ope│PgUp/PgDn, End                 Scroll the transcript; End follows the newest  │         │
+│  [x] Ope│Alt-W                          The folders the model may use (/dirs)          │         │
+│         │PgUp/PgDn, End                 Scroll the transcript; End follows the newest  │         │
 │         │text                                                                          │         │
-│         │Backspace, Delete, ←/→, Home   Edit the message                               │         │
-└─────────│If Alt does not reach the TUI, type /reasoning, /retry, /new or /help as the  │         │
-┌Targets──│whole line.                                                                   │         │
-│(local)  │Input is one line. Tools the model requests are shown, never run.             │         │
-│         │Ollama truncates silently at its context size, so a long chat can forget its  │         │
-└─────────│start.                                                                        │         │
-┌Mode─────│                                                                              │         │
-│Preset: S│                                                                              │         │
-│  [ ] Hin│                                                                              │         │
-│  [ ] Hos│                                                                              │         │
-│  [x] Por│                                                                              │────────┐│
+└─────────│Backspace, Delete, ←/→, Home   Edit the message                               │         │
+┌Targets──│If Alt does not reach the TUI, type /reasoning, /retry, /new, /dirs or /help  │         │
+│(local)  │as the whole line.                                                            │         │
+│         │Input is one line. The model's file tools work only in the folders you allow, │         │
+└─────────│and a prompt asks before it reads or writes anywhere new. /dirs lists them.   │         │
+┌Mode─────│At an approval prompt: o or Enter this call only, t this turn, s this session,│         │
+│Preset: S│a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│         │
+│  [ ] Hin│after one second without typing; capitals work the same.                      │         │
+│  [ ] Hos│Ollama truncates silently at its context size, so a long chat can forget its  │         │
+│  [x] Por│start.                                                                        │────────┐│
 │  [x] Ide└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘        ││
 │  [x] Enrich                ││└──────────────────────────────────────────────────────────────────┘│
 └────────────────────────────┘└────────────────────────────────────────────────────────────────────┘

@@ -15,12 +15,13 @@ pub enum Line {
     Send(String),
 }
 
-/// The four typed commands and the action each runs, for the help text.
-pub const COMMANDS: [(&str, Action); 4] = [
+/// The five typed commands and the action each runs, for the help text.
+pub const COMMANDS: [(&str, Action); 5] = [
     ("/reasoning", Action::ChatReasoning),
     ("/retry", Action::ChatRetry),
     ("/new", Action::ChatNew),
     ("/help", Action::ChatHelp),
+    ("/dirs", Action::ChatDirs),
 ];
 
 /// Reads an input line. The line is not trimmed: `/new ` with a trailing space is text.
@@ -40,7 +41,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_four_commands_run_their_action() {
+    fn the_five_commands_run_their_action() {
+        assert_eq!(parse("/dirs"), Line::Command(Action::ChatDirs));
         assert_eq!(parse("/reasoning"), Line::Command(Action::ChatReasoning));
         assert_eq!(parse("/retry"), Line::Command(Action::ChatRetry));
         assert_eq!(parse("/new"), Line::Command(Action::ChatNew));

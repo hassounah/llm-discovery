@@ -12,17 +12,17 @@ expression: "render(app, &plain(), w, h)"
 │Alt-A                          Retry the last message                         │
 │Alt-X                          New conversation (asks first)                  │
 │Alt-H                          This help                                      │
+│Alt-W                          The folders the model may use (/dirs)          │
 │PgUp/PgDn, End                 Scroll the transcript; End follows the newest  │
 │text                                                                          │
 │Backspace, Delete, ←/→, Home   Edit the message                               │
-│If Alt does not reach the TUI, type /reasoning, /retry, /new or /help as the  │
-│whole line.                                                                   │
-│Input is one line. Tools the model requests are shown, never run.             │
+│If Alt does not reach the TUI, type /reasoning, /retry, /new, /dirs or /help  │
+│as the whole line.                                                            │
+│Input is one line. The model's file tools work only in the folders you allow, │
+│and a prompt asks before it reads or writes anywhere new. /dirs lists them.   │
+│At an approval prompt: o or Enter this call only, t this turn, s this session,│
+│a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│
+│after one second without typing; capitals work the same.                      │
 │Ollama truncates silently at its context size, so a long chat can forget its  │
 │start.                                                                        │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
 └↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘

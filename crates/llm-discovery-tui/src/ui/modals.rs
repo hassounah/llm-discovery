@@ -7,10 +7,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::{App, Modal};
+use crate::chat::ask::ToolsState;
 use crate::chat::copy;
 use crate::keymap::{self, Mode};
 use crate::style::Styles;
-use crate::ui::approval;
+use crate::ui::{approval, dirs};
 use crate::view;
 
 /// The rectangle of a modal: centred, at most 80x24, never larger than `area`.
@@ -37,6 +38,7 @@ pub fn help_lines(origin: Mode) -> Vec<String> {
     if origin == Mode::Chat {
         lines.push(view::CHAT_HELP_TYPED.to_owned());
         lines.push(view::CHAT_HELP_ONE_LINE.to_owned());
+        lines.push(view::CHAT_HELP_PROMPT.to_owned());
         lines.push(view::CHAT_HELP_CONTEXT.to_owned());
     }
     lines
@@ -161,10 +163,25 @@ pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Sty
     let rect = modal_area(area);
     let inner_width = usize::from(rect.width.saturating_sub(2));
     let inner_height = usize::from(rect.height.saturating_sub(2));
-    let (name, lines) = modal_rows(modal, app, styles, inner_width);
+    let mut keep_in_view = None;
+    let (name, lines) = if modal == Modal::Dirs {
+        // The folders: the selected row stays in view; its own footer is part of the lines.
+        let why = match app.chat.as_ref().map(|c| *c.tools_state()) {
+            Some(ToolsState::Off(reason)) => Some(copy::off_why(&reason)),
+            _ => None,
+        };
+        let rendered = dirs::lines(&app.dirs.view(why.as_deref()), styles, inner_width);
+        keep_in_view = rendered.selected_at;
+        (copy::DIRS_TITLE, rendered.lines)
+    } else {
+        modal_rows(modal, app, styles, inner_width)
+    };
     let limit = lines.len().saturating_sub(inner_height);
     app.modal_limit.set(limit);
-    let first = app.modal_scroll.min(limit);
+    let first = match keep_in_view {
+        Some(at) => at.saturating_sub(inner_height / 2).min(limit),
+        None => app.modal_scroll.min(limit),
+    };
     let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
     // A modal over an approval prompt says so, so the user knows it is still waiting.
     let title = if app.chat.as_ref().is_some_and(|c| c.ask_open()) {
@@ -172,9 +189,13 @@ pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Sty
     } else {
         name.to_owned()
     };
-    let block = Block::bordered()
-        .title(Line::styled(title, styles.title(true)))
-        .title_bottom(view::MODAL_FOOTER);
+    let block = Block::bordered().title(Line::styled(title, styles.title(true)));
+    // the folders' own footer is among their lines
+    let block = if modal == Modal::Dirs {
+        block
+    } else {
+        block.title_bottom(view::MODAL_FOOTER)
+    };
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(visible).block(block), rect);
 }
@@ -291,7 +312,9 @@ mod tests {
             "/retry",
             "/new",
             "/help",
-            "Input is one line. Tools the model requests are shown, never run.",
+            "/dirs",
+            view::CHAT_HELP_ONE_LINE,
+            view::CHAT_HELP_PROMPT,
             "Ollama",
         ] {
             assert!(help.contains(text), "{text}");

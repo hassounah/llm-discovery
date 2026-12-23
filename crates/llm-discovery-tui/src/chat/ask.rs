@@ -206,6 +206,9 @@ pub enum DirStatus {
 pub struct DirRow {
     /// The folder, with hidden characters shown.
     pub path: SafeText,
+    /// The folder as the program holds it, never drawn: the edits of `/dirs` name it, so a folder whose
+    /// display text is lossy, capped or escaped is still the one removed (ID29).
+    pub raw: PathBuf,
     /// The widest mode any source gives it.
     pub mode: GrantAction,
     /// The widest lifetime.

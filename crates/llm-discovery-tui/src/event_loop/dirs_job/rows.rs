@@ -460,6 +460,7 @@ async fn a_lost_fence_still_reaches_the_apply_and_clears_the_flag() {
 #[test]
 fn rows_of_one_path_merge_to_the_widest() {
     let row = |path: &str, mode, lifetime, status: &[crate::chat::ask::DirStatus]| DirRow {
+        raw: PathBuf::from(path),
         path: SafeText::path(path),
         mode,
         lifetime,

@@ -40,10 +40,6 @@ const STEP_RUN_END: u8 = 3;
 const STEP_REVOKE_2: u8 = 4;
 const STEP_APPLY: u8 = 5;
 
-/// What the note adds when a grant could not be revoked. STUB(0009): move to copy.rs at B4, and carry the count
-/// in `ApplyNote` when the lead adds it (#200).
-const NOTE_REVOKE_FAILED: &str = "Some approvals could not be revoked, so this chat takes no more messages; start a new chat with /new.";
-
 /// What the loop lends the `/dirs` work for one call.
 pub(super) struct Ctx<'a> {
     /// The conversations that take no more turns until `/new` (ID25).
@@ -143,7 +139,7 @@ fn merge_rows(base: Vec<DirRow>, extra: Vec<DirRow>) -> Vec<DirRow> {
     }
     let mut rows = base;
     for row in extra {
-        match rows.iter_mut().find(|r| r.path == row.path) {
+        match rows.iter_mut().find(|r| r.raw == row.raw) {
             Some(seen) => {
                 if row.mode == GrantAction::Write {
                     seen.mode = GrantAction::Write;
@@ -358,14 +354,12 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
             let unrevoked = state.round2_errors > 0;
             // dropping the job drops the ticket, which clears the applying flag
             *job = None;
-            let mut text = copy::applied_note(&note);
             if unrevoked {
                 // Fail closed: a grant may still be live, so no conversation starts another turn until /new.
+                // The note says so itself, from `ApplyNote.revoke_errors`.
                 cx.refused.extend(cx.conversations.keys().cloned());
-                text.push(' ');
-                text.push_str(NOTE_REVOKE_FAILED);
             }
-            cx.app.dirs_applied(text);
+            cx.app.dirs_applied(copy::applied_note(&note));
         }
         // a message for a step the job is no longer in
         _ => {}

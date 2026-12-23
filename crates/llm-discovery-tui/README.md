@@ -196,6 +196,7 @@ send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwi
 | Alt-A | Retry the last message |
 | Alt-X | New conversation (asks first) |
 | Alt-H | This help |
+| Alt-W | The folders the model may use (/dirs) |
 | PgUp/PgDn, End | Scroll the transcript; End follows the newest text |
 | Backspace, Delete, ←/→, Home | Edit the message |
 

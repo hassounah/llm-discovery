@@ -5,7 +5,9 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use super::ask::{AskAnswer, AskId, AskSeverity, AskView, Scope, ToolOutcome};
+use super::ask::{
+    AskAnswer, AskId, AskSeverity, AskView, OffReason, Scope, ToolOutcome, ToolsState,
+};
 use super::copy;
 use super::keys::{self, Line};
 use super::task::{ChatEnvelope, ChatMsg, SafeText, Stop, Usage};
@@ -163,6 +165,8 @@ pub enum Outcome {
     },
     /// Open the help modal.
     Help,
+    /// Open the allowed folders (`/dirs`, Alt-W).
+    Dirs,
     /// The conversation was cleared. When `cancel` is set, stop the running turn.
     Cleared {
         /// Whether a running turn must be stopped.
@@ -243,6 +247,8 @@ pub struct ChatState {
     confirm_seen: Cell<bool>,
     /// Why saved folders cannot change this run, when the store is read-only (D331).
     store_read_only: Option<String>,
+    /// Whether the file tools are on for this chat, and with how many folders: the status line says it.
+    tools: ToolsState,
 }
 
 impl Default for ChatState {
@@ -289,7 +295,21 @@ impl ChatState {
             rendered: Cell::new(false),
             confirm_seen: Cell::new(false),
             store_read_only: None,
+            tools: ToolsState::Off(OffReason::NoBackend),
         }
+    }
+
+    /// Sets whether the file tools are on for this chat (the loop asks the backend when the chat opens and when
+    /// the folders change).
+    #[allow(dead_code)] // STUB(0009): used in I1
+    pub fn set_tools_state(&mut self, state: ToolsState) {
+        self.tools = state;
+    }
+
+    /// Whether the file tools are on for this chat.
+    #[must_use]
+    pub fn tools_state(&self) -> &ToolsState {
+        &self.tools
     }
 
     // --- The approval prompt ---
@@ -889,6 +909,7 @@ impl ChatState {
                 Outcome::None
             }
             Action::ChatHelp => Outcome::Help,
+            Action::ChatDirs => Outcome::Dirs,
             Action::PageUp => {
                 self.scroll_up(self.page.get());
                 Outcome::None

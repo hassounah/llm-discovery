@@ -22,6 +22,9 @@ pub enum Mode {
     /// The details viewer of an approval prompt: it scrolls, and plain letters are the prompt's answer
     /// keys (they are not text here).
     AskDetails,
+    /// The allowed-folders modal (`/dirs`): `d`, `m`, `s` and Esc are its commands. Plain letters are not text
+    /// there, and nothing falls back to `Insert`.
+    Dirs,
     /// Bindings that apply in every mode (Ctrl-C).
     Any,
 }
@@ -127,6 +130,16 @@ pub enum Action {
     ChatNew,
     /// Open the help modal from the chat.
     ChatHelp,
+    /// Open the allowed folders (`/dirs`, Alt-W).
+    ChatDirs,
+    /// In the folders modal: stage the removal of the selected folder, or take it back.
+    DirsRemove,
+    /// In the folders modal: stage the other mode for the selected folder, or take it back.
+    DirsMode,
+    /// In the folders modal: preview, then apply, the staged changes.
+    DirsApply,
+    /// In the folders modal: yes, to the question that is open.
+    DirsYes,
 }
 
 /// One key and the modifiers that must be held with it.
@@ -394,6 +407,48 @@ pub static BINDINGS: &[Binding] = &[
         help: "Back to the prompt, which is still waiting",
         entries: &[(key(KeyCode::Esc), A::CloseModal)],
     },
+    // The allowed folders (B4): plain letters are commands here, never text (Δ7, PU-M2).
+    Binding {
+        mode: Mode::Dirs,
+        keys: "↑/↓ k/j",
+        help: "Select a folder",
+        entries: &[
+            (key(KeyCode::Up), A::Up),
+            (key(KeyCode::Down), A::Down),
+            (ch('k'), A::Up),
+            (ch('j'), A::Down),
+        ],
+    },
+    Binding {
+        mode: Mode::Dirs,
+        keys: "d",
+        help: "Remove the selected folder (staged until s)",
+        entries: &[(ch('d'), A::DirsRemove)],
+    },
+    Binding {
+        mode: Mode::Dirs,
+        keys: "m",
+        help: "Switch the selected folder between read and read+write (staged until s)",
+        entries: &[(ch('m'), A::DirsMode)],
+    },
+    Binding {
+        mode: Mode::Dirs,
+        keys: "s",
+        help: "Apply the staged changes (a second s confirms what else would be removed)",
+        entries: &[(ch('s'), A::DirsApply)],
+    },
+    Binding {
+        mode: Mode::Dirs,
+        keys: "y, n",
+        help: "Answer the question that is open",
+        entries: &[(ch('y'), A::DirsYes), (ch('n'), A::Cancel)],
+    },
+    Binding {
+        mode: Mode::Dirs,
+        keys: "Esc",
+        help: "Close (asks first when changes are staged)",
+        entries: &[(key(KeyCode::Esc), A::CloseModal)],
+    },
     // Chat (D58): plain keys are text. No function keys, and no Ctrl or Alt letter that readline binds.
     Binding {
         mode: Mode::Chat,
@@ -436,6 +491,12 @@ pub static BINDINGS: &[Binding] = &[
         keys: "Alt-H",
         help: "This help",
         entries: &[(alt('h'), A::ChatHelp)],
+    },
+    Binding {
+        mode: Mode::Chat,
+        keys: "Alt-W",
+        help: "The folders the model may use (/dirs)",
+        entries: &[(alt('w'), A::ChatDirs)],
     },
     Binding {
         mode: Mode::Chat,
@@ -535,6 +596,9 @@ pub fn next_mode(mode: Mode, action: Action) -> Mode {
         (Mode::Normal, A::OpenChat) => Mode::Chat,
         (Mode::Chat, A::ChatClose) => Mode::Normal,
         (Mode::Chat, A::ChatHelp) => Mode::Modal,
+        (Mode::Chat, A::ChatDirs) => Mode::Dirs,
+        // Esc with changes staged asks first; the app keeps the modal open then (a state the keymap cannot see).
+        (Mode::Dirs, A::CloseModal) => Mode::Chat,
         (mode, _) => mode,
     }
 }

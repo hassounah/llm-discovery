@@ -571,6 +571,7 @@ impl Conversation for AgentConversation {
         self.folder_grants()
             .into_iter()
             .map(|(grant, folder, write)| DirRow {
+                raw: folder.clone(),
                 path: SafeText::path(&folder.to_string_lossy()),
                 mode: if write {
                     GrantAction::Write

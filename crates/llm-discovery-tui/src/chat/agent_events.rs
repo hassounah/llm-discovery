@@ -30,14 +30,9 @@ use super::task::{
 /// The most bytes of a call's arguments the pane keeps for the viewer (TRD §3.4).
 const ARGUMENTS_CAP: usize = 64 * 1024;
 
-// STUB(0009): move to copy.rs at B4
-const NOTE_TOOLKIT_LOADED: &str = "loaded the toolkit";
-// STUB(0009): move to copy.rs at B4
-const NOTE_GRANT_NOT_SAVED: &str = "could not be saved; it is held for this session";
-// STUB(0009): move to copy.rs at B4
-const NOTE_GRANT_REVOKED: &str = "approval removed for";
-// STUB(0009): move to copy.rs at B4
-const NOTE_SCOPE_REFUSED: &str = "that choice was not offered; approved for this call only";
+use super::copy::{
+    NOTE_GRANT_NOT_SAVED, NOTE_GRANT_REVOKED, NOTE_SCOPE_REFUSED, NOTE_TOOLKIT_LOADED,
+};
 
 /// What a conversation knows that the wording needs. The two `*_noted` flags make the window notes
 /// appear once per conversation, so one `Ctx` lives as long as its conversation and is shared by its

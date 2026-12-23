@@ -523,9 +523,10 @@ mod rows {
 
     use super::*;
     use crate::app::Modal;
+    use crate::chat::DirsSnapshot;
     use crate::chat::ask::{
-        AllowedBy, AskAnswer, AskId, AskSeverity, AskView, DeniedBy, GrantAction, Scope,
-        SubjectView, ToolOutcome,
+        AllowedBy, AncestorGrant, AskAnswer, AskId, AskSeverity, AskView, DeniedBy, DirChange,
+        DirLifetime, DirRow, GrantAction, OffReason, Scope, SubjectView, ToolOutcome, ToolsState,
     };
     use crate::chat::copy;
     use crate::chat::state::{Entry, Outcome};
@@ -1430,38 +1431,6 @@ mod rows {
         assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
     }
 
-    /// A render counts as the prompt's first draw only once the loop says the frame reached the terminal.
-    #[test]
-    fn s27c_a_frame_that_never_reached_the_terminal_does_not_start_the_quiet_period() {
-        let mut app = asked(100, 30, "hi");
-        let started = msg(&app, started("c1"));
-        app.on_chat_msg(started);
-        let ask = msg(&app, ChatMsg::Ask(view("a1", "c1", &ALL)));
-        app.on_chat_msg(ask);
-        let t0 = app.now;
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
-            .expect("test terminal");
-        terminal
-            .draw(|frame| crate::ui::draw(frame, &app, &plain()))
-            .expect("draw");
-        // the loop's draw failed after the render: no note_frame_shown
-        at(&mut app, t0, 5000);
-        assert_eq!(press(&mut app, 'o'), Effect::None, "never drawn: not armed");
-        // the next frame is shown, and the period starts there
-        terminal
-            .draw(|frame| crate::ui::draw(frame, &app, &plain()))
-            .expect("draw");
-        app.note_frame_shown(t0 + ms(5000));
-        at(&mut app, t0, 5300);
-        assert_eq!(
-            press(&mut app, 'o'),
-            Effect::None,
-            "inside the quiet period"
-        );
-        at(&mut app, t0, 7000);
-        assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
-    }
-
     /// S27b (ID23): the quiet period starts at the first draw. Keys typed while nothing was drawn, even with
     /// stamps long after the open, arm nothing.
     #[test]
@@ -2216,6 +2185,280 @@ mod rows {
         let s = screen(&app, 100, 30);
         assert!(s.contains(copy::TAINT_LINE), "{s}");
         assert!(s.contains(copy::ALWAYS_THIS_SESSION_ONLY), "{s}");
+    }
+
+    // ---- B4: the /dirs modal, its keys, the status line ----
+
+    fn dir_row(path: &str, mode: GrantAction, lifetime: DirLifetime) -> DirRow {
+        DirRow {
+            path: SafeText::path(path),
+            raw: std::path::PathBuf::from(path),
+            mode,
+            lifetime,
+            status: Vec::new(),
+        }
+    }
+
+    fn two_dirs() -> DirsSnapshot {
+        DirsSnapshot {
+            rows: vec![
+                dir_row("/home/u/a", GrantAction::Write, DirLifetime::Saved),
+                dir_row("/home/u/b", GrantAction::Read, DirLifetime::Run),
+            ],
+            read_only: None,
+            cwd_refusal: None,
+        }
+    }
+
+    /// An open chat with `/dirs` open over it and `snapshot` loaded.
+    fn with_dirs(snapshot: DirsSnapshot) -> App {
+        let mut app = asked(100, 30, "hi");
+        assert_eq!(app.on_key(&alt('w')), Effect::LoadDirs);
+        assert_eq!(app.mode, InputMode::Modal(Modal::Dirs));
+        app.dirs_loaded(snapshot);
+        app
+    }
+
+    /// S11k: the keys and the staging of `/dirs`, and the two-phase apply.
+    #[test]
+    fn s11k_dirs_stages_edits_and_applies_in_two_phases() {
+        let mut app = with_dirs(two_dirs());
+        assert!(app.dir_edits().is_empty());
+        // `s` with nothing staged says so and does nothing
+        assert_eq!(press(&mut app, 's'), Effect::None);
+        assert!(screen(&app, 100, 30).contains(copy::DIRS_NOTHING_STAGED));
+        // d removes the selected row; Down and m change the second
+        assert_eq!(press(&mut app, 'd'), Effect::None);
+        press(&mut app, 'j');
+        press(&mut app, 'm');
+        let edits = app.dir_edits().to_vec();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].change, DirChange::Remove);
+        assert_eq!(edits[1].change, DirChange::SetMode(GrantAction::Write));
+        assert_eq!(edits[1].path, std::path::PathBuf::from("/home/u/b"));
+        // d twice takes it back
+        press(&mut app, 'k');
+        press(&mut app, 'd');
+        assert_eq!(app.dir_edits().len(), 1);
+        press(&mut app, 'd');
+        // first s: the loop previews; an empty preview applies at once
+        assert_eq!(press(&mut app, 's'), Effect::PreviewDirs);
+        assert_eq!(app.dirs_preview(Vec::new()), Effect::ApplyDirs);
+        assert_eq!(app.take_dir_edits().len(), 2);
+        assert_eq!(press(&mut app, 's'), Effect::None, "applying: s waits");
+        app.dirs_applied("done".into());
+        let shown = screen(&app, 100, 30);
+        assert!(shown.contains("done"), "{shown}");
+        assert!(
+            !shown.contains("/home/u/a"),
+            "the removed folder is gone: {shown}"
+        );
+        assert!(app.dir_edits().is_empty());
+
+        // A preview that finds something draws it; the second s applies; Esc goes back first
+        let mut app = with_dirs(two_dirs());
+        press(&mut app, 'd');
+        assert_eq!(press(&mut app, 's'), Effect::PreviewDirs);
+        let grant = AncestorGrant {
+            folder: SafeText::path("/home/u"),
+            covers: SafeText::path("/home/u/a"),
+            lifetime: DirLifetime::Session,
+            action: GrantAction::Write,
+        };
+        assert_eq!(app.dirs_preview(vec![grant]), Effect::None);
+        assert!(screen(&app, 100, 30).contains(copy::PREVIEW_AGAIN));
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(
+            app.mode,
+            InputMode::Modal(Modal::Dirs),
+            "Esc only goes back"
+        );
+        assert!(!screen(&app, 100, 30).contains(copy::PREVIEW_AGAIN));
+        assert_eq!(
+            press(&mut app, 's'),
+            Effect::PreviewDirs,
+            "the preview starts over"
+        );
+        app.dirs_preview(vec![AncestorGrant {
+            folder: SafeText::path("/home/u"),
+            covers: SafeText::path("/home/u/a"),
+            lifetime: DirLifetime::Session,
+            action: GrantAction::Write,
+        }]);
+        assert_eq!(press(&mut app, 's'), Effect::ApplyDirs);
+    }
+
+    /// S11k: Esc with edits staged asks first; y discards, anything else goes back.
+    #[test]
+    fn s11k_esc_with_staged_edits_asks_before_it_discards() {
+        let mut app = with_dirs(two_dirs());
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Chat, "nothing staged: Esc closes");
+
+        let mut app = with_dirs(two_dirs());
+        press(&mut app, 'd');
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Modal(Modal::Dirs));
+        assert!(screen(&app, 100, 30).contains(copy::DIRS_DISCARD));
+        press(&mut app, 'n');
+        assert!(!screen(&app, 100, 30).contains(copy::DIRS_DISCARD));
+        assert_eq!(app.dir_edits().len(), 1, "n keeps the edits");
+        app.on_key(&code(KeyCode::Esc));
+        press(&mut app, 'y');
+        assert_eq!(app.mode, InputMode::Chat);
+        assert!(app.dir_edits().is_empty(), "y discards");
+    }
+
+    /// Saved rows cannot be edited while the store is read-only, and a name with hidden characters cannot be
+    /// named exactly from here: both say so and stage nothing.
+    #[test]
+    fn s11k_a_locked_or_unnameable_row_is_not_staged() {
+        let mut snapshot = two_dirs();
+        snapshot.read_only = Some("the config folder is not yours".into());
+        let mut app = with_dirs(snapshot);
+        press(&mut app, 'd');
+        assert!(app.dir_edits().is_empty());
+        assert!(screen(&app, 100, 30).contains(copy::DIRS_SAVED_LOCKED));
+        press(&mut app, 'j');
+        press(&mut app, 'd');
+        assert_eq!(
+            app.dir_edits().len(),
+            1,
+            "a command-line folder can still go"
+        );
+
+        let hidden = DirsSnapshot {
+            rows: vec![dir_row(
+                "/home/u/a\u{200b}b",
+                GrantAction::Write,
+                DirLifetime::Run,
+            )],
+            read_only: None,
+            cwd_refusal: None,
+        };
+        let mut app = with_dirs(hidden);
+        press(&mut app, 'd');
+        // the edit names the folder itself, not the escaped text that is drawn (ID29)
+        assert_eq!(app.dir_edits().len(), 1);
+        assert_eq!(
+            app.dir_edits()[0].path,
+            std::path::PathBuf::from("/home/u/a\u{200b}b")
+        );
+        assert_ne!(
+            app.dir_edits()[0].path.to_string_lossy(),
+            app.dirs.view(None).rows[0].path.as_str()
+        );
+    }
+
+    /// Edits staged on the cached rows follow their folder when the load arrives.
+    #[test]
+    fn s11k_staged_edits_follow_their_folder_when_the_rows_load() {
+        let mut app = asked(100, 30, "hi");
+        app.on_key(&alt('w'));
+        app.dirs_loaded(two_dirs());
+        press(&mut app, 'j');
+        press(&mut app, 'd');
+        // a reload with the rows in another order and one more
+        let mut again = two_dirs();
+        again.rows.reverse();
+        again
+            .rows
+            .push(dir_row("/home/u/c", GrantAction::Read, DirLifetime::Run));
+        app.dirs_loaded(again);
+        let edits = app.dir_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].path, std::path::PathBuf::from("/home/u/b"));
+    }
+
+    /// S12k: `/dirs` typed, over a prompt: the title says the approval waits, and closing re-arms the prompt.
+    #[test]
+    fn s12k_dirs_over_a_prompt_says_it_waits_and_closing_rearms() {
+        let mut app = with_ask(&ALL);
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        assert_eq!(app.on_key(&alt('w')), Effect::LoadDirs);
+        app.dirs_loaded(two_dirs());
+        assert!(screen(&app, 100, 30).contains(copy::MODAL_OVER_ASK));
+        at(&mut app, t0, 4000);
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Chat);
+        // the loop draws the chat again before the next key
+        screen(&app, 100, 30);
+        at(&mut app, t0, 4300);
+        assert_eq!(press(&mut app, 'o'), Effect::None, "re-armed by closing");
+        at(&mut app, t0, 6000);
+        assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
+    }
+
+    /// A render counts as the prompt's first draw only once the loop says the frame reached the terminal.
+    #[test]
+    fn s27c_a_frame_that_never_reached_the_terminal_does_not_start_the_quiet_period() {
+        let mut app = asked(100, 30, "hi");
+        let started = msg(&app, started("c1"));
+        app.on_chat_msg(started);
+        let ask = msg(&app, ChatMsg::Ask(view("a1", "c1", &ALL)));
+        app.on_chat_msg(ask);
+        let t0 = app.now;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &app, &plain()))
+            .expect("draw");
+        // the loop's draw failed after the render: no note_frame_shown
+        at(&mut app, t0, 5000);
+        assert_eq!(press(&mut app, 'o'), Effect::None, "never drawn: not armed");
+        // the next frame is shown, and the period starts there
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &app, &plain()))
+            .expect("draw");
+        app.note_frame_shown(t0 + ms(5000));
+        at(&mut app, t0, 5300);
+        assert_eq!(
+            press(&mut app, 'o'),
+            Effect::None,
+            "inside the quiet period"
+        );
+        at(&mut app, t0, 7000);
+        assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
+    }
+
+    /// `/dirs` typed as the whole line opens the modal too.
+    #[test]
+    fn s11k_the_typed_command_opens_the_modal() {
+        let mut app = asked(100, 30, "hi");
+        let done = msg(&app, stop());
+        app.on_chat_msg(done);
+        type_text(&mut app, "/dirs");
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::LoadDirs);
+        assert_eq!(app.mode, InputMode::Modal(Modal::Dirs));
+    }
+
+    /// S13: the status line says what the file tools are doing, and a backend without tools says nothing.
+    #[test]
+    fn s13_the_status_line_says_whether_the_file_tools_are_on() {
+        let mut app = asked(100, 30, "hi");
+        assert!(
+            !screen(&app, 100, 30).contains("file tools"),
+            "no backend: nothing"
+        );
+        app.set_tools_state(ToolsState::On { folders: 2 });
+        assert!(screen(&app, 100, 30).contains("file tools: on · 2 folders"));
+        snap("status_line_on_100x30", &app, 100, 30);
+        snap("status_line_on_80x24", &app, 80, 24);
+        app.set_tools_state(ToolsState::On { folders: 0 });
+        assert!(screen(&app, 100, 30).contains("no folder allowed yet"));
+        for (reason, text) in [
+            (OffReason::Flag, "--no-tools"),
+            (OffReason::NotReported, "does not report tool support"),
+            (OffReason::CwdUnreadable, "cannot be read"),
+            (OffReason::Window { tokens: 2048 }, "file tools: off"),
+        ] {
+            app.set_tools_state(ToolsState::Off(reason));
+            let shown = screen(&app, 140, 30);
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+        app.set_tools_state(ToolsState::Off(OffReason::Flag));
+        snap("status_line_off_80x24", &app, 80, 24);
     }
 
     #[test]

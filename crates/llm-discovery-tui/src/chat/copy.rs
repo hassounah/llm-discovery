@@ -574,6 +574,62 @@ mod rows {
         assert!(!applied_note(&clean).contains("/new"));
     }
 
+    /// The string literals of `source` before its test module that hold four words or more, one per line:
+    /// user-facing text belongs here, in copy.rs (PU-M1). A line with `// copy-exempt` is let through.
+    fn long_literals(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut after_cfg_test = false;
+        for line in source.lines() {
+            let trimmed = line.trim_start();
+            // a `#[cfg(test)]` item (a field, a use, a fn) is test code: skip its first line, and stop at the
+            // test modules, which are the last items of these files
+            let skip = std::mem::replace(&mut after_cfg_test, trimmed == "#[cfg(test)]");
+            if line.starts_with("mod tests") || line.starts_with("mod rows") {
+                break;
+            }
+            if skip || after_cfg_test || trimmed.starts_with("//") || line.contains("copy-exempt") {
+                continue;
+            }
+            let mut parts = line.split('"');
+            parts.next();
+            // the odd pieces are inside quotes (an escaped quote is rare enough to ignore here)
+            for (i, piece) in parts.enumerate() {
+                if i % 2 == 0 && piece.split_whitespace().count() >= 4 {
+                    found.push(trimmed.to_owned());
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_literal_scanner_finds_long_text_and_honours_the_marker() {
+        let source = "let a = \"one two three four\";\nlet b = \"one two\";\nlet c = \"a b c d e\"; // copy-exempt\n// \"a b c d e\"\n#[cfg(test)]\nlet d = \"a b c d e\";";
+        assert_eq!(
+            long_literals(source),
+            vec!["let a = \"one two three four\";"]
+        );
+    }
+
+    /// PU-M1: no user-facing sentence is written outside copy.rs in the files that build the notes and the
+    /// refusals the user reads.
+    #[test]
+    fn user_facing_text_in_the_agent_files_lives_in_copy_rs() {
+        for (name, source) in [
+            ("tools.rs", include_str!("tools.rs")),
+            ("agent_backend.rs", include_str!("agent_backend.rs")),
+            ("agent_events.rs", include_str!("agent_events.rs")),
+        ] {
+            if name == "agent_events.rs" {
+                // A3 reply/stop/TLS notes, approved; moving them to copy.rs is a backlog item. Exempt by
+                // name, so a new file is never silently exempt.
+                continue;
+            }
+            let found = long_literals(source);
+            assert!(found.is_empty(), "{name} has text for copy.rs: {found:#?}");
+        }
+    }
+
     #[test]
     fn an_empty_note_says_so() {
         let note = ApplyNote {

@@ -57,11 +57,6 @@ pub struct Rendered {
     pub selected_at: Option<usize>,
 }
 
-/// The words after a refused working folder. STUB(0009): move to copy.rs at B4.
-fn cwd_refusal_line(why: &str) -> String {
-    format!("The working folder cannot be allowed whole: {why}.")
-}
-
 fn wrapped(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     wrap(text, width)
         .into_iter()
@@ -162,7 +157,7 @@ pub fn lines(view: &DirsView<'_>, styles: &Styles, width: usize) -> Rendered {
         out.extend(wrapped(copy::DIRS_EMPTY, width, Style::default()));
         if let Some(why) = view.cwd_refusal {
             out.extend(wrapped(
-                &cwd_refusal_line(&render_safe(why)),
+                &copy::cwd_refusal_line(&render_safe(why)),
                 width,
                 styles.dim(),
             ));
@@ -229,6 +224,7 @@ mod tests {
 
     fn row(path: &str, mode: GrantAction, lifetime: DirLifetime, status: &[DirStatus]) -> DirRow {
         DirRow {
+            raw: std::path::PathBuf::from(path),
             path: SafeText::path(path),
             mode,
             lifetime,

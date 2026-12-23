@@ -2,7 +2,67 @@
 
 use std::fs;
 
+use crossterm::event::KeyCode;
 use tempfile::TempDir;
+
+use crate::app::{App, Effect, Focus};
+use crate::chat::ask::{AskId, AskSeverity, AskView, GrantAction, Scope, SubjectView};
+use crate::chat::task::{ChatEnvelope, ChatMsg, SafeText};
+use crate::test_results::{code, found};
+
+/// An app on screen 100x30 with the first model's chat open, a message sent and an approval prompt open for
+/// the call `c1`. Nothing was drawn, so the prompt's quiet period has not started: a loop test draws, and
+/// calls `note_frame_shown`, itself.
+///
+/// # Panics
+///
+/// When the chat does not open or the message is not sent. This is test-only code.
+#[allow(dead_code)] // used by the loop's rows
+pub fn app_with_ask() -> App {
+    let mut app = found(100, 30);
+    app.focus = Focus::Results;
+    app.on_key(&code(KeyCode::Down));
+    app.on_key(&code(KeyCode::Down));
+    assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::OpenChat);
+    for c in "hi".chars() {
+        app.on_key(&code(KeyCode::Char(c)));
+    }
+    assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::SendChat);
+    let line = |s: &str| SafeText::line(s);
+    let started = ChatMsg::ToolStarted {
+        call_id: line("c1"),
+        tool: line("write_file"),
+        target: Some(line("notes.md")),
+    };
+    let ask = ChatMsg::Ask(AskView {
+        id: AskId("a1".to_owned()),
+        call_id: line("c1"),
+        tool: line("write_file"),
+        summary: line("write a file"),
+        subjects: vec![SubjectView {
+            label: line("/p/notes.md"),
+            action: GrantAction::Write,
+            covers: None,
+            untrusted: None,
+            truncated: false,
+            changed: false,
+        }],
+        scopes: vec![Scope::Once, Scope::Turn, Scope::Session, Scope::Always],
+        severity: Some(AskSeverity::Normal),
+        arguments: SafeText::multiline("path: notes.md"),
+        over_cap: false,
+        only_once_why: None,
+        tainted: false,
+    });
+    for msg in [started, ask] {
+        let envelope = ChatEnvelope {
+            generation: app.chat_generation(),
+            msg,
+        };
+        app.on_chat_msg(envelope);
+    }
+    app
+}
 
 /// A temp folder where a wider-than-Once grant is possible: beside the test binary's build output, not
 /// under `/tmp`, which is on the never-always list (Δ9). A row that needs one asserts

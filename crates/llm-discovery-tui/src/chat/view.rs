@@ -43,7 +43,7 @@ pub const NO_MODEL: &str = "chat";
 pub const EMPTY_HINT: &str = "Type a message and press Enter. Alt-H shows the keys.";
 
 /// The footer with every key, at full width.
-pub const FOOTER_FULL: &str = "Enter send · Esc stop · Alt-S reasoning · Alt-A retry · Alt-X new · Alt-H help · Ctrl-D close · Ctrl-C quit";
+pub const FOOTER_FULL: &str = "Enter send · Esc stop · Alt-S reasoning · Alt-A retry · Alt-X new · Alt-H help · Alt-W folders · Ctrl-D close · Ctrl-C quit";
 /// The same, with the separators shrunk to two spaces.
 pub const FOOTER_COMPACT: &str = "Enter send  Esc stop  Alt-S reasoning  Alt-A retry  Alt-X new  Alt-H help  Ctrl-D close  Ctrl-C quit";
 /// The keys that stay below that width; the help modal holds the rest.
@@ -220,8 +220,20 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     if let Some(status) = status_text(chat, app, styles) {
         block = block.title(Line::styled(status, styles.warn()).right_aligned());
     }
-    if chat.new_below() && !chat.follow() {
+    let new_below = chat.new_below() && !chat.follow();
+    if new_below {
         block = block.title_bottom(Line::styled(NEW_BELOW, styles.warn()));
+    }
+    // The file tools' state, dim, on the right of the bottom border: it takes no row, and it gives way to the
+    // "new text below" marker (PU-H2).
+    let taken = if new_below {
+        NEW_BELOW.chars().count() + 2
+    } else {
+        0
+    };
+    let room = usize::from(area.width).saturating_sub(2 + taken);
+    if let Some(line) = copy::status_line(chat.tools_state(), room) {
+        block = block.title_bottom(Line::styled(line, styles.dim()).right_aligned());
     }
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
@@ -258,7 +270,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
             inner.height,
             inner.height.saturating_sub(notice_height),
         );
-        // the first draw starts the quiet period (ID23)
+        // the first draw starts the quiet period, once the frame is on the terminal (ID23)
         chat.note_prompt_rendered();
         (p, opts, built)
     });

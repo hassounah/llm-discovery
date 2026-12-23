@@ -18,7 +18,7 @@ use crate::chat::ask::AskAnswer;
 use crate::chat::task::{ChatEnvelope, forward as forward_chat};
 use crate::chat::{
     ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DirsMsg, DisabledBackend, Rebound,
-    TurnRequest, key_choice,
+    TurnRequest, copy, key_choice,
 };
 use crate::clipboard::Toast;
 use crate::forwarder::TICK;
@@ -192,10 +192,6 @@ fn clear_chat(
     }
 }
 
-/// What a refused chat says when the user sends again. STUB(0009): move to copy.rs at B4.
-const REFUSED_AFTER_FOLDER_CHANGE: &str =
-    "a folder change could not be applied; start a new chat with /new";
-
 /// Starts the turn the chat state has asked for: the last message, sent again when `retry`. The old
 /// turn, if any, stops first.
 fn start_turn(
@@ -215,7 +211,7 @@ fn start_turn(
         return;
     };
     if refused.contains(&id) {
-        app.chat_start_failed(REFUSED_AFTER_FOLDER_CHANGE);
+        app.chat_start_failed(copy::REFUSED_AFTER_FOLDER_CHANGE);
         return;
     }
     if !conversations.contains_key(&id) {
@@ -442,6 +438,9 @@ where
                     terminal
                         .draw(|frame| ui::draw(frame, app, &styles))
                         .map_err(io::Error::other)?;
+                    // only now is the frame on the screen: a prompt in it starts its quiet period here, never
+                    // before a draw that may have blocked (ID23)
+                    app.note_frame_shown(Instant::now());
                     app.dirty = false;
                     stats.draws += 1;
                 }
