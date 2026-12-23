@@ -1700,7 +1700,7 @@ mod rows {
         let (mut chat, now) = streaming();
         feed(&mut chat, started("c1"), now);
         feed(&mut chat, ChatMsg::Ask(view("a1", "c1", &ALL)), now);
-        chat.set_pane(76, 20, true);
+        chat.set_pane(76, 20, 3);
         assert_eq!(key(&mut chat, 'o', now + ms(2000)), Outcome::None);
         assert_eq!(key(&mut chat, 'v', now + ms(2100)), Outcome::Details);
         assert_eq!(key(&mut chat, 'o', now + ms(3200)), Outcome::Answer);
@@ -1764,6 +1764,152 @@ mod rows {
         let mut idle_app = asked(80, 24, "hi");
         let idle = resized(&mut idle_app, 70, 20);
         assert!(!idle.contains(copy::TOO_SMALL_ASK), "{idle}");
+    }
+
+    /// ID10: the "Only This call" reason and the library's taint flag are drawn, in words, from the ask.
+    #[test]
+    fn fx_id10_the_only_once_reason_and_the_taint_flag_are_drawn() {
+        let mut v = anchored();
+        v.only_once_why = Some(safe("inside a system or temp folder"));
+        v.tainted = true;
+        v.scopes = vec![Scope::Once];
+        let (_, s) = armed_screen(v.clone(), 80, 24);
+        assert!(
+            s.contains("Only \"This call\": inside a system or temp folder"),
+            "{s}"
+        );
+        assert!(s.contains(copy::TAINT_LINE), "{s}");
+        assert!(
+            !s.lines()
+                .any(|l| l.trim_start_matches(['│', ' ']).starts_with("Only") && l.contains('[')),
+            "the reason is words, not a key row"
+        );
+        // The same ask with neither: neither line.
+        let (_, s) = armed_screen(anchored(), 80, 24);
+        assert!(!s.contains("Only \"This call\""), "{s}");
+        assert!(!s.contains(copy::TAINT_LINE), "{s}");
+        // A read is not a write: the taint line is for writes.
+        let mut read = v.clone();
+        read.subjects[0].action = GrantAction::Read;
+        let (_, s) = armed_screen(read, 80, 24);
+        assert!(!s.contains(copy::TAINT_LINE), "{s}");
+        // The viewer says it too.
+        let rows = approval::viewer_rows(&v, 76);
+        assert!(
+            rows.iter()
+                .any(|r| r.text.starts_with("Only \"This call\": inside"))
+        );
+    }
+
+    /// A view whose Always question is tall: a long folder, a hidden character, text from a file.
+    fn tall_confirm() -> AskView {
+        let mut v = anchored();
+        let deep = format!("/home/u/{}\u{200B}end", "deep/".repeat(30));
+        v.subjects[0].covers = Some(SafeText::path(&deep));
+        v.subjects[0].untrusted = Some(safe("from a file"));
+        v
+    }
+
+    /// S28 (ID12): the Always question is never accepted with a row of it cut. When it does not fit the prompt
+    /// it opens in the viewer, whole, and is answered there.
+    #[test]
+    fn s28_the_always_question_is_never_accepted_cut() {
+        // `a` on a prompt that cannot hold the question goes to the viewer, and `y` answers it there.
+        let mut app = app_with(80, 24, tall_confirm());
+        let t0 = app.now;
+        screen(&app, 80, 24);
+        at(&mut app, t0, 2000);
+        assert_eq!(press(&mut app, 'a'), Effect::None);
+        assert_eq!(
+            app.mode,
+            InputMode::Modal(Modal::AskDetails),
+            "opens in the viewer"
+        );
+        let s = screen(&app, 80, 24);
+        for whole in [
+            copy::ALWAYS_CONFIRM_HEAD,
+            copy::FLAG_HIDDEN_CHARS,
+            "Press y to confirm",
+        ] {
+            assert!(s.contains(whole), "{whole}: {s}");
+        }
+        at(&mut app, t0, 2500);
+        assert_eq!(press(&mut app, 'y'), Effect::None, "its own quiet second");
+        at(&mut app, t0, 4000);
+        assert_eq!(press(&mut app, 'y'), Effect::AnswerAsk);
+        assert_eq!(
+            answer(&mut app),
+            Some((AskId("a1".into()), AskAnswer::Scope(Scope::Always)))
+        );
+
+        // Esc from the viewer cancels a question the prompt cannot show whole.
+        let mut app = app_with(80, 24, tall_confirm());
+        let t0 = app.now;
+        screen(&app, 80, 24);
+        at(&mut app, t0, 2000);
+        press(&mut app, 'a');
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Chat);
+        assert!(!chat(&app).ask().expect("open").confirming());
+        assert_eq!(answer(&mut app), None);
+
+        // A question that fit and was cut by a resize is refused on the prompt, with a pointer to the viewer.
+        let mut app = app_with(160, 40, tall_confirm());
+        let t0 = app.now;
+        screen(&app, 160, 40);
+        at(&mut app, t0, 2000);
+        press(&mut app, 'a');
+        assert!(chat(&app).ask().expect("open").confirming());
+        assert_eq!(app.mode, InputMode::Chat, "it fits at 160x40");
+        let small = resized(&mut app, 80, 24);
+        assert!(small.contains(copy::CONFIRM_NEEDS_VIEWER), "{small}");
+        assert!(!small.contains("Press y to confirm"), "{small}");
+        snap("approval_confirm_needs_viewer_80x24", &app, 80, 24);
+        at(&mut app, t0, 4000);
+        assert_eq!(
+            press(&mut app, 'y'),
+            Effect::None,
+            "cut: nothing is accepted"
+        );
+        assert_eq!(answer(&mut app), None);
+        at(&mut app, t0, 5500);
+        assert_eq!(press(&mut app, 'v'), Effect::None);
+        assert_eq!(app.mode, InputMode::Modal(Modal::AskDetails));
+        snap("approval_confirm_viewer_80x24", &app, 80, 24);
+        at(&mut app, t0, 7000);
+        assert_eq!(press(&mut app, 'y'), Effect::AnswerAsk);
+
+        // Whenever the prompt shows the question, it shows all of it; otherwise none of it.
+        for w in (30..=120).step_by(10) {
+            for h in [24_u16, 30, 40] {
+                for view in [tall_confirm(), anchored()] {
+                    let opts = Opts {
+                        confirm: true,
+                        ready: true,
+                        armed: true,
+                        read_only: None,
+                        tainted: false,
+                    };
+                    let built = approval::build(&view, &opts, w - 4, h - 2, h - 2);
+                    let text: Vec<&str> = built.rows.iter().map(|r| r.text.as_str()).collect();
+                    // a sentence may wrap: the rows are read as one text
+                    let joined = text.join(" ");
+                    let has = |s: &str| joined.contains(s);
+                    let whole = has("Press y to confirm")
+                        && has(copy::ALWAYS_ENTRY_LABEL.trim())
+                        && has("Like --allow-dir");
+                    let pointer = has("Press v to read it whole");
+                    assert!(
+                        whole != pointer,
+                        "{w}x{h}: all or a pointer, never part: {text:?}"
+                    );
+                    if whole && view.subjects[0].untrusted.is_some() {
+                        assert!(has("Part of this request"), "{w}x{h}: {text:?}");
+                        assert!(has(copy::FLAG_HIDDEN_CHARS), "{w}x{h}: {text:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

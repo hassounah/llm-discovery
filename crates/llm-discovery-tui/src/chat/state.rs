@@ -11,7 +11,7 @@ use super::keys::{self, Line};
 use super::task::{ChatEnvelope, ChatMsg, SafeText, Stop, Usage};
 use crate::input::TextInput;
 use crate::keymap::Action;
-use crate::ui::approval::args_fit;
+use crate::ui::approval::{MIN_ROWS, args_fit, budget, confirm_fits};
 
 /// The transcript is capped at this many bytes of rendered text.
 pub const TRANSCRIPT_CAP: usize = 1024 * 1024;
@@ -223,9 +223,11 @@ pub struct ChatState {
     /// At the last draw: the inner width of the prompt and the inner height of the chat pane. The cut gate
     /// counts wrapped rows at this width, against half this height.
     pane: Cell<(u16, u16)>,
-    /// The last draw had no room for the whole prompt and drew the fallback: approving then goes through
-    /// the viewer (D339).
-    fallback: Cell<bool>,
+    /// At the last draw: the rows that were free for the prompt. Below [`MIN_ROWS`] only the fallback fits,
+    /// and approving then goes through the viewer (D339).
+    room: Cell<u16>,
+    /// The key being handled came from the details viewer, which shows the Always question whole (ID12).
+    viewing: bool,
     /// Why saved folders cannot change this run, when the store is read-only (D331).
     store_read_only: Option<String>,
 }
@@ -268,7 +270,8 @@ impl ChatState {
             ask_answer: None,
             ask_was_armed: false,
             pane: Cell::new((76, 20)),
-            fallback: Cell::new(false),
+            room: Cell::new(20),
+            viewing: false,
             store_read_only: None,
         }
     }
@@ -317,10 +320,57 @@ impl ChatState {
     }
 
     /// The view tells the state how big the pane is, so the cut gate counts wrapped rows at its width:
-    /// the prompt's inner width, the pane's inner height, and whether only the fallback prompt fits.
-    pub fn set_pane(&self, width: u16, height: u16, fallback: bool) {
+    /// the prompt's inner width, the pane's inner height, and the rows free for the prompt.
+    pub fn set_pane(&self, width: u16, height: u16, room: u16) {
         self.pane.set((width, height));
-        self.fallback.set(fallback);
+        self.room.set(room);
+    }
+
+    /// The rows the prompt gets at the last draw, borders included (the render's own number).
+    fn budget(&self) -> u16 {
+        budget(self.pane.get().1, self.room.get())
+    }
+
+    /// Only the fallback fits at the last draw.
+    fn fallback(&self) -> bool {
+        self.room.get() < MIN_ROWS
+    }
+
+    /// Whether the Always question fits the prompt whole at the last draw (ID12). The same function the
+    /// render uses, so the question is never accepted on the prompt with a row of it cut.
+    fn confirm_fits(&self, prompt: &AskPrompt) -> bool {
+        confirm_fits(
+            &prompt.view,
+            self.store_read_only.as_deref(),
+            self.pane.get().0,
+            self.budget(),
+        )
+    }
+
+    /// A key from the details viewer: the same state machine as the prompt's, except that the Always question
+    /// is whole there (ID12).
+    pub fn apply_in_viewer(&mut self, action: Action, now: Instant) -> Outcome {
+        self.viewing = true;
+        let outcome = self.apply(action, now);
+        self.viewing = false;
+        outcome
+    }
+
+    /// The viewer closed: an Always question that is open and would not fit the prompt is cancelled, because
+    /// the prompt would have to show it cut.
+    pub fn leave_viewer(&mut self) {
+        if self.confirm_cut() {
+            self.ask_confirm(false);
+        }
+    }
+
+    /// Whether the Always question is open and the prompt cannot show it whole at the last draw (ID12): it
+    /// can only be read and answered in the viewer.
+    #[must_use]
+    pub fn confirm_cut(&self) -> bool {
+        self.ask
+            .as_ref()
+            .is_some_and(|p| p.confirm && !self.confirm_fits(p))
     }
 
     /// Whether the quiet period of the open prompt started less than `ARM_AFTER` plus a tick ago: the
@@ -351,14 +401,13 @@ impl ChatState {
             return false;
         }
         // The fallback shows no approve buttons: approving goes through the viewer, whatever the severity.
-        if self.fallback.get() {
+        if self.fallback() {
             return true;
         }
         if matches!(prompt.view.severity, Some(AskSeverity::Normal)) {
             return false;
         }
-        let (width, height) = self.pane.get();
-        !args_fit(&prompt.view, width, (height / 2).max(7))
+        !args_fit(&prompt.view, self.pane.get().0, self.budget())
     }
 
     /// Closes the prompt and marks every open tool line stopped. The one place that does it, for stop,
@@ -441,12 +490,22 @@ impl ChatState {
             _ => {}
         }
         if confirming {
+            // The question is accepted only when it is on screen whole: on the prompt when it fits, or in the
+            // viewer (ID12).
+            let whole = self.viewing || self.ask.as_ref().is_some_and(|p| self.confirm_fits(p));
             return match action {
-                Action::Insert('y' | 'Y') if self.ask_was_armed => {
+                Action::Insert('y' | 'Y') if self.ask_was_armed && whole => {
                     self.ask_confirm(false);
                     Some(self.answer(AskAnswer::Scope(Scope::Always), now))
                 }
-                // Too early: the confirm's own quiet period is not over, so the key does nothing.
+                // The prompt shows it cut (a resize since it opened): `v` reads it whole, in the viewer.
+                Action::Insert('v' | 'V') if !whole => {
+                    if let Some(prompt) = &mut self.ask {
+                        prompt.viewer_opened = true;
+                    }
+                    Some(Outcome::Details)
+                }
+                // `y` too early, or with the question cut: nothing happens, and nothing is accepted.
                 Action::Insert('y' | 'Y') => Some(Outcome::None),
                 // Any other key goes back to the prompt: Esc and Enter included, never a deny.
                 Action::Insert(_) | Action::ChatStop | Action::ChatSend => {
@@ -469,10 +528,20 @@ impl ChatState {
                 let open = self.ask.as_ref().is_some_and(|p| {
                     self.ask_was_armed && p.view.offers(Scope::Always) && !self.gated(p)
                 });
-                if open {
-                    self.ask_confirm(true);
+                if !open {
+                    return Some(Outcome::None);
                 }
-                Some(Outcome::None)
+                self.ask_confirm(true);
+                // The question that does not fit the prompt opens in the viewer, which shows it whole
+                // (ID12, D339).
+                let fits = self.viewing || self.ask.as_ref().is_some_and(|p| self.confirm_fits(p));
+                if fits {
+                    return Some(Outcome::None);
+                }
+                if let Some(prompt) = &mut self.ask {
+                    prompt.viewer_opened = true;
+                }
+                Some(Outcome::Details)
             }
             Action::Insert('v' | 'V') => {
                 if let Some(prompt) = &mut self.ask {

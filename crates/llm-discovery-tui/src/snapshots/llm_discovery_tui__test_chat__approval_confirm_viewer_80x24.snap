@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+┌Approval details · write_file─────────────────────────────────────line 1 of 25┐
+│Always allow this folder in every chat?                                       │
+│entry:  /home/u/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
+│        ep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
+│        ep/deep/deep/deep/⟨U+200B⟩end (read+write)                            │
+│! the name has hidden or unusual characters                                   │
+│Part of this request came from the model or a file. Check it before you save  │
+│it.                                                                           │
+│It is saved, and stays allowed after you close this app.                      │
+│Like --allow-dir, this also covers sub-folders that a session approval would  │
+│ask about again.                                                              │
+│Press y to confirm, any other key to go back.                                 │
+│                                                                              │
+│path:   /home/u/src/app/notes.md                                              │
+│covers: /home/u/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
+│        ep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
+│        ep/deep/deep/deep/⟨U+200B⟩end and everything below it                 │
+│! the name has hidden or unusual characters                                   │
+│from the model or a file:                                                     │
+│  from a file                                                                 │
+│arguments (from the model):                                                   │
+│  path: notes.md                                                              │
+│  mode: overwrite                                                             │
+└n deny · x deny and stop · Esc back · the prompt is still waiting─────────────┘

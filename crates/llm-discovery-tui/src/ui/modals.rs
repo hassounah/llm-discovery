@@ -160,13 +160,29 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     let rect = modal_area(area);
     let inner_width = usize::from(rect.width.saturating_sub(2));
     let inner_height = usize::from(rect.height.saturating_sub(2));
-    let view = app.chat.as_ref().and_then(|c| c.ask()).map(|p| &p.view);
-    let (name, lines) = match view {
-        Some(view) => (
-            format!("{} · {}", copy::VIEWER_TITLE, view.tool.as_str()),
-            approval::viewer_lines(view, inner_width, styles),
-        ),
-        None => (copy::VIEWER_TITLE.to_owned(), Vec::new()),
+    let chat = app.chat.as_ref();
+    let prompt = chat.and_then(|c| c.ask());
+    let (name, lines) = match (chat, prompt) {
+        (Some(chat), Some(prompt)) => {
+            // The Always question, when it is open, is shown whole here and answered here (ID12).
+            let opts = approval::Opts {
+                confirm: prompt.confirming(),
+                ready: chat.ask_ready(app.now),
+                armed: prompt.armed(app.now),
+                read_only: chat.store_read_only(),
+                tainted: false,
+            };
+            (
+                format!("{} · {}", copy::VIEWER_TITLE, prompt.view.tool.as_str()),
+                approval::viewer_lines(
+                    &prompt.view,
+                    inner_width,
+                    styles,
+                    opts.confirm.then_some(&opts),
+                ),
+            )
+        }
+        _ => (copy::VIEWER_TITLE.to_owned(), Vec::new()),
     };
     let total = lines.len();
     let limit = total.saturating_sub(inner_height);

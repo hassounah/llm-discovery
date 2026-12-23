@@ -215,8 +215,19 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
         return confirm_rows(view, opts, width);
     }
     let mut out = Vec::new();
-    if opts.tainted && view.subjects.iter().any(|s| s.action == GrantAction::Write) {
+    if (opts.tainted || view.tainted)
+        && view.subjects.iter().any(|s| s.action == GrantAction::Write)
+    {
         out.push(row(copy::TAINT_LINE, Kind::Plain));
+    }
+    if let Some(why) = &view.only_once_why {
+        hang(
+            &mut out,
+            "",
+            &copy::only_once_line(why.as_str()),
+            width,
+            Kind::Plain,
+        );
     }
     if view.subjects.iter().any(|s| s.truncated) {
         hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
@@ -289,6 +300,37 @@ pub fn args_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     total <= usize::from(budget)
 }
 
+/// The rows a prompt gets in a pane `inner_height` rows tall with `avail` rows free: half the pane, at least
+/// [`MIN_ROWS`], never more than what is free. Borders included. Used by the render and by the state.
+#[must_use]
+pub fn budget(inner_height: u16, avail: u16) -> u16 {
+    (inner_height / 2).max(MIN_ROWS).min(avail)
+}
+
+/// Whether the Always question fits the prompt whole at `inner_width` in a `budget` of rows, borders
+/// included (ID12). Pure, and used by both the render and the state, so the question is never accepted with
+/// a row of it cut. A budget below [`MIN_ROWS`] is the fallback, which has no room for it.
+#[must_use]
+pub fn confirm_fits(
+    view: &AskView,
+    read_only: Option<&str>,
+    inner_width: u16,
+    budget: u16,
+) -> bool {
+    if budget < MIN_ROWS {
+        return false;
+    }
+    let opts = Opts {
+        confirm: true,
+        ready: false,
+        armed: true,
+        read_only,
+        tainted: false,
+    };
+    let width = usize::from(inner_width).max(1);
+    confirm_rows(view, &opts, width).0.len() + 2 <= usize::from(budget)
+}
+
 /// The rows the prompt shows in `inner_max` rows: the headline, as much of the body as fits, a marker
 /// for the rest, and the key rows last. The cursor index is moved to match.
 fn fit(
@@ -319,13 +361,25 @@ fn fit(
     }
     let cursor = rows.len() + tail_cursor;
     rows.extend(tail);
-    // A pane too small even for the buttons keeps the last rows, where the buttons are.
+    // A pane too small even for the buttons keeps the last rows, where the buttons are. A flag row is the last
+    // thing to go: the headline and the body rows are dropped first, and a flag only when nothing else is left
+    // above the buttons.
+    let mut cursor = Some(cursor);
+    let mut at = 0;
+    while rows.len() > inner_max && at < cursor.unwrap_or(0) {
+        if rows[at].kind == Kind::Warn {
+            at += 1;
+        } else {
+            rows.remove(at);
+            cursor = cursor.and_then(|c| c.checked_sub(1));
+        }
+    }
     if rows.len() > inner_max {
         let drop = rows.len() - inner_max;
         rows.drain(..drop);
-        return (rows, cursor.checked_sub(drop));
+        cursor = cursor.and_then(|c| c.checked_sub(drop));
     }
-    (rows, Some(cursor))
+    (rows, cursor)
 }
 
 /// Builds the prompt for a pane `inner_height` rows tall, of which `avail` rows are free for it.
@@ -372,7 +426,30 @@ pub fn build(
             fallback: true,
         };
     }
-    let budget = (inner_height / 2).max(MIN_ROWS).min(avail);
+    let rows_budget = budget(inner_height, avail);
+    if opts.confirm && !confirm_fits(view, opts.read_only, inner_width, rows_budget) {
+        // The question would be cut, and it is never shown cut (ID12): the prompt says so and points to the
+        // viewer, where the same question is shown whole and can be answered.
+        let mut tail = Vec::new();
+        hang(
+            &mut tail,
+            "",
+            copy::CONFIRM_NEEDS_VIEWER,
+            width,
+            Kind::Plain,
+        );
+        let cursor = tail.len();
+        tail.push(row(copy::FALLBACK_KEYS, Kind::Key));
+        let inner_max = usize::from(rows_budget.saturating_sub(2)).max(1);
+        let (rows, cursor_row) = fit(head, Vec::new(), marker, tail, cursor, inner_max);
+        let height = u16::try_from(rows.len() + 2).unwrap_or(u16::MAX);
+        return Built {
+            rows,
+            cursor_row,
+            height,
+            fallback: false,
+        };
+    }
     let (tail, tail_cursor) = tail_rows(view, opts, width);
     // The confirm names the entry and nothing else: the arguments were already read to get here.
     let body = if opts.confirm {
@@ -388,7 +465,7 @@ pub fn build(
     } else {
         (head, tail, tail_cursor)
     };
-    let inner_max = usize::from(budget.saturating_sub(2));
+    let inner_max = usize::from(rows_budget.saturating_sub(2));
     let (rows, cursor_row) = fit(head, body, marker, tail, tail_cursor, inner_max);
     let height = u16::try_from(rows.len() + 2).unwrap_or(u16::MAX);
     Built {
@@ -444,9 +521,30 @@ fn style_of(kind: Kind, styles: &Styles) -> Style {
 }
 
 /// Every row of the details viewer, wrapped to `width`: each subject in full, then the arguments in full.
+#[cfg(test)]
 #[must_use]
 pub fn viewer_rows(view: &AskView, width: usize) -> Vec<Row> {
+    viewer_rows_with(view, width, None)
+}
+
+/// [`viewer_rows`], with the Always question first when `confirm` is set: the viewer is where it is shown
+/// whole when the prompt has no room for it (ID12), so it is the first thing read, not the last.
+#[must_use]
+pub fn viewer_rows_with(view: &AskView, width: usize, confirm: Option<&Opts<'_>>) -> Vec<Row> {
     let mut out = Vec::new();
+    if let Some(opts) = confirm {
+        out.extend(confirm_rows(view, opts, width).0);
+        out.push(row("", Kind::Plain));
+    }
+    if let Some(why) = &view.only_once_why {
+        hang(
+            &mut out,
+            "",
+            &copy::only_once_line(why.as_str()),
+            width,
+            Kind::Plain,
+        );
+    }
     for subject in &view.subjects {
         subject_rows(&mut out, subject, width);
         if subject.truncated {
@@ -467,8 +565,13 @@ pub fn viewer_rows(view: &AskView, width: usize) -> Vec<Row> {
 
 /// The viewer's rows as styled lines.
 #[must_use]
-pub fn viewer_lines(view: &AskView, width: usize, styles: &Styles) -> Vec<Line<'static>> {
-    viewer_rows(view, width)
+pub fn viewer_lines(
+    view: &AskView,
+    width: usize,
+    styles: &Styles,
+    confirm: Option<&Opts<'_>>,
+) -> Vec<Line<'static>> {
+    viewer_rows_with(view, width, confirm)
         .into_iter()
         .map(|r| Line::styled(r.text, style_of(r.kind, styles)))
         .collect()

@@ -253,7 +253,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
             inner.height,
             inner.height.saturating_sub(notice_height),
         );
-        chat.set_pane(inner.width.saturating_sub(2), inner.height, built.fallback);
+        chat.set_pane(
+            inner.width.saturating_sub(2),
+            inner.height,
+            inner.height.saturating_sub(notice_height),
+        );
         (p, opts, built)
     });
     let bottom = prompt
@@ -339,7 +343,8 @@ pub fn draw_footer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         Line::styled(flash.to_owned(), styles.warn())
     } else if let Some(prompt) = chat.ask() {
         // While a prompt is open the footer lists its keys, never the chat's (PU-H6, PU-H7).
-        let text = if prompt.confirming() {
+        // A question the prompt shows cut says nothing of `y`: it is answered in the viewer (ID12).
+        let text = if prompt.confirming() && !chat.confirm_cut() {
             copy::ALWAYS_CONFIRM_KEYS
         } else {
             copy::FOOTER_ASK

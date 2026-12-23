@@ -16,7 +16,7 @@ use crate::advice;
 use crate::cache::{Cache, CacheEntry};
 use crate::chat::DirsSnapshot;
 use crate::chat::ask::{AncestorGrant, AskAnswer, AskId, DirEdit};
-use crate::chat::state::{ChatState, Outcome};
+use crate::chat::state::{AskPrompt, ChatState, Outcome};
 use crate::chat::task::ChatEnvelope;
 use crate::clipboard::Toast;
 use crate::groups;
@@ -843,6 +843,7 @@ impl App {
         match action {
             Action::CloseModal => {
                 if let Some(chat) = self.chat.as_mut() {
+                    chat.leave_viewer();
                     chat.restart_quiet(self.now);
                 }
                 self.close_viewer();
@@ -857,15 +858,30 @@ impl App {
                 self.scroll_modal(action);
                 Effect::None
             }
-            Action::Insert(c) if matches!(c.to_ascii_lowercase(), 'o' | 't' | 's' | 'n' | 'x') => {
+            // `a` and `y` are the Always question, which the viewer shows whole (ID12).
+            Action::Insert(c)
+                if matches!(
+                    c.to_ascii_lowercase(),
+                    'o' | 't' | 's' | 'a' | 'y' | 'n' | 'x'
+                ) =>
+            {
                 let outcome = self
                     .chat
                     .as_mut()
-                    .map_or(Outcome::None, |chat| chat.apply(action, self.now));
+                    .map_or(Outcome::None, |chat| chat.apply_in_viewer(action, self.now));
                 if outcome == Outcome::Answer {
                     self.close_viewer();
                     Effect::AnswerAsk
                 } else {
+                    // a question that just opened is the first thing to read
+                    if self
+                        .chat
+                        .as_ref()
+                        .and_then(ChatState::ask)
+                        .is_some_and(AskPrompt::confirming)
+                    {
+                        self.modal_scroll = 0;
+                    }
                     Effect::None
                 }
             }
@@ -891,7 +907,7 @@ impl App {
             .chat
             .as_ref()
             .and_then(ChatState::ask)
-            .is_some_and(crate::chat::state::AskPrompt::viewer_opened);
+            .is_some_and(AskPrompt::viewer_opened);
         if self.mode == InputMode::Modal(Modal::AskDetails) && !opened_for_this_ask {
             self.close_viewer();
         }

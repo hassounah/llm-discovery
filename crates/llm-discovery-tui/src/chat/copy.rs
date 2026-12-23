@@ -107,6 +107,15 @@ pub const OVER_CAP_NOTE: &str = "(the arguments were cut at 64 KiB; the rest is 
 pub const NO_ARGUMENTS: &str = "(no arguments)";
 /// The viewer's title.
 pub const VIEWER_TITLE: &str = "Approval details";
+/// Drawn in place of the Always question when it does not fit the prompt whole (ID12).
+pub const CONFIRM_NEEDS_VIEWER: &str =
+    "This question needs more room than the prompt has. Press v to read it whole.";
+
+/// Why only "This call" is offered, in the rule's words (ID10).
+#[must_use]
+pub fn only_once_line(why: &str) -> String {
+    format!("Only \"This call\": {why}")
+}
 
 /// The marker under cut arguments.
 #[must_use]
