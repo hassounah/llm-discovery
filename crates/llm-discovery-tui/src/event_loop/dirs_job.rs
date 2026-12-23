@@ -18,6 +18,7 @@
 //! A step whose task is lost (a panic, an abort) sends [`DirsMsg::StepLost`] from a drop guard, and the job moves
 //! on, so the flag is always cleared.
 
+use std::collections::HashSet;
 use std::future::Future;
 
 use tokio::sync::mpsc;
@@ -39,8 +40,14 @@ const STEP_RUN_END: u8 = 3;
 const STEP_REVOKE_2: u8 = 4;
 const STEP_APPLY: u8 = 5;
 
+/// What the note adds when a grant could not be revoked. STUB(0009): move to copy.rs at B4, and carry the count
+/// in `ApplyNote` when the lead adds it (#200).
+const NOTE_REVOKE_FAILED: &str = "Some approvals could not be revoked, so this chat takes no more messages; start a new chat with /new.";
+
 /// What the loop lends the `/dirs` work for one call.
 pub(super) struct Ctx<'a> {
+    /// The conversations that take no more turns until `/new` (ID25).
+    pub refused: &'a mut HashSet<(String, String)>,
     pub app: &'a mut App,
     pub backend: &'a dyn ChatBackend,
     pub conversations: &'a mut Conversations,
@@ -66,6 +73,25 @@ pub(super) struct DirsJob {
     ancestors: Vec<AncestorGrant>,
     stopped: bool,
     run: RunEndOutcome,
+    /// Revokes that failed or were lost, in either round (ID25).
+    errors: usize,
+    /// The same for the second round, which is the one that decides whether a grant may still be live.
+    round2_errors: usize,
+}
+
+impl DirsJob {
+    fn new(edits: Vec<DirEdit>, ticket: ApplyTicket) -> Self {
+        Self {
+            step: Step::Fencing,
+            edits,
+            ticket,
+            ancestors: Vec::new(),
+            stopped: false,
+            run: RunEndOutcome::Ended,
+            errors: 0,
+            round2_errors: 0,
+        }
+    }
 }
 
 /// Sends [`DirsMsg::StepLost`] when it is dropped armed: the step's task panicked or was aborted.
@@ -194,25 +220,11 @@ pub(super) fn begin(job: &mut Option<DirsJob>, edits: Vec<DirEdit>, cx: &mut Ctx
     };
     let Some(fence) = ticket.take_fence() else {
         // A ticket without a fence has nothing to order: go straight to the revoke.
-        *job = Some(DirsJob {
-            step: Step::Fencing,
-            edits,
-            ticket,
-            ancestors: Vec::new(),
-            stopped: false,
-            run: RunEndOutcome::Ended,
-        });
+        *job = Some(DirsJob::new(edits, ticket));
         advance(job, DirsMsg::Fenced, cx);
         return;
     };
-    *job = Some(DirsJob {
-        step: Step::Fencing,
-        edits,
-        ticket,
-        ancestors: Vec::new(),
-        stopped: false,
-        run: RunEndOutcome::Ended,
-    });
+    *job = Some(DirsJob::new(edits, ticket));
     spawn_step(cx.tx, STEP_FENCE, async move {
         fence.await;
         DirsMsg::Fenced
@@ -226,16 +238,26 @@ pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) 
         DirsMsg::StepLost { step: STEP_LOAD } => cx.app.dirs_loaded(DirsSnapshot::default()),
         DirsMsg::StepLost { step } => {
             // The lost step is replaced by an empty answer, so the job still reaches the hub change and the guard.
+            // A lost revoke is an error, never a success: it may have left a grant live (ID25).
+            let lost = RevokeReport {
+                errors: 1,
+                ..RevokeReport::default()
+            };
             let stand_in = match step {
-                STEP_FENCE => DirsMsg::Fenced,
+                STEP_FENCE => {
+                    if let Some(state) = job.as_mut() {
+                        state.errors += 1;
+                    }
+                    DirsMsg::Fenced
+                }
                 STEP_REVOKE_1 => DirsMsg::Revoked {
                     round: 1,
-                    report: RevokeReport::default(),
+                    report: lost,
                 },
                 STEP_RUN_END => DirsMsg::RunEnded(RunEndOutcome::Aborted),
                 STEP_REVOKE_2 => DirsMsg::Revoked {
                     round: 2,
-                    report: RevokeReport::default(),
+                    report: lost,
                 },
                 STEP_APPLY => DirsMsg::Applied(ApplyResult::failed(StoreError::Io)),
                 _ => return,
@@ -246,14 +268,19 @@ pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) 
     }
 }
 
-/// The revoke futures of every conversation, awaited in order into one report.
+/// The revoke futures of every conversation, awaited in order into one report. Each runs as a task of its own,
+/// so one that panics is an error and the others still run (ID25).
 async fn revoke_all(futures: Vec<RevokeFuture>, round: u8) -> DirsMsg {
     let mut report = RevokeReport::default();
     for fut in futures {
-        let one = fut.await;
-        report.revoked += one.revoked;
-        report.errors += one.errors;
-        report.ancestors.extend(one.ancestors);
+        match tokio::spawn(fut).await {
+            Ok(one) => {
+                report.revoked += one.revoked;
+                report.errors += one.errors;
+                report.ancestors.extend(one.ancestors);
+            }
+            Err(_) => report.errors += 1,
+        }
     }
     DirsMsg::Revoked { round, report }
 }
@@ -286,6 +313,7 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
             spawn_step(cx.tx, STEP_REVOKE_1, revoke_all(futures, 1));
         }
         (Step::Revoking1, DirsMsg::Revoked { round: 1, report }) => {
+            state.errors += report.errors;
             state.ancestors.extend(report.ancestors);
             // every conversation's latest run, collected before the running turn is stopped (PS-H2)
             let ends: Vec<RunEnd> = cx
@@ -308,6 +336,8 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
             spawn_step(cx.tx, STEP_REVOKE_2, revoke_all(futures, 2));
         }
         (Step::Revoking2, DirsMsg::Revoked { round: 2, report }) => {
+            state.errors += report.errors;
+            state.round2_errors += report.errors;
             state.ancestors.extend(report.ancestors);
             let apply = cx.backend.apply_dirs(&state.ticket, &state.edits);
             state.step = Step::Applying;
@@ -324,9 +354,17 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
                 stopped: state.stopped,
                 run: state.run,
             };
+            let unrevoked = state.round2_errors > 0;
             // dropping the job drops the ticket, which clears the applying flag
             *job = None;
-            cx.app.dirs_applied(copy::applied_note(&note));
+            let mut text = copy::applied_note(&note);
+            if unrevoked {
+                // Fail closed: a grant may still be live, so no conversation starts another turn until /new.
+                cx.refused.extend(cx.conversations.keys().cloned());
+                text.push(' ');
+                text.push_str(NOTE_REVOKE_FAILED);
+            }
+            cx.app.dirs_applied(text);
         }
         // a message for a step the job is no longer in
         _ => {}

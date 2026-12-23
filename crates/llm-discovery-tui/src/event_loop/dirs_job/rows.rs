@@ -1,6 +1,7 @@
 //! Rows of the `/dirs` job and of the wrappers around the run (I1): the order of the steps, the bound on a run
 //! that will not end, a lost step, and the one way a run ends.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,6 +100,8 @@ struct Conv {
     log: Log,
     /// The grants this conversation holds; a revoke reads them when it is first polled.
     held: Arc<Mutex<Vec<AncestorGrant>>>,
+    /// The revoke future panics when first polled.
+    panics: bool,
     end: Option<RunEnd>,
     books: Arc<AtomicUsize>,
     answers: Arc<AtomicUsize>,
@@ -110,6 +113,7 @@ impl Conv {
             name,
             log: Arc::clone(log),
             held: Arc::default(),
+            panics: false,
             end: None,
             books: Arc::default(),
             answers: Arc::default(),
@@ -140,8 +144,10 @@ impl Conversation for Conv {
         let log = Arc::clone(&self.log);
         let held = Arc::clone(&self.held);
         let name = self.name;
+        let panics = self.panics;
         Box::pin(async move {
             note(&log, format!("revoke:{name}"));
+            assert!(!panics, "the revoke of {name} panics");
             let ancestors = held.lock().expect("held").clone();
             RevokeReport {
                 revoked: ancestors.len(),
@@ -167,6 +173,7 @@ struct Rig {
     tx: mpsc::Sender<DirsMsg>,
     rx: mpsc::Receiver<DirsMsg>,
     job: Option<DirsJob>,
+    refused: HashSet<(String, String)>,
     log: Log,
 }
 
@@ -187,6 +194,7 @@ impl Rig {
             tx,
             rx,
             job: None,
+            refused: HashSet::new(),
             log,
         }
     }
@@ -208,9 +216,11 @@ impl Rig {
             chat_run,
             tx,
             job,
+            refused,
             ..
         } = self;
         let mut cx = Ctx {
+            refused,
             app,
             backend,
             conversations,
@@ -228,9 +238,11 @@ impl Rig {
             chat_run,
             tx,
             job,
+            refused,
             ..
         } = self;
         let mut cx = Ctx {
+            refused,
             app,
             backend,
             conversations,
@@ -506,6 +518,62 @@ async fn end_run_closes_the_book_of_the_runs_conversation() {
         end_run(&mut rig.app, &mut rig.chat_run, &mut rig.conversations, how);
         assert_eq!(books.load(Ordering::SeqCst), 1);
     }
+}
+
+/// ID25: a revoke step lost in round 2 stands in as an error, not a success: the note says so and every
+/// conversation takes no more turns until `/new`.
+#[tokio::test]
+async fn id25_a_lost_round_two_step_is_an_error_and_refuses_the_conversations() {
+    let mut rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    rig.add(Conv::new("a", &log));
+    rig.begin();
+    for _ in 0..3 {
+        let msg = rig.rx.recv().await.expect("a step");
+        rig.deliver(msg);
+    }
+    // the second revoke is now running; its task is lost
+    rig.deliver(DirsMsg::StepLost {
+        step: STEP_REVOKE_2,
+    });
+    rig.pump().await;
+    assert!(
+        rig.refused.contains(&("a".to_owned(), "model".to_owned())),
+        "a lost revoke may have left a grant live"
+    );
+    assert!(!rig.applying());
+}
+
+/// ID25: a clean apply refuses nothing.
+#[tokio::test]
+async fn id25_a_clean_apply_refuses_nothing() {
+    let mut rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    rig.add(Conv::new("a", &log));
+    rig.begin();
+    rig.pump().await;
+    assert!(rig.refused.is_empty());
+}
+
+/// ID25: a revoke that panics is counted, the other conversations' revokes still run, and the job ends
+/// refusing.
+#[tokio::test]
+async fn id25_a_panicking_revoke_is_counted_and_the_others_still_run() {
+    let log: Log = Log::default();
+    let mut bad = Conv::new("a", &log);
+    bad.panics = true;
+    let good = Conv::new("b", &log);
+    // the panicking one first, so a panic that ended the loop would skip the other
+    let futures = vec![bad.revoke_dir(&[]), good.revoke_dir(&[])];
+    let DirsMsg::Revoked { round, report } = revoke_all(futures, 2).await else {
+        panic!("a revoke report");
+    };
+    assert_eq!(round, 2);
+    assert_eq!(report.errors, 1, "the panic is one error");
+    assert!(
+        lines(&log).contains(&"revoke:b".to_owned()),
+        "b was still revoked"
+    );
 }
 
 /// B2 review L12: an answer the app no longer holds answers nothing.

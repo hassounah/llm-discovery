@@ -1,7 +1,7 @@
 //! The one `select!` loop (TRD 3.7.5): terminal events, the bounded `AppMsg` channel and a 33 ms
 //! tick. The screen is redrawn on a tick, and only when the state is dirty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::Instant;
 
@@ -172,6 +172,10 @@ fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations
     }
 }
 
+/// What a refused chat says when the user sends again. STUB(0009): move to copy.rs at B4.
+const REFUSED_AFTER_FOLDER_CHANGE: &str =
+    "a folder change could not be applied; start a new chat with /new";
+
 /// Starts the turn the chat state has asked for: the last message, sent again when `retry`. The old
 /// turn, if any, stops first.
 fn start_turn(
@@ -180,6 +184,7 @@ fn start_turn(
     tx: &mpsc::Sender<ChatEnvelope>,
     run: &mut Option<ChatRun>,
     conversations: &mut Conversations,
+    refused: &HashSet<(String, String)>,
     retry: bool,
 ) {
     end_run(app, run, conversations, Stop::Stop);
@@ -189,6 +194,10 @@ fn start_turn(
     ) else {
         return;
     };
+    if refused.contains(&id) {
+        app.chat_start_failed(REFUSED_AFTER_FOLDER_CHANGE);
+        return;
+    }
     if !conversations.contains_key(&id) {
         open_chat(app, hooks, conversations);
     }
@@ -294,6 +303,8 @@ where
     let (chat_tx, mut chat_rx) = mpsc::channel(CHAT_CHANNEL_CAPACITY);
     let (dirs_tx, mut dirs_rx) = mpsc::channel::<DirsMsg>(DIRS_CHANNEL_CAPACITY);
     let mut dirs_job: Option<dirs_job::DirsJob> = None;
+    // Conversations that take no more turns until `/new`, after a revoke failed (ID25).
+    let mut refused: HashSet<(String, String)> = HashSet::new();
     let mut chat_run: Option<ChatRun> = None;
     let mut conversations = Conversations::new();
     let mut handle: Option<ScanHandle> = None;
@@ -302,6 +313,7 @@ where
     macro_rules! dirs_cx {
         () => {
             dirs_job::Ctx {
+                refused: &mut refused,
                 app: &mut *app,
                 backend: hooks.chat(),
                 conversations: &mut conversations,
@@ -333,6 +345,7 @@ where
                             &chat_tx,
                             &mut chat_run,
                             &mut conversations,
+                            &refused,
                             effect == Effect::RetryChat,
                         );
                     }
@@ -341,11 +354,12 @@ where
                     }
                     Effect::ClearChat => {
                         end_run(app, &mut chat_run, &mut conversations, Stop::Abort);
-                        if let Some(conversation) = app
-                            .chat_key()
-                            .and_then(|id| conversations.get_mut(id))
-                        {
-                            conversation.clear();
+                        if let Some(id) = app.chat_key() {
+                            // a fresh conversation takes turns again (ID25)
+                            refused.remove(id);
+                            if let Some(conversation) = conversations.get_mut(id) {
+                                conversation.clear();
+                            }
                         }
                     }
                     Effect::ToggleReasoning => {}
@@ -1028,6 +1042,38 @@ mod chat_tests {
             1,
             "the task is gone"
         );
+    }
+
+    /// ID25: a conversation whose revoke failed takes no new turn, and a send says why.
+    #[tokio::test]
+    async fn a_refused_conversation_starts_no_turn() {
+        let mut keys = open_and_send();
+        keys.push(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let mut hooks = ChatHooks(Scripted::new());
+        let mut app = play_with(&mut hooks, keys).await;
+        let counts = Arc::clone(&hooks.0.0);
+        assert_eq!(counts.starts.load(Ordering::SeqCst), 1);
+        let key = app.chat_key().cloned().expect("a chat key");
+        let (tx, _rx) = mpsc::channel(8);
+        let mut run = None;
+        let mut conversations = Conversations::new();
+        let refused: HashSet<(String, String)> = std::iter::once(key).collect();
+        start_turn(
+            &mut app,
+            &hooks,
+            &tx,
+            &mut run,
+            &mut conversations,
+            &refused,
+            false,
+        );
+        assert!(run.is_none());
+        assert_eq!(
+            counts.starts.load(Ordering::SeqCst),
+            1,
+            "no second turn started"
+        );
+        assert!(conversations.is_empty(), "no conversation was even opened");
     }
 
     #[tokio::test]
