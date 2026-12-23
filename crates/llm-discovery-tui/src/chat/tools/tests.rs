@@ -956,6 +956,31 @@ mod rows {
         assert_eq!(status("docs"), Some(RowStatus::Missing));
     }
 
+    /// ID20: a folder swapped for a link to an ineligible folder between the gate and the sandbox loop is never
+    /// added; its row is changed, and the other folder stays.
+    #[test]
+    fn a2_build_swap_after_gate_is_never_added() {
+        let rig = Rig::new();
+        let input = rig.input_with(&["work", "docs"], &[]);
+        let (docs, home) = (rig.p("docs"), rig.p("home"));
+        BEFORE_SANDBOX.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                fs::remove_dir_all(&docs).unwrap();
+                symlink(&home, &docs).unwrap();
+            }));
+        });
+        let hub = ToolsHub::build(input).expect("tools stay on");
+        assert_eq!(
+            entries_of(&hub),
+            vec![(rig.p("work"), Access::ReadWrite)],
+            "the link target must not be allowed"
+        );
+        let rows = hub.rows();
+        let status = |p: &str| rows.iter().find(|r| r.path == rig.p(p)).map(|r| r.status);
+        assert_eq!(status("docs"), Some(RowStatus::Changed));
+        assert_eq!(status("work"), Some(RowStatus::Active));
+    }
+
     /// T28c (ID14): a tail that is refused, entered after the pool has shut down, does not deadlock on the op lock
     /// and leaves the previous row.
     #[test]

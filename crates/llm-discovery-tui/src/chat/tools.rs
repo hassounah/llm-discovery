@@ -446,9 +446,15 @@ impl ToolsHub {
                 status,
             });
         };
+        // the folders that passed the gate: the sandbox gets these exact values, never a second resolution
+        let mut gated: HashMap<PathBuf, CanonicalDir> = HashMap::new();
         for (path, mode) in &cli.rows {
             let status = match CanonicalDir::new(path) {
-                Ok(dir) if wide_grant_refusal(&gate, dir.path()).is_none() => RowStatus::Active,
+                Ok(dir) if dir.path() != path.as_path() => RowStatus::Changed,
+                Ok(dir) if wide_grant_refusal(&gate, dir.path()).is_none() => {
+                    gated.insert(path.clone(), dir);
+                    RowStatus::Active
+                }
                 Ok(_) => RowStatus::Refused,
                 Err(_) => RowStatus::Missing,
             };
@@ -457,7 +463,9 @@ impl ToolsHub {
         for (entry, state) in &saved {
             let (path, status) = match state {
                 RowState::Active(p) => match CanonicalDir::new(p) {
+                    Ok(dir) if dir.path() != p.as_path() => (p.clone(), RowStatus::Changed),
                     Ok(dir) if wide_grant_refusal(&gate, dir.path()).is_none() => {
+                        gated.insert(p.clone(), dir);
                         (p.clone(), RowStatus::Active)
                     }
                     _ => (p.clone(), RowStatus::Refused),
@@ -488,15 +496,19 @@ impl ToolsHub {
         run_before_sandbox();
         let mut sandbox = validation_sandbox(anchor.clone(), home, config_dir, cache_dir).ok()?;
         for row in rows.iter_mut().filter(|r| r.status == RowStatus::Active) {
-            // a folder that vanished since the gate is skipped and shown as missing; the rest stay on
-            let next = CanonicalDir::new(&row.path).ok().and_then(|dir| {
-                sandbox
-                    .with_entry(AllowedEntry::new(dir, access_of(row.mode)))
-                    .ok()
-            });
-            match next {
-                Some(built) => sandbox = built,
-                None => row.status = RowStatus::Missing,
+            // The folder that passed the gate is the one added, and only while the path still resolves to it: a
+            // folder swapped for a link since the gate is never added (ID20). One that vanished is skipped and
+            // shown as missing; the rest stay on.
+            let verdict = match (gated.get(&row.path), CanonicalDir::new(&row.path)) {
+                (Some(gate_dir), Ok(now)) if now == *gate_dir => sandbox
+                    .with_entry(AllowedEntry::new(gate_dir.clone(), access_of(row.mode)))
+                    .map_err(|_| RowStatus::Missing),
+                (_, Ok(_)) => Err(RowStatus::Changed),
+                (_, Err(_)) => Err(RowStatus::Missing),
+            };
+            match verdict {
+                Ok(built) => sandbox = built,
+                Err(status) => row.status = status,
             }
         }
         let access = FsAccess::new(sandbox).with_anchor_asks(true);
