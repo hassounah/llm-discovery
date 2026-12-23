@@ -1033,6 +1033,36 @@ async fn g3b_a_later_successful_apply_clears_the_flag() {
     assert_eq!(asks(&events).len(), 1, "{events:?}");
 }
 
+/// G3c: a lost apply for folder A (and its retry) stays pending. A later apply that edits only folder B carries A's
+/// removal out too, so A is not live when turns resume.
+#[tokio::test]
+async fn g3c_a_later_apply_for_another_folder_still_removes_the_lost_one() {
+    let world = World::new();
+    let hub = world.hub_allowing(&["docs", "proj"]);
+    let mock = mock_of(vec![read("c1", &world.p("docs/a.md").to_string_lossy())]);
+    let backend = backend_over(&mock, Some(&hub));
+    let open = backend.open(&tools_record(), None);
+    hub.lose_live_part(2);
+    let (_, lost) = apply_through(&backend, &[&*open], &remove_docs(&world)).await;
+    assert!(lost.outcome_unknown, "{lost:?}");
+    assert!(hub.live_unconfirmed());
+    let edit_b = [DirEdit {
+        path: world.p("proj"),
+        change: DirChange::Remove,
+    }];
+    let (_, result) = apply_through(&backend, &[&*open], &edit_b).await;
+    assert!(!result.outcome_unknown, "{result:?}");
+    assert_eq!(
+        result.removed.len(),
+        2,
+        "A and B are both removed: {result:?}"
+    );
+    assert!(!hub.live_unconfirmed());
+    let mut fresh = backend.open(&tools_record(), None);
+    let events = turn(&mut fresh, "again", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "A is not live: {events:?}");
+}
+
 /// L03b: an Always write, then `m` to read and `s`: the next write asks.
 #[tokio::test]
 async fn l03b_a_downgrade_makes_the_next_write_ask() {

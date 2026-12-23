@@ -260,9 +260,10 @@ pub struct ToolsHub {
     epoch: AtomicU64,
     state: Mutex<HubState>,
     applying: Arc<AtomicBool>,
-    /// Set when an apply step starts, cleared when its live part has run (G3b). Set at rest means a lost step:
-    /// no conversation gets turns with file tools until a later apply confirms the live part, or a restart.
-    unconfirmed: AtomicBool,
+    /// The edits of applies whose live part is not confirmed (G3b, G3c): added when an apply step starts, emptied
+    /// when a live part has carried out all of them. Not empty at rest means a lost step: no conversation gets
+    /// turns with file tools until an apply carries them out, or a restart. A short lock, never held across I/O.
+    pending: Mutex<Vec<DirEdit>>,
     /// How many times the live part of an apply panics, after its change and before it is confirmed.
     #[cfg(test)]
     live_panics: std::sync::atomic::AtomicUsize,
@@ -544,7 +545,7 @@ impl ToolsHub {
                 notes,
             }),
             applying: Arc::new(AtomicBool::new(false)),
-            unconfirmed: AtomicBool::new(false),
+            pending: Mutex::new(Vec::new()),
             #[cfg(test)]
             live_panics: std::sync::atomic::AtomicUsize::new(0),
             first_run: AtomicBool::new(false),
@@ -672,6 +673,9 @@ impl ToolsHub {
     pub fn apply_blocking(&self, edits: &[DirEdit]) -> ApplyResult {
         // the op lock stays held across the store ops, as before
         let mut state = locked(&self.state);
+        // an earlier lost apply's edits are carried out too, store ops included (G3c)
+        let edits = self.effective_edits(edits);
+        let edits = edits.as_slice();
         let live = self.apply_live(&mut state, edits);
         let LiveApply {
             removed,
@@ -743,13 +747,20 @@ impl ToolsHub {
     /// restarts (G3b).
     #[must_use]
     pub fn live_unconfirmed(&self) -> bool {
-        self.unconfirmed.load(Ordering::Acquire)
+        !locked(&self.pending).is_empty()
     }
 
-    /// Marks the live part of an apply as not confirmed. Set when the apply step starts, cleared when its live
-    /// part has run, so a step that is lost in between leaves it set.
-    pub fn mark_live_unconfirmed(&self) {
-        self.unconfirmed.store(true, Ordering::Release);
+    /// Records the edits of an apply whose live part is not confirmed. Called when the apply step starts; the
+    /// live part empties the list when it has run, so a step that is lost in between leaves its edits here, and
+    /// every later apply carries them out too (G3c). An edit for a path that is already pending replaces it.
+    pub fn mark_live_unconfirmed(&self, edits: &[DirEdit]) {
+        let mut pending = locked(&self.pending);
+        *pending = merged_edits(&pending, edits);
+    }
+
+    /// The edits to carry out now: the unconfirmed ones first, then `edits`; the newer one wins for a path.
+    fn effective_edits(&self, edits: &[DirEdit]) -> Vec<DirEdit> {
+        merged_edits(&locked(&self.pending), edits)
     }
 
     /// The retry after a lost apply step (G3b): the live part again, with no store I/O (removing an entry and
@@ -758,6 +769,8 @@ impl ToolsHub {
     /// Blocking: call it only inside `spawn_blocking`.
     #[must_use]
     pub fn retry_apply(&self, edits: &[DirEdit]) -> ApplyResult {
+        let edits = self.effective_edits(edits);
+        let edits = edits.as_slice();
         let live = self.apply_live(&mut locked(&self.state), edits);
         let mut store_failed = live.store_failed;
         for edit in edits {
@@ -776,8 +789,8 @@ impl ToolsHub {
         }
     }
 
-    /// The live part of an apply, under the op lock and with no store I/O. It clears `unconfirmed` when it is
-    /// done. Idempotent.
+    /// The live part of an apply, under the op lock and with no store I/O. `edits` must be the effective list
+    /// (the pending edits and the new ones). It empties the pending list when all of them are done. Idempotent.
     fn apply_live(&self, state: &mut HubState, edits: &[DirEdit]) -> LiveApply {
         let mut removed = Vec::new();
         let mut downgraded = Vec::new();
@@ -843,7 +856,8 @@ impl ToolsHub {
             panic!("test: the live part was lost after its change"); // copy-exempt
         }
         // the live part is done: a removal holds for this run
-        self.unconfirmed.store(false, Ordering::Release);
+        // every pending edit was in `edits`: all are done
+        locked(&self.pending).clear();
         LiveApply {
             removed,
             downgraded,
@@ -1109,6 +1123,16 @@ impl ToolsHub {
             ));
         }
     }
+}
+
+/// `older` then `newer`, one edit per path: the newer one wins.
+fn merged_edits(older: &[DirEdit], newer: &[DirEdit]) -> Vec<DirEdit> {
+    older
+        .iter()
+        .filter(|old| !newer.iter().any(|new| new.path == old.path))
+        .chain(newer)
+        .cloned()
+        .collect()
 }
 
 /// What the live part of an apply did, before any store op.

@@ -315,7 +315,7 @@ impl ChatBackend for AgentBackend {
         Box::pin(async move {
             // set now, cleared by the live part: a step lost anywhere in between leaves it set, and `start` then
             // gives no conversation a turn with file tools (G3b)
-            hub.mark_live_unconfirmed();
+            hub.mark_live_unconfirmed(&edits);
             let first = {
                 let hub = Arc::clone(&hub);
                 let edits = edits.clone();
