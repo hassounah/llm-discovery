@@ -16,8 +16,19 @@ pub const CONTROL_MARK: char = '·';
 
 /// Text that is safe to draw: no control, format, zero-width or line-separator characters, except the
 /// `\n` and `\t` that [`SafeText::multiline`] keeps.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Two texts are equal when their characters are: the hidden flag describes how the text was made, not what it
+/// says.
+#[derive(Debug, Clone, Default)]
 pub struct SafeText(String, bool);
+
+impl PartialEq for SafeText {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for SafeText {}
 
 impl SafeText {
     /// Model text, reasoning and tool arguments. Each `Cc` character (ESC, BEL, CR, C1 controls) becomes
@@ -37,7 +48,8 @@ impl SafeText {
                 }
             })
             .collect();
-        Self(sanitize_multiline(&marked).into_owned(), false)
+        let hid = raw.chars().any(|c| hides(c, true));
+        Self(sanitize_multiline(&marked).into_owned(), hid)
     }
 
     /// One line: tool names, `FinishReason::Other`, error text, provider ids. Every `Cc` character,
@@ -49,7 +61,8 @@ impl SafeText {
             .chars()
             .map(|c| if c.is_control() { CONTROL_MARK } else { c })
             .collect();
-        Self(sanitize_display(&marked).into_owned(), false)
+        let hid = raw.chars().any(|c| hides(c, false));
+        Self(sanitize_display(&marked).into_owned(), hid)
     }
 
     /// A path or a folder name, drawn on one line. Every character that [`sanitize_display`] would strip or
@@ -59,16 +72,9 @@ impl SafeText {
     #[must_use]
     pub fn path(raw: &str) -> Self {
         let mut out = String::with_capacity(raw.len());
-        let mut one = [0_u8; 4];
         let mut escaped = false;
         for c in raw.chars() {
-            let shown: &str = c.encode_utf8(&mut one);
-            // A variation selector or a joiner changes how wide the characters before it are drawn, after
-            // they were measured, so it is shown like any other hidden character (ID23).
-            if c.is_control()
-                || sanitize_display(shown).is_empty()
-                || matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
-            {
+            if hides(c, false) {
                 out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
                 escaped = true;
             } else {
@@ -78,8 +84,10 @@ impl SafeText {
         Self(out, escaped)
     }
 
-    /// Whether [`SafeText::path`] showed a character as `⟨U+XXXX⟩`. A structured flag, so a caller does not
-    /// have to look for the marker in the text, which a name can also contain literally.
+    /// Whether the text hid something: [`SafeText::path`] showed a character as `⟨U+XXXX⟩`, or `line` or
+    /// `multiline` replaced a control character or dropped a format, zero-width or joiner character. A
+    /// structured flag, so a caller does not have to look for the marker in the text, which a name can also
+    /// contain literally.
     #[allow(dead_code)] // STUB(0009): used in B3 (ui/approval.rs hidden())
     #[must_use]
     pub const fn has_hidden(&self) -> bool {
@@ -121,6 +129,20 @@ impl SafeText {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+}
+
+/// Whether sanitizing `c` hides it: a control character (`\n` and `\t` stay when `keep_lines`), or one the
+/// display sanitizer would drop (format, zero-width, bidi), or a joiner or variation selector, which changes
+/// how wide the characters before it are drawn after they were measured (ID23).
+fn hides(c: char, keep_lines: bool) -> bool {
+    if keep_lines && (c == '\n' || c == '\t') {
+        return false;
+    }
+    let mut one = [0_u8; 4];
+    let shown: &str = c.encode_utf8(&mut one);
+    c.is_control()
+        || sanitize_display(shown).is_empty()
+        || matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// How a turn ended, as a backend words it (§3.8). The strings are already the TUI's own wording, but
@@ -812,7 +834,20 @@ mod tests {
         assert!(!SafeText::path("plain/dir").has_hidden());
         let literal = SafeText::path("⟨U+200B⟩");
         assert!(!literal.has_hidden(), "typed text is not an escape");
-        assert!(!SafeText::line("a\u{200b}b").has_hidden());
+        // every escape sets it, in line text and multiline text too: arguments are drawn from those
+        assert!(SafeText::line("a\u{200b}b").has_hidden());
+        assert!(SafeText::line("a\u{202e}b").has_hidden(), "a bidi override");
+        assert!(
+            SafeText::line(&format!("a{ESC}b")).has_hidden(),
+            "a control"
+        );
+        assert!(SafeText::multiline(&format!("a{ESC}b")).has_hidden());
+        assert!(SafeText::multiline("a\u{202e}b").has_hidden());
+        assert!(!SafeText::line("plain text").has_hidden());
+        assert!(
+            !SafeText::multiline("two\nlines\tand a tab").has_hidden(),
+            "newline and tab are kept, not hidden"
+        );
         let mut joined = SafeText::path("ok");
         joined.push(&SafeText::path("a\u{200b}"));
         assert!(joined.has_hidden(), "pushing keeps the flag");
