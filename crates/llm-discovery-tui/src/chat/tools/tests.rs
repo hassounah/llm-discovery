@@ -794,10 +794,10 @@ mod rows {
         );
     }
 
-    /// T23 (ID14): a save on a folder that already has a saved row, undone after `/dirs` took access away, does
+    /// T27 (ID14; the plan's T23 is A3's first-run row, so the sink rows are T27 and T28): a save on a folder that already has a saved row, undone after `/dirs` took access away, does
     /// not bring back what `/dirs` removed or lowered.
     #[tokio::test]
-    async fn t23_compensate_respects_removal_and_downgrade() {
+    async fn t27_compensate_respects_removal_and_downgrade() {
         for (change, previous, expected) in [
             (DirChange::Remove, "read", None),
             (
@@ -829,10 +829,10 @@ mod rows {
         }
     }
 
-    /// T24 (ID14): a save dropped after the row was written leaves the previous row: dropped inside the blocking
+    /// T28 (ID14): a save dropped after the row was written leaves the previous row: dropped inside the blocking
     /// step (the abandon flag is set after the write), and dropped between the blocking step and the tail.
     #[tokio::test]
-    async fn t24_a_drop_after_the_write_puts_the_row_back() {
+    async fn t28_a_drop_after_the_write_puts_the_row_back() {
         let work_row = |rig: &Rig, mode: &str| {
             vec![(rig.p("work").to_str().unwrap().to_owned(), mode.to_owned())]
         };
