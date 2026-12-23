@@ -598,16 +598,18 @@ mod tests {
             if !providers_on {
                 app.select_providers(&[]);
             }
-            run(
+            let looped = run(
                 &mut terminal,
                 &mut app,
                 Styles::new(ColorMode::Plain),
                 feed(rx),
                 &mut starter,
                 true,
-            )
-            .await
-            .expect("run");
+            );
+            tokio::time::timeout(Duration::from_secs(30), looped)
+                .await
+                .expect("the loop ended within 30 s")
+                .expect("run");
             assert_eq!(started.load(Ordering::SeqCst), want_started);
             assert_eq!(app.scanning(), want_started);
             if !want_started {
@@ -727,7 +729,7 @@ mod tests {
         // Nothing selected: refused with a toast, and the hook is not called.
         let mut hooks = Recorder::default();
         let mut starter = no_scan();
-        run_with(
+        let looped = run_with(
             &mut terminal,
             &mut app,
             Styles::new(ColorMode::Plain),
@@ -735,9 +737,11 @@ mod tests {
             &mut starter,
             &mut hooks,
             false,
-        )
-        .await
-        .expect("run");
+        );
+        tokio::time::timeout(Duration::from_secs(30), looped)
+            .await
+            .expect("the loop ended within 30 s")
+            .expect("run");
         driver.await.expect("driver");
         assert!(hooks.copied.is_empty());
         assert_eq!(app.status.as_deref(), Some(crate::view::COPY_NOTHING));
@@ -764,7 +768,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(key('c')).expect("send");
         tx.send(key('q')).expect("send");
-        run_with(
+        let looped = run_with(
             &mut terminal,
             &mut app,
             Styles::new(ColorMode::Plain),
@@ -772,9 +776,11 @@ mod tests {
             &mut starter,
             &mut hooks,
             false,
-        )
-        .await
-        .expect("run");
+        );
+        tokio::time::timeout(Duration::from_secs(30), looped)
+            .await
+            .expect("the loop ended within 30 s")
+            .expect("run");
         assert_eq!(hooks.copied, ["llama3"]);
         assert_eq!(
             app.status.as_deref(),
@@ -815,7 +821,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
         let mut app = App::new(100, 30);
         let mut hooks = Recorder::default();
-        run_with(
+        let looped = run_with(
             &mut terminal,
             &mut app,
             Styles::new(ColorMode::Plain),
@@ -823,9 +829,11 @@ mod tests {
             &mut starter,
             &mut hooks,
             false,
-        )
-        .await
-        .expect("run");
+        );
+        tokio::time::timeout(Duration::from_secs(30), looped)
+            .await
+            .expect("the loop ended within 30 s")
+            .expect("run");
         driver.await.expect("driver");
         assert_eq!(hooks.ended, 1);
     }
@@ -845,16 +853,18 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
         let mut app = App::new(100, 30);
-        run(
+        let looped = run(
             &mut terminal,
             &mut app,
             Styles::new(ColorMode::Plain),
             feed(rx),
             &mut starter,
             false,
-        )
-        .await
-        .expect("run");
+        );
+        tokio::time::timeout(Duration::from_secs(30), looped)
+            .await
+            .expect("the loop ended within 30 s")
+            .expect("run");
         assert!(cancelled.load(Ordering::SeqCst));
     }
 }
@@ -1022,7 +1032,7 @@ mod chat_tests {
                 message: "not wired".to_owned(),
             })
         };
-        run_with(
+        let looped = run_with(
             &mut terminal,
             &mut app,
             Styles::new(ColorMode::Plain),
@@ -1032,9 +1042,12 @@ mod chat_tests {
             &mut starter,
             hooks,
             false,
-        )
-        .await
-        .expect("run");
+        );
+        // a deadlock fails here, by name, and does not hang the whole run
+        tokio::time::timeout(Duration::from_secs(30), looped)
+            .await
+            .expect("the loop ended within 30 s")
+            .expect("run");
         driver.abort();
         tokio::time::sleep(Duration::from_millis(50)).await;
         app
@@ -1164,7 +1177,7 @@ mod chat_tests {
                 message: "not wired".to_owned(),
             })
         };
-        run(
+        let looped = run(
             &mut terminal,
             &mut app,
             Styles::new(ColorMode::Plain),
@@ -1173,9 +1186,11 @@ mod chat_tests {
             })),
             &mut starter,
             false,
-        )
-        .await
-        .expect("run");
+        );
+        tokio::time::timeout(Duration::from_secs(30), looped)
+            .await
+            .expect("the loop ended within 30 s")
+            .expect("run");
         // an answered prompt is gone from the next draw, so the approve footer still being on the last screen
         // shows that the key answered nothing
         let last = screen.lock().expect("lock").clone();
@@ -1504,7 +1519,8 @@ mod chat_tests {
                 message: "not wired".to_owned(),
             })
         };
-        run_with(
+        let mut hooks = NoChatHooks;
+        let looped = run_with(
             &mut terminal,
             &mut app,
             Styles::new(ColorMode::Plain),
@@ -1512,11 +1528,13 @@ mod chat_tests {
                 rx.recv().await.map(|e| (Ok(e), rx))
             })),
             &mut starter,
-            &mut NoChatHooks,
+            &mut hooks,
             false,
-        )
-        .await
-        .expect("run");
+        );
+        tokio::time::timeout(Duration::from_secs(30), looped)
+            .await
+            .expect("the loop ended within 30 s")
+            .expect("run");
         assert!(app.chat.is_none(), "no pane opened");
         assert!(app.chat_model.is_none());
         assert_eq!(app.mode, crate::app::InputMode::Normal);

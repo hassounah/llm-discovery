@@ -253,13 +253,18 @@ impl Rig {
         on_msg(job, msg, &mut cx);
     }
 
+    /// The next message, or a failure that names what was awaited, so a lost message cannot hang the run.
+    async fn next(&mut self, what: &str) -> DirsMsg {
+        tokio::time::timeout(Duration::from_secs(30), self.rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no message within 30 s: {what}"))
+            .unwrap_or_else(|| panic!("the channel closed: {what}"))
+    }
+
     /// Plays the dirs arm until the job is done.
     async fn pump(&mut self) {
         while self.job.is_some() {
-            let msg = tokio::time::timeout(Duration::from_secs(120), self.rx.recv())
-                .await
-                .expect("a message in time")
-                .expect("the channel is open");
+            let msg = self.next("the job is not done").await;
             self.deliver(msg);
         }
     }
@@ -349,7 +354,7 @@ async fn id32_the_apply_is_followed_by_a_reload_of_the_rows() {
     rig.begin();
     rig.pump().await;
     assert!(rig.job.is_none());
-    let msg = rig.rx.recv().await.expect("a message after the apply");
+    let msg = rig.next("the reload after the apply").await;
     assert!(matches!(msg, DirsMsg::Loaded(_)), "{msg:?}");
 }
 
@@ -468,15 +473,15 @@ async fn l03m_the_grants_of_both_rounds_are_kept_once() {
     let held = Arc::clone(&conv.held);
     rig.add(conv);
     rig.begin();
-    let msg = rig.rx.recv().await.expect("fenced");
+    let msg = rig.next("fenced").await;
     rig.deliver(msg);
-    let msg = rig.rx.recv().await.expect("round 1");
+    let msg = rig.next("round 1").await;
     // a grant on another ancestor appears between the two presses
     held.lock().expect("held").push(grant("/"));
     rig.deliver(msg);
-    let msg = rig.rx.recv().await.expect("run ended");
+    let msg = rig.next("run ended").await;
     rig.deliver(msg);
-    let msg = rig.rx.recv().await.expect("round 2");
+    let msg = rig.next("round 2").await;
     rig.deliver(msg);
     let state = rig.job.as_ref().expect("the job waits for the apply");
     assert_eq!(state.ancestors.len(), 3, "round 1 once, round 2 twice");
@@ -574,7 +579,7 @@ async fn id25_a_lost_round_two_step_is_an_error_and_refuses_the_conversations() 
     rig.add(Conv::new("a", &log));
     rig.begin();
     for _ in 0..3 {
-        let msg = rig.rx.recv().await.expect("a step");
+        let msg = rig.next("a step").await;
         rig.deliver(msg);
     }
     // the second revoke is now running; its task is lost
