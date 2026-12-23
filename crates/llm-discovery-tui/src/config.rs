@@ -1035,7 +1035,8 @@ mod rows {
     #[test]
     fn c07_missing_and_changed_rows_are_inactive() {
         let tmp = store_dir();
-        let real = fs::canonicalize(tmp.path()).unwrap();
+        // the plain form: a row is saved as `D:\x`, and `state()` gives that, not the verbatim `\\?\D:\x`
+        let real = without_verbatim(&fs::canonicalize(tmp.path()).unwrap());
         let live = entry(real.to_str().unwrap(), GrantAction::Read);
         assert_eq!(live.state(), RowState::Active(real.clone()));
         let gone = entry(real.join("nope").to_str().unwrap(), GrantAction::Read);
