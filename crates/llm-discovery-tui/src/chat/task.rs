@@ -17,7 +17,7 @@ pub const CONTROL_MARK: char = '·';
 /// Text that is safe to draw: no control, format, zero-width or line-separator characters, except the
 /// `\n` and `\t` that [`SafeText::multiline`] keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SafeText(String);
+pub struct SafeText(String, bool);
 
 impl SafeText {
     /// Model text, reasoning and tool arguments. Each `Cc` character (ESC, BEL, CR, C1 controls) becomes
@@ -37,7 +37,7 @@ impl SafeText {
                 }
             })
             .collect();
-        Self(sanitize_multiline(&marked).into_owned())
+        Self(sanitize_multiline(&marked).into_owned(), false)
     }
 
     /// One line: tool names, `FinishReason::Other`, error text, provider ids. Every `Cc` character,
@@ -49,7 +49,7 @@ impl SafeText {
             .chars()
             .map(|c| if c.is_control() { CONTROL_MARK } else { c })
             .collect();
-        Self(sanitize_display(&marked).into_owned())
+        Self(sanitize_display(&marked).into_owned(), false)
     }
 
     /// A path or a folder name, drawn on one line. Every character that [`sanitize_display`] would strip or
@@ -60,20 +60,35 @@ impl SafeText {
     pub fn path(raw: &str) -> Self {
         let mut out = String::with_capacity(raw.len());
         let mut one = [0_u8; 4];
+        let mut escaped = false;
         for c in raw.chars() {
             let shown: &str = c.encode_utf8(&mut one);
-            if c.is_control() || sanitize_display(shown).is_empty() {
+            // A variation selector or a joiner changes how wide the characters before it are drawn, after
+            // they were measured, so it is shown like any other hidden character (ID23).
+            if c.is_control()
+                || sanitize_display(shown).is_empty()
+                || matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+            {
                 out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+                escaped = true;
             } else {
                 out.push(c);
             }
         }
-        Self(out)
+        Self(out, escaped)
+    }
+
+    /// Whether [`SafeText::path`] showed a character as `⟨U+XXXX⟩`. A structured flag, so a caller does not
+    /// have to look for the marker in the text, which a name can also contain literally.
+    #[must_use]
+    pub const fn has_hidden(&self) -> bool {
+        self.1
     }
 
     /// Appends other safe text. Two safe strings joined are still safe: no character is created.
     pub fn push(&mut self, other: &SafeText) {
         self.0.push_str(&other.0);
+        self.1 |= other.1;
     }
 
     /// Drops text from the front until at most `max` bytes are left, on a character boundary.
@@ -787,5 +802,18 @@ mod tests {
             ChatMsg::Error(_)
         ));
         assert!(out_rx.recv().await.is_none());
+    }
+
+    /// L8: `has_hidden` is set by what `path` escaped, not by the text, which can hold the marker literally.
+    #[test]
+    fn path_sets_has_hidden_only_when_it_escaped_something() {
+        assert!(SafeText::path("a\u{200b}b").has_hidden());
+        assert!(!SafeText::path("plain/dir").has_hidden());
+        let literal = SafeText::path("⟨U+200B⟩");
+        assert!(!literal.has_hidden(), "typed text is not an escape");
+        assert!(!SafeText::line("a\u{200b}b").has_hidden());
+        let mut joined = SafeText::path("ok");
+        joined.push(&SafeText::path("a\u{200b}"));
+        assert!(joined.has_hidden(), "pushing keeps the flag");
     }
 }

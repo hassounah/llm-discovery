@@ -381,11 +381,11 @@ where
                     }
                     Effect::LoadDirs => dirs_job::load(&mut dirs_cx!()),
                     Effect::PreviewDirs => {
-                        // STUB(0009): B4 decides whether the staged edits stay after this call; the loop
-                        // reads them again for the second `s`.
-                        let edits = app.take_dir_edits();
+                        // the first `s` only looks: the staged edits stay until the apply takes them (ID24)
+                        let edits = app.dir_edits().to_vec();
                         let next = dirs_job::preview(&mut dirs_cx!(), &edits);
                         if next == Effect::ApplyDirs {
+                            let edits = app.take_dir_edits();
                             dirs_job::begin(&mut dirs_job, edits, &mut dirs_cx!());
                         }
                     }
