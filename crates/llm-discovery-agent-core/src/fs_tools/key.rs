@@ -1205,11 +1205,11 @@ mod tests {
                         no += 1;
                     }
                 }
-                eprintln!(
-                    "wr01 {name}: {} paths, {yes} eligible, {no} refused",
+                assert!(
+                    yes > 0 && no > 0,
+                    "{name}: {} paths, {yes} eligible, {no} refused",
                     paths.len()
                 );
-                assert!(yes > 0 && no > 0, "{name}: {yes} eligible, {no} refused");
             }
         }
 
