@@ -20,6 +20,8 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,8 +29,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use tempfile::Builder;
 
+#[cfg(all(unix, test))]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 use crate::cache::Platform;
 use crate::chat::StoreError;
@@ -84,13 +88,26 @@ pub enum StoreMode {
 }
 
 /// One saved folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Two entries are equal when their path and mode are: `raw` is only the file's own row, kept so that a
+/// `Restore` can put the row back as it was.
+#[derive(Debug, Clone)]
 pub struct StoredEntry {
     /// The absolute folder, as saved.
     pub path: PathBuf,
     /// What the saved grant allows.
     pub mode: GrantAction,
+    /// The row as the file held it, with its index, when this entry came out of an op's `previous` (M1).
+    pub(crate) raw: Option<(usize, Value)>,
 }
+
+impl PartialEq for StoredEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.mode == other.mode
+    }
+}
+
+impl Eq for StoredEntry {}
 
 /// What a saved row is on disk now, for `/dirs` and the hub (C07).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +198,9 @@ pub struct AllowStore {
     mode: StoreMode,
     #[cfg(test)]
     hooks: Hooks,
+    /// An apply that is set to fail: how many applies are left before it, and with what.
+    #[cfg(test)]
+    fail: Mutex<Option<(usize, StoreError)>>,
 }
 
 // The paths of the rows stay out of any log (D353): only counts are shown.
@@ -298,7 +318,7 @@ fn widest(a: GrantAction, b: GrantAction) -> GrantAction {
 fn parse_entry(value: &Value) -> Option<StoredEntry> {
     let row = value.as_object()?;
     let path = PathBuf::from(row.get("path")?.as_str()?);
-    if !path.is_absolute() || path.as_os_str().len() > MAX_PATH_BYTES {
+    if path_refused(&path).is_some() {
         return None;
     }
     let mode = match row.get("mode")?.as_str()? {
@@ -306,7 +326,16 @@ fn parse_entry(value: &Value) -> Option<StoredEntry> {
         "read_write" => GrantAction::Write,
         _ => return None,
     };
-    Some(StoredEntry { path, mode })
+    Some(StoredEntry {
+        path,
+        mode,
+        raw: None,
+    })
+}
+
+/// `Some` when `path` could not be read back from the file: not absolute, or over [`MAX_PATH_BYTES`] (L3).
+fn path_refused(path: &Path) -> Option<StoreError> {
+    (!path.is_absolute() || path.as_os_str().len() > MAX_PATH_BYTES).then_some(StoreError::Io)
 }
 
 fn new_row(path: &Path, mode: GrantAction, source: &str) -> Result<Value, StoreError> {
@@ -355,14 +384,24 @@ fn check_dir(dir: &Path, euid: u32) -> Result<bool, StoreError> {
     }
 }
 
-/// Opens `path` for reading without following a symlink.
+/// The `open` flags as the `i32` that `custom_flags` takes. A value that does not fit is an error: flags that
+/// were dropped could mean a symlink is followed (L5).
+#[cfg(unix)]
+fn open_flags(bits: u32) -> std::io::Result<i32> {
+    i32::try_from(bits).map_err(|_| std::io::Error::other("open flags do not fit"))
+}
+
+/// Opens `path` without following a symlink and without waiting on a pipe: a FIFO at the store's path would
+/// otherwise block the open before any check runs (L4). The handle is checked as a regular file afterwards.
 fn open_nofollow(path: &Path, write: bool, create: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(write).create(create);
     #[cfg(unix)]
     {
         options.mode(0o600);
-        options.custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0));
+        options.custom_flags(open_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits(),
+        )?);
     }
     #[cfg(not(unix))]
     if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
@@ -399,20 +438,25 @@ fn read_checked(path: &Path, euid: u32) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(Some(bytes))
 }
 
-/// The directory for a write: made at the first write with mode 0700, and checked every time.
+/// The directory for a write: made at the first write and checked every time. Only the leaf is ours, so only
+/// the leaf is made 0700, and it is made so at creation: no chmod runs afterwards, because one would follow a
+/// symlink swapped in after the check (L6). Missing parents get the default mode.
 fn ensure_dir(dir: &Path, euid: u32) -> Result<(), StoreError> {
     if check_dir(dir, euid)? {
         return Ok(());
     }
     #[cfg(unix)]
     {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|_| StoreError::Io)?;
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(|_| StoreError::Io)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            // another copy made it first: the check below decides whether it is safe
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(StoreError::Io),
+        }
         check_dir(dir, euid)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| StoreError::Io)?;
     }
     #[cfg(not(unix))]
     {
@@ -444,6 +488,35 @@ impl AllowStore {
             mode,
             #[cfg(test)]
             hooks: _hooks,
+            #[cfg(test)]
+            fail: Mutex::new(None),
+        }
+    }
+
+    /// Makes the `n`th `apply` from now (1 is the next one) fail with `why`, before it touches anything. For
+    /// the hub's rows, which need one failing op among several (ID17).
+    #[cfg(test)]
+    pub(crate) fn fail_nth_apply(&self, n: usize, why: StoreError) {
+        *self
+            .fail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((n, why));
+    }
+
+    /// Takes one step of the planned failure; `Some` when this apply is the one to fail.
+    #[cfg(test)]
+    fn planned_failure(&self) -> Option<StoreError> {
+        let mut plan = self
+            .fail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match plan.take() {
+            Some((n, why)) if n <= 1 => Some(why),
+            Some((n, why)) => {
+                *plan = Some((n - 1, why));
+                None
+            }
+            None => None,
         }
     }
 
@@ -474,6 +547,10 @@ impl AllowStore {
     ///
     /// A [`StoreError`] when the store is read-only, locked, unsafe or cannot be written.
     pub fn apply(&self, op: StoreOp, abandoned: &AtomicBool) -> Result<Applied, StoreError> {
+        #[cfg(test)]
+        if let Some(why) = self.planned_failure() {
+            return Err(why);
+        }
         if matches!(self.mode, StoreMode::ReadOnly(_)) {
             return Err(StoreError::ReadOnly);
         }
@@ -488,9 +565,22 @@ impl AllowStore {
         let mut doc = match read_checked(&path, euid)? {
             None => Doc::empty(),
             Some(bytes) if bytes.is_empty() => Doc::empty(),
-            Some(bytes) => Doc::parse(&bytes).map_err(|_| StoreError::Corrupt)?,
+            // a file that became a newer version since the load is read-only, like one that was newer at load
+            Some(bytes) => Doc::parse(&bytes).map_err(|why| match why {
+                DocError::Newer => StoreError::ReadOnly,
+                DocError::Corrupt => StoreError::Corrupt,
+            })?,
         };
+        let rows_before = doc.entries.clone();
         let previous = change(&mut doc, op)?;
+        // An op that changes nothing writes nothing (N8). The row is as the caller wants it, so this is
+        // `persisted`: a caller treats `persisted: false` as "abandoned".
+        if doc.entries == rows_before {
+            return Ok(Applied {
+                persisted: true,
+                previous,
+            });
+        }
         let bytes = doc.to_bytes()?;
         // A tempfile is created 0600 and removed when dropped, so a failure leaves nothing behind.
         let mut temp = Builder::new()
@@ -576,6 +666,9 @@ impl AllowStore {
 fn change(doc: &mut Doc, op: StoreOp) -> Result<Option<StoredEntry>, StoreError> {
     match op {
         StoreOp::Upsert { path, mode } => {
+            if let Some(why) = path_refused(&path) {
+                return Err(why);
+            }
             let previous = previous_of(doc, &path);
             let rows = doc.rows_for(&path);
             if rows.is_empty() {
@@ -610,6 +703,9 @@ fn change(doc: &mut Doc, op: StoreOp) -> Result<Option<StoredEntry>, StoreError>
             Ok(previous)
         }
         StoreOp::Restore { path, previous } => {
+            if let Some(why) = previous.as_ref().and_then(|row| path_refused(&row.path)) {
+                return Err(why);
+            }
             let before = previous_of(doc, &path);
             let gone = doc.rows_for(&path);
             let mut at = 0;
@@ -619,15 +715,43 @@ fn change(doc: &mut Doc, op: StoreOp) -> Result<Option<StoredEntry>, StoreError>
                 keep
             });
             if let Some(row) = previous {
-                doc.entries.push(new_row(&row.path, row.mode, "restore")?);
+                match row.raw {
+                    // the row as the file had it, at its place, with the mode the caller wants now (M1)
+                    Some((index, mut value)) => {
+                        if let Value::Object(fields) = &mut value {
+                            fields.insert("mode".to_owned(), json!(mode_str(row.mode)));
+                        }
+                        let index = index.min(doc.entries.len());
+                        doc.entries.insert(index, value);
+                    }
+                    None => doc.entries.push(new_row(&row.path, row.mode, "restore")?),
+                }
             }
             Ok(before)
         }
     }
 }
 
+/// The row for `path` as the file holds it now, read from every row (not only the first 64), so an op on a row
+/// past the cap still has a `previous` to restore (M2). Duplicate rows give the widest mode, as the reader sees
+/// them; the first one is kept whole.
 fn previous_of(doc: &Doc, path: &Path) -> Option<StoredEntry> {
-    doc.valid().into_iter().find(|e| e.path == path)
+    let mut found: Option<StoredEntry> = None;
+    for (index, value) in doc.entries.iter().enumerate() {
+        let Some(entry) = parse_entry(value).filter(|e| e.path == path) else {
+            continue;
+        };
+        match &mut found {
+            Some(first) => first.mode = widest(first.mode, entry.mode),
+            None => {
+                found = Some(StoredEntry {
+                    raw: Some((index, value.clone())),
+                    ..entry
+                });
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -636,6 +760,7 @@ mod rows {
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -661,6 +786,22 @@ mod rows {
 
     fn x(p: &str) -> PathBuf {
         PathBuf::from(p)
+    }
+
+    fn entry(path: &str, mode: GrantAction) -> StoredEntry {
+        StoredEntry {
+            path: x(path),
+            mode,
+            raw: None,
+        }
+    }
+
+    fn apply(store: &AllowStore, op: StoreOp) -> Result<Applied, StoreError> {
+        store.apply(op, &AtomicBool::new(false))
+    }
+
+    fn remove(store: &AllowStore, path: &str) -> Result<Applied, StoreError> {
+        apply(store, StoreOp::Remove { path: x(path) })
     }
 
     fn upsert(store: &AllowStore, path: &str, mode: GrantAction) -> Result<Applied, StoreError> {
@@ -839,13 +980,7 @@ mod rows {
         .to_string();
         write_file(tmp.path(), &text);
         let store = AllowStore::load(tmp.path());
-        assert_eq!(
-            store.entries(),
-            [StoredEntry {
-                path: x("/good"),
-                mode: GrantAction::Write
-            }]
-        );
+        assert_eq!(store.entries(), [entry("/good", GrantAction::Write)]);
         upsert(&store, "/more", GrantAction::Read).unwrap();
         let doc = json_of(tmp.path());
         assert_eq!(doc["entries"].as_array().unwrap().len(), 5);
@@ -857,15 +992,9 @@ mod rows {
     fn c07_missing_and_changed_rows_are_inactive() {
         let tmp = store_dir();
         let real = fs::canonicalize(tmp.path()).unwrap();
-        let live = StoredEntry {
-            path: real.clone(),
-            mode: GrantAction::Read,
-        };
+        let live = entry(real.to_str().unwrap(), GrantAction::Read);
         assert_eq!(live.state(), RowState::Active(real.clone()));
-        let gone = StoredEntry {
-            path: real.join("nope"),
-            mode: GrantAction::Read,
-        };
+        let gone = entry(real.join("nope").to_str().unwrap(), GrantAction::Read);
         assert_eq!(gone.state(), RowState::Missing);
         #[cfg(unix)]
         {
@@ -873,10 +1002,7 @@ mod rows {
             fs::create_dir(&target).unwrap();
             let link = real.join("link");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            let moved = StoredEntry {
-                path: link,
-                mode: GrantAction::Read,
-            };
+            let moved = entry(link.to_str().unwrap(), GrantAction::Read);
             assert_eq!(moved.state(), RowState::Changed);
         }
     }
@@ -948,13 +1074,7 @@ mod rows {
             )
             .unwrap();
         assert!(!done.persisted);
-        assert_eq!(
-            done.previous,
-            Some(StoredEntry {
-                path: x("/a"),
-                mode: GrantAction::Read
-            })
-        );
+        assert_eq!(done.previous, Some(entry("/a", GrantAction::Read)));
         assert_eq!(
             seen.load(Ordering::SeqCst),
             1,
@@ -1086,6 +1206,246 @@ mod rows {
             AllowStore::load(tmp.path()).entries()[0].mode,
             GrantAction::Read
         );
+    }
+
+    /// M1: a `Restore` puts the file's own row back at its index, unknown fields and all, with the mode asked.
+    #[test]
+    fn fx_m1_restore_puts_the_raw_row_back_at_its_index() {
+        let tmp = store_dir();
+        let row_a =
+            json!({"path": "/a", "mode": "read", "note": "keep", "added": 5, "source": "cli"});
+        let row_w = json!({"path": "/w", "mode": "read_write", "note": "wide"});
+        let text = json!({"version": 1, "entries": [
+            row_a, {"path": "/b", "mode": "read"}, row_w,
+        ]})
+        .to_string();
+        write_file(tmp.path(), &text);
+        let store = AllowStore::load(tmp.path());
+
+        let removed = remove(&store, "/a").unwrap();
+        assert_eq!(json_of(tmp.path())["entries"].as_array().unwrap().len(), 2);
+        apply(
+            &store,
+            StoreOp::Restore {
+                path: x("/a"),
+                previous: removed.previous,
+            },
+        )
+        .unwrap();
+        let doc = json_of(tmp.path());
+        assert_eq!(doc["entries"][0], row_a, "the row as it was, at its index");
+        assert_eq!(doc["entries"][1]["path"], "/b");
+
+        // a clamped restore keeps the row's other fields and takes the mode it is given
+        let removed = remove(&store, "/w").unwrap();
+        let clamped = StoredEntry {
+            mode: GrantAction::Read,
+            ..removed.previous.unwrap()
+        };
+        apply(
+            &store,
+            StoreOp::Restore {
+                path: x("/w"),
+                previous: Some(clamped),
+            },
+        )
+        .unwrap();
+        let doc = json_of(tmp.path());
+        assert_eq!(doc["entries"][2]["note"], "wide");
+        assert_eq!(doc["entries"][2]["mode"], "read");
+    }
+
+    /// M2: a row past the 64th still has a `previous`, so a compensating restore puts it back.
+    #[test]
+    fn fx_m2_a_row_past_the_cap_has_a_previous() {
+        let tmp = store_dir();
+        let rows: Vec<Value> = (0..70)
+            .map(|i| json!({"path": format!("/d{i}"), "mode": "read"}))
+            .collect();
+        write_file(
+            tmp.path(),
+            &json!({"version": 1, "entries": rows}).to_string(),
+        );
+        let store = AllowStore::load(tmp.path());
+        assert_eq!(store.entries().len(), 64);
+        let widened = upsert(&store, "/d68", GrantAction::Write).unwrap();
+        assert_eq!(widened.previous, Some(entry("/d68", GrantAction::Read)));
+        let removed = remove(&store, "/d69").unwrap();
+        assert_eq!(removed.previous, Some(entry("/d69", GrantAction::Read)));
+        assert_eq!(json_of(tmp.path())["entries"].as_array().unwrap().len(), 69);
+        apply(
+            &store,
+            StoreOp::Restore {
+                path: x("/d69"),
+                previous: removed.previous,
+            },
+        )
+        .unwrap();
+        let doc = json_of(tmp.path());
+        assert_eq!(doc["entries"].as_array().unwrap().len(), 70);
+        assert_eq!(doc["entries"][69]["path"], "/d69");
+    }
+
+    /// L3: a path the reader would skip is refused on the way in, and the file stays as it was.
+    #[test]
+    fn fx_l3_a_path_that_cannot_be_read_back_is_refused() {
+        let tmp = store_dir();
+        let text = r#"{"version":1,"entries":[{"path":"/a","mode":"read"}]}"#;
+        write_file(tmp.path(), text);
+        let store = AllowStore::load(tmp.path());
+        let long = format!("/{}", "a".repeat(MAX_PATH_BYTES));
+        for bad in ["relative/dir", long.as_str()] {
+            assert_eq!(
+                upsert(&store, bad, GrantAction::Read).unwrap_err(),
+                StoreError::Io
+            );
+            let op = StoreOp::Restore {
+                path: x("/a"),
+                previous: Some(entry(bad, GrantAction::Read)),
+            };
+            assert_eq!(apply(&store, op).unwrap_err(), StoreError::Io);
+        }
+        assert_eq!(fs::read_to_string(file_of(tmp.path())).unwrap(), text);
+    }
+
+    /// L4: a pipe at the store's path, or at the lock's, is refused at once and never waited on.
+    #[cfg(unix)]
+    #[test]
+    fn fx_l4_a_fifo_is_refused_not_waited_on() {
+        let make = |path: PathBuf| {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                path,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .unwrap();
+        };
+        let tmp = store_dir();
+        make(file_of(tmp.path()));
+        let (tx, rx) = mpsc::channel();
+        let dir = tmp.path().to_path_buf();
+        thread::spawn(move || {
+            let store = AllowStore::load(&dir);
+            let _ = tx.send(is_read_only(&store));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
+
+        let tmp = store_dir();
+        let store = AllowStore::load(tmp.path());
+        make(tmp.path().join(LOCK_FILE));
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(upsert(&store, "/a", GrantAction::Read).map(|_| ()));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Err(StoreError::Unsafe))
+        );
+    }
+
+    /// L5: flags that do not fit an `i32` are an error, never "no flags".
+    #[cfg(unix)]
+    #[test]
+    fn fx_l5_open_flags_that_do_not_fit_are_an_error() {
+        assert!(open_flags(u32::MAX).is_err());
+        let wanted = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits();
+        assert_eq!(open_flags(wanted).unwrap(), i32::try_from(wanted).unwrap());
+    }
+
+    /// L6: only the leaf folder is made private, at its creation; the parents it needed keep the default mode.
+    #[cfg(unix)]
+    #[test]
+    fn fx_l6_only_the_leaf_is_private() {
+        let tmp = store_dir();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let probe = tmp.path().join("probe");
+        fs::create_dir(&probe).unwrap();
+        let default_mode = mode(&probe);
+        let parent = tmp.path().join("p1").join("p2");
+        let dir = parent.join("llm-discovery");
+        let store = AllowStore::load(&dir);
+        upsert(&store, "/a", GrantAction::Read).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&parent), default_mode);
+        assert_eq!(mode(&tmp.path().join("p1")), default_mode);
+    }
+
+    /// L7: a file that turned into a newer version after the load is read-only, and is left alone.
+    #[test]
+    fn fx_l7_a_file_that_became_newer_is_read_only() {
+        let tmp = store_dir();
+        write_file(tmp.path(), r#"{"version":1,"entries":[]}"#);
+        let store = AllowStore::load(tmp.path());
+        let newer = r#"{"version":2,"entries":[]}"#;
+        write_file(tmp.path(), newer);
+        assert_eq!(
+            upsert(&store, "/a", GrantAction::Read).unwrap_err(),
+            StoreError::ReadOnly
+        );
+        assert_eq!(fs::read_to_string(file_of(tmp.path())).unwrap(), newer);
+    }
+
+    /// N8: an op that changes nothing writes nothing and still says `persisted`.
+    #[test]
+    fn fx_n8_an_op_that_changes_nothing_writes_nothing() {
+        let tmp = store_dir();
+        let synced = Arc::new(AtomicUsize::new(0));
+        let hooks = Hooks {
+            synced: synced.clone(),
+            ..Hooks::default()
+        };
+        let store = AllowStore::load_with(tmp.path(), real_euid(), hooks);
+        let writes = || synced.load(Ordering::SeqCst);
+        let gone = remove(&store, "/nope").unwrap();
+        assert!(gone.persisted && gone.previous.is_none());
+        assert!(!file_of(tmp.path()).exists(), "no file is made for nothing");
+        assert_eq!(writes(), 0);
+        upsert(&store, "/a", GrantAction::Write).unwrap();
+        assert_eq!(writes(), 1);
+        let same = upsert(&store, "/a", GrantAction::Read).unwrap();
+        assert!(same.persisted);
+        assert_eq!(same.previous, Some(entry("/a", GrantAction::Write)));
+        apply(
+            &store,
+            StoreOp::SetMode {
+                path: x("/a"),
+                mode: GrantAction::Write,
+            },
+        )
+        .unwrap();
+        remove(&store, "/zzz").unwrap();
+        apply(
+            &store,
+            StoreOp::Restore {
+                path: x("/a"),
+                previous: same.previous,
+            },
+        )
+        .unwrap();
+        assert_eq!(writes(), 1, "none of these wrote");
+        assert_eq!(json_of(tmp.path())["entries"][0]["mode"], "read_write");
+    }
+
+    /// The hook the hub's rows use: the `n`th apply fails with the chosen error and nothing else is touched.
+    #[test]
+    fn fx_hook_the_nth_apply_fails_with_the_chosen_error() {
+        let tmp = store_dir();
+        let store = AllowStore::load(tmp.path());
+        store.fail_nth_apply(2, StoreError::Locked);
+        upsert(&store, "/a", GrantAction::Read).unwrap();
+        assert_eq!(
+            upsert(&store, "/b", GrantAction::Read).unwrap_err(),
+            StoreError::Locked
+        );
+        upsert(&store, "/c", GrantAction::Read).unwrap();
+        let paths: Vec<PathBuf> = AllowStore::load(tmp.path())
+            .entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        assert_eq!(paths, [x("/a"), x("/c")]);
     }
 
     #[cfg(unix)]
