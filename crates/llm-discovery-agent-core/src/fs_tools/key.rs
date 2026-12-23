@@ -777,19 +777,33 @@ fn anchor_once_grant(
     {
         return None;
     }
-    let (_, cut) = tidy(checked.display(), MAX_LABEL_BYTES);
-    if cut {
-        return None;
-    }
     let bound = own.iter().any(|g| {
         g.scope() == GrantScope::Once
             && g.action().covers(action)
             && g.key() == &anchor_key
             && !g.tool().is_empty()
-            && !g.label().ends_with('…')
-            && g.label() == checked.display()
+            && label_bound(g, checked)
     });
     bound.then(|| checked.grant_once())
+}
+
+/// The label binding of a Once answer to an ask (D349, condition 7): the grant's label is exactly the path this
+/// call resolves to now. It fails closed when that path is cut by the label cap, or when the label ends in the
+/// cap's `…`, so a cut label never matches.
+fn label_bound(grant: &Grant, checked: &Checked) -> bool {
+    let (_, cut) = tidy(checked.display(), MAX_LABEL_BYTES);
+    !cut && !grant.label().ends_with('…') && grant.label() == checked.display()
+}
+
+/// Whether `grant` is a Once answer to an ask that named the anchor (or a folder whose ask recorded a label), that
+/// no longer matches what this call resolves to. `find_cover` must never count it, whatever its key says: a swapped
+/// link could bring the call's folder to the anchor itself. Off with `anchor_asks`, so today's behaviour is kept.
+fn unbound_once(access: &FsAccess, base: &Sandbox, grant: &Grant, checked: &Checked) -> bool {
+    access.anchor_asks()
+        && grant.scope() == GrantScope::Once
+        && !grant.tool().is_empty()
+        && grant.key() == &dir_key(base.anchor())
+        && !label_bound(grant, checked)
 }
 
 /// The subject action of an access need.
@@ -849,7 +863,12 @@ pub(super) fn sandbox_with(
             let dir = dir_components(checked.dir()).ok_or_else(|| ToolError::failed(CHANGED))?;
             let action = action_of(need);
             let wide_ok = wide_cover_ok(&base, &checked);
-            let Some(found) = find_cover(&base, own.iter().copied(), &dir, action, wide_ok) else {
+            let usable = || {
+                own.iter()
+                    .copied()
+                    .filter(|g| !unbound_once(access, &base, g, &checked))
+            };
+            let Some(found) = find_cover(&base, usable(), &dir, action, wide_ok) else {
                 // an answer of "this call" to an anchor ask (D349); with the flag off this is `None`
                 if let Some(minted) = anchor_once_grant(access, &base, &checked, &own, action) {
                     return base
@@ -858,8 +877,7 @@ pub(super) fn sandbox_with(
                 }
                 // a wide grant above this folder exists, but the folder cannot be covered by one: it needs its own
                 // approval; with no grant at all the grants changed since the call was admitted
-                let wide_exists =
-                    find_cover(&base, own.iter().copied(), &dir, action, true).is_some();
+                let wide_exists = find_cover(&base, usable(), &dir, action, true).is_some();
                 return Err(ToolError::failed(if wide_exists {
                     OWN_APPROVAL
                 } else {
@@ -1169,20 +1187,17 @@ mod tests {
                 let (mut yes, mut no) = (0_usize, 0_usize);
                 for path in &paths {
                     let legacy = legacy_wide_grant_eligible(sandbox, path);
-                    assert_eq!(
-                        wide_grant_eligible(sandbox, path),
-                        legacy,
-                        "{name} {path:?}"
-                    );
+                    let shown = path.display();
+                    assert_eq!(wide_grant_eligible(sandbox, path), legacy, "{name} {shown}");
                     assert_eq!(
                         wide_grant_refusal(sandbox, path).is_none(),
                         legacy,
-                        "{name} {path:?}"
+                        "{name} {shown}"
                     );
                     assert_eq!(
                         sandbox.path_always_eligible(path),
                         sandbox.legacy_path_always_eligible(path),
-                        "{name} {path:?}"
+                        "{name} {shown}"
                     );
                     if legacy {
                         yes += 1;

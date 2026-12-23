@@ -154,6 +154,32 @@ covers a call, however it arrived, and a seed of one is refused with `GrantRefus
 to a run (`TurnInput::with_grants`) covers its folder for the whole run, not one call: seeds come from the app, never
 from the model, and the app chose to give it.
 
+A grant is an `fs/dir` key: the folder's canonical path, with `%`, control characters and bytes that are not UTF-8
+written as `%XX`. `dir_key` builds one and `entry_of` reads one back, as the folder and `Access::Read` (or
+`ReadWrite` for a Write grant), for a `GrantSink` that keeps `allowed-dirs.json`.
+
+```
+use llm_discovery_agent_core::fs_sandbox::CanonicalDir;
+use llm_discovery_agent_core::fs_tools::{dir_key, entry_of};
+use llm_discovery_agent_core::{Grant, GrantScope, SubjectAction, SubjectKind};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = CanonicalDir::new(std::env::temp_dir())?;
+let key = dir_key(&dir);
+let grant = Grant::seed(key, SubjectAction::Write, GrantScope::Always, dir.display(), SubjectKind::Path);
+let (path, _access) = entry_of(&grant).ok_or("not an fs grant")?;
+// the key spells the shown form, which has no Windows `\\?\` prefix
+assert_eq!(path, std::path::Path::new(dir.display()));
+# Ok(())
+# }
+```
+
+The tool checks its path again when it runs, so a folder swapped for a link after the approval is refused, and a
+grant covers only the folder it was approved for (a `Once` grant, only that one). A call under a wide grant whose
+own folder cannot carry one is refused with "this folder needs its own approval" and asked again. A wide grant
+covers a path only when it is written below the folder: a path that goes through a link in its parent needs `Once`.
+The ask and the grant never reach the model or the session files.
+
 ### Naming the working folder
 
 `FsAccess::with_anchor_asks(true)` (off by default) makes an ask for a call **below the anchor** (the working folder)
@@ -188,32 +214,6 @@ that fails, as a `WideRefusal`. Log `WideRefusal::describe()`, never the `Debug`
 | `UnusualName` | unusual characters, a display too long to show, or a path too long for a key |
 | `Network` | a network path, or one with no drive letter (Windows only) |
 | `NotCanonical` | not a canonical absolute path |
-
-A grant is an `fs/dir` key: the folder's canonical path, with `%`, control characters and bytes that are not UTF-8
-written as `%XX`. `dir_key` builds one and `entry_of` reads one back, as the folder and `Access::Read` (or
-`ReadWrite` for a Write grant), for a `GrantSink` that keeps `allowed-dirs.json`.
-
-```
-use llm_discovery_agent_core::fs_sandbox::CanonicalDir;
-use llm_discovery_agent_core::fs_tools::{dir_key, entry_of};
-use llm_discovery_agent_core::{Grant, GrantScope, SubjectAction, SubjectKind};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let dir = CanonicalDir::new(std::env::temp_dir())?;
-let key = dir_key(&dir);
-let grant = Grant::seed(key, SubjectAction::Write, GrantScope::Always, dir.display(), SubjectKind::Path);
-let (path, _access) = entry_of(&grant).ok_or("not an fs grant")?;
-// the key spells the shown form, which has no Windows `\\?\` prefix
-assert_eq!(path, std::path::Path::new(dir.display()));
-# Ok(())
-# }
-```
-
-The tool checks its path again when it runs, so a folder swapped for a link after the approval is refused, and a
-grant covers only the folder it was approved for (a `Once` grant, only that one). A call under a wide grant whose
-own folder cannot carry one is refused with "this folder needs its own approval" and asked again. A wide grant
-covers a path only when it is written below the folder: a path that goes through a link in its parent needs `Once`.
-The ask and the grant never reach the model or the session files.
 
 ## Install and the session store
 
