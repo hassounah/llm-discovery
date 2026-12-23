@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{App, CopyPayload, Effect};
+use crate::chat::ask::AskAnswer;
 use crate::chat::task::{ChatEnvelope, forward as forward_chat};
 use crate::chat::{
     ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DirsMsg, DisabledBackend, Rebound,
@@ -60,10 +61,53 @@ pub const CHAT_CHANNEL_CAPACITY: usize = 64;
 /// How many `/dirs` job messages can wait for the loop.
 pub const DIRS_CHANNEL_CAPACITY: usize = 16;
 
+mod dirs_job;
+
 /// A running chat turn: the backend's handle, and the task that sanitizes and forwards its events.
 struct ChatRun {
+    /// The conversation the turn belongs to, so ending it can close that conversation's ask book.
+    key: (String, String),
     handle: ChatHandle,
     forwarder: JoinHandle<()>,
+}
+
+/// How a run is ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Ask it to end and record how (Esc, retry, close, `/dirs`).
+    Stop,
+    /// Kill it (quit, clear).
+    Abort,
+}
+
+/// The one way a run ends (PB-M5): its conversation's ask book is closed, so every open and later ask is denied
+/// and nothing waits on a person; the run is stopped or aborted; and the app closes the prompt and marks every
+/// open tool line stopped. Without a run it still closes the prompt, so a stale one cannot stay on screen.
+fn end_run(app: &mut App, run: &mut Option<ChatRun>, conversations: &mut Conversations, how: Stop) {
+    if let Some(run) = run.take() {
+        if let Some(conversation) = conversations.get_mut(&run.key) {
+            conversation.close_book();
+        }
+        match how {
+            Stop::Stop => run.stop(),
+            Stop::Abort => run.abort(),
+        }
+    }
+    app.finalise_open();
+}
+
+/// Delivers the app's answer to the open ask, once. An answer the app no longer holds (the ask was finalised
+/// between the key and now) answers nothing. `DenyAndStop` also ends the run, through the one wrapper (PB-M5).
+fn answer_ask(app: &mut App, run: &mut Option<ChatRun>, conversations: &mut Conversations) {
+    let Some((id, answer)) = app.take_ask_answer() else {
+        return;
+    };
+    if let Some(conversation) = app.chat_key().and_then(|key| conversations.get_mut(key)) {
+        conversation.answer(&id, answer);
+    }
+    if answer == AskAnswer::DenyAndStop {
+        end_run(app, run, conversations, Stop::Stop);
+    }
 }
 
 impl ChatRun {
@@ -82,25 +126,16 @@ impl ChatRun {
     }
 }
 
-/// What a key, a paste or a focus event does to the app, as the one effect the loop acts on.
+/// What a key, a paste or a focus event does to the app, as the one effect the loop acts on. The app's clock
+/// is moved to the real time first, so after a stall the keys queued behind an ask get the time they arrived,
+/// not the last tick's (ID9).
 fn input_effect(app: &mut App, event: &Event) -> Effect {
+    app.stamp(Instant::now());
     match event {
         Event::Key(key) => app.on_key(key),
         Event::Paste(text) => app.on_paste(text),
         Event::FocusGained => app.on_focus(),
         _ => Effect::None,
-    }
-}
-
-fn stop_chat(run: &mut Option<ChatRun>) {
-    if let Some(run) = run.take() {
-        run.stop();
-    }
-}
-
-fn abort_chat(run: &mut Option<ChatRun>) {
-    if let Some(run) = run.take() {
-        run.abort();
     }
 }
 
@@ -147,7 +182,7 @@ fn start_turn(
     conversations: &mut Conversations,
     retry: bool,
 ) {
-    stop_chat(run);
+    end_run(app, run, conversations, Stop::Stop);
     let (Some(id), Some(text)) = (
         app.chat_key().cloned(),
         app.chat_last_user().map(str::to_owned),
@@ -169,7 +204,11 @@ fn start_turn(
         Ok(mut handle) => {
             let events = handle.take_events();
             let forwarder = tokio::spawn(forward_chat(app.chat_generation(), events, tx.clone()));
-            *run = Some(ChatRun { handle, forwarder });
+            *run = Some(ChatRun {
+                key: id,
+                handle,
+                forwarder,
+            });
         }
         Err(reason) => app.chat_start_failed(&reason),
     }
@@ -253,12 +292,24 @@ where
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (chat_tx, mut chat_rx) = mpsc::channel(CHAT_CHANNEL_CAPACITY);
-    // STUB(0009): I1 spawns the `/dirs` job steps with this sender; until then it only keeps the arm alive.
-    let (_dirs_tx, mut dirs_rx) = mpsc::channel::<DirsMsg>(DIRS_CHANNEL_CAPACITY);
+    let (dirs_tx, mut dirs_rx) = mpsc::channel::<DirsMsg>(DIRS_CHANNEL_CAPACITY);
+    let mut dirs_job: Option<dirs_job::DirsJob> = None;
     let mut chat_run: Option<ChatRun> = None;
     let mut conversations = Conversations::new();
     let mut handle: Option<ScanHandle> = None;
     let mut stats = Stats { draws: 0 };
+    // What the `/dirs` work borrows from the loop for one call.
+    macro_rules! dirs_cx {
+        () => {
+            dirs_job::Ctx {
+                app: &mut *app,
+                backend: hooks.chat(),
+                conversations: &mut conversations,
+                chat_run: &mut chat_run,
+                tx: &dirs_tx,
+            }
+        };
+    }
     if auto_start && app.request_start() == Effect::StartScan {
         begin(app, start, &tx, &mut handle);
     }
@@ -266,7 +317,9 @@ where
         tokio::select! {
             event = events.next() => match event {
                 None => break,
-                Some(Err(e)) => return finish(handle, chat_run, Err(e)),
+                Some(Err(e)) => {
+                    return finish(app, handle, chat_run, &mut conversations, Err(e));
+                }
                 Some(Ok(event @ (Event::Key(_) | Event::Paste(_) | Event::FocusGained))) => match input_effect(app, &event) {
                     Effect::Quit => break,
                     Effect::OpenChat if !hooks.chat().available() => {
@@ -283,9 +336,11 @@ where
                             effect == Effect::RetryChat,
                         );
                     }
-                    Effect::CancelChat | Effect::CloseChat => stop_chat(&mut chat_run),
+                    Effect::CancelChat | Effect::CloseChat => {
+                        end_run(app, &mut chat_run, &mut conversations, Stop::Stop);
+                    }
                     Effect::ClearChat => {
-                        abort_chat(&mut chat_run);
+                        end_run(app, &mut chat_run, &mut conversations, Stop::Abort);
                         if let Some(conversation) = app
                             .chat_key()
                             .and_then(|id| conversations.get_mut(id))
@@ -294,11 +349,23 @@ where
                         }
                     }
                     Effect::ToggleReasoning => {}
-                    // STUB(0009): I1 wires these four.
-                    Effect::AnswerAsk
-                    | Effect::LoadDirs
-                    | Effect::PreviewDirs
-                    | Effect::ApplyDirs => {}
+                    Effect::AnswerAsk => {
+                        answer_ask(app, &mut chat_run, &mut conversations);
+                    }
+                    Effect::LoadDirs => dirs_job::load(&mut dirs_cx!()),
+                    Effect::PreviewDirs => {
+                        // STUB(0009): B4 decides whether the staged edits stay after this call; the loop
+                        // reads them again for the second `s`.
+                        let edits = app.take_dir_edits();
+                        let next = dirs_job::preview(&mut dirs_cx!(), &edits);
+                        if next == Effect::ApplyDirs {
+                            dirs_job::begin(&mut dirs_job, edits, &mut dirs_cx!());
+                        }
+                    }
+                    Effect::ApplyDirs => {
+                        let edits = app.take_dir_edits();
+                        dirs_job::begin(&mut dirs_job, edits, &mut dirs_cx!());
+                    }
                     Effect::StartScan => begin(app, start, &tx, &mut handle),
                     Effect::CancelScan => {
                         if let Some(h) = &handle {
@@ -317,7 +384,10 @@ where
                     },
                     Effect::None => {}
                 },
-                Some(Ok(Event::Resize(width, height))) => app.resize(width, height),
+                Some(Ok(Event::Resize(width, height))) => {
+                    app.stamp(Instant::now());
+                    app.resize(width, height);
+                }
                 Some(Ok(_)) => {}
             },
             Some(envelope) = rx.recv() => {
@@ -330,9 +400,14 @@ where
                     }
                 }
             }
-            Some(envelope) = chat_rx.recv() => app.on_chat_msg(envelope),
-            // STUB(0009): I1 drives the `/dirs` state machine from these messages.
-            Some(_msg) = dirs_rx.recv() => {}
+            Some(envelope) = chat_rx.recv() => {
+                // an ask is armed from the time it arrived, not from the last tick (ID9)
+                app.stamp(Instant::now());
+                app.on_chat_msg(envelope);
+            }
+            Some(msg) = dirs_rx.recv() => {
+                dirs_job::on_msg(&mut dirs_job, msg, &mut dirs_cx!());
+            }
             _ = tick.tick() => {
                 app.chat_tick(Instant::now());
                 app.expire_toast(app.now);
@@ -346,7 +421,7 @@ where
             }
         }
     }
-    finish(handle, chat_run, Ok(stats))
+    finish(app, handle, chat_run, &mut conversations, Ok(stats))
 }
 
 /// Starts a scan as the next generation.
@@ -368,14 +443,16 @@ fn begin(
 
 /// Leaving the loop: stops the scan and the chat turn.
 fn finish(
+    app: &mut App,
     handle: Option<ScanHandle>,
     mut chat_run: Option<ChatRun>,
+    conversations: &mut Conversations,
     result: io::Result<Stats>,
 ) -> io::Result<Stats> {
     if let Some(h) = handle {
         (h.cancel)();
     }
-    abort_chat(&mut chat_run);
+    end_run(app, &mut chat_run, conversations, Stop::Abort);
     result
 }
 
