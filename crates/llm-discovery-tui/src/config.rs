@@ -14,7 +14,6 @@
 //!   mode 0700, at the first write.
 //! - **Eligibility is not checked here.** The hub applies `wide_grant_refusal`.
 
-#![allow(dead_code)] // STUB(0009): nothing calls the store until A2; remove then
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};

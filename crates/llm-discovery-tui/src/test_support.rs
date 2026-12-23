@@ -1,8 +1,10 @@
 //! Helpers shared by the tests of several modules.
 
+#[cfg(feature = "chat")]
 use std::fs;
 
 use crossterm::event::KeyCode;
+#[cfg(feature = "chat")]
 use tempfile::TempDir;
 
 use crate::app::{App, Effect, Focus};
@@ -77,7 +79,7 @@ pub fn ask_view() -> AskView {
 /// # Panics
 ///
 /// When the test binary's own path or the folder cannot be made. This is test-only code.
-#[allow(dead_code)] // STUB(0009): used in A2
+#[cfg(feature = "chat")]
 pub fn eligible_tmp() -> TempDir {
     let exe =
         std::env::current_exe().expect("the test binary's own path is needed for a temp folder");

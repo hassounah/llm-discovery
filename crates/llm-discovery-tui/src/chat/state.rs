@@ -304,7 +304,6 @@ impl ChatState {
 
     /// Sets whether the file tools are on for this chat (the loop asks the backend when the chat opens and when
     /// the folders change).
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn set_tools_state(&mut self, state: ToolsState) {
         self.tools = state;
     }
@@ -468,7 +467,6 @@ impl ChatState {
     }
 
     /// Sets why saved folders cannot change this run, or `None` when they can.
-    #[allow(dead_code)] // STUB(0009): used in A3
     pub fn set_store_read_only(&mut self, why: Option<&str>) {
         self.store_read_only = why.map(str::to_owned);
     }

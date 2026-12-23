@@ -3,7 +3,6 @@
 //! Lane A calls these and never builds a sentence of its own. Some texts are final because tests compare
 //! them by equality (the deny texts, TRD §3.3 and §3.5); the rest are drafts that B4's copy review settles.
 
-#![allow(dead_code)] // STUB(0009): items used from B2-B4; remove at B4
 
 #[cfg(feature = "chat")]
 use llm_discovery_agent::fs_tools::WideRefusal;
@@ -113,12 +112,6 @@ pub const VIEWER_TITLE: &str = "Approval details";
 /// Drawn in place of the Always question when it does not fit the prompt whole (ID12).
 pub const CONFIRM_NEEDS_VIEWER: &str =
     "This question needs more room than the prompt has. Press v to read it whole.";
-
-/// Why only "This call" is offered, in the rule's words (ID10).
-#[must_use]
-pub fn only_once_line(why: &str) -> String {
-    format!("{ONLY_ONCE_PREFIX}{why}")
-}
 
 /// What the only-once line starts with. A wrapped row of the reason is indented by its width, so it never
 /// starts with `[`, which would read like a key.
@@ -234,7 +227,7 @@ pub const DIRS_NOTHING_STAGED: &str =
 #[must_use]
 pub fn dirs_read_only_notice(reason: &str) -> String {
     format!(
-        "Saved folders cannot be changed this run ({reason}). This removes them until you restart. s again to continue."
+        "Saved folders cannot be changed this run ({reason}). This changes them until you restart. s again to continue."
     )
 }
 
@@ -299,17 +292,6 @@ fn grant_words(g: &AncestorGrant) -> String {
         DirLifetime::Session => "this session's",
     };
     format!("{when} {what} approval")
-}
-
-/// The advisory line before a second `s` (D347): the grant that the edit would also remove.
-#[must_use]
-pub fn preview_line(g: &AncestorGrant) -> String {
-    format!(
-        "This also removes {} for {}, which covers {}. {PREVIEW_AGAIN}.",
-        grant_words(g),
-        g.folder.as_str(),
-        g.covers.as_str()
-    )
 }
 
 /// The note after an apply, from what was really done (D347, D352).
@@ -524,12 +506,6 @@ pub fn first_run_note(refusal: Option<&WideRefusal>) -> String {
             refusal_clause(why)
         ),
     }
-}
-
-/// A model-facing or user-facing text made safe to draw, for tests and callers that hold a `&str`.
-#[must_use]
-pub fn safe(text: &str) -> SafeText {
-    SafeText::line(text)
 }
 
 #[cfg(test)]

@@ -132,7 +132,7 @@ fn modal_rows(
             ));
             (view::HELP_TITLE, lines)
         }
-        // The viewer is drawn by `draw_viewer`. STUB(0009): B4 draws /dirs.
+        // The viewer is drawn by `draw_viewer`, and the /dirs list by `ui::dirs`.
         Modal::Dirs | Modal::AskDetails => ("", Vec::new()),
         Modal::Warnings if app.warnings.is_empty() && app.warnings_dropped == 0 => (
             view::WARNINGS_TITLE,

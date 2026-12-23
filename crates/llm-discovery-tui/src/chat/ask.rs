@@ -3,7 +3,6 @@
 //! Every text field is a [`SafeText`], so a value of these types is always safe to draw (D324). The module
 //! has no dependency on the agent crate, so the pane's model builds without the `chat` feature.
 
-#![allow(dead_code)] // STUB(0009): items used from B2-B4; remove at B4
 
 use std::path::PathBuf;
 
@@ -136,7 +135,10 @@ pub enum AskAnswer {
 }
 
 /// Why a call ran with no ask.
+// Built only by the library's exchange, which this crate does not map yet (D345): the variants are drawn and
+// tested, never made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum AllowedBy {
     /// An allowed folder covers it.
     Folder,

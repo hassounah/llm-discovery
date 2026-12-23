@@ -197,17 +197,13 @@ pub enum Effect {
     ToggleReasoning,
     /// The user answered the open ask: the loop takes it with [`App::take_ask_answer`] and hands it to the
     /// conversation. A deny-and-stop answer also stops the turn.
-    #[allow(dead_code)] // STUB(0009): used in B2
     AnswerAsk,
     /// The `/dirs` modal opened: the loop loads its rows.
-    #[allow(dead_code)] // STUB(0009): used in B4
     LoadDirs,
     /// The first `s` in `/dirs`: the loop asks every conversation what else the edits would revoke, then
     /// calls [`App::dirs_preview`].
-    #[allow(dead_code)] // STUB(0009): used in B4
     PreviewDirs,
     /// Apply the staged `/dirs` edits ([`App::take_dir_edits`]).
-    #[allow(dead_code)] // STUB(0009): used in B4
     ApplyDirs,
 }
 
@@ -880,7 +876,6 @@ impl App {
     }
 
     /// Closes the prompt and marks every open tool line stopped. The loop calls it from `end_run`.
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn finalise_open(&mut self) {
         if let Some(chat) = self.chat.as_mut() {
             chat.finalise_open();
@@ -890,7 +885,6 @@ impl App {
     }
 
     /// The answer to the open ask, once.
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn take_ask_answer(&mut self) -> Option<(AskId, AskAnswer)> {
         self.chat.as_mut().and_then(ChatState::take_ask_answer)
     }
@@ -906,7 +900,6 @@ impl App {
 
     /// Tells the open chat whether its file tools are on (the loop asks the backend when the chat opens, when a
     /// turn starts and after an apply), so the status line and `/dirs` can say so.
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn set_tools_state(&mut self, state: ToolsState) {
         if let Some(chat) = self.chat.as_mut() {
             chat.set_tools_state(state);
@@ -916,20 +909,17 @@ impl App {
 
     /// The staged `/dirs` edits, without taking them: the loop reads them for the preview (first `s`) and takes
     /// them for the apply (second `s`) (ID24).
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dir_edits(&self) -> &[DirEdit] {
         &self.dirs.edits
     }
 
     /// The staged `/dirs` edits, for the apply only. The modal keeps showing them as staged until
     /// [`App::dirs_applied`].
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn take_dir_edits(&mut self) -> Vec<DirEdit> {
         self.dirs.edits.clone()
     }
 
     /// The rows for the `/dirs` modal arrived. Edits staged on the cached rows follow their folder.
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_loaded(&mut self, snapshot: DirsSnapshot) {
         self.dirty = true;
         let d = &mut self.dirs;
@@ -944,7 +934,6 @@ impl App {
 
     /// The advisory preview of what an apply would also revoke. An empty list applies at once; a longer one
     /// is drawn, and the second `s` applies (PU-C1).
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_preview(&mut self, list: Vec<AncestorGrant>) -> Effect {
         self.dirty = true;
         let d = &mut self.dirs;
@@ -963,7 +952,6 @@ impl App {
     /// An apply that never started (tools off, no store, a job already running): the rows and the staged edits
     /// stay as they are, `applying` is cleared, and the note says why. Unlike [`App::dirs_applied`], it never
     /// draws a change that did not happen.
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_not_applied(&mut self, note: String) {
         let d = &mut self.dirs;
         d.applying = false;
@@ -972,7 +960,6 @@ impl App {
     }
 
     /// The result note of a `/dirs` apply: the staged edits are done, and the rows show them.
-    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_applied(&mut self, note: String) {
         let d = &mut self.dirs;
         d.applying = false;
