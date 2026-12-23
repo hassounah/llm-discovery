@@ -773,6 +773,62 @@ impl SandboxBuilder {
     }
 }
 
+/// The `f6ad1b2` eligibility rule, copied token for token (0009 C1, D348, PS-H3), so that WR01 compares the
+/// refactored rule with the one that shipped. It calls only the frozen helpers (`eligible_components` and what it
+/// reads), never `refusal_lexical`. Delete it once 0.1.4 is published.
+#[cfg(test)]
+impl Sandbox {
+    /// The `f6ad1b2` body of `path_always_eligible`, calling the legacy rule.
+    pub(crate) fn legacy_path_always_eligible(&self, dir: &std::path::Path) -> bool {
+        let Some((shown, unusual, elided)) = canonical::lexical_facts(dir) else {
+            return false;
+        };
+        self.legacy_eligible_lexical(&canonical::split_components(&shown), unusual, elided)
+    }
+
+    /// The `f6ad1b2` body of `eligible_lexical`.
+    pub(crate) fn legacy_eligible_lexical(
+        &self,
+        comps: &[&str],
+        unusual: bool,
+        elided: bool,
+    ) -> bool {
+        if unusual || elided {
+            return false;
+        }
+        let comps = comps.to_vec();
+        let home = self.inner.home.as_ref().map(CanonicalDir::components);
+        if !eligible_components(&comps, home.as_deref(), cfg!(windows)) {
+            return false;
+        }
+        // `~/bin` is on the user's PATH: a file written there runs the next time the user types its name, so it
+        // is never offered as "always" (S-M2). `.local/bin` is an auto-run dir rule, checked below.
+        if let Some(home) = &home {
+            let bin = [home.as_slice(), &["bin"]].concat();
+            if comps.len() >= bin.len()
+                && comps
+                    .iter()
+                    .zip(&bin)
+                    .all(|(have, want)| lexical::same_name(have, want))
+            {
+                return false;
+            }
+        }
+        // With no known home (the default one could not be found), fail closed: a dir that shallow could be
+        // home or one of its ancestors (`/home`, `/Users`, `C:\Users\name`).
+        if home.is_none() && comps.len() <= 2 + usize::from(cfg!(windows)) {
+            return false;
+        }
+        // In or under a protected dir is never eligible; the dir rules above are the static ones.
+        deny::evaluate_dir(&comps, &self.protected_set()).is_none()
+    }
+
+    /// The same sandbox with no known home, for the rows that need the unknown-home rule.
+    pub(crate) fn without_home(&self) -> Sandbox {
+        self.derived(|inner| inner.home = None)
+    }
+}
+
 /// Whether `name` is a temp-file name of `write_file` (`.<name>.<16 hex>.tmp`). Listings hide these.
 pub fn is_temp_name(name: &str) -> bool {
     let Some(inner) = name

@@ -712,8 +712,145 @@ pub(super) fn sandbox_with(
 mod tests {
     use super::*;
 
+    /// The `f6ad1b2` body of [`wide_grant_eligible`], copied token for token (0009 C1, D348, PS-H3). It differs
+    /// in one place: it calls the sandbox's legacy rule, not `path_always_eligible`. It reads the frozen helpers
+    /// only, never a predicate that C1 added. Delete it once 0.1.4 is published.
+    fn legacy_wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
+        let Some(comps) = components_of(dir) else {
+            return false;
+        };
+        // The canonical home excuses the one entry it sits under, so `/home` linked to `/var/home` still works.
+        let home = sandbox.home_path().and_then(|home| components_of(&home));
+        sandbox.legacy_path_always_eligible(dir)
+            && !never_always_for(&comps, home.as_deref())
+            && !ancestor_of_never_always(&comps)
+            && !under_windows_temp(&comps, home.as_deref())
+            && key_round_trips(dir)
+    }
+
     mod rows {
         use super::*;
+
+        /// Every path of 1 to 3 components over `alphabet`, and one in `stride` of those with 4, as absolute
+        /// paths, plus the root and the relative forms of the shorter ones.
+        fn corpus(alphabet: &[Vec<String>], stride: usize) -> Vec<PathBuf> {
+            let join = |picked: &[&Vec<String>]| -> String {
+                picked
+                    .iter()
+                    .flat_map(|token| token.iter())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            let mut paths = vec![PathBuf::from("/"), PathBuf::from("")];
+            let mut index = 0_usize;
+            let mut push = |picked: &[&Vec<String>], depth: usize| {
+                let body = join(picked);
+                paths.push(PathBuf::from(format!("/{body}")));
+                if depth <= 2 {
+                    paths.push(PathBuf::from(&body));
+                }
+            };
+            for a in alphabet {
+                push(&[a], 1);
+                for b in alphabet {
+                    push(&[a, b], 2);
+                    for c in alphabet {
+                        push(&[a, b, c], 3);
+                        for d in alphabet {
+                            index += 1;
+                            if index % stride == 0 {
+                                push(&[a, b, c, d], 4);
+                            }
+                        }
+                    }
+                }
+            }
+            paths
+        }
+
+        fn token(parts: &[&str]) -> Vec<String> {
+            parts.iter().map(|p| (*p).to_owned()).collect()
+        }
+
+        fn comps_of_dir(dir: &Path) -> Vec<String> {
+            components_of(dir).unwrap()
+        }
+
+        /// WR01 (D348, PS-H3): the refactored rule equals the `f6ad1b2` rule on a generated corpus, with the
+        /// home unknown and known. The oracle is the copy above and in `fs_sandbox`, which share only the
+        /// frozen helpers with the code under test.
+        #[cfg(unix)]
+        #[test]
+        fn wr01_the_rule_equals_the_f6ad1b2_oracle_on_a_generated_corpus() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = CanonicalDir::new(tmp.path()).unwrap();
+            let home_dir = root.path().join("home").join("u");
+            std::fs::create_dir_all(&home_dir).unwrap();
+            let prot_dir = root.path().join("prot");
+            let known = Sandbox::builder(root.clone())
+                .protect(&prot_dir)
+                .home(&home_dir)
+                .build()
+                .unwrap();
+            let unknown = known.without_home();
+            let home = comps_of_dir(&CanonicalDir::new(&home_dir).unwrap().path().to_path_buf());
+            let home_parent = home[..home.len() - 1].to_vec();
+            let prot = comps_of_dir(&prot_dir);
+            let alphabet: Vec<Vec<String>> = vec![
+                home,
+                home_parent,
+                token(&["bin"]),
+                token(&[".local", "bin"]),
+                token(&["etc"]),
+                token(&["ETC"]),
+                token(&["private"]),
+                token(&["private", "etc"]),
+                token(&["mnt"]),
+                token(&["tmp"]),
+                token(&["var", "home", "u"]),
+                prot,
+                token(&["a\u{202E}b"]),
+                vec!["n".repeat(300)],
+                token(&[".."]),
+                token(&["."]),
+                token(&["srv"]),
+                token(&["data"]),
+            ];
+            let paths = corpus(&alphabet, 11);
+            assert!(paths.len() >= 1000, "{}", paths.len());
+            for (name, sandbox) in [("known", &known), ("unknown", &unknown)] {
+                let (mut yes, mut no) = (0_usize, 0_usize);
+                for path in &paths {
+                    let legacy = legacy_wide_grant_eligible(sandbox, path);
+                    assert_eq!(
+                        wide_grant_eligible(sandbox, path),
+                        legacy,
+                        "{name} {path:?}"
+                    );
+                    assert_eq!(
+                        wide_grant_refusal(sandbox, path).is_none(),
+                        legacy,
+                        "{name} {path:?}"
+                    );
+                    assert_eq!(
+                        sandbox.path_always_eligible(path),
+                        sandbox.legacy_path_always_eligible(path),
+                        "{name} {path:?}"
+                    );
+                    if legacy {
+                        yes += 1;
+                    } else {
+                        no += 1;
+                    }
+                }
+                eprintln!(
+                    "wr01 {name}: {} paths, {yes} eligible, {no} refused",
+                    paths.len()
+                );
+                assert!(yes > 0 && no > 0, "{name}: {yes} eligible, {no} refused");
+            }
+        }
 
         fn seed(value: &str, action: SubjectAction, scope: GrantScope) -> Grant {
             Grant::seed(
