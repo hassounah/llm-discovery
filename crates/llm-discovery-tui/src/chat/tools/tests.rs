@@ -893,6 +893,69 @@ mod rows {
         );
     }
 
+    /// ID17: the first store op fails, the second still runs, and the result names the first failure.
+    #[tokio::test]
+    async fn a3_a_failed_store_op_does_not_stop_the_next_one() {
+        let rig = Rig::new();
+        rig.saved(&json!([]));
+        let hub = rig.hub();
+        let flag = AtomicBool::new(false);
+        let store = hub.store().expect("a store");
+        for dir in ["work", "other"] {
+            store
+                .apply(
+                    StoreOp::Upsert {
+                        path: rig.p(dir),
+                        mode: GrantAction::Write,
+                    },
+                    &flag,
+                )
+                .expect("a saved row");
+        }
+        store.fail_nth_apply(1, StoreError::Locked);
+        let result = hub.apply_blocking(&[
+            DirEdit {
+                path: rig.p("work"),
+                change: DirChange::Remove,
+            },
+            DirEdit {
+                path: rig.p("other"),
+                change: DirChange::Remove,
+            },
+        ]);
+        assert_eq!(result.store, Err(StoreError::Locked));
+        let rows = rig.file_paths();
+        assert_eq!(
+            rows,
+            vec![(
+                rig.p("work").to_str().unwrap().to_owned(),
+                "read_write".to_owned()
+            )],
+            "the first row stays, the second op ran"
+        );
+    }
+
+    /// A2 review L1: a folder that vanishes between the gate and the sandbox loop is skipped and shown as
+    /// missing; the other folder stays and tools stay on.
+    #[test]
+    fn a2_l1_a_folder_gone_before_the_sandbox_is_built_keeps_tools_on() {
+        let rig = Rig::new();
+        let input = rig.input_with(&["work", "docs"], &[]);
+        let gone = rig.p("docs");
+        BEFORE_SANDBOX.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                fs::remove_dir_all(gone).unwrap();
+            }));
+        });
+        let hub = ToolsHub::build(input).expect("tools stay on");
+        let entries = entries_of(&hub);
+        assert_eq!(entries, vec![(rig.p("work"), Access::ReadWrite)]);
+        let rows = hub.rows();
+        let status = |p: &str| rows.iter().find(|r| r.path == rig.p(p)).map(|r| r.status);
+        assert_eq!(status("work"), Some(RowStatus::Active));
+        assert_eq!(status("docs"), Some(RowStatus::Missing));
+    }
+
     /// T28c (ID14): a tail that is refused, entered after the pool has shut down, does not deadlock on the op lock
     /// and leaves the previous row.
     #[test]

@@ -10,6 +10,8 @@
 // STUB(0009): some items have no caller until A3 and I1, so the dead-code lint stays quiet until then.
 #![allow(dead_code)]
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -199,6 +201,20 @@ impl CliDirs {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on the building thread between the gate and the sandbox loop of [`ToolsHub::build`], so a
+    /// test can remove a folder at the one moment the build cannot see it coming.
+    static BEFORE_SANDBOX: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_sandbox() {
+    if let Some(hook) = BEFORE_SANDBOX.with(|h| h.borrow_mut().take()) {
+        hook();
     }
 }
 
@@ -468,12 +484,20 @@ impl ToolsHub {
                 .filter(|r| r.status == RowStatus::Active)
                 .find_map(|r| CanonicalDir::new(&r.path).ok())
         })?;
+        #[cfg(test)]
+        run_before_sandbox();
         let mut sandbox = validation_sandbox(anchor.clone(), home, config_dir, cache_dir).ok()?;
-        for row in rows.iter().filter(|r| r.status == RowStatus::Active) {
-            let dir = CanonicalDir::new(&row.path).ok()?;
-            sandbox = sandbox
-                .with_entry(AllowedEntry::new(dir, access_of(row.mode)))
-                .ok()?;
+        for row in rows.iter_mut().filter(|r| r.status == RowStatus::Active) {
+            // a folder that vanished since the gate is skipped and shown as missing; the rest stay on
+            let next = CanonicalDir::new(&row.path).ok().and_then(|dir| {
+                sandbox
+                    .with_entry(AllowedEntry::new(dir, access_of(row.mode)))
+                    .ok()
+            });
+            match next {
+                Some(built) => sandbox = built,
+                None => row.status = RowStatus::Missing,
+            }
         }
         let access = FsAccess::new(sandbox).with_anchor_asks(true);
         Some(Arc::new(ToolsHub {
@@ -610,6 +634,7 @@ impl ToolsHub {
         let mut removed = Vec::new();
         let mut downgraded = Vec::new();
         let mut still_covered = Vec::new();
+        let mut live_failed = false;
         for edit in edits {
             let shown = SafeText::path(&edit.path.to_string_lossy());
             let live = self
@@ -639,9 +664,16 @@ impl ToolsHub {
                 DirChange::SetMode(mode) => {
                     if let Some(dir) = live {
                         // the same folder, so the identity check of the sandbox passes
-                        let _ = self
+                        if self
                             .access
-                            .add_entry(AllowedEntry::new(dir, access_of(mode)));
+                            .add_entry(AllowedEntry::new(dir, access_of(mode)))
+                            .is_err()
+                        {
+                            // fail closed: the sandbox keeps its old mode, so the row keeps it too, and the
+                            // apply reports a failure
+                            live_failed = true;
+                            continue;
+                        }
                     }
                     if let Some(row) = state.row_mut(&edit.path) {
                         row.mode = mode;
@@ -672,6 +704,10 @@ impl ToolsHub {
                     store = store.and(Err(why));
                 }
             }
+        }
+        if live_failed {
+            // STUB(0009): the failed folders go to `ApplyResult::store_failed` when the lead adds it (#200)
+            store = store.and(Err(StoreError::Io));
         }
         ApplyResult {
             removed,
