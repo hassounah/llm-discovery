@@ -575,7 +575,12 @@ fn an_approved_write_is_done_and_the_terminal_is_restored() {
     // until the details are open (M4): open them, let the prompt arm again, then approve there.
     s.send(b"v");
     s.expect("Approval details");
-    thread::sleep(Duration::from_millis(1500));
+    // Any key restarts the quiet period, and the viewer draws no sign that the keys are live. So close it (the
+    // details were seen, which lifts the gate and re-arms the prompt) and wait for the prompt's own "keys
+    // ready in 1 s" to appear and go, then approve.
+    s.send(b"\x1b");
+    s.expect("keys ready");
+    s.expect_gone("keys ready");
     s.send(b"o");
     // The line says how the call ended, from the library's exchange only (D345): the written file's size.
     s.expect("ok \u{b7}");
