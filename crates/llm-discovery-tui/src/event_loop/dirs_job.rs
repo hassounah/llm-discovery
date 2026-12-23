@@ -69,9 +69,8 @@ pub(super) struct DirsJob {
     ancestors: Vec<AncestorGrant>,
     stopped: bool,
     run: RunEndOutcome,
-    /// Revokes that failed or were lost, in either round (ID25).
-    errors: usize,
-    /// The same for the second round, which is the one that decides whether a grant may still be live.
+    /// Revokes that failed or were lost in the second round, which is the one that decides whether a grant may
+    /// still be live (ID25). A failure in the first round is made good by the second.
     round2_errors: usize,
 }
 
@@ -84,7 +83,6 @@ impl DirsJob {
             ancestors: Vec::new(),
             stopped: false,
             run: RunEndOutcome::Ended,
-            errors: 0,
             round2_errors: 0,
         }
     }
@@ -273,12 +271,7 @@ pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) 
                 ..RevokeReport::default()
             };
             let stand_in = match step {
-                STEP_FENCE => {
-                    if let Some(state) = job.as_mut() {
-                        state.errors += 1;
-                    }
-                    DirsMsg::Fenced
-                }
+                STEP_FENCE => DirsMsg::Fenced,
                 STEP_REVOKE_1 => DirsMsg::Revoked {
                     round: 1,
                     report: lost,
@@ -342,7 +335,6 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
             spawn_step(cx.tx, STEP_REVOKE_1, revoke_all(futures, 1));
         }
         (Step::Revoking1, DirsMsg::Revoked { round: 1, report }) => {
-            state.errors += report.errors;
             state.ancestors.extend(report.ancestors);
             // every conversation's latest run, collected before the running turn is stopped (PS-H2)
             let ends: Vec<RunEnd> = cx
@@ -365,7 +357,6 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
             spawn_step(cx.tx, STEP_REVOKE_2, revoke_all(futures, 2));
         }
         (Step::Revoking2, DirsMsg::Revoked { round: 2, report }) => {
-            state.errors += report.errors;
             state.round2_errors += report.errors;
             state.ancestors.extend(report.ancestors);
             let apply = cx.backend.apply_dirs(&state.ticket, &state.edits);
