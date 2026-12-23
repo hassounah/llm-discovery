@@ -2,6 +2,7 @@
 //! methods the loop calls, and the end of a run.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -824,4 +825,235 @@ fn outcomes_sanitize_to_the_panes_variants() {
         RawToolOutcome::Allowed(AllowedBy::Folder).sanitize(),
         ToolOutcome::Allowed(AllowedBy::Folder)
     );
+}
+
+// ---- the /dirs apply against the real hub and agents (L03 family) ----
+
+fn write(id: &str, path: &str) -> ToolCall {
+    ToolCall::new(
+        id,
+        "write_file",
+        json!({ "path": path, "content": "changed" }),
+    )
+}
+
+/// A conversation's mock: `calls` one after the other, each followed by a short text.
+fn mock_of(each: Vec<ToolCall>) -> Arc<MockChatModel> {
+    let mut mock = MockChatModel::new("tiny");
+    for call in each {
+        mock = mock.reply(calls(vec![call])).reply(text_reply("done"));
+    }
+    Arc::new(mock)
+}
+
+/// The loop's apply without the loop: the fence, a revoke in every conversation, then the hub and the store.
+/// The order and the run ends are the loop rows' (L03e, L03k, L03l).
+async fn apply_through(
+    backend: &AgentBackend,
+    conversations: &[&dyn Conversation],
+    edits: &[DirEdit],
+) -> (Vec<RevokeReport>, ApplyResult) {
+    let mut ticket = backend.begin_apply(edits).expect("the flag is free");
+    if let Some(fence) = ticket.take_fence() {
+        fence.await;
+    }
+    let mut reports = Vec::new();
+    for conversation in conversations {
+        reports.push(conversation.revoke_dir(edits).await);
+    }
+    let result = backend.apply_dirs(&ticket, edits).await;
+    (reports, result)
+}
+
+fn saved_file(world: &World) -> String {
+    fs::read_to_string(world.p("cfg").join(crate::config::FILE)).unwrap_or_default()
+}
+
+/// L03: an Always row removed in `/dirs` leaves no file row, and a conversation that never held a grant of its
+/// own asks again, as does the one that answered.
+#[tokio::test]
+async fn l03_a_removal_takes_the_file_row_and_every_conversation_asks_again() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock_a = mock_of(vec![read("a1", "src/main.rs"), read("a2", "src/main.rs")]);
+    let mock_b = mock_of(vec![read("b1", "src/main.rs"), read("b2", "src/main.rs")]);
+    let mut a = backend_over(&mock_a, Some(&hub)).open(&tools_record(), None);
+    let mut b = backend_over(&mock_b, Some(&hub)).open(&tools_record(), None);
+    let events = turn(&mut a, "a", &[AskAnswer::Scope(Scope::Always)]).await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    assert!(
+        saved_file(&world).contains("proj"),
+        "{}",
+        saved_file(&world)
+    );
+    let events = turn(&mut b, "b", &[]).await;
+    assert!(
+        asks(&events).is_empty(),
+        "the saved row covers it: {events:?}"
+    );
+
+    let backend = backend_over(&mock_a, Some(&hub));
+    let edits = [DirEdit {
+        path: world.p("proj"),
+        change: DirChange::Remove,
+    }];
+    let (_, result) = apply_through(&backend, &[&*a, &*b], &edits).await;
+    assert_eq!(result.store, Ok(()));
+    assert_eq!(result.removed.len(), 1, "{result:?}");
+    assert!(
+        !saved_file(&world).contains("proj"),
+        "{}",
+        saved_file(&world)
+    );
+    for (name, conversation) in [("a", &mut a), ("b", &mut b)] {
+        let events = turn(conversation, name, &[AskAnswer::Deny]).await;
+        assert_eq!(asks(&events).len(), 1, "{name} asks again: {events:?}");
+    }
+}
+
+/// L03b: an Always write, then `m` to read and `s`: the next write asks.
+#[tokio::test]
+async fn l03b_a_downgrade_makes_the_next_write_ask() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = mock_of(vec![write("w1", "a.txt"), write("w2", "b.txt")]);
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let events = turn(&mut conversation, "one", &[AskAnswer::Scope(Scope::Always)]).await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    assert!(world.p("proj/a.txt").exists());
+    let edits = [DirEdit {
+        path: world.p("proj"),
+        change: DirChange::SetMode(GrantAction::Read),
+    }];
+    let (_, result) = apply_through(&backend, &[&*conversation], &edits).await;
+    assert_eq!(result.downgraded.len(), 1, "{result:?}");
+    let events = turn(&mut conversation, "two", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "the write asks again: {events:?}");
+    assert!(!world.p("proj/b.txt").exists());
+}
+
+/// L03c: a Session grant below a removed folder is revoked; one on an unrelated sibling is kept.
+#[tokio::test]
+async fn l03c_a_removal_revokes_a_session_grant_below_it_and_keeps_a_sibling() {
+    let world = World::new();
+    fs::write(world.p("other/o.txt"), "o").unwrap();
+    let hub = world.hub();
+    let outside = world.p("other/o.txt").to_string_lossy().into_owned();
+    let mock = mock_of(vec![read("c1", "src/main.rs"), read("c2", &outside)]);
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let session = [AskAnswer::Scope(Scope::Session)];
+    for text in ["one", "two"] {
+        let events = turn(&mut conversation, text, &session).await;
+        assert_eq!(asks(&events).len(), 1, "{events:?}");
+    }
+    assert_eq!(conversation.dir_rows().len(), 2);
+    let edits = [DirEdit {
+        path: world.p("proj"),
+        change: DirChange::Remove,
+    }];
+    let (reports, _) = apply_through(&backend, &[&*conversation], &edits).await;
+    assert_eq!(
+        (reports[0].revoked, reports[0].errors),
+        (1, 0),
+        "{reports:?}"
+    );
+    let left = conversation.dir_rows();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].raw, world.p("other"));
+}
+
+/// L03f: the store cannot be written, and the live hub has the change anyway: a read there asks again.
+#[tokio::test]
+async fn l03f_a_failed_store_write_still_removes_the_folder_for_this_run() {
+    let world = World::new();
+    fs::create_dir_all(world.p("cfg")).unwrap();
+    fs::set_permissions(world.p("cfg"), fs::Permissions::from_mode(0o700)).unwrap();
+    let file = world.p("cfg").join(crate::config::FILE);
+    fs::write(&file, br#"{"version":9,"entries":[]}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let hub = world.hub_allowing(&["docs"]);
+    let inside = world.p("docs/a.md").to_string_lossy().into_owned();
+    let mock = mock_of(vec![read("f1", &inside), read("f2", &inside)]);
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let events = turn(&mut conversation, "one", &[]).await;
+    assert!(asks(&events).is_empty(), "{events:?}");
+    let edits = [DirEdit {
+        path: world.p("docs"),
+        change: DirChange::Remove,
+    }];
+    let (_, result) = apply_through(&backend, &[&*conversation], &edits).await;
+    assert_eq!(result.store, Err(StoreError::ReadOnly), "{result:?}");
+    assert_eq!(result.removed.len(), 1, "{result:?}");
+    let events = turn(&mut conversation, "two", &[AskAnswer::Deny]).await;
+    assert_eq!(
+        asks(&events).len(),
+        1,
+        "the folder is gone for this run: {events:?}"
+    );
+}
+
+/// L03h: a Session write grant at the working folder covers an edited folder inside it. Setting that folder to
+/// read reports the grant and revokes it, so the next write there asks.
+#[tokio::test]
+async fn l03h_a_downgrade_reports_and_revokes_the_ancestor_write_grant() {
+    let world = World::new();
+    let hub = world.hub_allowing(&["proj/src"]);
+    let mock = mock_of(vec![write("h1", "notes.txt"), write("h2", "src/new.rs")]);
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let events = turn(
+        &mut conversation,
+        "one",
+        &[AskAnswer::Scope(Scope::Session)],
+    )
+    .await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    let edits = [DirEdit {
+        path: world.p("proj/src"),
+        change: DirChange::SetMode(GrantAction::Read),
+    }];
+    let (reports, _) = apply_through(&backend, &[&*conversation], &edits).await;
+    assert_eq!(
+        (reports[0].revoked, reports[0].errors),
+        (1, 0),
+        "{reports:?}"
+    );
+    assert_eq!(reports[0].ancestors.len(), 1, "{reports:?}");
+    let events = turn(&mut conversation, "two", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "the write asks again: {events:?}");
+    assert!(!world.p("proj/src/new.rs").exists());
+}
+
+/// L03i: a Session read grant at the working folder is an ancestor of a removed folder inside it: the removal
+/// takes it too, and the next read there asks.
+#[tokio::test]
+async fn l03i_a_removal_revokes_the_ancestor_read_grant_too() {
+    let world = World::new();
+    let hub = world.hub_allowing(&["proj/src"]);
+    let mock = mock_of(vec![read("i1", "Cargo.toml"), read("i2", "src/main.rs")]);
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let events = turn(
+        &mut conversation,
+        "one",
+        &[AskAnswer::Scope(Scope::Session)],
+    )
+    .await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    let edits = [DirEdit {
+        path: world.p("proj/src"),
+        change: DirChange::Remove,
+    }];
+    let (reports, _) = apply_through(&backend, &[&*conversation], &edits).await;
+    assert_eq!(
+        (reports[0].revoked, reports[0].errors),
+        (1, 0),
+        "{reports:?}"
+    );
+    assert_eq!(reports[0].ancestors.len(), 1, "{reports:?}");
+    let events = turn(&mut conversation, "two", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "the read asks again: {events:?}");
 }
