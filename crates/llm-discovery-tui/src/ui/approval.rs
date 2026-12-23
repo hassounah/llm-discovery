@@ -1,19 +1,475 @@
-//! The approval prompt and its details viewer (0009). B3 draws them; step 0 only freezes the seam.
+//! The approval prompt and its details viewer (0009, TRD 5.1).
+//!
+//! Everything here is built from [`AskView`], whose text is already safe to draw (D324), and from the
+//! fixed words in `chat/copy.rs`. Model text appears only under its own header or after a label, and no
+//! row of it starts with `[`, so it cannot pose as a key row.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::chat::ask::AskView;
+use crate::chat::ask::{AskView, GrantAction, Scope, SubjectView};
+use crate::chat::copy;
+use crate::style::Styles;
+use crate::ui::modals::wrap_rows;
 
-/// Draws the prompt into `area`. STUB(0009): B3 draws it.
-#[allow(dead_code)] // STUB(0009): used in B3
-pub fn draw(_frame: &mut Frame, _area: Rect, _ask: &AskView) {}
+/// The fewest rows a prompt gets, borders included. Below this the fallback is drawn (D339).
+pub const MIN_ROWS: u16 = 7;
 
-/// Whether the arguments of `view` fit in the prompt at `inner_width`, borders included, within
-/// `budget` rows once wrapped. Pure, and used by both the render and the state. STUB(0009): returns
-/// `false`, so the approve keys stay gated (fail closed) until B3 counts the wrapped rows.
+/// The mark `SafeText::path` puts in front of a character it made visible.
+const HIDDEN_MARK: &str = "⟨U+";
+
+/// How a row is drawn. Colour only adds to the words: every kind is readable in Plain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Ordinary text.
+    Plain,
+    /// The headline.
+    Head,
+    /// A flag or a warning.
+    Warn,
+    /// A hint.
+    Dim,
+    /// A row of keys.
+    Key,
+}
+
+/// One row of the prompt, before it is styled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// The text, already wrapped to the width it was built for.
+    pub text: String,
+    /// How to draw it.
+    pub kind: Kind,
+}
+
+fn row(text: impl Into<String>, kind: Kind) -> Row {
+    Row {
+        text: text.into(),
+        kind,
+    }
+}
+
+/// What the prompt's rows depend on besides the ask itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Opts<'a> {
+    /// The Always confirm is showing.
+    pub confirm: bool,
+    /// The approve keys would act now (armed and the gate open): the key rows are drawn plain, not dim.
+    pub ready: bool,
+    /// The quiet period is over: the title stops saying "keys ready in 1 s".
+    pub armed: bool,
+    /// Why saved folders cannot change this run, when the store is read-only (D331).
+    pub read_only: Option<&'a str>,
+    /// A tool returned text to the model this turn: a write prompt says so (D294).
+    pub tainted: bool,
+}
+
+/// The prompt as it will be drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built {
+    /// The rows inside the borders.
+    pub rows: Vec<Row>,
+    /// The row of `[o/Enter]` (or the confirm's keys), where the real cursor goes.
+    pub cursor_row: Option<usize>,
+    /// The height of the prompt, borders included.
+    pub height: u16,
+    /// Only the fallback fits: the headline, the folder and the buttons to details and deny.
+    pub fallback: bool,
+}
+
+/// `text` wrapped to `width` columns. A word longer than a row is cut across rows, so nothing is dropped.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    text.replace('\t', "    ")
+        .split('\n')
+        .flat_map(|paragraph| {
+            wrap_rows(paragraph, width, Style::default())
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `text` after `prefix`: the first row carries the prefix, the others a matching indent, so a row of
+/// model text never starts with `[`.
+fn hang(out: &mut Vec<Row>, prefix: &str, text: &str, width: usize, kind: Kind) {
+    let indent = prefix.chars().count();
+    let room = width.saturating_sub(indent).max(1);
+    for (i, piece) in wrapped(text, room).into_iter().enumerate() {
+        let lead = if i == 0 {
+            prefix.to_owned()
+        } else {
+            " ".repeat(indent)
+        };
+        out.push(row(format!("{lead}{piece}"), kind));
+    }
+}
+
+fn hidden(text: &str) -> bool {
+    text.contains(HIDDEN_MARK)
+}
+
+fn headline(view: &AskView) -> &'static str {
+    if view.subjects.is_empty() {
+        copy::HEAD_OTHER
+    } else if view.subjects.iter().any(|s| s.action == GrantAction::Write) {
+        copy::HEAD_WRITE
+    } else {
+        copy::HEAD_READ
+    }
+}
+
+/// The rows that say what a subject is: its name, the folder an approval covers, flags, and any text
+/// that came from the model or a file under its own header.
+fn subject_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
+    hang(
+        out,
+        copy::PATH_LABEL,
+        subject.label.as_str(),
+        width,
+        Kind::Plain,
+    );
+    if let Some(covers) = &subject.covers {
+        let text = format!("{}{}", covers.as_str(), copy::COVERS_TAIL);
+        hang(out, copy::COVERS_LABEL, &text, width, Kind::Plain);
+    }
+    let covered_hidden = subject.covers.as_ref().is_some_and(|c| hidden(c.as_str()));
+    if hidden(subject.label.as_str()) || covered_hidden {
+        out.push(row(copy::FLAG_HIDDEN_CHARS, Kind::Warn));
+    }
+    if subject.changed {
+        out.push(row(copy::FLAG_CHANGED, Kind::Warn));
+    }
+    if let Some(text) = &subject.untrusted {
+        out.push(row(copy::UNTRUSTED_HEADER, Kind::Dim));
+        hang(out, "  ", text.as_str(), width, Kind::Plain);
+    }
+}
+
+/// The arguments, one wrapped row per line, each indented.
+fn argument_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    hang(out, "  ", view.arguments.as_str(), width, Kind::Plain);
+}
+
+/// Everything under the headline that the buttons do not hold: the subjects, then the arguments.
+fn body_rows(view: &AskView, width: usize) -> Vec<Row> {
+    let mut out = Vec::new();
+    for subject in &view.subjects {
+        subject_rows(&mut out, subject, width);
+    }
+    if !view.arguments.is_empty() {
+        out.push(row(copy::ARGUMENTS_HEADER, Kind::Dim));
+        argument_rows(&mut out, view, width);
+    }
+    out
+}
+
+/// What the key rows say for one scope.
+fn scope_item(scope: Scope, read_only: Option<&str>) -> String {
+    match scope {
+        Scope::Once => format!("{} {}", copy::KEY_ONCE, Scope::Once.label()),
+        Scope::Turn => format!("[t] {}", Scope::Turn.label()),
+        Scope::Session => format!("[s] {}", Scope::Session.label()),
+        Scope::Always if read_only.is_some() => {
+            format!("[a] Always: {}", copy::ALWAYS_THIS_SESSION_ONLY)
+        }
+        Scope::Always => format!("[a] {}", Scope::Always.label()),
+    }
+}
+
+/// `items` packed into rows of at most `width` columns, never splitting an item unless it is wider
+/// than a row on its own.
+fn pack(items: &[String], width: usize, kind: Kind) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    for item in items {
+        let joined = if current.is_empty() {
+            item.clone()
+        } else {
+            format!("{current}  {item}")
+        };
+        if joined.chars().count() <= width || current.is_empty() {
+            current = joined;
+            if current.chars().count() > width {
+                rows.extend(wrapped(&current, width).into_iter().map(|t| row(t, kind)));
+                current.clear();
+            }
+        } else {
+            rows.push(row(std::mem::take(&mut current), kind));
+            current.clone_from(item);
+        }
+    }
+    if !current.is_empty() {
+        rows.push(row(current, kind));
+    }
+    rows
+}
+
+/// The rows under the arguments: notes, then the key rows, or the Always confirm instead of them.
+/// Returns the rows and the index of the row the real cursor sits on.
+fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize) {
+    if opts.confirm {
+        return confirm_rows(view, opts, width);
+    }
+    let mut out = Vec::new();
+    if opts.tainted && view.subjects.iter().any(|s| s.action == GrantAction::Write) {
+        out.push(row(copy::TAINT_LINE, Kind::Plain));
+    }
+    if view.subjects.iter().any(|s| s.truncated) {
+        hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
+    }
+    let cursor = out.len();
+    let mut items: Vec<String> = view
+        .offered()
+        .into_iter()
+        .map(|s| scope_item(s, opts.read_only))
+        .collect();
+    items.extend(copy::KEYS_TAIL.split("  ").map(str::to_owned));
+    let kind = if opts.ready { Kind::Plain } else { Kind::Key };
+    out.extend(pack(&items, width, kind));
+    (out, cursor)
+}
+
+/// The Always confirm (D357): it names the entry it will write, the folder's mode and where it is kept.
+fn confirm_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize) {
+    let mut out = vec![row(copy::ALWAYS_CONFIRM_HEAD, Kind::Head)];
+    for subject in &view.subjects {
+        let anchor = subject.covers.as_ref().unwrap_or(&subject.label);
+        let text = format!("{} ({})", anchor.as_str(), copy::mode(subject.action));
+        hang(
+            &mut out,
+            copy::ALWAYS_ENTRY_LABEL,
+            &text,
+            width,
+            Kind::Plain,
+        );
+        if hidden(anchor.as_str()) {
+            out.push(row(copy::FLAG_HIDDEN_CHARS, Kind::Warn));
+        }
+        if subject.untrusted.is_some() {
+            hang(&mut out, "", copy::ALWAYS_UNTRUSTED, width, Kind::Warn);
+        }
+    }
+    let saved = if opts.read_only.is_some() {
+        copy::ALWAYS_THIS_SESSION_ONLY
+    } else {
+        copy::ALWAYS_SAVED
+    };
+    hang(&mut out, "", saved, width, Kind::Plain);
+    hang(&mut out, "", copy::ALWAYS_ENTRY_LINE, width, Kind::Dim);
+    let cursor = out.len();
+    hang(&mut out, "", copy::ALWAYS_CONFIRM_KEYS, width, Kind::Key);
+    (out, cursor)
+}
+
+/// The most rows the prompt can need under the buttons, for any state it can be in: the Always row with
+/// its longer read-only words, and the taint line. The fit test uses it so that what it calls "fits"
+/// still fits when those rows appear.
+fn worst_tail(view: &AskView, width: usize) -> usize {
+    let opts = Opts {
+        confirm: false,
+        ready: true,
+        armed: true,
+        read_only: Some(""),
+        tainted: true,
+    };
+    tail_rows(view, &opts, width).0.len()
+}
+
+/// Whether the arguments of `view` fit in the prompt at `inner_width`, borders included, within `budget`
+/// rows once wrapped (D329, D359). It counts wrapped rows, never newlines: a 10 KiB string with no newline
+/// is many rows. Pure, and used by both the render and the state.
 #[must_use]
-#[allow(dead_code)] // STUB(0009): used in B2
-pub fn args_fit(_view: &AskView, _inner_width: u16, _budget: u16) -> bool {
-    false
+pub fn args_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
+    let width = usize::from(inner_width).max(1);
+    let total = 1 + body_rows(view, width).len() + worst_tail(view, width) + 2;
+    total <= usize::from(budget)
+}
+
+/// The rows the prompt shows in `inner_max` rows: the headline, as much of the body as fits, a marker
+/// for the rest, and the key rows last. The cursor index is moved to match.
+fn fit(
+    head: Row,
+    body: Vec<Row>,
+    marker: impl Fn(usize) -> Row,
+    tail: Vec<Row>,
+    tail_cursor: usize,
+    inner_max: usize,
+) -> (Vec<Row>, Option<usize>) {
+    // A flag ("the name has hidden characters", "the target changed") is never cut: it moves up under the
+    // headline, ahead of the rows that may be hidden.
+    let (flags, body): (Vec<Row>, Vec<Row>) = body.into_iter().partition(|r| r.kind == Kind::Warn);
+    let room = inner_max.saturating_sub(1 + flags.len() + tail.len());
+    let mut rows = vec![head];
+    rows.extend(flags);
+    if body.len() <= room {
+        rows.extend(body);
+    } else if room >= 2 {
+        // The body comes first: the folder is read before the arguments, and a marker says what is cut.
+        let keep = room - 1;
+        let hidden_rows = body.len() - keep;
+        rows.extend(body.into_iter().take(keep));
+        rows.push(marker(hidden_rows));
+    } else {
+        // One row of room: the first row of the body, the folder, is worth more than a marker.
+        rows.extend(body.into_iter().take(room));
+    }
+    let cursor = rows.len() + tail_cursor;
+    rows.extend(tail);
+    // A pane too small even for the buttons keeps the last rows, where the buttons are.
+    if rows.len() > inner_max {
+        let drop = rows.len() - inner_max;
+        rows.drain(..drop);
+        return (rows, cursor.checked_sub(drop));
+    }
+    (rows, Some(cursor))
+}
+
+/// Builds the prompt for a pane `inner_height` rows tall, of which `avail` rows are free for it.
+#[must_use]
+pub fn build(
+    view: &AskView,
+    opts: &Opts<'_>,
+    inner_width: u16,
+    inner_height: u16,
+    avail: u16,
+) -> Built {
+    let width = usize::from(inner_width).max(1);
+    let head = row(
+        if opts.confirm {
+            copy::ALWAYS_CONFIRM_HEAD
+        } else {
+            headline(view)
+        },
+        Kind::Head,
+    );
+    let marker = |n: usize| row(copy::more_lines(n), Kind::Dim);
+    if avail < MIN_ROWS {
+        let mut body = Vec::new();
+        if let Some(subject) = view.subjects.first() {
+            hang(
+                &mut body,
+                copy::PATH_LABEL,
+                subject.label.as_str(),
+                width,
+                Kind::Plain,
+            );
+            if hidden(subject.label.as_str()) {
+                body.push(row(copy::FLAG_HIDDEN_CHARS, Kind::Warn));
+            }
+        }
+        let tail = vec![row(copy::FALLBACK_KEYS, Kind::Key)];
+        let inner_max = usize::from(avail.saturating_sub(2)).max(1);
+        let (rows, cursor_row) = fit(head, body, marker, tail, 0, inner_max);
+        let height = u16::try_from(rows.len() + 2).unwrap_or(u16::MAX).min(avail);
+        return Built {
+            rows,
+            cursor_row,
+            height,
+            fallback: true,
+        };
+    }
+    let budget = (inner_height / 2).max(MIN_ROWS).min(avail);
+    let (tail, tail_cursor) = tail_rows(view, opts, width);
+    // The confirm names the entry and nothing else: the arguments were already read to get here.
+    let body = if opts.confirm {
+        Vec::new()
+    } else {
+        body_rows(view, width)
+    };
+    let (head, tail, tail_cursor) = if opts.confirm {
+        // The confirm's first row is its own headline.
+        let mut tail = tail;
+        let first = tail.remove(0);
+        (first, tail, tail_cursor.saturating_sub(1))
+    } else {
+        (head, tail, tail_cursor)
+    };
+    let inner_max = usize::from(budget.saturating_sub(2));
+    let (rows, cursor_row) = fit(head, body, marker, tail, tail_cursor, inner_max);
+    let height = u16::try_from(rows.len() + 2).unwrap_or(u16::MAX);
+    Built {
+        rows,
+        cursor_row,
+        height,
+        fallback: false,
+    }
+}
+
+/// Draws a built prompt into `area`. The real cursor goes on the key row when `cursor` is set, so a
+/// screen reader follows the prompt (D335).
+pub fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    view: &AskView,
+    built: &Built,
+    opts: &Opts<'_>,
+    cursor: bool,
+    styles: &Styles,
+) {
+    let mut title = format!("{} · {}", copy::PROMPT_TITLE, view.tool.as_str());
+    if !opts.armed {
+        title.push_str(" · ");
+        title.push_str(copy::ARMING_TITLE);
+    }
+    let block = Block::bordered().title(Line::styled(title, styles.title(true)));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let lines: Vec<Line> = built
+        .rows
+        .iter()
+        .map(|r| Line::styled(r.text.clone(), style_of(r.kind, styles)))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+    if cursor
+        && let Some(index) = built.cursor_row
+        && let Ok(offset) = u16::try_from(index)
+        && offset < inner.height
+    {
+        frame.set_cursor_position(Position::new(inner.x, inner.y + offset));
+    }
+}
+
+fn style_of(kind: Kind, styles: &Styles) -> Style {
+    match kind {
+        Kind::Plain => Style::default(),
+        Kind::Head => styles.title(true),
+        Kind::Warn => styles.warn(),
+        Kind::Dim | Kind::Key => styles.dim(),
+    }
+}
+
+/// Every row of the details viewer, wrapped to `width`: each subject in full, then the arguments in full.
+#[must_use]
+pub fn viewer_rows(view: &AskView, width: usize) -> Vec<Row> {
+    let mut out = Vec::new();
+    for subject in &view.subjects {
+        subject_rows(&mut out, subject, width);
+        if subject.truncated {
+            hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
+        }
+    }
+    out.push(row(copy::ARGUMENTS_HEADER, Kind::Dim));
+    if view.arguments.is_empty() {
+        out.push(row(copy::NO_ARGUMENTS, Kind::Dim));
+    } else {
+        argument_rows(&mut out, view, width);
+    }
+    if view.over_cap {
+        out.push(row(copy::OVER_CAP_NOTE, Kind::Warn));
+    }
+    out
+}
+
+/// The viewer's rows as styled lines.
+#[must_use]
+pub fn viewer_lines(view: &AskView, width: usize, styles: &Styles) -> Vec<Line<'static>> {
+    viewer_rows(view, width)
+        .into_iter()
+        .map(|r| Line::styled(r.text, style_of(r.kind, styles)))
+        .collect()
 }

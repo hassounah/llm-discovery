@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌llama3.2:latest · Ollama · http://192.168.1.20:11434─────────────* generating…┐
+│You: hi                                                                       │
+│                                                                              │
+│tool: write_file "/p/notes.md" · waiting for you                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│┌Approval needed · write_file────────────────────────────────────────────────┐│
+││The model wants to change your files                                        ││
+││path:   /p/notes.md                                                         ││
+││arguments (from the model):                                                 ││
+││  path: notes.md                                                            ││
+││  mode: overwrite                                                           ││
+││… 3 more lines · v to read all                                              ││
+││[o/Enter] This call  [t] Rest of this turn  [s] This session                ││
+││[a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details            ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+o approve · n deny · x deny and stop · v details · Alt-H help

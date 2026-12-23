@@ -19,6 +19,9 @@ pub enum Mode {
     Modal,
     /// The chat pane: plain keys are typed text, and exactly-Alt chords are commands (D58).
     Chat,
+    /// The details viewer of an approval prompt: it scrolls, and plain letters are the prompt's answer
+    /// keys (they are not text here).
+    AskDetails,
     /// Bindings that apply in every mode (Ctrl-C).
     Any,
 }
@@ -368,6 +371,29 @@ pub static BINDINGS: &[Binding] = &[
             (ch('w'), A::CloseModal),
         ],
     },
+    // The approval viewer (B3): Esc goes back to the prompt, never a deny. The answer keys (o t s n x) are
+    // the prompt's own and arrive as `Insert`; they are not rows here (PU-M2).
+    Binding {
+        mode: Mode::AskDetails,
+        keys: "↑/↓ k/j, PgUp/PgDn, Home/End",
+        help: "Scroll the details",
+        entries: &[
+            (key(KeyCode::Up), A::Up),
+            (key(KeyCode::Down), A::Down),
+            (ch('k'), A::Up),
+            (ch('j'), A::Down),
+            (key(KeyCode::PageUp), A::PageUp),
+            (key(KeyCode::PageDown), A::PageDown),
+            (key(KeyCode::Home), A::Home),
+            (key(KeyCode::End), A::End),
+        ],
+    },
+    Binding {
+        mode: Mode::AskDetails,
+        keys: "Esc",
+        help: "Back to the prompt, which is still waiting",
+        entries: &[(key(KeyCode::Esc), A::CloseModal)],
+    },
     // Chat (D58): plain keys are text. No function keys, and no Ctrl or Alt letter that readline binds.
     Binding {
         mode: Mode::Chat,
@@ -483,7 +509,7 @@ pub fn dispatch(mode: Mode, event: &KeyEvent) -> Option<Action> {
         return Some(action);
     }
     match (mode, chord.code) {
-        (Mode::EditTargets | Mode::Filter | Mode::Chat, KeyCode::Char(c))
+        (Mode::EditTargets | Mode::Filter | Mode::Chat | Mode::AskDetails, KeyCode::Char(c))
             if is_text_modifiers(chord.mods) && !c.is_control() =>
         {
             Some(Action::Insert(c))
@@ -504,6 +530,8 @@ pub fn next_mode(mode: Mode, action: Action) -> Mode {
         (Mode::Normal, A::ShowHelp | A::ShowWarnings) => Mode::Modal,
         (Mode::EditTargets | Mode::Filter, A::Commit | A::Cancel) => Mode::Normal,
         (Mode::Modal, A::CloseModal) => Mode::Normal,
+        // The viewer sits over a chat that has an open prompt: Esc goes back to it.
+        (Mode::AskDetails, A::CloseModal) => Mode::Chat,
         (Mode::Normal, A::OpenChat) => Mode::Chat,
         (Mode::Chat, A::ChatClose) => Mode::Normal,
         (Mode::Chat, A::ChatHelp) => Mode::Modal,
@@ -541,12 +569,13 @@ mod tests {
         }
     }
 
-    const MODES: [Mode; 5] = [
+    const MODES: [Mode; 6] = [
         Mode::Normal,
         Mode::EditTargets,
         Mode::Filter,
         Mode::Modal,
         Mode::Chat,
+        Mode::AskDetails,
     ];
 
     fn alt_key(c: char, extra: KeyModifiers) -> KeyEvent {
@@ -649,7 +678,13 @@ mod tests {
             assert_eq!(next_mode(Mode::Chat, action), Mode::Chat, "{action:?}");
         }
         // The chat actions do nothing outside the chat.
-        for mode in [Mode::Normal, Mode::EditTargets, Mode::Filter, Mode::Modal] {
+        for mode in [
+            Mode::Normal,
+            Mode::EditTargets,
+            Mode::Filter,
+            Mode::Modal,
+            Mode::AskDetails,
+        ] {
             for action in [ChatSend, ChatStop, ChatClose, ChatHelp] {
                 assert_eq!(next_mode(mode, action), mode, "{mode:?} {action:?}");
             }
@@ -713,6 +748,31 @@ mod tests {
         );
         assert!(help_rows(Mode::Chat).any(|b| b.keys == "Alt-H"));
         assert!(help_rows(Mode::Chat).any(|b| b.keys == "Ctrl-C"));
+    }
+
+    #[test]
+    fn viewer_bindings_are_exactly_the_documented_ones() {
+        let keys: Vec<_> = BINDINGS
+            .iter()
+            .filter(|b| b.mode == Mode::AskDetails)
+            .map(|b| b.keys)
+            .collect();
+        assert_eq!(keys, ["↑/↓ k/j, PgUp/PgDn, Home/End", "Esc"]);
+        assert!(
+            BINDINGS
+                .iter()
+                .filter(|b| b.mode == Mode::AskDetails)
+                .all(|b| !b.help.is_empty())
+        );
+        // No answer letter is a row: they are the prompt's keys (PU-M2).
+        for c in ['o', 't', 's', 'a', 'n', 'x', 'y', 'v'] {
+            let event = press(KeyCode::Char(c));
+            assert_eq!(
+                dispatch(Mode::AskDetails, &event),
+                Some(Action::Insert(c)),
+                "{c}"
+            );
+        }
     }
 
     #[test]
@@ -924,6 +984,69 @@ mod tests {
             ),
             (Mode::Modal, press(KeyCode::Home), Some(Home), Mode::Modal),
             (Mode::Modal, press(KeyCode::End), Some(End), Mode::Modal),
+            // The approval viewer: Esc goes back to the chat (never a deny); it scrolls; letters are the
+            // prompt's answer keys, so they arrive as `Insert` and the mode does not change.
+            (
+                Mode::AskDetails,
+                press(KeyCode::Esc),
+                Some(CloseModal),
+                Mode::Chat,
+            ),
+            (
+                Mode::AskDetails,
+                press(KeyCode::Down),
+                Some(Down),
+                Mode::AskDetails,
+            ),
+            (
+                Mode::AskDetails,
+                press(KeyCode::Char('j')),
+                Some(Down),
+                Mode::AskDetails,
+            ),
+            (
+                Mode::AskDetails,
+                press(KeyCode::PageUp),
+                Some(PageUp),
+                Mode::AskDetails,
+            ),
+            (
+                Mode::AskDetails,
+                press(KeyCode::Home),
+                Some(Home),
+                Mode::AskDetails,
+            ),
+            (
+                Mode::AskDetails,
+                press(KeyCode::End),
+                Some(End),
+                Mode::AskDetails,
+            ),
+            (
+                Mode::AskDetails,
+                press(KeyCode::Char('o')),
+                Some(Insert('o')),
+                Mode::AskDetails,
+            ),
+            (
+                Mode::AskDetails,
+                press(KeyCode::Char('x')),
+                Some(Insert('x')),
+                Mode::AskDetails,
+            ),
+            // Enter is not an answer in the viewer, and Alt-H is not bound there.
+            (
+                Mode::AskDetails,
+                press(KeyCode::Enter),
+                None,
+                Mode::AskDetails,
+            ),
+            (
+                Mode::AskDetails,
+                KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT),
+                None,
+                Mode::AskDetails,
+            ),
         ];
         for (mode, event, want_action, want_mode) in cases {
             let got = dispatch(mode, &event);

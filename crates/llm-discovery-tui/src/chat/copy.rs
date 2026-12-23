@@ -39,7 +39,7 @@ pub const FLASH_DENIED_STOP: &str = "denied · x stops the reply";
 /// The footer while a prompt is open.
 pub const FOOTER_ASK: &str = "o approve · n deny · x deny and stop · v details · Alt-H help";
 /// The footer of the details viewer.
-pub const VIEWER_FOOTER: &str = "Esc back · the prompt is still waiting";
+pub const VIEWER_FOOTER: &str = "n deny · x deny and stop · Esc back · the prompt is still waiting";
 /// The hint for a key that does not answer the prompt.
 pub const ASK_KEY_HINT: &str =
     "answer the approval first: o approve · n deny · v details · Alt-H help";
@@ -75,6 +75,54 @@ pub const ALWAYS_ENTRY_LINE: &str =
     "Like --allow-dir, this also covers sub-folders that a session approval would ask about again.";
 /// The Always confirm's footer.
 pub const ALWAYS_CONFIRM_KEYS: &str = "Press y to confirm, any other key to go back.";
+/// The Always confirm's first line.
+pub const ALWAYS_CONFIRM_HEAD: &str = "Always allow this folder in every chat?";
+/// The label of the entry the Always confirm will write.
+pub const ALWAYS_ENTRY_LABEL: &str = "entry:  ";
+/// The Always confirm's line about a saved entry.
+pub const ALWAYS_SAVED: &str = "It is saved, and stays allowed after you close this app.";
+/// The Always confirm's line when part of the ask came from the model or a file.
+pub const ALWAYS_UNTRUSTED: &str =
+    "Part of this request came from the model or a file. Check it before you save it.";
+
+/// The headline of a prompt that reads.
+pub const HEAD_READ: &str = "The model wants to read your files";
+/// The headline of a prompt that writes.
+pub const HEAD_WRITE: &str = "The model wants to change your files";
+/// The headline when the ask names no folder or file.
+pub const HEAD_OTHER: &str = "The model wants to use a file tool";
+/// The label of a subject's name.
+pub const PATH_LABEL: &str = "path:   ";
+/// The label of the folder an approval would cover.
+pub const COVERS_LABEL: &str = "covers: ";
+/// What follows the covered folder.
+pub const COVERS_TAIL: &str = " and everything below it";
+/// The buttons of the fallback prompt, when the pane is too short for the whole prompt.
+pub const FALLBACK_KEYS: &str = "[v] Details  [n] Deny";
+/// The note on a "this call only" subject whose name was cut.
+pub const TRUNCATED_NOTE: &str = "The name was cut by the tool, so only \"This call\" is offered.";
+/// The viewer's note when the arguments were cut at the cap.
+pub const OVER_CAP_NOTE: &str = "(the arguments were cut at 64 KiB; the rest is not shown)";
+/// The viewer's note when the ask has no arguments.
+pub const NO_ARGUMENTS: &str = "(no arguments)";
+/// The viewer's title.
+pub const VIEWER_TITLE: &str = "Approval details";
+
+/// The marker under cut arguments.
+#[must_use]
+pub fn more_lines(n: usize) -> String {
+    if n == 1 {
+        "… 1 more line · v to read all".to_owned()
+    } else {
+        format!("… {n} more lines · v to read all")
+    }
+}
+
+/// The viewer's position, as "line N of M".
+#[must_use]
+pub fn line_of(n: usize, total: usize) -> String {
+    format!("line {n} of {total}")
+}
 
 // ---- Tool line outcomes ----
 

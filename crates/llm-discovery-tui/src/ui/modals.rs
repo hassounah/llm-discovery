@@ -7,8 +7,10 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::{App, Modal};
+use crate::chat::copy;
 use crate::keymap::{self, Mode};
 use crate::style::Styles;
+use crate::ui::approval;
 use crate::view;
 
 /// The rectangle of a modal: centred, at most 80x24, never larger than `area`.
@@ -103,7 +105,7 @@ fn modal_rows(
             ));
             (view::HELP_TITLE, lines)
         }
-        // STUB(0009): B4 draws /dirs and B3 draws the viewer.
+        // The viewer is drawn by `draw_viewer`. STUB(0009): B4 draws /dirs.
         Modal::Dirs | Modal::AskDetails => ("", Vec::new()),
         Modal::Warnings if app.warnings.is_empty() && app.warnings_dropped == 0 => (
             view::WARNINGS_TITLE,
@@ -127,6 +129,10 @@ fn modal_rows(
 /// Draws `modal` over the screen, from the row the app has scrolled to. The largest scroll that
 /// still fills the window is stored in `app.modal_limit` for the scroll keys.
 pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Styles) {
+    if modal == Modal::AskDetails {
+        draw_viewer(frame, area, app, styles);
+        return;
+    }
     let rect = modal_area(area);
     let inner_width = usize::from(rect.width.saturating_sub(2));
     let inner_height = usize::from(rect.height.saturating_sub(2));
@@ -135,9 +141,42 @@ pub fn draw(frame: &mut Frame, area: Rect, modal: Modal, app: &App, styles: &Sty
     app.modal_limit.set(limit);
     let first = app.modal_scroll.min(limit);
     let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
+    // A modal over an approval prompt says so, so the user knows it is still waiting.
+    let title = if app.chat.as_ref().is_some_and(|c| c.ask_open()) {
+        format!("{name} · {}", copy::MODAL_OVER_ASK)
+    } else {
+        name.to_owned()
+    };
+    let block = Block::bordered()
+        .title(Line::styled(title, styles.title(true)))
+        .title_bottom(view::MODAL_FOOTER);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(visible).block(block), rect);
+}
+
+/// The details viewer of the open approval prompt: every subject and every argument row, scrollable, with
+/// "line N of M" in the border. It reads the prompt each frame, so it never shows a closed ask.
+fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
+    let rect = modal_area(area);
+    let inner_width = usize::from(rect.width.saturating_sub(2));
+    let inner_height = usize::from(rect.height.saturating_sub(2));
+    let view = app.chat.as_ref().and_then(|c| c.ask()).map(|p| &p.view);
+    let (name, lines) = match view {
+        Some(view) => (
+            format!("{} · {}", copy::VIEWER_TITLE, view.tool.as_str()),
+            approval::viewer_lines(view, inner_width, styles),
+        ),
+        None => (copy::VIEWER_TITLE.to_owned(), Vec::new()),
+    };
+    let total = lines.len();
+    let limit = total.saturating_sub(inner_height);
+    app.modal_limit.set(limit);
+    let first = app.modal_scroll.min(limit);
+    let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
     let block = Block::bordered()
         .title(Line::styled(name, styles.title(true)))
-        .title_bottom(view::MODAL_FOOTER);
+        .title(Line::styled(copy::line_of(first + 1, total.max(1)), styles.dim()).right_aligned())
+        .title_bottom(copy::VIEWER_FOOTER);
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(visible).block(block), rect);
 }

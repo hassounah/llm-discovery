@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌llama3.2:latest · Ollama · http://192.168.1.20:11434─────────────* generating…┐
+│You: hi                                                                       │
+│                                                                              │
+│tool: write_file "/home/u/src/app/notes.md" · waiting for you                 │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│┌Approval needed · write_file · keys ready in 1 s────────────────────────────┐│
+││Always allow this folder in every chat?                                     ││
+││entry:  /home/u/src/app (read+write)                                        ││
+││It is saved, and stays allowed after you close this app.                    ││
+││Like --allow-dir, this also covers sub-folders that a session approval would││
+││ask about again.                                                            ││
+││Press y to confirm, any other key to go back.                               ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+Press y to confirm, any other key to go back.

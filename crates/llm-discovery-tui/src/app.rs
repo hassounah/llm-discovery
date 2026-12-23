@@ -65,7 +65,6 @@ pub enum Modal {
     #[allow(dead_code)] // STUB(0009): used in B4
     Dirs,
     /// The details of the approval prompt that is open.
-    #[allow(dead_code)] // STUB(0009): used in B3
     AskDetails,
 }
 
@@ -92,6 +91,7 @@ impl InputMode {
             Self::Normal => Mode::Normal,
             Self::EditTargets(_) => Mode::EditTargets,
             Self::Filter(_) => Mode::Filter,
+            Self::Modal(Modal::AskDetails) => Mode::AskDetails,
             Self::Modal(_) => Mode::Modal,
             Self::Chat => Mode::Chat,
         }
@@ -739,6 +739,7 @@ impl App {
             chat.finalise_open();
             self.dirty = true;
         }
+        self.sync_viewer();
     }
 
     /// The answer to the open ask, once.
@@ -784,9 +785,14 @@ impl App {
                 Effect::None
             }
             InputMode::Chat => self.apply_chat(action),
+            InputMode::Modal(Modal::AskDetails) => self.apply_viewer(action),
             InputMode::Modal(_) => {
                 match action {
                     Action::CloseModal => {
+                        // Closing a modal over an approval prompt re-arms it (D303).
+                        if let Some(chat) = self.chat.as_mut() {
+                            chat.restart_quiet(self.now);
+                        }
                         // Help opened from the chat returns to it, draft and scroll untouched.
                         self.mode = if self.chat_behind_modal && self.chat.is_some() {
                             InputMode::Chat
@@ -820,8 +826,75 @@ impl App {
                     && had_chat_behind)
                 // `v` on an approval prompt opens its viewer: the key is a prompt key, not a binding.
                 || (before == Mode::Chat && self.mode == InputMode::Modal(Modal::AskDetails))
+                // An answer key inside the viewer answers the prompt, which closes the viewer.
+                || (before == Mode::AskDetails && self.mode.keymap_mode() == Mode::Chat)
         );
         effect
+    }
+
+    /// A key in the approval viewer. Esc goes back to the prompt and re-arms it; it never denies. Scroll
+    /// keys move the viewer. The answer keys go to the prompt's own state machine, with its arming and
+    /// scope rules; every other key does nothing.
+    fn apply_viewer(&mut self, action: Action) -> Effect {
+        if !self.chat.as_ref().is_some_and(ChatState::ask_open) {
+            self.close_viewer();
+            return Effect::None;
+        }
+        match action {
+            Action::CloseModal => {
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.restart_quiet(self.now);
+                }
+                self.close_viewer();
+                Effect::None
+            }
+            Action::Up
+            | Action::Down
+            | Action::PageUp
+            | Action::PageDown
+            | Action::Home
+            | Action::End => {
+                self.scroll_modal(action);
+                Effect::None
+            }
+            Action::Insert(c) if matches!(c.to_ascii_lowercase(), 'o' | 't' | 's' | 'n' | 'x') => {
+                let outcome = self
+                    .chat
+                    .as_mut()
+                    .map_or(Outcome::None, |chat| chat.apply(action, self.now));
+                if outcome == Outcome::Answer {
+                    self.close_viewer();
+                    Effect::AnswerAsk
+                } else {
+                    Effect::None
+                }
+            }
+            _ => Effect::None,
+        }
+    }
+
+    /// Leaves the viewer for the chat behind it.
+    fn close_viewer(&mut self) {
+        self.mode = if self.chat.is_some() {
+            InputMode::Chat
+        } else {
+            InputMode::Normal
+        };
+        self.chat_behind_modal = false;
+        self.dirty = true;
+    }
+
+    /// The prompt closed under an open viewer (the call finished, or the reply was stopped), or a new ask
+    /// replaced it (the viewer was opened for the old one only): the viewer goes back to the chat.
+    fn sync_viewer(&mut self) {
+        let opened_for_this_ask = self
+            .chat
+            .as_ref()
+            .and_then(ChatState::ask)
+            .is_some_and(crate::chat::state::AskPrompt::viewer_opened);
+        if self.mode == InputMode::Modal(Modal::AskDetails) && !opened_for_this_ask {
+            self.close_viewer();
+        }
     }
 
     // --- Chat ---
@@ -858,6 +931,7 @@ impl App {
         {
             self.dirty = true;
         }
+        self.sync_viewer();
     }
 
     /// Sets the key notice of the open chat (D34).
@@ -896,12 +970,21 @@ impl App {
         }
     }
 
+    /// Moves the clock the arming reads to `now`. It never moves back, so a stale stamp cannot make an old
+    /// quiet period look longer. The loop stamps every input and chat event as it takes it, so that after a
+    /// stall an ask and the keys queued behind it get the time they really arrived, not the last tick's (ID9).
+    pub fn stamp(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
     /// Every tick: moves the clock, lets held-back text into the transcript, and keeps the spinner and
     /// the loading label moving while a reply runs.
     pub fn chat_tick(&mut self, now: Instant) {
-        self.now = now;
+        self.stamp(now);
         if let Some(chat) = &mut self.chat
-            && (chat.tick(now) || chat.streaming())
+            && (chat.tick(now) || chat.streaming() || chat.ask_arming(now))
         {
             self.dirty = true;
         }
