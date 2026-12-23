@@ -123,8 +123,7 @@ pub const ONLY_ONCE_PREFIX: &str = "Only \"This call\": ";
 
 /// The arguments, the reason or a file's text hold characters that draw as nothing (bidi controls, zero-width
 /// or tag characters): they are left out of the drawing, so this is the only sign of them (ID33).
-pub const FLAG_HIDDEN_TEXT: &str =
-    "! the text has hidden characters that are not drawn";
+pub const FLAG_HIDDEN_TEXT: &str = "! the text has hidden characters that are not drawn";
 
 /// The longest tool name the prompt's title shows, so the arming words always fit beside it.
 pub const TITLE_TOOL_MAX: usize = 24;
@@ -227,9 +226,14 @@ pub const DIRS_APPLY_CONTINUES: &str =
 /// `s` with nothing staged.
 pub const DIRS_NOTHING_STAGED: &str =
     "Nothing is staged. d removes the selected folder, m switches its mode.";
-/// `d` or `m` on a saved folder while the saved folders cannot change this run.
-pub const DIRS_SAVED_LOCKED: &str =
-    "Saved folders cannot be changed this run, so this one cannot be edited here.";
+/// The first `s` when the saved folders cannot change this run and a saved folder is staged: the edit still
+/// takes access away, for this run only (ID34).
+#[must_use]
+pub fn dirs_read_only_notice(reason: &str) -> String {
+    format!(
+        "Saved folders cannot be changed this run ({reason}). This removes them until you restart. s again to continue."
+    )
+}
 
 /// A lifetime in the vocabulary of the list.
 #[must_use]

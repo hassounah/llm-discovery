@@ -2470,15 +2470,27 @@ mod rows {
         let mut snapshot = two_dirs();
         snapshot.read_only = Some("the config folder is not yours".into());
         let mut app = with_dirs(snapshot);
+        // ID34: with a read-only store a saved folder can still be taken away, for this run; the first `s` says so
         press(&mut app, 'd');
-        assert!(app.dir_edits().is_empty());
-        assert!(screen(&app, 100, 30).contains(copy::DIRS_SAVED_LOCKED));
+        assert_eq!(app.dir_edits().len(), 1, "a saved folder can be removed");
+        assert_eq!(press(&mut app, 's'), Effect::None, "the notice comes first");
+        let shown = screen(&app, 100, 30);
+        assert!(shown.contains("until you restart"), "{shown}");
+        assert!(shown.contains("the config folder is not yours"), "{shown}");
+        assert_eq!(
+            press(&mut app, 's'),
+            Effect::PreviewDirs,
+            "then the preview"
+        );
+        // a change of what is staged shows it again; a command-line row needs no notice
+        press(&mut app, 'd');
         press(&mut app, 'j');
         press(&mut app, 'd');
+        assert_eq!(app.dir_edits().len(), 1);
         assert_eq!(
-            app.dir_edits().len(),
-            1,
-            "a command-line folder can still go"
+            press(&mut app, 's'),
+            Effect::PreviewDirs,
+            "no saved row staged: no notice"
         );
 
         let hidden = DirsSnapshot {

@@ -366,6 +366,8 @@ pub struct DirsState {
     /// What the first `s` found the apply would also remove. Non-empty means the second `s` applies.
     also_removed: Vec<AncestorGrant>,
     previewed: bool,
+    /// The read-only notice was shown for what is staged now (ID34).
+    ro_noticed: bool,
     confirm_discard: bool,
     applying: bool,
     note: Option<String>,
@@ -423,10 +425,21 @@ impl DirsState {
 
     /// A change of what is staged: the preview is stale, and so is the note.
     fn staged_changed(&mut self) {
+        self.ro_noticed = false;
         self.previewed = false;
         self.also_removed.clear();
         self.note = None;
         self.rebuild();
+    }
+
+    /// Whether the store is read-only and an edit is staged on a saved row.
+    fn read_only_saved_staged(&self) -> bool {
+        self.read_only.is_some()
+            && self
+                .rows
+                .iter()
+                .zip(&self.staged)
+                .any(|(row, change)| change.is_some() && row.lifetime == DirLifetime::Saved)
     }
 
     fn has_staged(&self) -> bool {
@@ -465,10 +478,6 @@ impl DirsState {
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
-        if self.read_only.is_some() && row.lifetime == DirLifetime::Saved {
-            self.note = Some(copy::DIRS_SAVED_LOCKED.to_owned());
-            return;
-        }
         let wanted = change(row);
         let slot = &mut self.staged[self.selected];
         *slot = if *slot == Some(wanted) {
@@ -1027,6 +1036,12 @@ impl App {
                 } else if d.previewed {
                     d.applying = true;
                     return Effect::ApplyDirs;
+                } else if !d.ro_noticed && d.read_only_saved_staged() {
+                    // The user can always take access away, but with a read-only store a saved folder comes
+                    // back at the next start: say so before the preview (ID34).
+                    d.ro_noticed = true;
+                    let why = d.read_only.clone().unwrap_or_default();
+                    d.note = Some(copy::dirs_read_only_notice(&why));
                 } else {
                     return Effect::PreviewDirs;
                 }
