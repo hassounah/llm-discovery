@@ -1,0 +1,20 @@
+---
+source: crates/llm-discovery-tui/src/ui/dirs.rs
+expression: "screen(&view, 40, 16)"
+---
+┌Allowed folders───────────────────────┐
+│> /a  read+write                      │
+│  /home/u/deeply/nested/deeply/nested/│
+│  deeply/nested/deeply/nested/deeply/n│
+│  ested/deeply/nested/                │
+│    read · [missing] (will remove)    │
+│                                      │
+│d remove · m mode · s apply · Esc     │
+│close. Applying stops a running reply.│
+│Other chats' session grants for these │
+│folders are removed too.              │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+└──────────────────────────────────────┘

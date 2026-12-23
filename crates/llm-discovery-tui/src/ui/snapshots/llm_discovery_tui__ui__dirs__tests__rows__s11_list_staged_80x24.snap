@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/ui/dirs.rs
+expression: "screen(&view, 80, 24)"
+---
+┌Allowed folders───────────────────────────────────────────────────────────────┐
+│  /home/u/src/app  read+write · this run (--allow-dir)                        │
+│> /home/u/docs  read · saved · [active at next start] (will become read+write)│
+│  /mnt/old  read · saved · [missing] · [changed] (will remove)                │
+│  /home/u/notes  read+write · this session (will become read-only)            │
+│                                                                              │
+│d remove · m mode · s apply · Esc close. Applying stops a running reply. Other│
+│chats' session grants for these folders are removed too.                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
