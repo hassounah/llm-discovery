@@ -89,6 +89,69 @@ fn ask(verdict: &Verdict) -> (&str, &AskDetail) {
     }
 }
 
+/// A project folder `proj` (the anchor, no entries) with `src` and `tests`, a sibling `other`, and the home
+/// `home`, all under a folder where a wide grant is possible (the rows of 0009 C1: AN01-AN15).
+struct AnchorRig {
+    _base: TempDir,
+    top: PathBuf,
+    anchor: PathBuf,
+    access: FsAccess,
+}
+
+impl AnchorRig {
+    /// `on` is `with_anchor_asks`; `shape` adds entries or protected dirs to the builder.
+    fn build(
+        on: bool,
+        shape: impl FnOnce(
+            crate::fs_sandbox::SandboxBuilder,
+            &Path,
+        ) -> crate::fs_sandbox::SandboxBuilder,
+    ) -> Self {
+        let base = eligible_tmp();
+        let top = canonical(base.path());
+        let anchor = top.join("proj");
+        for dir in ["proj/src", "proj/tests", "other", "home"] {
+            std::fs::create_dir_all(top.join(dir)).unwrap();
+        }
+        std::fs::write(anchor.join("src/a.rs"), "a").unwrap();
+        std::fs::write(anchor.join("tests/b.rs"), "b").unwrap();
+        std::fs::write(top.join("other/c.txt"), "c").unwrap();
+        let builder = Sandbox::builder(CanonicalDir::new(&anchor).unwrap())
+            .no_protected_dirs()
+            .home(top.join("home"));
+        let sandbox = shape(builder, &top).build().unwrap();
+        let access = FsAccess::new(sandbox).with_anchor_asks(on);
+        Self {
+            _base: base,
+            top,
+            anchor,
+            access,
+        }
+    }
+
+    fn new(on: bool) -> Self {
+        Self::build(on, |builder, _| builder)
+    }
+
+    fn anchor_dir(&self) -> CanonicalDir {
+        CanonicalDir::new(&self.anchor).unwrap()
+    }
+
+    /// The verdict for a `read_file` of `path` (relative to the anchor, or absolute).
+    async fn read(&self, path: &str, grants: Vec<Grant>) -> Verdict {
+        verdict(&self.access, "read_file", json!({ "path": path }), grants).await
+    }
+
+    /// The grant a user's answer to the ask for `read_file` of `path` records: the ask's own subject, scope and
+    /// tool, as the library keeps it.
+    async fn answered(&self, path: &str, scope: GrantScope, id: u64) -> Grant {
+        let got = self.read(path, Vec::new()).await;
+        let (_, detail) = ask(&got);
+        let subject = detail.subjects()[0].clone();
+        Grant::recorded(GrantId::new(id), &subject, scope, "read_file", 1)
+    }
+}
+
 const ALL_SCOPES: [GrantScope; 4] = [
     GrantScope::Once,
     GrantScope::Turn,
@@ -824,5 +887,387 @@ mod rows {
         assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
         // no grant state: the check is skipped
         assert!(sandbox_with(&rig.access, &admission, None, &path, Access::Read).is_ok());
+    }
+
+    /// AN01: by default a read in `anchor/src` asks with the key of its own folder, as before; and a Once grant keyed
+    /// at the anchor gives today's result for a call below it, bit for bit (PB-M7).
+    #[tokio::test]
+    async fn an01_default_asks_for_the_own_folder_and_ignores_an_anchor_once() {
+        let rig = AnchorRig::new(false);
+        let got = rig.read("src/a.rs", Vec::new()).await;
+        let (reason, detail) = ask(&got);
+        let src = CanonicalDir::new(rig.anchor.join("src")).unwrap();
+        let expected = AskDetail::single(
+            "read outside the allowed folders",
+            Subject::path(
+                rig.anchor.join("src/a.rs").to_str().unwrap(),
+                SubjectAction::Read,
+                dir_key(&src),
+            )
+            .with_covers(src.display()),
+        )
+        .with_scopes(&ALL_SCOPES)
+        .with_severity(Severity::Medium);
+        assert_eq!(detail, &expected);
+        assert!(reason.starts_with("read "), "{reason}");
+        // a Once grant at the anchor, recorded from an ask, does not run a call below it
+        let subject = Subject::path(
+            rig.anchor.join("src/a.rs").to_str().unwrap(),
+            SubjectAction::Read,
+            dir_key(&rig.anchor_dir()),
+        );
+        let once = Grant::recorded(GrantId::new(1), &subject, GrantScope::Once, "read_file", 1);
+        let admission = CallAdmission::new(Decision::Allowed, vec![once]);
+        let err = sandbox_for(&rig.access, &admission, "src/a.rs", Access::Read).unwrap_err();
+        assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
+    }
+
+    /// AN02: on, a read in `anchor/src` asks with the key of the anchor, covers the anchor, and offers all four
+    /// scopes.
+    #[tokio::test]
+    async fn an02_on_the_ask_names_the_anchor() {
+        let rig = AnchorRig::new(true);
+        let got = rig.read("src/a.rs", Vec::new()).await;
+        let (_, detail) = ask(&got);
+        let subject = &detail.subjects()[0];
+        assert_eq!(subject.key(), &dir_key(&rig.anchor_dir()));
+        assert_eq!(subject.covers(), Some(rig.anchor_dir().display()));
+        assert_eq!(detail.scopes(), ALL_SCOPES);
+        assert_eq!(detail.severity(), Some(Severity::Medium));
+    }
+
+    /// AN03: on, a Session answer covers a later read in `anchor/tests` with no ask.
+    #[tokio::test]
+    async fn an03_a_session_answer_covers_a_later_read_elsewhere_in_the_anchor() {
+        let rig = AnchorRig::new(true);
+        let session = rig.answered("src/a.rs", GrantScope::Session, 3).await;
+        let got = rig.read("tests/b.rs", vec![session]).await;
+        assert!(matches!(got, Verdict::Granted { .. }), "{got:?}");
+    }
+
+    /// AN04: on, a Once answer runs the call below the anchor; a second read asks again.
+    #[tokio::test]
+    async fn an04_a_once_answer_runs_the_call_and_the_next_one_asks_again() {
+        let rig = AnchorRig::new(true);
+        let once = rig.answered("src/a.rs", GrantScope::Once, 4).await;
+        let admission = CallAdmission::new(Decision::Allowed, vec![once]);
+        let sandbox = sandbox_for(&rig.access, &admission, "src/a.rs", Access::Read).unwrap();
+        assert!(sandbox.open_file("src/a.rs").is_ok());
+        let again = rig.read("src/a.rs", Vec::new()).await;
+        assert!(matches!(again, Verdict::Ask { .. }), "{again:?}");
+    }
+
+    /// AN05 (i): a never-always own folder under an ineligible anchor: no anchor naming, Once only. (ii): an
+    /// ineligible anchor (home) with an eligible own folder: the own folder's key, every scope (D356).
+    #[tokio::test]
+    async fn an05_an_ineligible_anchor_is_never_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical(tmp.path());
+        std::fs::create_dir_all(base.join("p/y")).unwrap();
+        std::fs::write(base.join("p/y/f.txt"), "x").unwrap();
+        let access = FsAccess::new(
+            Sandbox::builder(CanonicalDir::new(base.join("p")).unwrap())
+                .no_protected_dirs()
+                .build()
+                .unwrap(),
+        )
+        .with_anchor_asks(true);
+        let got = verdict(&access, "read_file", json!({"path": "y/f.txt"}), Vec::new()).await;
+        let (_, detail) = ask(&got);
+        let own = CanonicalDir::new(base.join("p/y")).unwrap();
+        assert_eq!(detail.subjects()[0].key(), &dir_key(&own));
+        assert_eq!(detail.scopes(), [GrantScope::Once]);
+
+        let rig = AnchorRig::build(true, |builder, top| {
+            let home = CanonicalDir::new(top.join("proj")).unwrap();
+            // home is the anchor itself
+            builder.home(home.path().to_path_buf())
+        });
+        std::fs::create_dir_all(rig.anchor.join("src/app")).unwrap();
+        std::fs::write(rig.anchor.join("src/app/m.rs"), "m").unwrap();
+        let got = rig.read("src/app/m.rs", Vec::new()).await;
+        let (_, detail) = ask(&got);
+        let app = CanonicalDir::new(rig.anchor.join("src/app")).unwrap();
+        assert_eq!(detail.subjects()[0].key(), &dir_key(&app));
+        assert_eq!(detail.scopes(), ALL_SCOPES);
+    }
+
+    /// AN06: on, with an eligible anchor, folders inside it that cannot carry a wide grant are not named.
+    #[tokio::test]
+    async fn an06_unfit_folders_inside_the_anchor_keep_their_own_ask() {
+        let rig = AnchorRig::build(true, |builder, top| builder.protect(top.join("proj/cfg")));
+        let anchor_key = dir_key(&rig.anchor_dir());
+        // (a) the protected dir inside the anchor is denied, no ask
+        std::fs::create_dir_all(rig.anchor.join("cfg")).unwrap();
+        std::fs::write(rig.anchor.join("cfg/s.txt"), "s").unwrap();
+        let got = rig.read("cfg/s.txt", Vec::new()).await;
+        assert!(matches!(got, Verdict::Deny { .. }), "{got:?}");
+        // (b) an auto-run folder, (c) a hidden-character name, (d) an elided display, (e) created dirs:
+        // each keeps its own folder's key and only "this call"
+        // (c) the model cannot type a hidden character, but a link can lead to a folder that has one
+        let hidden = rig.anchor.join("a\u{202E}b");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("f.txt"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&hidden, rig.anchor.join("lnk")).unwrap();
+        let long = (0..3).fold(rig.anchor.clone(), |dir, _| dir.join("d".repeat(120)));
+        std::fs::create_dir_all(&long).unwrap();
+        std::fs::write(long.join("f.txt"), "x").unwrap();
+        std::fs::create_dir_all(rig.anchor.join(".git/hooks")).unwrap();
+        std::fs::write(rig.anchor.join(".git/hooks/h"), "x").unwrap();
+        let mut cases = vec![
+            (".git/hooks/h".to_owned(), rig.anchor.join(".git/hooks")),
+            (long.join("f.txt").to_str().unwrap().to_owned(), long),
+        ];
+        #[cfg(unix)]
+        cases.push(("lnk/f.txt".to_owned(), hidden));
+        for (path, own) in cases {
+            let got = rig.read(&path, Vec::new()).await;
+            let (_, detail) = ask(&got);
+            let own = CanonicalDir::new(own).unwrap();
+            assert_eq!(detail.subjects()[0].key(), &dir_key(&own), "{path}");
+            assert_ne!(detail.subjects()[0].key(), &anchor_key, "{path}");
+            assert_eq!(detail.scopes(), [GrantScope::Once], "{path}");
+        }
+        // (e) a write that creates two folders has no folder to grant: today's ask
+        let write = verdict(
+            &rig.access,
+            "write_file",
+            json!({"path": "src/new1/new2/f.txt", "content": "x"}),
+            Vec::new(),
+        )
+        .await;
+        let (_, detail) = ask(&write);
+        // the covering folder is `src`, below the anchor, and has no grant of its own to name
+        let src = CanonicalDir::new(rig.anchor.join("src")).unwrap();
+        assert_eq!(detail.subjects()[0].key(), &dir_key(&src));
+        assert_eq!(detail.scopes(), [GrantScope::Once]);
+    }
+
+    /// AN07: a path outside the anchor is never named after it.
+    #[tokio::test]
+    async fn an07_a_path_outside_the_anchor_is_not_named_after_it() {
+        let rig = AnchorRig::new(true);
+        let outside = rig.top.join("other/c.txt");
+        // (a `..` in the path is refused by the sandbox itself, so only the absolute form can ask)
+        for path in [outside.to_str().unwrap()] {
+            let got = rig.read(path, Vec::new()).await;
+            let (_, detail) = ask(&got);
+            let other = CanonicalDir::new(rig.top.join("other")).unwrap();
+            assert_eq!(detail.subjects()[0].key(), &dir_key(&other), "{path}");
+        }
+    }
+
+    /// AN08a: on, no entries: the label is the canonical file path, the covers text the anchor's, the key the anchor's.
+    #[tokio::test]
+    async fn an08a_the_ask_holds_the_canonical_forms() {
+        let rig = AnchorRig::new(true);
+        let got = rig.read("src/a.rs", Vec::new()).await;
+        let (_, detail) = ask(&got);
+        let subject = &detail.subjects()[0];
+        let file = canonical(&rig.anchor.join("src/a.rs"));
+        assert_eq!(subject.label(), file.to_str().unwrap());
+        assert_eq!(subject.covers(), Some(rig.anchor_dir().display()));
+        assert_eq!(subject.key(), &dir_key(&rig.anchor_dir()));
+    }
+
+    /// AN08b: on, an entry on the anchor and a path that reaches it through a link: denied with the suggestion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an08b_a_link_into_an_entry_is_denied_not_asked() {
+        let rig = AnchorRig::build(true, |builder, top| {
+            builder.entry(AllowedEntry::new(
+                CanonicalDir::new(top.join("proj")).unwrap(),
+                Access::ReadWrite,
+            ))
+        });
+        std::os::unix::fs::symlink(rig.anchor.join("src"), rig.top.join("other/lnk")).unwrap();
+        let path = rig.top.join("other/lnk/a.rs");
+        let got = rig.read(path.to_str().unwrap(), Vec::new()).await;
+        match got {
+            Verdict::Deny { reason } => assert!(reason.contains("use \"src/a.rs\""), "{reason}"),
+            other => panic!("expected a deny, got {other:?}"),
+        }
+    }
+
+    /// AN08c: on, links inside the anchor to `/etc` and to a `.ssh` are not named after the anchor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an08c_a_link_out_of_the_anchor_is_not_named_after_it() {
+        let rig = AnchorRig::new(true);
+        std::fs::create_dir_all(rig.top.join("home/.ssh")).unwrap();
+        std::fs::write(rig.top.join("home/.ssh/id"), "k").unwrap();
+        std::os::unix::fs::symlink("/etc", rig.anchor.join("to_etc")).unwrap();
+        std::os::unix::fs::symlink(rig.top.join("home/.ssh"), rig.anchor.join("to_ssh")).unwrap();
+        for path in ["to_etc/hostname", "to_ssh/id"] {
+            let got = rig.read(path, Vec::new()).await;
+            match &got {
+                Verdict::Deny { .. } => {}
+                Verdict::Ask {
+                    detail: Some(detail),
+                    ..
+                } => assert_ne!(
+                    detail.subjects()[0].key(),
+                    &dir_key(&rig.anchor_dir()),
+                    "{path}"
+                ),
+                other => panic!("{path}: {other:?}"),
+            }
+        }
+    }
+
+    /// AN09: an anchor-keyed Session grant never covers a folder outside the anchor.
+    #[tokio::test]
+    async fn an09_an_anchor_grant_does_not_reach_outside() {
+        let rig = AnchorRig::new(true);
+        let session = rig.answered("src/a.rs", GrantScope::Session, 9).await;
+        let outside = rig.top.join("other/c.txt");
+        let got = rig
+            .read(outside.to_str().unwrap(), vec![session.clone()])
+            .await;
+        assert!(matches!(got, Verdict::Ask { .. }), "{got:?}");
+        let dir = dir_components(&CanonicalDir::new(rig.top.join("other")).unwrap()).unwrap();
+        let sandbox = rig.access.sandbox();
+        assert!(find_cover(&sandbox, [&session], &dir, SubjectAction::Read, true).is_none());
+    }
+
+    /// AN10: a Once seed at the anchor covers only the anchor itself, with the flag on.
+    #[tokio::test]
+    async fn an10_a_once_seed_at_the_anchor_covers_only_the_anchor() {
+        let rig = AnchorRig::new(true);
+        let key = dir_key(&rig.anchor_dir());
+        let seed = Grant::seed(
+            key,
+            SubjectAction::Read,
+            GrantScope::Once,
+            "x",
+            crate::policy::SubjectKind::Path,
+        );
+        let held = seed.into_held(GrantId::new(5), 1);
+        let below = rig.read("src/a.rs", vec![held.clone()]).await;
+        assert!(matches!(below, Verdict::Ask { .. }), "{below:?}");
+        // the cover search: the anchor's own folder only
+        let sandbox = rig.access.sandbox();
+        let comps = |dir: &Path| dir_components(&CanonicalDir::new(dir).unwrap()).unwrap();
+        let find = |dir: &Path| {
+            find_cover(&sandbox, [&held], &comps(dir), SubjectAction::Read, true).is_some()
+        };
+        assert!(find(&rig.anchor));
+        assert!(!find(&rig.anchor.join("src")));
+    }
+
+    /// AN11: the tool-side Once rule needs an admitted grant: other grants alone give `CHANGED`.
+    #[tokio::test]
+    async fn an11_the_once_rule_needs_an_admitting_grant() {
+        let rig = AnchorRig::new(true);
+        let unrelated = grant(
+            &rig.top.join("other"),
+            SubjectAction::Read,
+            GrantScope::Once,
+            11,
+        );
+        let admission = CallAdmission::new(Decision::Allowed, vec![unrelated]);
+        let err = sandbox_for(&rig.access, &admission, "src/a.rs", Access::Read).unwrap_err();
+        assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
+    }
+
+    /// AN13: a link swap after a Once answer is refused (the label no longer matches), and so is a label cut by the
+    /// cap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an13_a_swap_after_a_once_answer_is_refused() {
+        let rig = AnchorRig::new(true);
+        std::fs::create_dir_all(rig.anchor.join("other")).unwrap();
+        std::fs::write(rig.anchor.join("other/a.rs"), "o").unwrap();
+        let once = rig.answered("src/a.rs", GrantScope::Once, 13).await;
+        let admission = CallAdmission::new(Decision::Allowed, vec![once]);
+        assert!(sandbox_for(&rig.access, &admission, "src/a.rs", Access::Read).is_ok());
+        std::fs::remove_dir_all(rig.anchor.join("src")).unwrap();
+        std::os::unix::fs::symlink(rig.anchor.join("other"), rig.anchor.join("src")).unwrap();
+        let err = sandbox_for(&rig.access, &admission, "src/a.rs", Access::Read).unwrap_err();
+        assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
+
+        // a multi-byte name cut by the label cap: the grant's label ends in the cut mark and never matches
+        let name = "日".repeat(40);
+        let deep = rig.anchor.join(&name).join(&name).join(&name);
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f.txt"), "x").unwrap();
+        let display = canonical(&deep.join("f.txt"));
+        let subject = Subject::path(
+            display.to_str().unwrap(),
+            SubjectAction::Read,
+            dir_key(&rig.anchor_dir()),
+        );
+        assert!(subject.label().ends_with('…'), "{}", subject.label());
+        let cut = Grant::recorded(GrantId::new(14), &subject, GrantScope::Once, "read_file", 1);
+        let admission = CallAdmission::new(Decision::Allowed, vec![cut]);
+        let path = deep.join("f.txt");
+        let err = sandbox_for(
+            &rig.access,
+            &admission,
+            path.to_str().unwrap(),
+            Access::Read,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
+    }
+
+    /// AN14: a Once seed at the anchor (no tool) admitted for a call below it gives `CHANGED`.
+    #[tokio::test]
+    async fn an14_a_seed_at_the_anchor_never_runs_a_call_below_it() {
+        let rig = AnchorRig::new(true);
+        let seed = Grant::seed(
+            dir_key(&rig.anchor_dir()),
+            SubjectAction::Read,
+            GrantScope::Once,
+            rig.anchor.join("src/a.rs").to_str().unwrap(),
+            crate::policy::SubjectKind::Path,
+        )
+        .into_held(GrantId::new(15), 1);
+        let admission = CallAdmission::new(Decision::Allowed, vec![seed]);
+        let err = sandbox_for(&rig.access, &admission, "src/a.rs", Access::Read).unwrap_err();
+        assert_eq!(err.to_string(), ToolError::failed(CHANGED).to_string());
+    }
+
+    /// AN15: a read-only entry below the anchor keeps today's ask for a write; one on the anchor, or above it,
+    /// names the anchor.
+    #[tokio::test]
+    async fn an15_a_read_only_entry_decides_whether_a_write_names_the_anchor() {
+        let write = |rig: &AnchorRig, path: &str| {
+            let args = json!({"path": path, "content": "x"});
+            let access = rig.access.clone();
+            async move { verdict(&access, "write_file", args, Vec::new()).await }
+        };
+        let anchor_key = |rig: &AnchorRig| dir_key(&rig.anchor_dir());
+        // below the anchor
+        let rig = AnchorRig::build(true, |builder, top| {
+            std::fs::create_dir_all(top.join("proj/docs")).unwrap();
+            builder.entry(AllowedEntry::new(
+                CanonicalDir::new(top.join("proj/docs")).unwrap(),
+                Access::Read,
+            ))
+        });
+        let got = write(&rig, "docs/x.md").await;
+        let (_, detail) = ask(&got);
+        let docs = CanonicalDir::new(rig.anchor.join("docs")).unwrap();
+        assert_eq!(detail.subjects()[0].key(), &dir_key(&docs));
+        // on the anchor
+        let rig = AnchorRig::build(true, |builder, top| {
+            builder.entry(AllowedEntry::new(
+                CanonicalDir::new(top.join("proj")).unwrap(),
+                Access::Read,
+            ))
+        });
+        let got = write(&rig, "src/new.rs").await;
+        assert_eq!(ask(&got).1.subjects()[0].key(), &anchor_key(&rig));
+        // above the anchor
+        let rig = AnchorRig::build(true, |builder, top| {
+            builder.entry(AllowedEntry::new(
+                CanonicalDir::new(top).unwrap(),
+                Access::Read,
+            ))
+        });
+        let got = write(&rig, "src/new.rs").await;
+        assert_eq!(ask(&got).1.subjects()[0].key(), &anchor_key(&rig));
     }
 }

@@ -556,6 +556,23 @@ mod tests {
             assert_eq!(limits.with_output_bytes(5).output_bytes, 5);
         }
 
+        /// AN12: `with_limits` and `with_ask_writes` keep `anchor_asks`, and `Debug` shows it and no path.
+        #[test]
+        fn an12_the_builders_keep_anchor_asks_and_debug_shows_no_path() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sandbox = Sandbox::for_dir(tmp.path(), crate::fs_sandbox::Access::Read).unwrap();
+            let plain = FsAccess::new(sandbox);
+            assert!(!plain.anchor_asks());
+            let on = plain.with_anchor_asks(true);
+            assert!(on.anchor_asks());
+            assert!(on.clone().with_limits(FsLimits::new()).anchor_asks());
+            assert!(on.clone().with_ask_writes(true).anchor_asks());
+            assert!(!on.clone().with_anchor_asks(false).anchor_asks());
+            let shown = format!("{on:?}");
+            assert!(shown.contains("anchor_asks: true"), "{shown}");
+            assert!(!shown.contains(tmp.path().to_str().unwrap()), "{shown}");
+        }
+
         #[test]
         fn a02_toolkit_name_and_tags_are_valid() {
             assert!(ToolkitName::new(TOOLKIT).is_ok());

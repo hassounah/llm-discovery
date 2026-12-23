@@ -154,6 +154,41 @@ covers a call, however it arrived, and a seed of one is refused with `GrantRefus
 to a run (`TurnInput::with_grants`) covers its folder for the whole run, not one call: seeds come from the app, never
 from the model, and the app chose to give it.
 
+### Naming the working folder
+
+`FsAccess::with_anchor_asks(true)` (off by default) makes an ask for a call **below the anchor** (the working folder)
+name the anchor, so one answer covers the project. The ask then has the key `dir_key(anchor)`, covers the anchor, and
+shows the file's path as its label. It applies only when all of these hold: the flag is on; the path is outside every
+entry, or needs a write in a read-only entry; the call's folder is strictly below the anchor; that folder can carry a
+wide grant itself (`wide_grant_eligible`, and the folder exists, so a write that creates folders keeps today's ask); the
+anchor passes `wide_grant_eligible`; and, for a write in a read-only entry, that entry is the anchor or above it. In
+every other case the ask is as before: the folder the call needs, with its own key.
+
+An answer of "this call" to such an ask runs the call only if the path is still the one that was approved: the
+tool compares the path it now resolves to with the approved label, and refuses with the "path changed" text
+when they differ, when the label was cut by its length cap, or when the grant came from a seed. A grant covers
+what its ask named: an app that saves an approval as an allowed folder covers more than the grant would, because
+saved entries are not held to the wide-grant rule on the folders below them.
+
+### Why a folder cannot carry a wide grant
+
+`wide_grant_refusal(&sandbox, dir)` returns `None` when `wide_grant_eligible` holds, and otherwise the first rule
+that fails, as a `WideRefusal`. Log `WideRefusal::describe()`, never the `Debug` form: `SystemOrTemp` holds a path.
+
+| `WideRefusal` | The folder |
+|---|---|
+| `Root` | `/` or a drive root |
+| `Home` | the home folder itself |
+| `AboveHome` | a folder above home |
+| `UnknownHome` | home is not known and the folder is too shallow to tell |
+| `HomeBin` | `~/bin` or below |
+| `SystemOrTemp { folder }` | on or under a system or temp folder; `folder` is that folder |
+| `AboveSystem` | above a system or temp folder |
+| `Protected` | in or under a protected, secret or auto-run folder |
+| `UnusualName` | unusual characters, a display too long to show, or a path too long for a key |
+| `Network` | a network path, or one with no drive letter (Windows only) |
+| `NotCanonical` | not a canonical absolute path |
+
 A grant is an `fs/dir` key: the folder's canonical path, with `%`, control characters and bytes that are not UTF-8
 written as `%XX`. `dir_key` builds one and `entry_of` reads one back, as the folder and `Access::Read` (or
 `ReadWrite` for a Write grant), for a `GrantSink` that keeps `allowed-dirs.json`.

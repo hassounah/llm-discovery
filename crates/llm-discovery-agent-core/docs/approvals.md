@@ -115,6 +115,14 @@ source changes the tool, it is asked again, and the old grants of it are removed
 for a wider scope (`AgentEvent::GrantRevoked` with `RevokeReason::Rekeyed`). A tool the library could not pin to a
 definition is asked every time, and offered `Once` only.
 
+## Texts the model sees for a denial
+
+A denied call reaches the model as `Notices::denied` with the reason filled in. Two reasons can have a text of their own:
+`Notices::denied_repeat` for a call that repeats one that was denied, and `Notices::denied_approval_limit` for a
+turn that used all its approvals. Both default to `None`, which keeps the `denied` text with its reason. Once set
+(`with_denied_repeat`, `with_denied_approval_limit`), the text is sent **as it is**: there are no placeholders, and a
+`{reason}` in it stays as written.
+
 ## Events and labels
 
 `AgentEvent::GrantRecorded` follows every recorded grant, `GrantRevoked` every one that left a set (a cap drop,

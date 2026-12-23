@@ -294,6 +294,29 @@ fn is_root(comps: &[&str], windows: bool) -> bool {
     comps.len() <= usize::from(windows)
 }
 
+/// Why a dir cannot be offered as "always" by the lexical rule (0009 C1). Crate-private and free of `cfg`: the
+/// sandbox compiles without the fs tools, which map it to their own `WideRefusal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LexicalRefusal {
+    /// `/` or a drive root.
+    Root,
+    /// Home itself.
+    Home,
+    /// A strict ancestor of home.
+    AboveHome,
+    /// No known home, and the dir is too shallow to tell.
+    UnknownHome,
+    /// `~/bin`, or below it.
+    HomeBin,
+    /// In or under a protected, system, secret or auto-run dir.
+    Protected,
+    /// Unusual characters, or a display cut for length.
+    UnusualName,
+    /// Not a canonical absolute path.
+    #[cfg_attr(not(feature = "fs-tools"), allow(dead_code))]
+    NotCanonical,
+}
+
 /// The `bin` dir under home as a list of forms for the deny set: a write there puts a program on the user's PATH,
 /// so it is an auto-run dir (S-M2). No home gives no form.
 fn home_bin(home: Option<&CanonicalDir>) -> Vec<Vec<String>> {
@@ -609,13 +632,45 @@ impl Sandbox {
     /// The one rule behind [`always_eligible`](Self::always_eligible) and
     /// [`path_always_eligible`](Self::path_always_eligible), so that the two never drift.
     fn eligible_lexical(&self, comps: &[&str], unusual: bool, elided: bool) -> bool {
+        self.refusal_lexical(comps, unusual, elided).is_none()
+    }
+
+    /// Why [`eligible_lexical`](Self::eligible_lexical) says no, or `None` when it says yes. The same rule in the
+    /// same order, with the reason of the first check that fails. It reads the static helpers
+    /// (`is_root`, `deny::is_dir_never_eligible`) and the frozen `eligible_components` is left as it was.
+    pub(crate) fn refusal_lexical(
+        &self,
+        comps: &[&str],
+        unusual: bool,
+        elided: bool,
+    ) -> Option<LexicalRefusal> {
         if unusual || elided {
-            return false;
+            return Some(LexicalRefusal::UnusualName);
         }
         let comps = comps.to_vec();
         let home = self.inner.home.as_ref().map(CanonicalDir::components);
+        // The frozen helper decides; the reason is read off the same facts, in the helper's own order.
         if !eligible_components(&comps, home.as_deref(), cfg!(windows)) {
-            return false;
+            if is_root(&comps, cfg!(windows)) {
+                return Some(LexicalRefusal::Root);
+            }
+            if deny::is_dir_never_eligible(&comps) {
+                return Some(LexicalRefusal::Protected);
+            }
+            if let Some(home) = home.as_deref() {
+                let folded: Vec<String> = comps.iter().map(|c| fold::fold(c)).collect();
+                let home: Vec<String> = home.iter().map(|c| fold::fold(c)).collect();
+                // The dir is home, or an ancestor of it.
+                if home.starts_with(&folded) {
+                    return Some(if home.len() == folded.len() {
+                        LexicalRefusal::Home
+                    } else {
+                        LexicalRefusal::AboveHome
+                    });
+                }
+            }
+            // The helper refused for a reason this function does not know: fail closed.
+            return Some(LexicalRefusal::Protected);
         }
         // `~/bin` is on the user's PATH: a file written there runs the next time the user types its name, so it
         // is never offered as "always" (S-M2). `.local/bin` is an auto-run dir rule, checked below.
@@ -627,16 +682,26 @@ impl Sandbox {
                     .zip(&bin)
                     .all(|(have, want)| lexical::same_name(have, want))
             {
-                return false;
+                return Some(LexicalRefusal::HomeBin);
             }
         }
         // With no known home (the default one could not be found), fail closed: a dir that shallow could be
         // home or one of its ancestors (`/home`, `/Users`, `C:\Users\name`).
         if home.is_none() && comps.len() <= 2 + usize::from(cfg!(windows)) {
-            return false;
+            return Some(LexicalRefusal::UnknownHome);
         }
         // In or under a protected dir is never eligible; the dir rules above are the static ones.
-        deny::evaluate_dir(&comps, &self.protected_set()).is_none()
+        deny::evaluate_dir(&comps, &self.protected_set()).map(|_| LexicalRefusal::Protected)
+    }
+
+    /// [`refusal_lexical`](Self::refusal_lexical) for a canonical absolute **path**: the reason
+    /// [`path_always_eligible`](Self::path_always_eligible) says no.
+    #[cfg(feature = "fs-tools")]
+    pub(crate) fn path_refusal(&self, dir: &std::path::Path) -> Option<LexicalRefusal> {
+        let Some((shown, unusual, elided)) = canonical::lexical_facts(dir) else {
+            return Some(LexicalRefusal::NotCanonical);
+        };
+        self.refusal_lexical(&canonical::split_components(&shown), unusual, elided)
     }
 
     /// Tool side. Steps 1 to 6 lexical, then the fd steps. Needs `Read`.

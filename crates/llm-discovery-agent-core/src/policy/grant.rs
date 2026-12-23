@@ -1681,6 +1681,13 @@ mod tests {
     mod rows {
         use super::*;
 
+        /// The label cap that the fs tools read from `detail` is the cap that a grant applies to its label (0009
+        /// C1, SD-M1): the two private constants must not drift.
+        #[test]
+        fn the_label_cap_is_the_same_in_detail_and_grant() {
+            assert_eq!(MAX_LABEL_BYTES, crate::policy::detail::MAX_LABEL_BYTES);
+        }
+
         #[test]
         fn g06_imports_validate_and_hold_with_fresh_ids() {
             let policy: Arc<dyn ToolPolicy<()>> = Arc::new(crate::policy::AllowAll);
