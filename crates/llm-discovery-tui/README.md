@@ -147,9 +147,7 @@ The chat runs on [`llm-discovery-agent`](https://crates.io/crates/llm-discovery-
 never written to disk, and closing the program ends it. Closing a chat with Ctrl-D keeps its conversation,
 so reopening it carries on.
 
-### File tools
-
-A model that reports tool support can read, search and edit files in folders you allow. Quick start:
+**File tools.** A model that reports tool support can read, search and edit files in folders you allow. Quick start:
 
 ```sh
 llm-discovery-tui --allow-dir .
