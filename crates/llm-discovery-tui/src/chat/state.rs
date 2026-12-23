@@ -399,9 +399,8 @@ impl ChatState {
 
     /// The viewer was drawn, and `seen_end` says the last row of the Always question was on screen.
     pub fn note_viewer_drawn(&self, seen_end: bool) {
-        if seen_end {
-            self.confirm_seen.set(true);
-        }
+        // from the current frame only: a question seen once and scrolled away is not seen (ID33)
+        self.confirm_seen.set(seen_end);
     }
 
     /// The rows the prompt gets at the last draw, borders included (the render's own number).

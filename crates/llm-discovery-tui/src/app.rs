@@ -886,6 +886,16 @@ impl App {
         self.chat.as_mut().and_then(ChatState::take_ask_answer)
     }
 
+    /// Tells the open chat why saved folders cannot change this run, or `None` when they can: the Always
+    /// prompt says "this session only" while it is set (D331).
+    #[allow(dead_code)] // STUB(0009): used in I1
+    pub fn set_store_read_only(&mut self, why: Option<String>) {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.set_store_read_only(why.as_deref());
+            self.dirty = true;
+        }
+    }
+
     /// Tells the open chat whether its file tools are on (the loop asks the backend when the chat opens, when a
     /// turn starts and after an apply), so the status line and `/dirs` can say so.
     #[allow(dead_code)] // STUB(0009): used in I1
@@ -1149,6 +1159,10 @@ impl App {
             | Action::Home
             | Action::End => {
                 self.scroll_modal(action);
+                // what was on screen is not any more: the next frame says what is
+                if let Some(chat) = self.chat.as_ref() {
+                    chat.note_viewer_drawn(false);
+                }
                 Effect::None
             }
             // `a` and `y` are the Always question, which the viewer shows whole (ID12).

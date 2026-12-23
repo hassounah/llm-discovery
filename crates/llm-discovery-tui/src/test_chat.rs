@@ -2081,25 +2081,149 @@ mod rows {
         at(&mut app, t0, 5200);
         assert_eq!(press(&mut app, 'y'), Effect::None, "scrolled past it");
         assert_eq!(answer(&mut app), None);
-        // back to the top, one page down: the end of the question is on screen. A quiet second, then it is accepted
+        // the end of the question on screen but not its first row: still not the whole question (ID33)
         app.on_key(&code(KeyCode::Home));
         for _ in 0..3 {
             app.on_key(&code(KeyCode::PageDown));
         }
         let end = screen(&app, 80, 24);
         assert!(end.contains("Press y to confirm"), "{end}");
-        at(&mut app, t0, 4500);
+        at(&mut app, t0, 7000);
         assert_eq!(
             press(&mut app, 'y'),
             Effect::None,
-            "the quiet second after the keys"
+            "only the end was on screen"
         );
-        at(&mut app, t0, 6500);
+        assert_eq!(answer(&mut app), None);
+    }
+
+    /// ID33: characters that draw as nothing, in the arguments, the only-once reason or a file's text, are
+    /// dropped from the drawing, so the flag is the only sign: the prompt and the viewer both show the note.
+    #[test]
+    fn fx_id33_hidden_characters_in_arguments_reason_or_text_show_a_note() {
+        let mut args = anchored();
+        args.arguments = SafeText::multiline("path: notes.md\ncontent: pay\u{202E}load \u{E0041}");
+        let mut why = anchored();
+        why.only_once_why = Some(SafeText::line("it is \u{202E} outside"));
+        let mut text = anchored();
+        text.subjects[0].untrusted = Some(SafeText::multiline("from a file \u{200B}x"));
+        for (name, view) in [
+            ("arguments", args),
+            ("only_once_why", why),
+            ("untrusted", text),
+        ] {
+            let mut app = app_with(100, 30, view);
+            let prompt = screen(&app, 100, 30);
+            assert!(prompt.contains(copy::FLAG_HIDDEN_TEXT), "{name}: {prompt}");
+            let t0 = app.now;
+            at(&mut app, t0, 2000);
+            press(&mut app, 'v');
+            let viewer = screen(&app, 100, 30);
+            assert!(viewer.contains(copy::FLAG_HIDDEN_TEXT), "{name}: {viewer}");
+        }
+        // a clean ask shows no such note
+        let app = app_with(100, 30, anchored());
+        assert!(!screen(&app, 100, 30).contains(copy::FLAG_HIDDEN_TEXT));
+    }
+
+    /// ID33: the note is a never-cut tail row, so a prompt that is tight still counts it.
+    #[test]
+    fn fx_id33_the_note_is_counted_by_the_fit_tests() {
+        let clean = anchored();
+        let mut flagged = anchored();
+        flagged.arguments = SafeText::multiline("content: pay\u{202E}load");
+        let mut clean_args = anchored();
+        clean_args.arguments = SafeText::multiline("content: payload");
+        let width = 80;
+        // find the smallest budget the clean one fits, and check the flagged one needs more rows
+        let need = |view: &AskView| (4..60u16).find(|b| approval::args_fit(view, width, *b));
+        assert!(
+            need(&flagged) > need(&clean_args),
+            "{:?} vs {:?}",
+            need(&flagged),
+            need(&clean_args)
+        );
+        let _ = clean;
+    }
+
+    /// `App::set_store_read_only` reaches the chat: the Always prompt says "this session only" while it is set.
+    #[test]
+    fn app_set_store_read_only_feeds_the_chat() {
+        let mut app = app_with(100, 30, anchored());
+        assert!(!screen(&app, 100, 30).contains("this session only"));
+        app.set_store_read_only(Some("a newer version wrote it".into()));
+        assert_eq!(
+            chat(&app).store_read_only(),
+            Some("a newer version wrote it")
+        );
+        assert!(screen(&app, 100, 30).contains("this session only"));
+        app.set_store_read_only(None);
+        assert_eq!(chat(&app).store_read_only(), None);
+    }
+
+    /// ID33: the title cuts a long tool name, so the arming words show.
+    #[test]
+    fn fx_id33_a_long_tool_name_does_not_hide_the_arming_words() {
+        let mut v = anchored();
+        v.tool = SafeText::line(&"t".repeat(120));
+        let mut app = app_with(80, 24, v);
+        app.now += ms(0);
+        let shown = screen(&app, 80, 24);
+        let title = shown
+            .lines()
+            .find(|l| l.contains(copy::PROMPT_TITLE))
+            .expect("a title");
+        assert!(title.contains(copy::ARMING_TITLE), "{title}");
+    }
+
+    /// ID33: the whole question counts only in the frame that shows it. Seen at the top, then scrolled away
+    /// and back up past it, `y` is not accepted until a frame shows the whole question again.
+    #[test]
+    fn s28b_scrolling_away_forgets_that_the_question_was_seen() {
+        let mut app = app_with(80, 24, viewer_confirm());
+        let t0 = app.now;
+        at(&mut app, t0, 2000);
+        press(&mut app, 'v');
+        app.on_key(&code(KeyCode::Esc));
+        let t0 = t0 + ms(2000);
+        at(&mut app, t0, 2000);
+        press(&mut app, 'a');
+        assert_eq!(app.mode, InputMode::Modal(Modal::AskDetails));
+        let top = screen(&app, 80, 24);
+        assert!(
+            top.contains("Press y to confirm"),
+            "the whole question: {top}"
+        );
+        // scroll down until the question's first row is gone, draw, then back up one row: whole again? no
+        app.on_key(&code(KeyCode::End));
+        let bottom = screen(&app, 80, 24);
+        assert!(!bottom.contains("Press y to confirm"), "{bottom}");
+        app.on_key(&code(KeyCode::Down));
+        at(&mut app, t0, 5000);
+        assert_eq!(
+            press(&mut app, 'y'),
+            Effect::None,
+            "scrolled away, not redrawn whole"
+        );
+        assert_eq!(answer(&mut app), None);
+        app.on_key(&code(KeyCode::Home));
+        let top = screen(&app, 80, 24);
+        assert!(top.contains("Press y to confirm"), "{top}");
+        at(&mut app, t0, 8000);
         assert_eq!(press(&mut app, 'y'), Effect::AnswerAsk);
         assert_eq!(
             answer(&mut app),
             Some((AskId("a1".into()), AskAnswer::Scope(Scope::Always)))
         );
+    }
+
+    /// A question that does not fit the prompt at 60x14 but fits the viewer whole.
+    fn viewer_confirm() -> AskView {
+        let mut v = anchored();
+        v.subjects[0].covers = Some(SafeText::path(&format!("/home/u/{}", "deep/".repeat(60))));
+        // a long body below the question, so the viewer can be scrolled away from it
+        v.arguments = SafeText::multiline(&"line of the content\n".repeat(60));
+        v
     }
 
     /// ID23 (4, 5): while the too-small screen is up over an ask, only the deny keys work, even after `v`, and

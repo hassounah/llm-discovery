@@ -233,11 +233,9 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     let first = app.modal_scroll.min(limit);
     // The state accepts the Always question in the viewer only once its last row has been on screen (S28b).
     if let Some(chat) = chat {
-        // the last row of the question is on screen: the view starts inside it and reaches its end (a view
-        // scrolled past it shows none of it)
-        chat.note_viewer_drawn(
-            confirm_len > 0 && first < confirm_len && first + inner_height >= confirm_len,
-        );
+        // the whole question is on screen in THIS frame: its first row and its last row (a view scrolled
+        // into it or past it shows only a part, and scrolling back does not remember an earlier frame)
+        chat.note_viewer_drawn(confirm_len > 0 && first == 0 && inner_height >= confirm_len);
     }
     let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
     let block = Block::bordered()

@@ -111,6 +111,18 @@ fn hidden(text: &SafeText) -> bool {
     text.has_hidden()
 }
 
+/// Whether the arguments, the reason or any file text of `view` lost characters that draw as nothing. Names
+/// and covers have their own flag; this one is the note for the rest, and it is part of the tail, so it is
+/// never cut and the fit tests count it (ID33).
+fn text_hidden(view: &AskView) -> bool {
+    hidden(&view.arguments)
+        || view.only_once_why.as_ref().is_some_and(hidden)
+        || view
+            .subjects
+            .iter()
+            .any(|s| s.untrusted.as_ref().is_some_and(hidden))
+}
+
 fn headline(view: &AskView) -> &'static str {
     if view.subjects.is_empty() {
         copy::HEAD_OTHER
@@ -223,11 +235,14 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     {
         hang(&mut out, "", copy::TAINT_LINE, width, Kind::Plain);
     }
+    if text_hidden(view) {
+        hang(&mut out, "", copy::FLAG_HIDDEN_TEXT, width, Kind::Warn);
+    }
     if let Some(why) = &view.only_once_why {
         hang(
             &mut out,
-            "",
-            &copy::only_once_line(why.as_str()),
+            copy::ONLY_ONCE_PREFIX,
+            why.as_str(),
             width,
             Kind::Plain,
         );
@@ -523,7 +538,19 @@ pub fn draw(
     cursor: bool,
     styles: &Styles,
 ) {
-    let mut title = format!("{} · {}", copy::PROMPT_TITLE, view.tool.as_str());
+    // a long tool name is cut, so the arming words beside it always show
+    let tool: String = view
+        .tool
+        .as_str()
+        .chars()
+        .take(copy::TITLE_TOOL_MAX)
+        .collect();
+    let tool = if tool.chars().count() < view.tool.as_str().chars().count() {
+        format!("{tool}…")
+    } else {
+        tool
+    };
+    let mut title = format!("{} · {tool}", copy::PROMPT_TITLE);
     if !opts.armed {
         title.push_str(" · ");
         title.push_str(copy::ARMING_TITLE);
@@ -582,11 +609,14 @@ pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -
         let text = format!("Always: {}", copy::ALWAYS_THIS_SESSION_ONLY);
         hang(&mut out, "", &text, width, Kind::Plain);
     }
+    if text_hidden(view) {
+        hang(&mut out, "", copy::FLAG_HIDDEN_TEXT, width, Kind::Warn);
+    }
     if let Some(why) = &view.only_once_why {
         hang(
             &mut out,
-            "",
-            &copy::only_once_line(why.as_str()),
+            copy::ONLY_ONCE_PREFIX,
+            why.as_str(),
             width,
             Kind::Plain,
         );
@@ -637,6 +667,18 @@ pub fn viewer_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ID33: a wrapped only-once reason is indented, so no row of it starts with `[`, which would read like a key.
+    #[test]
+    fn a_wrapped_only_once_reason_never_starts_a_row_with_a_bracket() {
+        let mut view = crate::test_support::ask_view();
+        view.only_once_why = Some(SafeText::line("aaaaaaaaaaaa [o] yes"));
+        let rows = viewer_rows(&view, 30);
+        assert!(rows.iter().any(|r| r.text.contains("[o] yes")), "{rows:?}");
+        for r in &rows {
+            assert!(!r.text.starts_with('['), "{:?}", r.text);
+        }
+    }
 
     /// The fail-closed check of `args_fit`, `subjects_fit` and `confirm_fits` on its own: a row drawn wider than
     /// the pane, by character count or by display width, is "too wide", so those checks return false.

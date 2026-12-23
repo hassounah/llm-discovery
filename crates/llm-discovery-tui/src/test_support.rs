@@ -34,7 +34,21 @@ pub fn app_with_ask() -> App {
         tool: line("write_file"),
         target: Some(line("notes.md")),
     };
-    let ask = ChatMsg::Ask(AskView {
+    for msg in [started, ChatMsg::Ask(ask_view())] {
+        let envelope = ChatEnvelope {
+            generation: app.chat_generation(),
+            msg,
+        };
+        app.on_chat_msg(envelope);
+    }
+    app
+}
+
+/// A plain Normal write ask for the call `c1`, with all four scopes.
+#[must_use]
+pub fn ask_view() -> AskView {
+    let line = |s: &str| SafeText::line(s);
+    AskView {
         id: AskId("a1".to_owned()),
         call_id: line("c1"),
         tool: line("write_file"),
@@ -53,15 +67,7 @@ pub fn app_with_ask() -> App {
         over_cap: false,
         only_once_why: None,
         tainted: false,
-    });
-    for msg in [started, ask] {
-        let envelope = ChatEnvelope {
-            generation: app.chat_generation(),
-            msg,
-        };
-        app.on_chat_msg(envelope);
     }
-    app
 }
 
 /// A temp folder where a wider-than-Once grant is possible: beside the test binary's build output, not

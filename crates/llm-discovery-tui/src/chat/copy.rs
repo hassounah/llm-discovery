@@ -114,8 +114,20 @@ pub const CONFIRM_NEEDS_VIEWER: &str =
 /// Why only "This call" is offered, in the rule's words (ID10).
 #[must_use]
 pub fn only_once_line(why: &str) -> String {
-    format!("Only \"This call\": {why}")
+    format!("{ONLY_ONCE_PREFIX}{why}")
 }
+
+/// What the only-once line starts with. A wrapped row of the reason is indented by its width, so it never
+/// starts with `[`, which would read like a key.
+pub const ONLY_ONCE_PREFIX: &str = "Only \"This call\": ";
+
+/// The arguments, the reason or a file's text hold characters that draw as nothing (bidi controls, zero-width
+/// or tag characters): they are left out of the drawing, so this is the only sign of them (ID33).
+pub const FLAG_HIDDEN_TEXT: &str =
+    "! the text has hidden characters that are not drawn";
+
+/// The longest tool name the prompt's title shows, so the arming words always fit beside it.
+pub const TITLE_TOOL_MAX: usize = 24;
 
 /// The marker under cut arguments.
 #[must_use]
