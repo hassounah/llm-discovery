@@ -93,12 +93,19 @@ pub fn transcript_rows(chat: &ChatState, width: usize, styles: &Styles) -> Vec<L
             // STUB(0009): B3 draws the full tool line (H17).
             Entry::Tool(line) => {
                 let mut text = format!("tool: {}", line.tool.as_str());
-                if let Some(target) = &line.target {
+                if let Some(label) = &line.label {
+                    text.push_str(&format!(" · {}", label.as_str()));
+                } else if let Some(target) = &line.target {
                     text.push_str(&format!(" · \"{}\"", target.as_str()));
                 }
                 if let Some(outcome) = &line.outcome {
                     text.push_str(" · ");
                     text.push_str(&copy::outcome(outcome));
+                } else if line.waiting {
+                    text.push_str(" · ");
+                    text.push_str(copy::WAITING_FOR_YOU);
+                } else if line.progress {
+                    text.push('…');
                 }
                 rows.extend(wrap_rows(&text, width, styles.dim()));
             }

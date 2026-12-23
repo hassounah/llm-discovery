@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
 use llm_discovery::{
     Capabilities, Capability, DiscoveredEndpoint, DiscoveredModel, ModelAccumulator, Progress,
     ProviderId, Providers, ScanEvent, ScanOptions, ScanSummary, ScanWarning, StageStats, Target,
@@ -478,6 +478,9 @@ impl App {
                 self.overlay_open = false;
             }
         }
+        if let Some(chat) = self.chat.as_mut() {
+            chat.restart_quiet(self.now);
+        }
         self.dirty = true;
     }
 
@@ -677,6 +680,11 @@ impl App {
 
     /// Handles a key event.
     pub fn on_key(&mut self, event: &KeyEvent) -> Effect {
+        // While an approval prompt is open, every key event of any kind (press, release, repeat, bound or
+        // not) restarts its quiet period, whatever mode the key lands in (D358, PS-M7).
+        if let Some(chat) = self.chat.as_mut() {
+            chat.note_key_event(self.now);
+        }
         let Some(action) = keymap::dispatch(self.mode.keymap_mode(), event) else {
             return Effect::None;
         };
@@ -684,27 +692,56 @@ impl App {
         self.apply(action)
     }
 
-    /// Handles pasted text. STUB(0009): B2 drops it while an ask is pending and limits it to the text
-    /// inputs; until then it falls through to the key path (PU-H5). Every control character and newline
-    /// becomes a space, so a pasted newline never submits. Returns the first effect a key has.
+    /// Handles pasted text (PU-H5). While an approval prompt is open it is dropped in every mode and only
+    /// restarts the quiet period. Otherwise it goes into the targets editor, the filter or the chat draft,
+    /// with every control character and newline turned into a space, so a pasted newline never submits.
+    /// In any other mode it is dropped.
     pub fn on_paste(&mut self, text: &str) -> Effect {
-        for c in text.chars() {
-            let c = if c.is_control() { ' ' } else { c };
-            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-            let effect = self.on_key(&key);
-            if effect != Effect::None {
-                return effect;
+        if let Some(chat) = self.chat.as_mut()
+            && chat.ask_open()
+        {
+            chat.restart_quiet(self.now);
+            return Effect::None;
+        }
+        let one_line: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        match &mut self.mode {
+            InputMode::EditTargets(input) | InputMode::Filter(input) => {
+                for c in one_line.chars() {
+                    input.apply(Action::Insert(c));
+                }
             }
+            InputMode::Chat => {
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.paste(&one_line);
+                }
+            }
+            _ => return Effect::None,
+        }
+        self.dirty = true;
+        Effect::None
+    }
+
+    /// The terminal gained focus: restarts the approval quiet period (D358).
+    pub fn on_focus(&mut self) -> Effect {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.restart_quiet(self.now);
         }
         Effect::None
     }
 
-    /// The terminal gained focus. STUB(0009): B2 restarts the approval quiet period.
-    pub fn on_focus(&mut self) -> Effect {
-        Effect::None
+    /// Closes the prompt and marks every open tool line stopped. The loop calls it from `end_run`.
+    #[allow(dead_code)] // STUB(0009): used in I1
+    pub fn finalise_open(&mut self) {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.finalise_open();
+            self.dirty = true;
+        }
     }
 
-    /// The answer to the open ask, once. STUB(0009): B2.
+    /// The answer to the open ask, once.
     #[allow(dead_code)] // STUB(0009): used in I1
     pub fn take_ask_answer(&mut self) -> Option<(AskId, AskAnswer)> {
         self.chat.as_mut().and_then(ChatState::take_ask_answer)
@@ -781,6 +818,8 @@ impl App {
                 || (before == Mode::Modal
                     && self.mode.keymap_mode() == Mode::Chat
                     && had_chat_behind)
+                // `v` on an approval prompt opens its viewer: the key is a prompt key, not a binding.
+                || (before == Mode::Chat && self.mode == InputMode::Modal(Modal::AskDetails))
         );
         effect
     }
@@ -888,6 +927,11 @@ impl App {
                 Effect::None
             }
             Outcome::Cleared { .. } => Effect::ClearChat,
+            Outcome::Answer => Effect::AnswerAsk,
+            Outcome::Details => {
+                self.open_modal(Modal::AskDetails);
+                Effect::None
+            }
         }
     }
 
