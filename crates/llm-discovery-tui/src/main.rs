@@ -139,12 +139,15 @@ fn with_chat_backend(
     cli: &Cli,
     tools: Option<Arc<ToolsHub>>,
 ) -> Session<SystemClock> {
-    hooks.with_chat(Box::new(chat::agent_backend::AgentBackend::new(
-        cli.insecure,
-        cli.ca_file.clone(),
-        cli.context_length,
-        tools,
-    )))
+    hooks.with_chat(Box::new(
+        chat::agent_backend::AgentBackend::new(
+            cli.insecure,
+            cli.ca_file.clone(),
+            cli.context_length,
+            tools,
+        )
+        .with_no_tools_flag(cli.no_tools),
+    ))
 }
 
 /// Without the `chat` feature the hooks keep their `DisabledBackend`.

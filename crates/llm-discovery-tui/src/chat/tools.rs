@@ -27,10 +27,12 @@ use llm_discovery_agent::{
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use super::StoreError;
-use super::ask::{AskAnswer, DirChange, DirEdit, DirStatus, GrantAction, Scope};
+use super::ask::{
+    AskAnswer, DirChange, DirEdit, DirLifetime, DirRow, DirStatus, GrantAction, Scope,
+};
 use super::copy;
 use super::task::SafeText;
+use super::{ApplyResult, DirsSnapshot, StoreError};
 use crate::config::{AllowStore, RowState, StoreOp, StoredEntry};
 
 /// The most allowed folders the hub holds live.
@@ -241,6 +243,8 @@ pub struct ToolsHub {
     epoch: AtomicU64,
     state: Mutex<HubState>,
     applying: Arc<AtomicBool>,
+    /// Whether the first-run note has been taken in this process.
+    first_run: AtomicBool,
     #[cfg(test)]
     compensations: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(test)]
@@ -483,6 +487,7 @@ impl ToolsHub {
                 notes,
             }),
             applying: Arc::new(AtomicBool::new(false)),
+            first_run: AtomicBool::new(false),
             #[cfg(test)]
             compensations: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -531,6 +536,162 @@ impl ToolsHub {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// How many folders are live. Reads the sandbox's own short lock, never the op lock, so the loop thread can
+    /// call it while a store write is slow (PB-Q3).
+    #[must_use]
+    pub fn live_folders(&self) -> usize {
+        self.access.sandbox().entries().len()
+    }
+
+    /// The first-run note (PU-H3, D332), once per process, when no folder is allowed yet. Whether the working
+    /// folder can be allowed whole changes the words.
+    #[must_use]
+    pub fn first_run_note(&self) -> Option<String> {
+        let sandbox = self.access.sandbox();
+        if !sandbox.entries().is_empty() || self.first_run.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let refusal = wide_grant_refusal(&sandbox, self.anchor.path());
+        Some(copy::first_run_note(refusal.as_ref()))
+    }
+
+    /// The rows of `/dirs`, looked up on disk now. Blocking: call it only inside `spawn_blocking`.
+    #[must_use]
+    pub fn dirs_snapshot(&self) -> DirsSnapshot {
+        let rows = locked(&self.state)
+            .rows
+            .iter()
+            .map(|row| {
+                let status = match row.status {
+                    RowStatus::Active => match CanonicalDir::new(&row.path) {
+                        Ok(dir) if dir.path() == row.path => Vec::new(),
+                        Ok(_) => vec![DirStatus::Changed],
+                        Err(_) => vec![DirStatus::Missing],
+                    },
+                    RowStatus::Missing => vec![DirStatus::Missing],
+                    // not live: the folder is not what it was, or cannot carry the grant
+                    RowStatus::Changed | RowStatus::Refused => vec![DirStatus::Changed],
+                };
+                DirRow {
+                    path: SafeText::path(&row.path.to_string_lossy()),
+                    mode: row.mode,
+                    lifetime: match row.source {
+                        RowSource::Cli => DirLifetime::Run,
+                        RowSource::Saved => DirLifetime::Saved,
+                    },
+                    status,
+                }
+            })
+            .collect();
+        let read_only = match &self.store {
+            Some(store) => match store.mode() {
+                crate::config::StoreMode::ReadOnly(why) => Some(why.clone()),
+                crate::config::StoreMode::Writable => None,
+            },
+            None => Some(NO_CONFIG_DIR.to_owned()),
+        };
+        let cwd_refusal = wide_grant_refusal(&self.access.sandbox(), self.anchor.path())
+            .map(|why| why.describe());
+        DirsSnapshot {
+            rows,
+            read_only,
+            cwd_refusal,
+        }
+    }
+
+    /// Steps 6 and 7 of a `/dirs` apply (D352): the live change first, under the op lock and with no store
+    /// involved, so a removal always takes effect for this run; then one store op per saved row. The fence
+    /// (step 1) has already written the tombstones. Blocking: call it only inside `spawn_blocking`.
+    #[must_use]
+    pub fn apply_blocking(&self, edits: &[DirEdit]) -> ApplyResult {
+        let mut state = locked(&self.state);
+        let in_store = |path: &Path, state: &HubState| {
+            state
+                .rows
+                .iter()
+                .any(|r| r.path == path && r.source == RowSource::Saved)
+                || self
+                    .store
+                    .as_ref()
+                    .is_some_and(|s| s.entries().iter().any(|e| e.path == path))
+        };
+        let stored: Vec<bool> = edits.iter().map(|e| in_store(&e.path, &state)).collect();
+        let mut removed = Vec::new();
+        let mut downgraded = Vec::new();
+        let mut still_covered = Vec::new();
+        for edit in edits {
+            let shown = SafeText::path(&edit.path.to_string_lossy());
+            let live = self
+                .access
+                .sandbox()
+                .entries()
+                .iter()
+                .find(|e| e.dir().path() == edit.path)
+                .map(|e| e.dir().clone());
+            match edit.change {
+                DirChange::Remove => {
+                    if let Some(dir) = &live {
+                        self.access.remove_entry(dir);
+                    }
+                    state.rows.retain(|r| r.path != edit.path);
+                    if let Some(wider) = self
+                        .access
+                        .sandbox()
+                        .entries()
+                        .iter()
+                        .find(|e| edit.path.starts_with(e.dir().path()))
+                    {
+                        still_covered.push((shown.clone(), SafeText::path(wider.dir().display())));
+                    }
+                    removed.push(shown);
+                }
+                DirChange::SetMode(mode) => {
+                    if let Some(dir) = live {
+                        // the same folder, so the identity check of the sandbox passes
+                        let _ = self
+                            .access
+                            .add_entry(AllowedEntry::new(dir, access_of(mode)));
+                    }
+                    if let Some(row) = state.row_mut(&edit.path) {
+                        row.mode = mode;
+                    }
+                    if mode == GrantAction::Read {
+                        downgraded.push(shown);
+                    }
+                }
+            }
+        }
+        let mut store = Ok(());
+        if let Some(file) = &self.store {
+            for (edit, stored) in edits.iter().zip(&stored) {
+                if !stored {
+                    continue;
+                }
+                let op = match edit.change {
+                    DirChange::Remove => StoreOp::Remove {
+                        path: edit.path.clone(),
+                    },
+                    DirChange::SetMode(mode) => StoreOp::SetMode {
+                        path: edit.path.clone(),
+                        mode,
+                    },
+                };
+                if let Err(why) = file.apply(op, &AtomicBool::new(false)) {
+                    store = Err(why);
+                    break;
+                }
+            }
+        } else if stored.iter().any(|s| *s) {
+            store = Err(StoreError::Unavailable);
+        }
+        ApplyResult {
+            removed,
+            downgraded,
+            still_covered,
+            store,
+        }
     }
 
     /// A copy of the hub's rows, live or not. Takes the op lock: call it only inside `spawn_blocking`.
