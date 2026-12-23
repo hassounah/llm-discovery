@@ -28,11 +28,11 @@ mod terminal;
 #[cfg(test)]
 mod test_chat;
 #[cfg(test)]
-mod test_support;
-#[cfg(test)]
 mod test_render;
 #[cfg(test)]
 mod test_results;
+#[cfg(test)]
+mod test_support;
 mod ui;
 mod view;
 
