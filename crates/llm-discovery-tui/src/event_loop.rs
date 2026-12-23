@@ -358,7 +358,12 @@ where
                     Effect::OpenChat if !hooks.chat().available() => {
                         app.chat_unavailable(DISABLED_MESSAGE);
                     }
-                    Effect::OpenChat => open_chat(app, &*hooks, &mut conversations),
+                    Effect::OpenChat => {
+                        open_chat(app, &*hooks, &mut conversations);
+                        // the rows also say whether the store is read only, so the Always prompt can say so before
+                        // /dirs was ever opened
+                        dirs_job::load(&mut dirs_cx!());
+                    }
                     effect @ (Effect::SendChat | Effect::RetryChat) => {
                         start_turn(
                             app,
@@ -929,6 +934,15 @@ mod chat_tests {
         fn tools_state(&self, _: &DiscoveredModel) -> crate::chat::ask::ToolsState {
             crate::chat::ask::ToolsState::Off(crate::chat::ask::OffReason::Flag)
         }
+
+        fn dirs(&self) -> Option<crate::chat::DirsFuture> {
+            Some(Box::pin(async {
+                crate::chat::DirsSnapshot {
+                    read_only: Some("a newer version wrote it".to_owned()),
+                    ..crate::chat::DirsSnapshot::default()
+                }
+            }))
+        }
     }
 
     struct ScriptedChat(Arc<Counts>);
@@ -1212,6 +1226,18 @@ mod chat_tests {
                 crate::chat::ask::OffReason::Flag
             )),
             "the backend's answer, not the default"
+        );
+    }
+
+    /// ID33: opening the chat loads the rows, and the load's read-only answer reaches the chat before /dirs was ever
+    /// opened.
+    #[tokio::test]
+    async fn opening_the_chat_tells_the_chat_the_store_is_read_only() {
+        let mut hooks = ChatHooks(Scripted::new());
+        let app = play_with(&mut hooks, open_and_send()).await;
+        assert_eq!(
+            app.chat.as_ref().and_then(|chat| chat.store_read_only()),
+            Some("a newer version wrote it")
         );
     }
 

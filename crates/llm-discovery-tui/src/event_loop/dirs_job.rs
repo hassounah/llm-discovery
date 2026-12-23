@@ -240,7 +240,12 @@ pub(super) fn begin(job: &mut Option<DirsJob>, edits: Vec<DirEdit>, cx: &mut Ctx
 /// One message from the dirs arm.
 pub(super) fn on_msg(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
     match msg {
-        DirsMsg::Loaded(snapshot) => cx.app.dirs_loaded(snapshot),
+        DirsMsg::Loaded(snapshot) => {
+            // every load tells the chat whether saved folders can change, so a read-only store shows in the Always
+            // prompt without /dirs being opened
+            cx.app.set_store_read_only(snapshot.read_only.clone());
+            cx.app.dirs_loaded(snapshot);
+        }
         DirsMsg::StepLost { step: STEP_LOAD } => cx.app.dirs_loaded(DirsSnapshot::default()),
         DirsMsg::StepLost { step } => {
             // The lost step is replaced by an empty answer, so the job still reaches the hub change and the guard.
