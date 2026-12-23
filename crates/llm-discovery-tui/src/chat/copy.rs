@@ -316,15 +316,21 @@ pub fn applied_note(note: &ApplyNote) -> String {
         parts.push(APPLY_RUN_SLOW.to_owned());
     }
     if let Err(why) = r.store {
-        let what = if r.removed.is_empty() && !r.downgraded.is_empty() {
-            "read-only for this run"
+        // say what held for this run only when something did change; otherwise only that the save failed
+        let what = if !r.removed.is_empty() {
+            Some("removed for this run")
+        } else if !r.downgraded.is_empty() {
+            Some("read-only for this run")
         } else {
-            "removed for this run"
+            None
         };
-        parts.push(format!(
-            "{what} (could not save: {}). It comes back at the next start; change it again then.",
-            why.reason()
-        ));
+        parts.push(match what {
+            Some(what) => format!(
+                "{what} (could not save: {}). It comes back at the next start; change it again then.",
+                why.reason()
+            ),
+            None => format!("nothing was saved ({})", why.reason()),
+        });
     }
     if !r.store_failed.is_empty() {
         let names: Vec<&str> = r.store_failed.iter().map(SafeText::as_str).collect();
@@ -628,6 +634,29 @@ mod rows {
             let found = long_literals(source);
             assert!(found.is_empty(), "{name} has text for copy.rs: {found:#?}");
         }
+    }
+
+    #[test]
+    fn a_failed_save_with_nothing_removed_does_not_say_removed() {
+        let note = ApplyNote {
+            result: ApplyResult {
+                removed: Vec::new(),
+                downgraded: Vec::new(),
+                still_covered: Vec::new(),
+                store: Err(crate::chat::StoreError::Io),
+                store_failed: vec![st("/home/u/a")],
+            },
+            ancestors: Vec::new(),
+            stopped: false,
+            run: RunEndOutcome::Ended,
+            revoke_errors: 0,
+        };
+        let text = applied_note(&note);
+        assert!(!text.contains("removed"), "{text}");
+        assert!(
+            text.contains("nothing was saved") && text.contains("/home/u/a"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -2249,11 +2249,21 @@ mod rows {
         app.dirs_applied("done".into());
         let shown = screen(&app, 100, 30);
         assert!(shown.contains("done"), "{shown}");
-        assert!(
-            !shown.contains("/home/u/a"),
-            "the removed folder is gone: {shown}"
-        );
+        // ID32: the rows are never built from the staged edits. Until the reload comes they stay, marked stale.
+        assert!(shown.contains("/home/u/a"), "{shown}");
+        assert!(shown.contains(copy::DIRS_CHECKING), "{shown}");
         assert!(app.dir_edits().is_empty());
+        // the reload says the removal of /home/u/a failed: it is still listed; the other one is gone
+        let mut after = two_dirs();
+        after.rows.truncate(1);
+        app.dirs_loaded(after);
+        let shown = screen(&app, 100, 30);
+        assert!(
+            shown.contains("/home/u/a"),
+            "a failed removal stays: {shown}"
+        );
+        assert!(!shown.contains("/home/u/b"), "{shown}");
+        assert!(!shown.contains(copy::DIRS_CHECKING), "{shown}");
 
         // A preview that finds something draws it; the second s applies; Esc goes back first
         let mut app = with_dirs(two_dirs());

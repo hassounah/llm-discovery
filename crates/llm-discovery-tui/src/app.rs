@@ -935,19 +935,12 @@ impl App {
     pub fn dirs_applied(&mut self, note: String) {
         let d = &mut self.dirs;
         d.applying = false;
-        let mut kept = Vec::new();
-        for (row, change) in std::mem::take(&mut d.rows).into_iter().zip(&d.staged) {
-            match change {
-                Some(DirChange::Remove) => {}
-                Some(DirChange::SetMode(mode)) => kept.push(DirRow { mode: *mode, ..row }),
-                None => kept.push(row),
-            }
-        }
-        d.rows = kept;
+        // The rows are never built from the staged edits: an edit that failed live or in the store must stay
+        // listed (ID32). They are marked stale, and the loop reloads them from the hub, which replaces them.
         d.staged = vec![None; d.rows.len()];
-        d.selected = d.selected.min(d.rows.len().saturating_sub(1));
         d.staged_changed();
         d.confirm_discard = false;
+        d.loading = true;
         d.note = Some(note);
         self.dirty = true;
     }
