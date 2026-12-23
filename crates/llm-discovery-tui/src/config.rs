@@ -790,8 +790,23 @@ mod rows {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    fn x(p: &str) -> PathBuf {
-        PathBuf::from(p)
+    /// A fixture path. The rows write paths Unix-style (`/a`); on Windows such a path is not absolute and the
+    /// store rightly refuses it, so it gets a drive there. A relative path stays as it is.
+    fn p(path: &str) -> String {
+        if cfg!(windows) && path.starts_with('/') {
+            format!("C:{path}")
+        } else {
+            path.to_owned()
+        }
+    }
+
+    fn x(path: &str) -> PathBuf {
+        PathBuf::from(p(path))
+    }
+
+    /// A store file with one row, with its path made absolute for the platform.
+    fn one_row(path: &str, mode: &str) -> String {
+        json!({"version": 1, "entries": [{"path": p(path), "mode": mode}]}).to_string()
     }
 
     fn entry(path: &str, mode: GrantAction) -> StoredEntry {
@@ -835,7 +850,7 @@ mod rows {
                 pairs
                     .iter()
                     .find(|(k, _)| *k == name)
-                    .map(|(_, v)| OsString::from(v))
+                    .map(|(_, v)| OsString::from(p(v)))
             }
         };
         assert_eq!(
@@ -873,7 +888,10 @@ mod rows {
         let tmp = store_dir();
         write_file(
             tmp.path(),
-            r#"{"version":1,"future":{"a":1},"entries":[{"path":"/a","mode":"read","note":"keep"}]}"#,
+            &json!({"version": 1, "future": {"a": 1}, "entries": [
+                {"path": p("/a"), "mode": "read", "note": "keep"},
+            ]})
+            .to_string(),
         );
         let store = AllowStore::load(tmp.path());
         assert_eq!(store.entries().len(), 1);
@@ -976,12 +994,12 @@ mod rows {
     #[test]
     fn c06_bad_rows_are_skipped_and_kept_verbatim() {
         let tmp = store_dir();
-        let long = format!("/{}", "a".repeat(5000));
+        let long = p(&format!("/{}", "a".repeat(5000)));
         let text = json!({"version": 1, "entries": [
             {"path": "relative", "mode": "read"},
-            {"path": "/ok", "mode": "execute"},
+            {"path": p("/ok"), "mode": "execute"},
             {"path": long, "mode": "read"},
-            {"path": "/good", "mode": "read_write"},
+            {"path": p("/good"), "mode": "read_write"},
         ]})
         .to_string();
         write_file(tmp.path(), &text);
@@ -1017,9 +1035,9 @@ mod rows {
     fn c08_at_most_64_rows_and_duplicates_take_the_widest() {
         let tmp = store_dir();
         let mut rows: Vec<Value> = (0..65)
-            .map(|i| json!({"path": format!("/d{i}"), "mode": "read"}))
+            .map(|i| json!({"path": p(&format!("/d{i}")), "mode": "read"}))
             .collect();
-        rows.push(json!({"path": "/d0", "mode": "read_write"}));
+        rows.push(json!({"path": p("/d0"), "mode": "read_write"}));
         write_file(
             tmp.path(),
             &json!({"version": 1, "entries": rows}).to_string(),
@@ -1056,7 +1074,8 @@ mod rows {
     #[test]
     fn c10_abandoned_skips_persist_and_the_hooks_see_the_sync() {
         let tmp = store_dir();
-        let text = r#"{"version":1,"entries":[{"path":"/a","mode":"read"}]}"#;
+        let text = one_row("/a", "read");
+        let text = text.as_str();
         write_file(tmp.path(), text);
         let synced = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(AtomicUsize::new(99));
@@ -1219,10 +1238,10 @@ mod rows {
     fn fx_m1_restore_puts_the_raw_row_back_at_its_index() {
         let tmp = store_dir();
         let row_a =
-            json!({"path": "/a", "mode": "read", "note": "keep", "added": 5, "source": "cli"});
-        let row_w = json!({"path": "/w", "mode": "read_write", "note": "wide"});
+            json!({"path": p("/a"), "mode": "read", "note": "keep", "added": 5, "source": "cli"});
+        let row_w = json!({"path": p("/w"), "mode": "read_write", "note": "wide"});
         let text = json!({"version": 1, "entries": [
-            row_a, {"path": "/b", "mode": "read"}, row_w,
+            row_a, {"path": p("/b"), "mode": "read"}, row_w,
         ]})
         .to_string();
         write_file(tmp.path(), &text);
@@ -1240,7 +1259,7 @@ mod rows {
         .unwrap();
         let doc = json_of(tmp.path());
         assert_eq!(doc["entries"][0], row_a, "the row as it was, at its index");
-        assert_eq!(doc["entries"][1]["path"], "/b");
+        assert_eq!(doc["entries"][1]["path"], p("/b"));
 
         // a clamped restore keeps the row's other fields and takes the mode it is given
         let removed = remove(&store, "/w").unwrap();
@@ -1266,7 +1285,7 @@ mod rows {
     fn fx_m2_a_row_past_the_cap_has_a_previous() {
         let tmp = store_dir();
         let rows: Vec<Value> = (0..70)
-            .map(|i| json!({"path": format!("/d{i}"), "mode": "read"}))
+            .map(|i| json!({"path": p(&format!("/d{i}")), "mode": "read"}))
             .collect();
         write_file(
             tmp.path(),
@@ -1289,14 +1308,15 @@ mod rows {
         .unwrap();
         let doc = json_of(tmp.path());
         assert_eq!(doc["entries"].as_array().unwrap().len(), 70);
-        assert_eq!(doc["entries"][69]["path"], "/d69");
+        assert_eq!(doc["entries"][69]["path"], p("/d69"));
     }
 
     /// L3: a path the reader would skip is refused on the way in, and the file stays as it was.
     #[test]
     fn fx_l3_a_path_that_cannot_be_read_back_is_refused() {
         let tmp = store_dir();
-        let text = r#"{"version":1,"entries":[{"path":"/a","mode":"read"}]}"#;
+        let text = one_row("/a", "read");
+        let text = text.as_str();
         write_file(tmp.path(), text);
         let store = AllowStore::load(tmp.path());
         let long = format!("/{}", "a".repeat(MAX_PATH_BYTES));
