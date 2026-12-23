@@ -11,6 +11,8 @@ mod chat;
 mod cli;
 mod clipboard;
 mod clock;
+#[cfg(feature = "chat")]
+mod config;
 mod event_loop;
 mod forwarder;
 mod groups;
@@ -25,6 +27,8 @@ mod style;
 mod terminal;
 #[cfg(test)]
 mod test_chat;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod test_render;
 #[cfg(test)]
