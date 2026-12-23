@@ -49,7 +49,6 @@ pub struct DirsView<'a> {
 
 /// The lines of the modal, and where the selected row starts so the window can keep it in view.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // STUB(0009): read by ui/modals.rs in B4
 pub struct Rendered {
     /// Every line, wrapped to the width.
     pub lines: Vec<Line<'static>>,
@@ -132,7 +131,6 @@ fn row_lines(
 
 /// The lines of the `/dirs` modal at `width` columns.
 #[must_use]
-#[allow(dead_code)] // STUB(0009): used in B4 (ui/modals.rs)
 pub fn lines(view: &DirsView<'_>, styles: &Styles, width: usize) -> Rendered {
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
