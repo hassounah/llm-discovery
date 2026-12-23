@@ -151,8 +151,9 @@ so reopening it carries on.
 
 ```sh
 llm-discovery-tui --allow-dir .
-# then press Enter on a model
 ```
+
+Then press Enter on a model.
 
 - **Folders.** `--allow-dir PATH` lets the tools read and write PATH, `--allow-dir-read-only PATH` only read it
   (both repeatable; your shell expands `~`). `/dirs` (or Alt-W) in the chat lists the folders and edits them.
