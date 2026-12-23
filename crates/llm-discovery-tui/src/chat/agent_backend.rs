@@ -313,10 +313,23 @@ impl ChatBackend for AgentBackend {
         };
         let edits = edits.to_vec();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || hub.apply_blocking(&edits))
-                .await
-                // a panicked or lost closure may have changed the live hub before it died (G3, security M1)
-                .unwrap_or_else(|_| ApplyResult::unknown())
+            // set now, cleared by the live part: a step lost anywhere in between leaves it set, and `start` then
+            // gives no conversation a turn with file tools (G3b)
+            hub.mark_live_unconfirmed();
+            let first = {
+                let hub = Arc::clone(&hub);
+                let edits = edits.clone();
+                tokio::task::spawn_blocking(move || hub.apply_blocking(&edits)).await
+            };
+            match first {
+                Ok(result) => result,
+                // a panicked or lost closure may have changed the live hub before it died (G3, security M1): the
+                // live part again, once; if that cannot be confirmed, the flag stays and the result is unknown
+                Err(_) => {
+                    let retry = tokio::task::spawn_blocking(move || hub.retry_apply(&edits)).await;
+                    retry.unwrap_or_else(|_| ApplyResult::unknown())
+                }
+            }
         })
     }
 
@@ -535,6 +548,12 @@ impl Conversation for AgentConversation {
             && hub.applying()
         {
             return Err(copy::APPLYING_NOTE.to_owned());
+        }
+        // a lost apply that was not confirmed: a folder the user removed may still be live (G3b)
+        if let Some(hub) = &self.backend.tools
+            && hub.live_unconfirmed()
+        {
+            return Err(copy::APPLY_UNCONFIRMED_NOTE.to_owned());
         }
         let agent = self.agent()?;
         let generation = self.book.reopen();

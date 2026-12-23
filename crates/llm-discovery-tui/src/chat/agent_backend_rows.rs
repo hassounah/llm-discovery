@@ -962,6 +962,77 @@ async fn l03_a_removal_takes_the_file_row_and_every_conversation_asks_again() {
     }
 }
 
+fn remove_docs(world: &World) -> [DirEdit; 1] {
+    [DirEdit {
+        path: world.p("docs"),
+        change: DirChange::Remove,
+    }]
+}
+
+/// G3b (security): a lost apply that the retry cannot confirm leaves the hub's live entry in doubt, so no
+/// conversation gets a turn, the open one or one that `/new` opens, until a later apply confirms it.
+#[tokio::test]
+async fn g3b_a_lost_apply_that_cannot_be_confirmed_gives_no_conversation_a_turn() {
+    let world = World::new();
+    let hub = world.hub_allowing(&["docs"]);
+    let mock = mock_of(vec![read("c1", &world.p("docs/a.md").to_string_lossy())]);
+    let backend = backend_over(&mock, Some(&hub));
+    let mut open = backend.open(&tools_record(), None);
+    hub.lose_live_part(2);
+    let (_, result) = apply_through(&backend, &[&*open], &remove_docs(&world)).await;
+    assert!(result.outcome_unknown, "{result:?}");
+    assert!(hub.live_unconfirmed());
+    // the one the note used to recommend: a new conversation is refused too
+    let mut fresh = backend.open(&tools_record(), None);
+    for conversation in [&mut open, &mut fresh] {
+        let started = conversation.start(TurnRequest::Send("again".into()));
+        let Err(refused) = started else {
+            panic!("no turn while the live part is in doubt");
+        };
+        assert_eq!(refused, copy::APPLY_UNCONFIRMED_NOTE);
+    }
+}
+
+/// G3b: a lost apply whose retry works is reported as usual, with the store marked unknown, and the folder is
+/// gone for a conversation that asks next.
+#[tokio::test]
+async fn g3b_a_lost_apply_whose_retry_works_removes_the_folder() {
+    let world = World::new();
+    let hub = world.hub_allowing(&["docs"]);
+    let mock = mock_of(vec![read("c1", &world.p("docs/a.md").to_string_lossy())]);
+    let backend = backend_over(&mock, Some(&hub));
+    let open = backend.open(&tools_record(), None);
+    hub.lose_live_part(1);
+    let (_, result) = apply_through(&backend, &[&*open], &remove_docs(&world)).await;
+    assert!(!result.outcome_unknown, "{result:?}");
+    assert_eq!(result.removed.len(), 1, "{result:?}");
+    assert!(result.store.is_err(), "the store is not confirmed");
+    assert_eq!(result.store_failed.len(), 1, "{result:?}");
+    assert!(!hub.live_unconfirmed());
+    let mut fresh = backend.open(&tools_record(), None);
+    let events = turn(&mut fresh, "again", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "the folder is gone: {events:?}");
+}
+
+/// G3b: a later apply that succeeds clears the doubt and turns start again.
+#[tokio::test]
+async fn g3b_a_later_successful_apply_clears_the_flag() {
+    let world = World::new();
+    let hub = world.hub_allowing(&["docs"]);
+    let mock = mock_of(vec![read("c1", &world.p("docs/a.md").to_string_lossy())]);
+    let backend = backend_over(&mock, Some(&hub));
+    let open = backend.open(&tools_record(), None);
+    hub.lose_live_part(2);
+    let _ = apply_through(&backend, &[&*open], &remove_docs(&world)).await;
+    assert!(hub.live_unconfirmed());
+    let (_, result) = apply_through(&backend, &[&*open], &remove_docs(&world)).await;
+    assert!(!result.outcome_unknown, "{result:?}");
+    assert!(!hub.live_unconfirmed());
+    let mut fresh = backend.open(&tools_record(), None);
+    let events = turn(&mut fresh, "again", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+}
+
 /// L03b: an Always write, then `m` to read and `s`: the next write asks.
 #[tokio::test]
 async fn l03b_a_downgrade_makes_the_next_write_ask() {

@@ -260,6 +260,12 @@ pub struct ToolsHub {
     epoch: AtomicU64,
     state: Mutex<HubState>,
     applying: Arc<AtomicBool>,
+    /// Set when an apply step starts, cleared when its live part has run (G3b). Set at rest means a lost step:
+    /// no conversation gets turns with file tools until a later apply confirms the live part, or a restart.
+    unconfirmed: AtomicBool,
+    /// How many times the live part of an apply panics, after its change and before it is confirmed.
+    #[cfg(test)]
+    live_panics: std::sync::atomic::AtomicUsize,
     /// Whether the first-run note has been taken in this process.
     first_run: AtomicBool,
     #[cfg(test)]
@@ -538,6 +544,9 @@ impl ToolsHub {
                 notes,
             }),
             applying: Arc::new(AtomicBool::new(false)),
+            unconfirmed: AtomicBool::new(false),
+            #[cfg(test)]
+            live_panics: std::sync::atomic::AtomicUsize::new(0),
             first_run: AtomicBool::new(false),
             #[cfg(test)]
             compensations: Mutex::new(Vec::new()),
@@ -661,7 +670,115 @@ impl ToolsHub {
     /// (step 1) has already written the tombstones. Blocking: call it only inside `spawn_blocking`.
     #[must_use]
     pub fn apply_blocking(&self, edits: &[DirEdit]) -> ApplyResult {
+        // the op lock stays held across the store ops, as before
         let mut state = locked(&self.state);
+        let live = self.apply_live(&mut state, edits);
+        let LiveApply {
+            removed,
+            downgraded,
+            still_covered,
+            mut store_failed,
+            live_failed,
+        } = live;
+        let mut store = Ok(());
+        if let Some(file) = &self.store {
+            // every edit gets its store op, whatever this hub's rows say: the file is read fresh under its lock, so
+            // a row this run did not load (another copy saved it, or a command-line folder was approved Always) is
+            // found, and an absent path changes nothing (ID17). A failed op does not stop the rest, except a
+            // failure that will repeat for every remaining edit (a held lock, an unsafe or corrupt file): then
+            // the rest are not tried, and are listed as failed with the same reason (G3, backend M1). Without
+            // this, 64 edits against a held lock file would keep the op lock for about 128 s.
+            let mut repeats = false;
+            for edit in edits {
+                let shown = SafeText::path(&edit.path.to_string_lossy());
+                if repeats {
+                    if !store_failed.contains(&shown) {
+                        store_failed.push(shown);
+                    }
+                    continue;
+                }
+                let op = match edit.change {
+                    DirChange::Remove => StoreOp::Remove {
+                        path: edit.path.clone(),
+                    },
+                    DirChange::SetMode(mode) => StoreOp::SetMode {
+                        path: edit.path.clone(),
+                        mode,
+                    },
+                };
+                if let Err(why) = file.apply(op, &AtomicBool::new(false)) {
+                    // the first failure is the one the note names; every failed folder is listed
+                    store = store.and(Err(why));
+                    repeats = matches!(
+                        why,
+                        StoreError::Locked | StoreError::Unsafe | StoreError::Corrupt
+                    );
+                    if !store_failed.contains(&shown) {
+                        store_failed.push(shown);
+                    }
+                }
+            }
+        }
+        if live_failed {
+            store = store.and(Err(StoreError::Io));
+        }
+        ApplyResult {
+            removed,
+            downgraded,
+            still_covered,
+            store,
+            store_failed,
+            outcome_unknown: false,
+        }
+    }
+
+    /// Makes the live part of the next `times` applies panic after its change (tests).
+    #[cfg(test)]
+    pub fn lose_live_part(&self, times: usize) {
+        self.live_panics.store(times, Ordering::SeqCst);
+    }
+
+    /// Whether the last apply may not have reached the live hub (a lost step), so a folder the user removed may
+    /// still be live. No turn starts with file tools until a later apply confirms the live part, or the app
+    /// restarts (G3b).
+    #[must_use]
+    pub fn live_unconfirmed(&self) -> bool {
+        self.unconfirmed.load(Ordering::Acquire)
+    }
+
+    /// Marks the live part of an apply as not confirmed. Set when the apply step starts, cleared when its live
+    /// part has run, so a step that is lost in between leaves it set.
+    pub fn mark_live_unconfirmed(&self) {
+        self.unconfirmed.store(true, Ordering::Release);
+    }
+
+    /// The retry after a lost apply step (G3b): the live part again, with no store I/O (removing an entry and
+    /// lowering a mode are idempotent). When it runs, the live hub is as the user staged it, so the result is
+    /// reported as usual, with the store marked unknown: every folder is listed as not confirmed there.
+    /// Blocking: call it only inside `spawn_blocking`.
+    #[must_use]
+    pub fn retry_apply(&self, edits: &[DirEdit]) -> ApplyResult {
+        let live = self.apply_live(&mut locked(&self.state), edits);
+        let mut store_failed = live.store_failed;
+        for edit in edits {
+            let shown = SafeText::path(&edit.path.to_string_lossy());
+            if !store_failed.contains(&shown) {
+                store_failed.push(shown);
+            }
+        }
+        ApplyResult {
+            removed: live.removed,
+            downgraded: live.downgraded,
+            still_covered: live.still_covered,
+            store: Err(StoreError::Io),
+            store_failed,
+            outcome_unknown: false,
+        }
+    }
+
+    /// The live part of an apply, under the op lock and with no store I/O. It clears `unconfirmed` when it is
+    /// done. Idempotent.
+    fn apply_live(&self, state: &mut HubState, edits: &[DirEdit]) -> LiveApply {
         let mut removed = Vec::new();
         let mut downgraded = Vec::new();
         let mut still_covered = Vec::new();
@@ -717,55 +834,22 @@ impl ToolsHub {
                 }
             }
         }
-        let mut store = Ok(());
-        if let Some(file) = &self.store {
-            // every edit gets its store op, whatever this hub's rows say: the file is read fresh under its lock, so
-            // a row this run did not load (another copy saved it, or a command-line folder was approved Always) is
-            // found, and an absent path changes nothing (ID17). A failed op does not stop the rest, except a
-            // failure that will repeat for every remaining edit (a held lock, an unsafe or corrupt file): then
-            // the rest are not tried, and are listed as failed with the same reason (G3, backend M1). Without
-            // this, 64 edits against a held lock file would keep the op lock for about 128 s.
-            let mut repeats = false;
-            for edit in edits {
-                let shown = SafeText::path(&edit.path.to_string_lossy());
-                if repeats {
-                    if !store_failed.contains(&shown) {
-                        store_failed.push(shown);
-                    }
-                    continue;
-                }
-                let op = match edit.change {
-                    DirChange::Remove => StoreOp::Remove {
-                        path: edit.path.clone(),
-                    },
-                    DirChange::SetMode(mode) => StoreOp::SetMode {
-                        path: edit.path.clone(),
-                        mode,
-                    },
-                };
-                if let Err(why) = file.apply(op, &AtomicBool::new(false)) {
-                    // the first failure is the one the note names; every failed folder is listed
-                    store = store.and(Err(why));
-                    repeats = matches!(
-                        why,
-                        StoreError::Locked | StoreError::Unsafe | StoreError::Corrupt
-                    );
-                    if !store_failed.contains(&shown) {
-                        store_failed.push(shown);
-                    }
-                }
-            }
+        #[cfg(test)]
+        if self
+            .live_panics
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            panic!("test: the live part was lost after its change"); // copy-exempt
         }
-        if live_failed {
-            store = store.and(Err(StoreError::Io));
-        }
-        ApplyResult {
+        // the live part is done: a removal holds for this run
+        self.unconfirmed.store(false, Ordering::Release);
+        LiveApply {
             removed,
             downgraded,
             still_covered,
-            store,
             store_failed,
-            outcome_unknown: false,
+            live_failed,
         }
     }
 
@@ -1025,6 +1109,16 @@ impl ToolsHub {
             ));
         }
     }
+}
+
+/// What the live part of an apply did, before any store op.
+struct LiveApply {
+    removed: Vec<SafeText>,
+    downgraded: Vec<SafeText>,
+    still_covered: Vec<(SafeText, SafeText)>,
+    /// Folders whose live change failed.
+    store_failed: Vec<SafeText>,
+    live_failed: bool,
 }
 
 /// What the blocking part of a save leaves for the tail. If it is dropped before the tail takes it, the row it
