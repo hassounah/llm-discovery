@@ -988,6 +988,42 @@ mod tools {
         );
     }
 
+    /// ID10 through the mapping: the ask the pane receives carries the reason when only this call is offered,
+    /// carries none when a wide scope is offered, and is not tainted for a trusted subject.
+    #[test]
+    fn a3_the_ask_the_pane_gets_carries_the_reason_and_the_taint() {
+        let tmp = crate::test_support::eligible_tmp();
+        let root = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).expect("a home");
+        let anchor = llm_discovery_agent::fs_sandbox::CanonicalDir::new(&root).expect("anchor");
+        let sandbox = crate::chat::tools::validation_sandbox(
+            anchor,
+            Some(home.clone()),
+            Some(root.join("cfg")),
+            Some(root.join("cache")),
+        )
+        .expect("a sandbox");
+        let c = ctx(false).with_access(Some(llm_discovery_agent::fs_tools::FsAccess::new(sandbox)));
+        let ask_of = |detail: AskDetail| {
+            let Some(RawEvent::Ask(ask)) =
+                raw_event(AgentEvent::ApprovalRequested(request(Some(detail))), &c)
+            else {
+                panic!("an ask");
+            };
+            ask
+        };
+        let once =
+            ask_of(AskDetail::single("read", dir_subject(&home)).with_scopes(&[GrantScope::Once]));
+        assert_eq!(once.only_once_why.as_deref(), Some("your home folder"));
+        assert!(!once.tainted);
+        let wide = ask_of(
+            AskDetail::single("read", dir_subject(&home))
+                .with_scopes(&[GrantScope::Once, GrantScope::Session]),
+        );
+        assert_eq!(wide.only_once_why, None);
+    }
+
     #[test]
     fn a_subject_from_an_untrusted_source_taints_the_ask() {
         let tmp = crate::test_support::eligible_tmp();

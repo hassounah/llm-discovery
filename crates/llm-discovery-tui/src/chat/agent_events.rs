@@ -228,11 +228,14 @@ fn subject_folder(subject: &llm_discovery_agent::Subject) -> Option<&Path> {
 /// Why only "This call" is offered, in the rule's words, when the ask offers nothing wider and a folder of it
 /// cannot carry a wide grant (ID10). `None` when wider scopes are offered or the library gave no folder.
 #[must_use]
-#[allow(dead_code)] // STUB(0009): wired into `ask_view` when `RawAskView` gets `only_once_why` (ID10)
 pub fn only_once_why(request: &ApprovalRequest, ctx: &Ctx) -> Option<String> {
     let detail = request.detail.as_ref()?;
     let access = ctx.access.as_ref()?;
-    if detail.scopes().iter().any(|s| *s != GrantScope::Once) {
+    if detail
+        .scopes()
+        .iter()
+        .any(|s| matches!(s, GrantScope::Session | GrantScope::Always))
+    {
         return None;
     }
     let sandbox = access.sandbox();
@@ -246,7 +249,6 @@ pub fn only_once_why(request: &ApprovalRequest, ctx: &Ctx) -> Option<String> {
 
 /// Whether any subject of the ask comes from an untrusted source (Q-13, D80).
 #[must_use]
-#[allow(dead_code)] // STUB(0009): wired into `ask_view` when `RawAskView` gets `tainted` (ID10)
 pub fn tainted(request: &ApprovalRequest) -> bool {
     request.detail.as_ref().is_some_and(|d| {
         d.subjects()
@@ -257,7 +259,7 @@ pub fn tainted(request: &ApprovalRequest) -> bool {
 
 /// The approval request as the pane's raw ask. A request with no detail is a string ask: the reason is the
 /// summary and "This call" is the only scope.
-fn ask_view(request: &ApprovalRequest, _ctx: &Ctx) -> RawAskView {
+fn ask_view(request: &ApprovalRequest, ctx: &Ctx) -> RawAskView {
     let (arguments, over_cap) = arguments_text(&request.call.arguments);
     let (summary, subjects, scopes, severity) = match &request.detail {
         Some(detail) => (
@@ -303,6 +305,8 @@ fn ask_view(request: &ApprovalRequest, _ctx: &Ctx) -> RawAskView {
         severity,
         arguments,
         over_cap,
+        only_once_why: only_once_why(request, ctx),
+        tainted: tainted(request),
     }
 }
 
