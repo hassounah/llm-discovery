@@ -12,14 +12,12 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::chat::ask::{AskView, GrantAction, Scope, SubjectView};
 use crate::chat::copy;
+use crate::chat::task::SafeText;
 use crate::style::Styles;
 use crate::ui::modals::{display_width, wrap_rows};
 
 /// The fewest rows a prompt gets, borders included. Below this the fallback is drawn (D339).
 pub const MIN_ROWS: u16 = 7;
-
-/// The mark `SafeText::path` puts in front of a character it made visible.
-const HIDDEN_MARK: &str = "⟨U+";
 
 /// How a row is drawn. Colour only adds to the words: every kind is readable in Plain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +106,9 @@ fn hang(out: &mut Vec<Row>, prefix: &str, text: &str, width: usize, kind: Kind) 
     }
 }
 
-fn hidden(text: &str) -> bool {
-    text.contains(HIDDEN_MARK)
+/// Whether the text hid something when it was made safe: a flag set there, never a search for the marker.
+fn hidden(text: &SafeText) -> bool {
+    text.has_hidden()
 }
 
 fn headline(view: &AskView) -> &'static str {
@@ -136,15 +135,15 @@ fn subject_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
         let text = format!("{}{}", covers.as_str(), copy::COVERS_TAIL);
         hang(out, copy::COVERS_LABEL, &text, width, Kind::Plain);
     }
-    let covered_hidden = subject.covers.as_ref().is_some_and(|c| hidden(c.as_str()));
-    if hidden(subject.label.as_str()) || covered_hidden {
-        out.push(row(copy::FLAG_HIDDEN_CHARS, Kind::Warn));
+    let covered_hidden = subject.covers.as_ref().is_some_and(hidden);
+    if hidden(&subject.label) || covered_hidden {
+        hang(out, "", copy::FLAG_HIDDEN_CHARS, width, Kind::Warn);
     }
     if subject.changed {
-        out.push(row(copy::FLAG_CHANGED, Kind::Warn));
+        hang(out, "", copy::FLAG_CHANGED, width, Kind::Warn);
     }
     if let Some(text) = &subject.untrusted {
-        out.push(row(copy::UNTRUSTED_HEADER, Kind::Dim));
+        hang(out, "", copy::UNTRUSTED_HEADER, width, Kind::Dim);
         hang(out, "  ", text.as_str(), width, Kind::Plain);
     }
 }
@@ -161,12 +160,12 @@ fn body_rows(view: &AskView, width: usize) -> Vec<Row> {
         subject_rows(&mut out, subject, width);
     }
     if !view.arguments.is_empty() {
-        out.push(row(copy::ARGUMENTS_HEADER, Kind::Dim));
+        hang(&mut out, "", copy::ARGUMENTS_HEADER, width, Kind::Dim);
         argument_rows(&mut out, view, width);
     }
     // The arguments were cut at the cap: the prompt says so, as a flag that is never cut itself (ID23).
     if view.over_cap {
-        out.push(row(copy::OVER_CAP_NOTE, Kind::Warn));
+        hang(&mut out, "", copy::OVER_CAP_NOTE, width, Kind::Warn);
     }
     out
 }
@@ -222,7 +221,7 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     if (opts.tainted || view.tainted)
         && view.subjects.iter().any(|s| s.action == GrantAction::Write)
     {
-        out.push(row(copy::TAINT_LINE, Kind::Plain));
+        hang(&mut out, "", copy::TAINT_LINE, width, Kind::Plain);
     }
     if let Some(why) = &view.only_once_why {
         hang(
@@ -261,8 +260,8 @@ fn confirm_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usi
             width,
             Kind::Plain,
         );
-        if hidden(anchor.as_str()) {
-            out.push(row(copy::FLAG_HIDDEN_CHARS, Kind::Warn));
+        if hidden(anchor) {
+            hang(&mut out, "", copy::FLAG_HIDDEN_CHARS, width, Kind::Warn);
         }
         if subject.untrusted.is_some() {
             hang(&mut out, "", copy::ALWAYS_UNTRUSTED, width, Kind::Warn);
@@ -304,8 +303,18 @@ pub fn args_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
         return false;
     }
     let width = usize::from(inner_width).max(1);
-    let total = 1 + body_rows(view, width).len() + worst_tail(view, width) + 2;
+    let body = body_rows(view, width);
+    // fail closed: a row wider than the pane (a measuring slip) gates the prompt, it is never cut unseen
+    if too_wide(&body, width) {
+        return false;
+    }
+    let total = 1 + body.len() + worst_tail(view, width) + 2;
     total <= usize::from(budget)
+}
+
+/// Whether any of `rows` is drawn wider than `width` columns.
+fn too_wide(rows: &[Row], width: usize) -> bool {
+    rows.iter().any(|r| display_width(&r.text) > width)
 }
 
 /// Whether every row that says what the call touches (the path, the folder it covers, the flags and the text
@@ -318,6 +327,9 @@ pub fn subjects_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     let mut rows = Vec::new();
     for subject in &view.subjects {
         subject_rows(&mut rows, subject, width);
+    }
+    if too_wide(&rows, width) {
+        return false;
     }
     let total = 1 + rows.len() + 1 + worst_tail(view, width) + 2;
     total <= usize::from(budget)
@@ -351,7 +363,8 @@ pub fn confirm_fits(
         tainted: false,
     };
     let width = usize::from(inner_width).max(1);
-    confirm_rows(view, &opts, width).0.len() + 2 <= usize::from(budget)
+    let rows = confirm_rows(view, &opts, width).0;
+    !too_wide(&rows, width) && rows.len() + 2 <= usize::from(budget)
 }
 
 /// The rows the prompt shows in `inner_max` rows: the headline, as much of the body as fits, a marker
@@ -434,8 +447,8 @@ pub fn build(
                 width,
                 Kind::Plain,
             );
-            if hidden(subject.label.as_str()) {
-                body.push(row(copy::FLAG_HIDDEN_CHARS, Kind::Warn));
+            if hidden(&subject.label) {
+                hang(&mut body, "", copy::FLAG_HIDDEN_CHARS, width, Kind::Warn);
             }
         }
         let tail = vec![row(copy::FALLBACK_KEYS, Kind::Key)];
@@ -563,7 +576,7 @@ pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -
     if opts.is_some_and(|o| o.tainted || view.tainted)
         && view.subjects.iter().any(|s| s.action == GrantAction::Write)
     {
-        out.push(row(copy::TAINT_LINE, Kind::Plain));
+        hang(&mut out, "", copy::TAINT_LINE, width, Kind::Plain);
     }
     if opts.is_some_and(|o| o.read_only.is_some() && !o.confirm) && view.offers(Scope::Always) {
         let text = format!("Always: {}", copy::ALWAYS_THIS_SESSION_ONLY);
@@ -584,14 +597,14 @@ pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -
             hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
         }
     }
-    out.push(row(copy::ARGUMENTS_HEADER, Kind::Dim));
+    hang(&mut out, "", copy::ARGUMENTS_HEADER, width, Kind::Dim);
     if view.arguments.is_empty() {
-        out.push(row(copy::NO_ARGUMENTS, Kind::Dim));
+        hang(&mut out, "", copy::NO_ARGUMENTS, width, Kind::Dim);
     } else {
         argument_rows(&mut out, view, width);
     }
     if view.over_cap {
-        out.push(row(copy::OVER_CAP_NOTE, Kind::Warn));
+        hang(&mut out, "", copy::OVER_CAP_NOTE, width, Kind::Warn);
     }
     out
 }

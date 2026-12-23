@@ -1997,6 +1997,48 @@ mod rows {
         assert!(!approval::args_fit(&capped, 200, 60));
         let rows = approval::viewer_rows(&capped, 76);
         assert!(rows.iter().any(|r| r.text.contains(copy::OVER_CAP_NOTE)));
+
+        // A variation selector widens the character before it after it was measured: it is shown as an escape in
+        // the names, and a row is wrapped by the width of the whole piece.
+        let sneaky = format!("{}payload", "\u{2764}\u{FE0F}".repeat(40));
+        for width in [20_usize, 40, 80] {
+            let rows = crate::ui::modals::wrap_rows(&sneaky, width, Style::default());
+            assert!(rows.iter().all(|r| r.width() <= width), "{width}: {rows:?}");
+            let joined: String = rows.iter().map(ToString::to_string).collect();
+            assert!(joined.contains("payload"), "{width}: {joined}");
+        }
+        let shown = SafeText::path(&sneaky);
+        assert!(shown.as_str().contains("⟨U+FE0F⟩"), "{}", shown.as_str());
+        let mut v = anchored();
+        v.subjects[0].label = shown;
+        for width in [20_usize, 40, 80] {
+            let rows = approval::viewer_rows(&v, width);
+            let wide: Vec<_> = rows
+                .iter()
+                .filter(|r| Line::raw(r.text.clone()).width() > width)
+                .collect();
+            assert!(
+                wide.is_empty(),
+                "{width}: a row ran past its width: {wide:?}"
+            );
+            assert!(rows.iter().any(|r| r.text.contains("payload")), "{width}");
+        }
+        // fail closed: a row measured wider than the pane gates the prompt and never fits
+        assert!(
+            !approval::subjects_fit(&v, 1, 60),
+            "a one-column pane holds nothing"
+        );
+        // a character wider than the pane cannot be cut, so its row is wider than the pane: not "fit"
+        let mut wide = anchored();
+        wide.subjects[0].label = SafeText::path("漢");
+        wide.subjects[0].covers = None;
+        wide.arguments = SafeText::multiline("");
+        assert!(
+            !approval::args_fit(&wide, 1, 500),
+            "a row wider than the pane"
+        );
+        assert!(!approval::subjects_fit(&wide, 1, 500));
+        assert!(approval::subjects_fit(&wide, 80, 500));
     }
 
     /// An ask whose Always question is taller than the viewer is: a very long folder.
@@ -2031,9 +2073,16 @@ mod rows {
             "not scrolled to the end"
         );
         assert_eq!(answer(&mut app), None);
-        // scroll to the end, draw, wait a quiet second: now it is accepted
-        app.on_key(&code(KeyCode::PageDown));
-        for _ in 0..4 {
+        // scrolled past the question to the bottom of the viewer: none of it is on screen, and `y` still waits
+        app.on_key(&code(KeyCode::End));
+        let bottom = screen(&app, 80, 24);
+        assert!(!bottom.contains("Press y to confirm"), "{bottom}");
+        at(&mut app, t0, 5200);
+        assert_eq!(press(&mut app, 'y'), Effect::None, "scrolled past it");
+        assert_eq!(answer(&mut app), None);
+        // back to the top, one page down: the end of the question is on screen. A quiet second, then it is accepted
+        app.on_key(&code(KeyCode::Home));
+        for _ in 0..3 {
             app.on_key(&code(KeyCode::PageDown));
         }
         let end = screen(&app, 80, 24);

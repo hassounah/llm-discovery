@@ -84,16 +84,15 @@ pub(crate) fn display_width(text: &str) -> usize {
 fn split_by_width(word: &str, width: usize) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut piece = String::new();
-    let mut used = 0;
-    for c in word.chars() {
-        let mut buf = [0_u8; 4];
-        let columns = display_width(c.encode_utf8(&mut buf));
-        if used + columns > width && !piece.is_empty() {
-            pieces.push(std::mem::take(&mut piece));
-            used = 0;
+    // Whole grapheme clusters, and the whole candidate measured, never a sum of single characters: a joiner or a
+    // variation selector changes the width of what came before it.
+    for grapheme in Span::raw(word).styled_graphemes(Style::default()) {
+        let before = piece.len();
+        piece.push_str(grapheme.symbol);
+        if display_width(&piece) > width && before > 0 {
+            let cluster = piece.split_off(before);
+            pieces.push(std::mem::replace(&mut piece, cluster));
         }
-        piece.push(c);
-        used += columns;
     }
     pieces.push(piece);
     pieces
@@ -213,7 +212,11 @@ fn draw_viewer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     let first = app.modal_scroll.min(limit);
     // The state accepts the Always question in the viewer only once its last row has been on screen (S28b).
     if let Some(chat) = chat {
-        chat.note_viewer_drawn(first + inner_height >= confirm_len);
+        // the last row of the question is on screen: the view starts inside it and reaches its end (a view
+        // scrolled past it shows none of it)
+        chat.note_viewer_drawn(
+            confirm_len > 0 && first < confirm_len && first + inner_height >= confirm_len,
+        );
     }
     let visible: Vec<Line> = lines.into_iter().skip(first).take(inner_height).collect();
     let block = Block::bordered()
