@@ -39,14 +39,14 @@ const MAX_ROWS: usize = 64;
 const MAX_EARLY_ANSWERS: usize = 4;
 
 // The reasons a save is refused. They go to the library's `GrantNotSaved` warning, so they hold no path.
-const SAVE_NOT_A_FOLDER: &str = "this app keeps only folder grants";
-const SAVE_CHANGED: &str = "the folder changed since it was approved";
-const SAVE_NOT_ELIGIBLE: &str = "this folder cannot be saved as a whole";
-const SAVE_EDITED: &str = "the allowed folders were changed while this was waiting";
-const SAVE_TOO_MANY: &str = "too many allowed folders";
-const SAVE_FAILED: &str = "the save did not finish";
+const SAVE_NOT_A_FOLDER: &str = "this app keeps only folder grants"; // STUB(0009): move to copy.rs at B4
+const SAVE_CHANGED: &str = "the folder changed since it was approved"; // STUB(0009): move to copy.rs at B4
+const SAVE_NOT_ELIGIBLE: &str = "this folder cannot be saved as a whole"; // STUB(0009): move to copy.rs at B4
+const SAVE_EDITED: &str = "the allowed folders were changed while this was waiting"; // STUB(0009): move to copy.rs at B4
+const SAVE_TOO_MANY: &str = "too many allowed folders"; // STUB(0009): move to copy.rs at B4
+const SAVE_FAILED: &str = "the save did not finish"; // STUB(0009): move to copy.rs at B4
 /// The note when no config folder can be worked out (B4's copy review settles the wording).
-const NO_CONFIG_DIR: &str = "saved folders are off: no config folder on this system";
+const NO_CONFIG_DIR: &str = "saved folders are off: no config folder on this system"; // STUB(0009): move to copy.rs at B4
 
 /// Locks `mutex`, ignoring poison: a panic in one holder must not stop every later save (B-L7).
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -156,6 +156,28 @@ impl HubState {
         })
     }
 
+    /// The row to put back for `folder` after a save that is being undone: what `/dirs` did since the save
+    /// started wins over the row as it was (ID14). A removal of the folder, or of a folder above it, leaves no
+    /// row; a downgrade of a related folder leaves the row read-only; otherwise the row as it was.
+    fn restore_target(
+        &self,
+        folder: &Path,
+        previous: Option<StoredEntry>,
+        start: u64,
+    ) -> Option<StoredEntry> {
+        let newer = || self.tombstones.iter().filter(|t| t.epoch > start);
+        if newer().any(|t| t.kind == TombKind::Removed && folder.starts_with(&t.path)) {
+            return None;
+        }
+        if newer().any(|t| t.kind == TombKind::Downgraded && related(&t.path, folder)) {
+            return previous.map(|row| StoredEntry {
+                mode: GrantAction::Read,
+                ..row
+            });
+        }
+        previous
+    }
+
     fn row_mut(&mut self, path: &Path) -> Option<&mut HubRow> {
         self.rows.iter_mut().find(|r| r.path == path)
     }
@@ -223,6 +245,9 @@ pub struct ToolsHub {
     compensations: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(test)]
     after_store: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs inside the blocking step, after the store write and before the abandon re-check.
+    #[cfg(test)]
+    after_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for ToolsHub {
@@ -462,6 +487,8 @@ impl ToolsHub {
             compensations: Mutex::new(Vec::new()),
             #[cfg(test)]
             after_store: Mutex::new(None),
+            #[cfg(test)]
+            after_apply: Mutex::new(None),
         }))
     }
 
@@ -575,13 +602,13 @@ impl ToolsHub {
 
     /// The blocking part of a save, under the op lock (TRD §3.6 step 2).
     fn save_blocking(
-        &self,
+        self: &Arc<Self>,
         path: &Path,
         access: Access,
         start: u64,
         abandoned: &AtomicBool,
     ) -> Result<Saved, SaveError> {
-        let state = locked(&self.state);
+        let mut state = locked(&self.state);
         let canonical = CanonicalDir::new(path).map_err(|_| SaveError::Changed)?;
         if Path::new(canonical.display()) != path {
             return Err(SaveError::Changed);
@@ -605,17 +632,39 @@ impl ToolsHub {
                 abandoned,
             )
             .map_err(SaveError::Store)?;
+        #[cfg(test)]
+        {
+            let hook = locked(&self.after_apply).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // the future was dropped after the row was written: put the row back here, still under the lock
+        if applied.persisted && abandoned.load(Ordering::SeqCst) {
+            self.undo(
+                &mut state,
+                canonical.path().to_path_buf(),
+                applied.previous,
+                start,
+            );
+            return Err(SaveError::Store(StoreError::Abandoned));
+        }
         drop(state);
         Ok(Saved {
+            hub: Arc::clone(self),
             canonical,
             access,
             persisted: applied.persisted,
             previous: applied.previous,
+            start,
+            armed: true,
         })
     }
 
     /// The synchronous tail of a save: re-check, add the live entry, return (TRD §3.6 step 3).
-    fn save_tail(self: &Arc<Self>, saved: Saved, start: u64) -> Result<(), SaveError> {
+    fn save_tail(self: &Arc<Self>, mut saved: Saved, start: u64) -> Result<(), SaveError> {
+        // from here the tail answers for the row itself
+        saved.armed = false;
         let mut state = locked(&self.state);
         let folder = saved.canonical.path().to_path_buf();
         let refused = if !saved.persisted {
@@ -655,52 +704,86 @@ impl ToolsHub {
             None => Ok(()),
             Some(why) => {
                 if saved.persisted {
-                    self.compensate(folder, saved.previous);
+                    self.compensate(folder, saved.previous.take(), start);
                 }
                 Err(why)
             }
         }
     }
 
-    /// Puts the saved row back as it was, in a `spawn_blocking` the save does not wait for (PS-H4). If that
-    /// fails the hub keeps a note: the row is saved and will be live at the next start.
-    fn compensate(self: &Arc<Self>, folder: PathBuf, previous: Option<StoredEntry>) {
+    /// Puts the saved row back, in a `spawn_blocking` the save does not wait for (PS-H4). `start` is the save's
+    /// epoch: what `/dirs` did since then is honoured ([`HubState::restore_target`]).
+    fn compensate(self: &Arc<Self>, folder: PathBuf, previous: Option<StoredEntry>, start: u64) {
         let hub = Arc::clone(self);
         let handle = tokio::task::spawn_blocking(move || {
             let mut state = locked(&hub.state);
-            let undone = hub.store.as_ref().is_some_and(|store| {
-                store
-                    .apply(
-                        StoreOp::Restore {
-                            path: folder.clone(),
-                            previous,
-                        },
-                        &AtomicBool::new(false),
-                    )
-                    .is_ok()
-            });
-            if !undone {
-                let shown = SafeText::path(&folder.to_string_lossy());
-                state.notes.push(format!(
-                    "{} ({})",
-                    shown.as_str(),
-                    copy::status_tag(DirStatus::ActiveAtNextStart)
-                ));
-            }
+            hub.undo(&mut state, folder, previous, start);
         });
         #[cfg(test)]
         locked(&self.compensations).push(handle);
         #[cfg(not(test))]
         drop(handle);
     }
+
+    /// The store op that undoes a save, under the op lock. If it fails the hub keeps a note: the row is saved and
+    /// will be live at the next start.
+    fn undo(
+        &self,
+        state: &mut HubState,
+        folder: PathBuf,
+        previous: Option<StoredEntry>,
+        start: u64,
+    ) {
+        let previous = state.restore_target(&folder, previous, start);
+        let undone = self.store.as_ref().is_some_and(|store| {
+            store
+                .apply(
+                    StoreOp::Restore {
+                        path: folder.clone(),
+                        previous,
+                    },
+                    &AtomicBool::new(false),
+                )
+                .is_ok()
+        });
+        if !undone {
+            let shown = SafeText::path(&folder.to_string_lossy());
+            state.notes.push(format!(
+                "{} ({})",
+                shown.as_str(),
+                copy::status_tag(DirStatus::ActiveAtNextStart)
+            ));
+        }
+    }
 }
 
-/// What the blocking part of a save leaves for the tail.
+/// What the blocking part of a save leaves for the tail. If it is dropped before the tail takes it, the row it
+/// wrote is put back (ID14): a dropped save leaves no saved row behind.
 struct Saved {
+    hub: Arc<ToolsHub>,
     canonical: CanonicalDir,
     access: Access,
     persisted: bool,
     previous: Option<StoredEntry>,
+    start: u64,
+    armed: bool,
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        if !(self.armed && self.persisted) {
+            return;
+        }
+        let folder = self.canonical.path().to_path_buf();
+        let previous = self.previous.take();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.hub.compensate(folder, previous, self.start);
+        } else {
+            // no runtime to hand the work to (a drop outside the app's runtime): do it here
+            let mut state = locked(&self.hub.state);
+            self.hub.undo(&mut state, folder, previous, self.start);
+        }
+    }
 }
 
 /// Why a save was refused.

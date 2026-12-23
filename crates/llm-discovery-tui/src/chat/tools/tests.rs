@@ -794,6 +794,79 @@ mod rows {
         );
     }
 
+    /// T23 (ID14): a save on a folder that already has a saved row, undone after `/dirs` took access away, does
+    /// not bring back what `/dirs` removed or lowered.
+    #[tokio::test]
+    async fn t23_compensate_respects_removal_and_downgrade() {
+        for (change, previous, expected) in [
+            (DirChange::Remove, "read", None),
+            (
+                DirChange::SetMode(GrantAction::Read),
+                "read_write",
+                Some("read"),
+            ),
+        ] {
+            let rig = Rig::new();
+            let work = rig.p("work");
+            rig.saved(&json!([{"path": work.to_str().unwrap(), "mode": previous}]));
+            let hub = rig.hub();
+            let me = Arc::clone(&hub);
+            let edit = DirEdit {
+                path: work.clone(),
+                change,
+            };
+            *locked(&hub.after_store) =
+                Some(Arc::new(move || me.fence_now(std::slice::from_ref(&edit))));
+            let sink = TuiSink::new(Arc::clone(&hub));
+            sink.save_grant(always(&work, SubjectAction::Write))
+                .await
+                .unwrap_err();
+            finish_compensations(&hub).await;
+            let want: Vec<(String, String)> = expected
+                .map(|mode| vec![(work.to_str().unwrap().to_owned(), mode.to_owned())])
+                .unwrap_or_default();
+            assert_eq!(rig.file_paths(), want, "{change:?}");
+        }
+    }
+
+    /// T24 (ID14): a save dropped after the row was written leaves the previous row: dropped inside the blocking
+    /// step (the abandon flag is set after the write), and dropped between the blocking step and the tail.
+    #[tokio::test]
+    async fn t24_a_drop_after_the_write_puts_the_row_back() {
+        let work_row = |rig: &Rig, mode: &str| {
+            vec![(rig.p("work").to_str().unwrap().to_owned(), mode.to_owned())]
+        };
+        // inside the blocking step
+        let rig = Rig::new();
+        rig.saved(&json!([{"path": rig.p("work").to_str().unwrap(), "mode": "read"}]));
+        let hub = rig.hub();
+        let flag = Arc::new(AtomicBool::new(false));
+        let set = Arc::clone(&flag);
+        *locked(&hub.after_apply) = Some(Arc::new(move || set.store(true, Ordering::SeqCst)));
+        let err = hub
+            .save_blocking(&rig.p("work"), Access::ReadWrite, hub.epoch(), &flag)
+            .err()
+            .expect("the save is refused");
+        assert!(
+            matches!(err, SaveError::Store(StoreError::Abandoned)),
+            "{err:?}"
+        );
+        assert_eq!(rig.file_paths(), work_row(&rig, "read"));
+
+        // between the blocking step and the tail
+        let rig = Rig::new();
+        rig.saved(&json!([{"path": rig.p("work").to_str().unwrap(), "mode": "read"}]));
+        let hub = rig.hub();
+        let flag = AtomicBool::new(false);
+        let saved = hub
+            .save_blocking(&rig.p("work"), Access::ReadWrite, hub.epoch(), &flag)
+            .unwrap_or_else(|why| panic!("the write is done: {why:?}"));
+        assert_eq!(rig.file_paths(), work_row(&rig, "read_write"));
+        drop(saved);
+        finish_compensations(&hub).await;
+        assert_eq!(rig.file_paths(), work_row(&rig, "read"));
+    }
+
     /// T21: concurrent Read and ReadWrite saves of one folder end ReadWrite, live and in the file.
     #[tokio::test]
     async fn t21_concurrent_saves_never_downgrade() {
