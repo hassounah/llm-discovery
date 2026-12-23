@@ -1110,7 +1110,7 @@ impl ChatState {
                 // A note the step itself raised ("no reply yet; trying again") says why it starts over:
                 // the user keeps it. So does a tool line, including one of this step (D298 names the earlier
                 // steps; a line of the step being reset is kept too, because the call has run or is running
-                // and the user must still see what it did, ID18).
+                // and the user must still see what it did, ID20).
                 if matches!(gone, Entry::Note(_) | Entry::Tool(_)) {
                     notes.push(gone);
                 }
