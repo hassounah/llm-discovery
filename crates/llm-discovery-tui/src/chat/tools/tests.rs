@@ -829,6 +829,46 @@ mod rows {
         }
     }
 
+    /// T28b (ID14): a compensation sent to a pool that has shut down is not lost: the guard the closure owns
+    /// runs the undo when the closure is dropped unrun.
+    #[test]
+    fn t28b_a_compensation_sent_to_a_closed_pool_still_runs() {
+        let rig = Rig::new();
+        rig.saved(&json!([{"path": rig.p("work").to_str().unwrap(), "mode": "read"}]));
+        let hub = rig.hub();
+        let flag = AtomicBool::new(false);
+        let saved = hub
+            .save_blocking(&rig.p("work"), Access::ReadWrite, hub.epoch(), &flag)
+            .unwrap_or_else(|why| panic!("the write is done: {why:?}"));
+        assert_eq!(rig.file_paths()[0].1, "read_write");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        // the pool is shut down: a closure sent to it is dropped without running
+        rt.shutdown_background();
+        {
+            let _entered = handle.enter();
+            drop(saved);
+        }
+        let mut paths = Vec::new();
+        for _ in 0..100 {
+            paths = rig.file_paths();
+            if paths.first().is_some_and(|p| p.1 == "read") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            paths.first().map(|p| p.1.as_str()),
+            Some("read"),
+            "{paths:?}"
+        );
+    }
+
     /// T28 (ID14): a save dropped after the row was written leaves the previous row: dropped inside the blocking
     /// step (the abandon flag is set after the write), and dropped between the blocking step and the tail.
     #[tokio::test]

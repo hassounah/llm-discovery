@@ -875,11 +875,15 @@ impl ToolsHub {
     /// Puts the saved row back, in a `spawn_blocking` the save does not wait for (PS-H4). `start` is the save's
     /// epoch: what `/dirs` did since then is honoured ([`HubState::restore_target`]).
     fn compensate(self: &Arc<Self>, folder: PathBuf, previous: Option<StoredEntry>, start: u64) {
-        let hub = Arc::clone(self);
-        let handle = tokio::task::spawn_blocking(move || {
-            let mut state = locked(&hub.state);
-            hub.undo(&mut state, folder, previous, start);
-        });
+        let mut undo = Undo {
+            hub: Arc::clone(self),
+            folder,
+            previous,
+            start,
+            armed: true,
+        };
+        // if the runtime shuts down before this runs, the closure is dropped and so is `undo`, which runs inline
+        let handle = tokio::task::spawn_blocking(move || undo.run());
         #[cfg(test)]
         locked(&self.compensations).push(handle);
         #[cfg(not(test))]
@@ -940,10 +944,46 @@ impl Drop for Saved {
         if tokio::runtime::Handle::try_current().is_ok() {
             self.hub.compensate(folder, previous, self.start);
         } else {
-            // no runtime to hand the work to (a drop outside the app's runtime): do it here
-            let mut state = locked(&self.hub.state);
-            self.hub.undo(&mut state, folder, previous, self.start);
+            // no runtime to hand the work to (a drop outside the app's runtime): the guard runs it here
+            drop(Undo {
+                hub: Arc::clone(&self.hub),
+                folder,
+                previous,
+                start: self.start,
+                armed: true,
+            });
         }
+    }
+}
+
+/// An undo that is owed: it runs once, either by [`Undo::run`] or, if that never happens (the closure that owns
+/// it is dropped unrun when the runtime shuts down), when the guard drops (ID14).
+struct Undo {
+    hub: Arc<ToolsHub>,
+    folder: PathBuf,
+    previous: Option<StoredEntry>,
+    start: u64,
+    armed: bool,
+}
+
+impl Undo {
+    fn run(&mut self) {
+        if !std::mem::replace(&mut self.armed, false) {
+            return;
+        }
+        let mut state = locked(&self.hub.state);
+        self.hub.undo(
+            &mut state,
+            std::mem::take(&mut self.folder),
+            self.previous.take(),
+            self.start,
+        );
+    }
+}
+
+impl Drop for Undo {
+    fn drop(&mut self) {
+        self.run();
     }
 }
 
