@@ -90,6 +90,7 @@ impl ChatBackend for Backend {
                 downgraded: Vec::new(),
                 still_covered: Vec::new(),
                 store: Ok(()),
+                store_failed: Vec::new(),
             }
         })
     }

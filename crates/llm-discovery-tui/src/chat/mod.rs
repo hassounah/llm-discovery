@@ -29,30 +29,20 @@ use tokio::task::AbortHandle;
 use ask::{AncestorGrant, AskAnswer, AskId, DirEdit, DirRow, OffReason, ToolsState};
 use task::{RawEvent, SafeText};
 
-// STUB(0009): the seam items below get their first users in A2-I1; each `allow(dead_code)` goes
-// with its stub at A3's hand-off or I1.
-
 /// A boxed future that owns everything it needs, so the event loop can spawn it (0009).
-#[allow(dead_code)] // STUB(0009)
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// What [`Conversation::revoke_dir`] returns.
-#[allow(dead_code)] // STUB(0009)
 pub type RevokeFuture = BoxFut<RevokeReport>;
 /// What [`ChatBackend::dirs`] returns.
-#[allow(dead_code)] // STUB(0009)
 pub type DirsFuture = BoxFut<DirsSnapshot>;
 /// The `/dirs` fence: the epoch bump and the tombstones, written before any revoke (D351).
-#[allow(dead_code)] // STUB(0009)
 pub type FenceFuture = BoxFut<()>;
 /// What [`ChatBackend::apply_dirs`] returns.
-#[allow(dead_code)] // STUB(0009)
 pub type ApplyFuture = BoxFut<ApplyResult>;
 
 /// How long the `/dirs` job waits for a running reply to end before it aborts it (D351, PS-H1).
-#[allow(dead_code)] // STUB(0009)
 pub const RUN_END_BOUND: Duration = Duration::from_secs(10);
 /// How long it waits again after the abort, for the run's drop guard to fire.
-#[allow(dead_code)] // STUB(0009)
 pub const RUN_ABORT_GRACE: Duration = Duration::from_secs(1);
 
 /// What one revoke round of a `/dirs` apply did in one conversation.
@@ -80,7 +70,6 @@ pub struct DirsSnapshot {
 /// Why the allow store could not be read or written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-#[allow(dead_code)] // STUB(0009)
 pub enum StoreError {
     /// The store is read-only for this run.
     ReadOnly,
@@ -98,7 +87,6 @@ pub enum StoreError {
     Unavailable,
 }
 
-#[allow(dead_code)] // STUB(0009)
 impl StoreError {
     /// A short, path-free reason.
     #[must_use]
@@ -117,7 +105,6 @@ impl StoreError {
 
 /// The right to run one `/dirs` apply. While a ticket lives, no turn starts and no second apply begins
 /// (D352, PS-M1). Dropping it clears the flag, on every path.
-#[allow(dead_code)] // STUB(0009)
 pub struct ApplyTicket {
     _guard: Box<dyn Send>,
     fence: Option<FenceFuture>,
@@ -131,7 +118,6 @@ impl std::fmt::Debug for ApplyTicket {
     }
 }
 
-#[allow(dead_code)] // STUB(0009)
 impl ApplyTicket {
     /// A ticket over `guard`, whose drop clears the applying flag, with the fence to run first.
     #[must_use]
@@ -159,9 +145,10 @@ pub struct ApplyResult {
     pub still_covered: Vec<(SafeText, SafeText)>,
     /// Whether the store write worked. On `Err` the change holds for this run only.
     pub store: Result<(), StoreError>,
+    /// Every edited folder whose change could not be made, live or in the file (ID17). The note names them.
+    pub store_failed: Vec<SafeText>,
 }
 
-#[allow(dead_code)] // STUB(0009)
 impl ApplyResult {
     /// A result that changed nothing, because `why`.
     #[must_use]
@@ -171,13 +158,13 @@ impl ApplyResult {
             downgraded: Vec::new(),
             still_covered: Vec::new(),
             store: Err(why),
+            store_failed: Vec::new(),
         }
     }
 }
 
 /// How the wait for a running reply ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // STUB(0009)
 pub enum RunEndOutcome {
     /// It ended by itself.
     Ended,
@@ -187,7 +174,6 @@ pub enum RunEndOutcome {
 
 /// Everything the `/dirs` note says after an apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // STUB(0009)
 pub struct ApplyNote {
     /// What the store and the hub did.
     pub result: ApplyResult,
@@ -197,12 +183,14 @@ pub struct ApplyNote {
     pub stopped: bool,
     /// How the wait for it ended.
     pub run: RunEndOutcome,
+    /// How many revokes failed in the second round (ID25). Above zero, some grants may still be live,
+    /// and the note says so.
+    pub revoke_errors: usize,
 }
 
 /// The end of a conversation's latest run, to wait on (D351, PS-H2). It lives on the conversation, so
 /// a stop elsewhere cannot drop it.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // STUB(0009)
 pub struct RunEnd {
     /// Becomes `true` when the run ends; its sender is dropped with the run.
     pub rx: watch::Receiver<bool>,
@@ -210,7 +198,6 @@ pub struct RunEnd {
     pub abort: Option<AbortHandle>,
 }
 
-#[allow(dead_code)] // STUB(0009)
 impl RunEnd {
     /// Waits for the run to end, up to `bound`. A dropped sender counts as ended. On timeout it aborts
     /// the run, waits up to [`RUN_ABORT_GRACE`] more for the drop guard, and returns `Aborted`.
@@ -231,7 +218,6 @@ impl RunEnd {
 
 /// The messages between a `/dirs` apply job and the event loop, which owns every step (PU-C1, PB-H2).
 #[derive(Debug)]
-#[allow(dead_code)] // STUB(0009)
 pub enum DirsMsg {
     /// The rows for the modal.
     Loaded(DirsSnapshot),

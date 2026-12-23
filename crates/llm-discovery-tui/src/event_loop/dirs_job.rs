@@ -353,6 +353,7 @@ fn advance(job: &mut Option<DirsJob>, msg: DirsMsg, cx: &mut Ctx<'_>) {
                 ancestors: unique(std::mem::take(&mut state.ancestors)),
                 stopped: state.stopped,
                 run: state.run,
+                revoke_errors: state.round2_errors,
             };
             let unrevoked = state.round2_errors > 0;
             // dropping the job drops the ticket, which clears the applying flag

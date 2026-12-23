@@ -726,6 +726,7 @@ impl ToolsHub {
             downgraded,
             still_covered,
             store,
+            store_failed: Vec::new(), // dev-1 fills this (ID17)
         }
     }
 

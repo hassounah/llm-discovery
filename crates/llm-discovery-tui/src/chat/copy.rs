@@ -499,10 +499,12 @@ mod rows {
                 downgraded: Vec::new(),
                 still_covered: Vec::new(),
                 store: Ok(()),
+                store_failed: Vec::new(),
             },
             ancestors: Vec::new(),
             stopped: false,
             run: RunEndOutcome::Ended,
+            revoke_errors: 0,
         };
         assert_eq!(applied_note(&note), "no folder changed");
     }
