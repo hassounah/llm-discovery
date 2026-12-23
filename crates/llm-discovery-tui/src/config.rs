@@ -3,6 +3,8 @@
 //! STUB(0009): step 0 freezes the signatures. B1 replaces `load` and `apply`. Until then the store is
 //! empty and read-only, and every write fails, so nothing is ever saved.
 
+#![allow(dead_code)] // STUB(0009): used from A2; remove at B1
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;

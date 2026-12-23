@@ -82,6 +82,16 @@ impl ChatRun {
     }
 }
 
+/// What a key, a paste or a focus event does to the app, as the one effect the loop acts on.
+fn input_effect(app: &mut App, event: &Event) -> Effect {
+    match event {
+        Event::Key(key) => app.on_key(key),
+        Event::Paste(text) => app.on_paste(text),
+        Event::FocusGained => app.on_focus(),
+        _ => Effect::None,
+    }
+}
+
 fn stop_chat(run: &mut Option<ChatRun>) {
     if let Some(run) = run.take() {
         run.stop();
@@ -257,7 +267,7 @@ where
             event = events.next() => match event {
                 None => break,
                 Some(Err(e)) => return finish(handle, chat_run, Err(e)),
-                Some(Ok(Event::Key(key))) => match app.on_key(&key) {
+                Some(Ok(event @ (Event::Key(_) | Event::Paste(_) | Event::FocusGained))) => match input_effect(app, &event) {
                     Effect::Quit => break,
                     Effect::OpenChat if !hooks.chat().available() => {
                         app.chat_unavailable(DISABLED_MESSAGE);
@@ -284,6 +294,11 @@ where
                         }
                     }
                     Effect::ToggleReasoning => {}
+                    // STUB(0009): I1 wires these four.
+                    Effect::AnswerAsk
+                    | Effect::LoadDirs
+                    | Effect::PreviewDirs
+                    | Effect::ApplyDirs => {}
                     Effect::StartScan => begin(app, start, &tx, &mut handle),
                     Effect::CancelScan => {
                         if let Some(h) = &handle {

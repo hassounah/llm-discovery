@@ -3,6 +3,8 @@
 //! Lane A calls these and never builds a sentence of its own. Some texts are final because tests compare
 //! them by equality (the deny texts, TRD §3.3 and §3.5); the rest are drafts that B4's copy review settles.
 
+#![allow(dead_code)] // STUB(0009): items used from B2-B4; remove at B4
+
 #[cfg(feature = "chat")]
 use llm_discovery_agent::fs_tools::WideRefusal;
 

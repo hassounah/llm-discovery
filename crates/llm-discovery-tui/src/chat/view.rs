@@ -8,6 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
+use super::copy;
 use super::state::{ChatState, Entry, Status};
 use super::task::SafeText;
 use crate::app::{App, InputMode};
@@ -89,6 +90,18 @@ pub fn transcript_rows(chat: &ChatState, width: usize, styles: &Styles) -> Vec<L
             Entry::Reasoning(_) => rows.push(Line::styled(THINKING_HIDDEN, styles.dim())),
             Entry::Note(t) => rows.extend(wrap_rows(t.as_str(), width, styles.dim())),
             Entry::Error(t) => rows.extend(wrap_rows(t.as_str(), width, styles.error())),
+            // STUB(0009): B3 draws the full tool line (H17).
+            Entry::Tool(line) => {
+                let mut text = format!("tool: {}", line.tool.as_str());
+                if let Some(target) = &line.target {
+                    text.push_str(&format!(" · \"{}\"", target.as_str()));
+                }
+                if let Some(outcome) = &line.outcome {
+                    text.push_str(" · ");
+                    text.push_str(&copy::outcome(outcome));
+                }
+                rows.extend(wrap_rows(&text, width, styles.dim()));
+            }
         }
     }
     if chat.trimmed() {

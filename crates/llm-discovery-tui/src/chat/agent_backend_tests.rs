@@ -899,11 +899,15 @@ const HOSTILE: &str = "a\u{1b}[2Jred\u{1b}]0;pwned\u{7}\u{202e}evil\u{200b}\u{fe
 fn assert_clean(chat: &ChatState) -> usize {
     let mut checked = 0;
     for entry in chat.entries() {
-        let (Entry::User(text)
-        | Entry::Assistant(text)
-        | Entry::Reasoning(text)
-        | Entry::Note(text)
-        | Entry::Error(text)) = entry;
+        let text = match entry {
+            Entry::User(text)
+            | Entry::Assistant(text)
+            | Entry::Reasoning(text)
+            | Entry::Note(text)
+            | Entry::Error(text) => text,
+            // Tool lines hold only `SafeText` fields; their rows are checked in the state's own rows.
+            Entry::Tool(_) => continue,
+        };
         for c in text.as_str().chars() {
             assert!(
                 !c.is_control() || c == '\n' || c == '\t',

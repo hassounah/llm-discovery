@@ -7,6 +7,10 @@
 use llm_discovery::{sanitize_display, sanitize_multiline};
 use tokio::sync::mpsc;
 
+use super::ask::{
+    AllowedBy, AskId, AskSeverity, AskView, DeniedBy, GrantAction, Scope, SubjectView, ToolOutcome,
+};
+
 /// What replaces a control character, so the text still shows that something was there.
 pub const CONTROL_MARK: char = '·';
 
@@ -53,7 +57,6 @@ impl SafeText {
     /// `⟨U+XXXX⟩`, never dropped silently, so a name that hides something looks different from the plain one.
     /// There is no cap: the caller shortens the line for its width.
     #[must_use]
-    #[allow(dead_code)] // STUB(0009): no caller until B3; remove the attribute then.
     pub fn path(raw: &str) -> Self {
         let mut out = String::with_capacity(raw.len());
         let mut one = [0_u8; 4];
@@ -120,6 +123,7 @@ pub enum RawStop {
 
 /// What a backend sends, unsanitized.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // STUB(0009): the tool variants are built in A3.
 pub enum RawEvent {
     /// A piece of the answer.
     Text(String),
@@ -143,6 +147,112 @@ pub enum RawEvent {
     },
     /// The turn failed. The text is the error's `Display`.
     Error(String),
+    /// A tool call began.
+    ToolStarted {
+        /// The library's id of the call.
+        call_id: String,
+        /// The tool's name.
+        tool: String,
+        /// The call's `path` argument, as the model wrote it.
+        target: Option<String>,
+    },
+    /// The library asks for approval.
+    Ask(RawAskView),
+    /// A tool call ended.
+    ToolFinished {
+        /// The library's id of the call.
+        call_id: String,
+        /// How it ended, from the library's exchange.
+        outcome: RawToolOutcome,
+    },
+    /// A progress line from a running tool.
+    ToolProgress {
+        /// The library's id of the call.
+        call_id: String,
+        /// The progress text.
+        text: String,
+    },
+    /// A line about a toolkit (loaded, or not usable).
+    ToolkitNote(String),
+    /// A line about a grant (recorded, removed, not saved).
+    GrantNote(String),
+}
+
+/// One thing an ask is about, unsanitized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSubjectView {
+    /// What the call touches.
+    pub label: String,
+    /// What the call does to it.
+    pub action: GrantAction,
+    /// The folder an approval would cover, when it differs from the label.
+    pub covers: Option<String>,
+    /// A line from the model or the file.
+    pub untrusted: Option<String>,
+    /// The label was cut by the library.
+    pub truncated: bool,
+    /// The target changed since the ask was made.
+    pub changed: bool,
+}
+
+/// An approval request as the library sent it: strings, not yet safe to draw (D324).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawAskView {
+    /// The id to answer with.
+    pub id: String,
+    /// The id of the tool call this ask belongs to.
+    pub call_id: String,
+    /// The tool's name.
+    pub tool: String,
+    /// The library's one-line summary.
+    pub summary: String,
+    /// What the call touches.
+    pub subjects: Vec<RawSubjectView>,
+    /// The scopes the user may choose.
+    pub scopes: Vec<Scope>,
+    /// How serious the ask is, when the library says.
+    pub severity: Option<AskSeverity>,
+    /// The call's arguments, one top-level key per row, at most 64 KiB.
+    pub arguments: String,
+    /// The arguments were cut at that cap.
+    pub over_cap: bool,
+}
+
+/// Why a call was denied, unsanitized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // STUB(0009): built in A3.
+pub enum RawDeniedBy {
+    /// The user declined.
+    Declined,
+    /// Too many asks this turn.
+    Limit,
+    /// The model asked again after a deny.
+    Repeat,
+    /// Another reason, in the library's words.
+    Other(String),
+}
+
+/// How a tool call ended, unsanitized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // STUB(0009): built in A3.
+pub enum RawToolOutcome {
+    /// It ran with no ask.
+    Allowed(AllowedBy),
+    /// It ran after the user approved.
+    Approved(Scope),
+    /// It was denied.
+    Denied(RawDeniedBy),
+    /// It was refused without an ask.
+    Blocked(String),
+    /// It failed.
+    Error(String),
+    /// It succeeded, with this many bytes of result.
+    Ok {
+        /// The size of the result.
+        bytes: u64,
+    },
+    /// The reply stopped before it ended.
+    Stopped,
 }
 
 /// Token counts.
@@ -192,6 +302,35 @@ pub enum ChatMsg {
     },
     /// The turn failed.
     Error(SafeText),
+    /// A tool call began.
+    ToolStarted {
+        /// The library's id of the call.
+        call_id: SafeText,
+        /// The tool's name.
+        tool: SafeText,
+        /// The call's `path` argument, as model text.
+        target: Option<SafeText>,
+    },
+    /// The library asks for approval.
+    Ask(AskView),
+    /// A tool call ended.
+    ToolFinished {
+        /// The library's id of the call.
+        call_id: SafeText,
+        /// How it ended.
+        outcome: ToolOutcome,
+    },
+    /// A progress line from a running tool.
+    ToolProgress {
+        /// The library's id of the call.
+        call_id: SafeText,
+        /// The progress text.
+        text: SafeText,
+    },
+    /// A line about a toolkit.
+    ToolkitNote(SafeText),
+    /// A line about a grant.
+    GrantNote(SafeText),
 }
 
 /// A message and the generation of the turn it belongs to. The loop drops an envelope whose generation
@@ -226,6 +365,77 @@ impl RawEvent {
                 usage,
             },
             Self::Error(s) => ChatMsg::Error(SafeText::line(&s)),
+            Self::ToolStarted {
+                call_id,
+                tool,
+                target,
+            } => ChatMsg::ToolStarted {
+                call_id: SafeText::line(&call_id),
+                tool: SafeText::line(&tool),
+                target: target.map(|t| SafeText::path(&t)),
+            },
+            Self::Ask(ask) => ChatMsg::Ask(ask.sanitize()),
+            Self::ToolFinished { call_id, outcome } => ChatMsg::ToolFinished {
+                call_id: SafeText::line(&call_id),
+                outcome: outcome.sanitize(),
+            },
+            Self::ToolProgress { call_id, text } => ChatMsg::ToolProgress {
+                call_id: SafeText::line(&call_id),
+                text: SafeText::line(&text),
+            },
+            Self::ToolkitNote(s) => ChatMsg::ToolkitNote(SafeText::line(&s)),
+            Self::GrantNote(s) => ChatMsg::GrantNote(SafeText::line(&s)),
+        }
+    }
+}
+
+impl RawAskView {
+    /// The same ask with every text field a [`SafeText`]: labels and folders through [`SafeText::path`], prose
+    /// through [`SafeText::line`], arguments through [`SafeText::multiline`] (D324).
+    #[must_use]
+    pub fn sanitize(self) -> AskView {
+        AskView {
+            id: AskId(self.id),
+            call_id: SafeText::line(&self.call_id),
+            tool: SafeText::line(&self.tool),
+            summary: SafeText::line(&self.summary),
+            subjects: self
+                .subjects
+                .into_iter()
+                .map(|s| SubjectView {
+                    label: SafeText::path(&s.label),
+                    action: s.action,
+                    covers: s.covers.map(|c| SafeText::path(&c)),
+                    untrusted: s.untrusted.map(|u| SafeText::line(&u)),
+                    truncated: s.truncated,
+                    changed: s.changed,
+                })
+                .collect(),
+            scopes: self.scopes,
+            severity: self.severity,
+            arguments: SafeText::multiline(&self.arguments),
+            over_cap: self.over_cap,
+        }
+    }
+}
+
+impl RawToolOutcome {
+    /// The same outcome with every text a [`SafeText`].
+    #[must_use]
+    pub fn sanitize(self) -> ToolOutcome {
+        match self {
+            Self::Allowed(by) => ToolOutcome::Allowed(by),
+            Self::Approved(scope) => ToolOutcome::Approved(scope),
+            Self::Denied(by) => ToolOutcome::Denied(match by {
+                RawDeniedBy::Declined => DeniedBy::Declined,
+                RawDeniedBy::Limit => DeniedBy::Limit,
+                RawDeniedBy::Repeat => DeniedBy::Repeat,
+                RawDeniedBy::Other(s) => DeniedBy::Other(SafeText::line(&s)),
+            }),
+            Self::Blocked(s) => ToolOutcome::Blocked(SafeText::line(&s)),
+            Self::Error(s) => ToolOutcome::Error(SafeText::line(&s)),
+            Self::Ok { bytes } => ToolOutcome::Ok { bytes },
+            Self::Stopped => ToolOutcome::Stopped,
         }
     }
 }
@@ -307,7 +517,100 @@ mod tests {
 
     #[test]
     fn every_raw_event_is_sanitized() {
+        // No wildcard: a new variant does not compile until it is listed here and tested below.
+        fn listed(event: &RawEvent) {
+            match event {
+                RawEvent::Text(_)
+                | RawEvent::Reasoning(_)
+                | RawEvent::StepStarted
+                | RawEvent::StepReset { .. }
+                | RawEvent::Note(_)
+                | RawEvent::Done { .. }
+                | RawEvent::Error(_)
+                | RawEvent::ToolStarted { .. }
+                | RawEvent::Ask(_)
+                | RawEvent::ToolFinished { .. }
+                | RawEvent::ToolProgress { .. }
+                | RawEvent::ToolkitNote(_)
+                | RawEvent::GrantNote(_) => {}
+            }
+        }
+        listed(&RawEvent::StepStarted);
         let hostile = format!("x{ESC}[2Jy\u{200b}");
+        let hidden = SafeText::path(&hostile);
+        assert_eq!(hidden.as_str(), "x⟨U+001B⟩[2Jy⟨U+200B⟩");
+        assert_eq!(
+            RawEvent::ToolStarted {
+                call_id: hostile.clone(),
+                tool: hostile.clone(),
+                target: Some(hostile.clone()),
+            }
+            .sanitize(),
+            ChatMsg::ToolStarted {
+                call_id: SafeText::line("x·[2Jy"),
+                tool: SafeText::line("x·[2Jy"),
+                target: Some(hidden.clone()),
+            }
+        );
+        assert_eq!(
+            RawEvent::ToolFinished {
+                call_id: hostile.clone(),
+                outcome: RawToolOutcome::Denied(RawDeniedBy::Other(hostile.clone())),
+            }
+            .sanitize(),
+            ChatMsg::ToolFinished {
+                call_id: SafeText::line("x·[2Jy"),
+                outcome: ToolOutcome::Denied(DeniedBy::Other(SafeText::line("x·[2Jy"))),
+            }
+        );
+        assert_eq!(
+            RawEvent::ToolProgress {
+                call_id: hostile.clone(),
+                text: hostile.clone(),
+            }
+            .sanitize(),
+            ChatMsg::ToolProgress {
+                call_id: SafeText::line("x·[2Jy"),
+                text: SafeText::line("x·[2Jy"),
+            }
+        );
+        assert_eq!(
+            RawEvent::ToolkitNote(hostile.clone()).sanitize(),
+            ChatMsg::ToolkitNote(SafeText::line("x·[2Jy"))
+        );
+        assert_eq!(
+            RawEvent::GrantNote(hostile.clone()).sanitize(),
+            ChatMsg::GrantNote(SafeText::line("x·[2Jy"))
+        );
+        let ask = RawEvent::Ask(RawAskView {
+            id: "a1".into(),
+            call_id: hostile.clone(),
+            tool: hostile.clone(),
+            summary: hostile.clone(),
+            subjects: vec![RawSubjectView {
+                label: hostile.clone(),
+                action: GrantAction::Write,
+                covers: Some(hostile.clone()),
+                untrusted: Some(hostile.clone()),
+                truncated: true,
+                changed: false,
+            }],
+            scopes: vec![Scope::Once, Scope::Session],
+            severity: Some(AskSeverity::High),
+            arguments: format!("path: {hostile}\nline two"),
+            over_cap: false,
+        })
+        .sanitize();
+        let ChatMsg::Ask(view) = ask else {
+            panic!("an ask must stay an ask");
+        };
+        assert_eq!(view.id, AskId("a1".into()));
+        assert_eq!(view.call_id, SafeText::line("x·[2Jy"));
+        assert_eq!(view.subjects[0].label, hidden);
+        assert_eq!(view.subjects[0].covers, Some(hidden));
+        assert_eq!(view.subjects[0].untrusted, Some(SafeText::line("x·[2Jy")));
+        assert_eq!(view.arguments.as_str(), "path: x·[2Jy\nline two");
+        assert_eq!(view.scopes, [Scope::Once, Scope::Session]);
         assert_eq!(
             RawEvent::Text(hostile.clone()).sanitize(),
             ChatMsg::Text(SafeText::multiline("x·[2Jy"))

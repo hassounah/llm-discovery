@@ -62,8 +62,10 @@ pub enum Modal {
     /// The scan's warnings.
     Warnings,
     /// The allowed folders (`/dirs`).
+    #[allow(dead_code)] // STUB(0009): used in B4
     Dirs,
     /// The details of the approval prompt that is open.
+    #[allow(dead_code)] // STUB(0009): used in B3
     AskDetails,
 }
 
@@ -188,7 +190,27 @@ pub enum Effect {
     ClearChat,
     /// Reasoning was shown or hidden. Nothing to do but redraw.
     ToggleReasoning,
+    /// The user answered the open ask: the loop takes it with [`App::take_ask_answer`] and hands it to the
+    /// conversation. A deny-and-stop answer also stops the turn.
+    #[allow(dead_code)] // STUB(0009): used in B2
+    AnswerAsk,
+    /// The `/dirs` modal opened: the loop loads its rows.
+    #[allow(dead_code)] // STUB(0009): used in B4
+    LoadDirs,
+    /// The first `s` in `/dirs`: the loop asks every conversation what else the edits would revoke, then
+    /// calls [`App::dirs_preview`].
+    #[allow(dead_code)] // STUB(0009): used in B4
+    PreviewDirs,
+    /// Apply the staged `/dirs` edits ([`App::take_dir_edits`]).
+    #[allow(dead_code)] // STUB(0009): used in B4
+    ApplyDirs,
 }
+
+// `Effect` carries no payload, so passing it around never allocates (Δ3).
+const _: fn() = || {
+    fn is_copy<T: Copy>() {}
+    is_copy::<Effect>();
+};
 
 /// What the copy key puts on the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,25 +705,30 @@ impl App {
     }
 
     /// The answer to the open ask, once. STUB(0009): B2.
+    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn take_ask_answer(&mut self) -> Option<(AskId, AskAnswer)> {
-        None
+        self.chat.as_mut().and_then(ChatState::take_ask_answer)
     }
 
     /// The staged `/dirs` edits, once. STUB(0009): B4.
+    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn take_dir_edits(&mut self) -> Vec<DirEdit> {
         Vec::new()
     }
 
     /// The rows for the `/dirs` modal arrived. STUB(0009): B4.
+    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_loaded(&mut self, _snapshot: DirsSnapshot) {}
 
     /// The advisory preview of what an apply would also revoke. STUB(0009): B4 returns
     /// `Effect::ApplyDirs` for an empty list.
+    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_preview(&mut self, _list: Vec<AncestorGrant>) -> Effect {
         Effect::None
     }
 
     /// The result note of a `/dirs` apply. STUB(0009): B4.
+    #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_applied(&mut self, _note: String) {}
 
     fn apply(&mut self, action: Action) -> Effect {

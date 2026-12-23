@@ -11,6 +11,7 @@ use tempfile::TempDir;
 /// # Panics
 ///
 /// When the test binary's own path or the folder cannot be made. This is test-only code.
+#[allow(dead_code)] // STUB(0009): used in A2
 pub fn eligible_tmp() -> TempDir {
     let exe =
         std::env::current_exe().expect("the test binary's own path is needed for a temp folder");

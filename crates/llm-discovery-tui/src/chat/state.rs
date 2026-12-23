@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use super::ask::{AskAnswer, AskId, ToolOutcome};
 use super::keys::{self, Line};
 use super::task::{ChatEnvelope, ChatMsg, SafeText, Stop, Usage};
 use crate::input::TextInput;
@@ -43,6 +44,23 @@ pub enum Entry {
     Note(SafeText),
     /// The turn failed or could not start. Drawn as an error.
     Error(SafeText),
+    /// A tool call, from its start to its outcome.
+    #[allow(dead_code)] // STUB(0009): constructed in B2
+    Tool(ToolLine),
+}
+
+/// One tool call in the transcript (D298, D322). STUB(0009): B2 fills in the behaviour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLine {
+    /// The call's id, to match its later events.
+    pub call_id: SafeText,
+    /// The tool's name.
+    pub tool: SafeText,
+    /// The `path` argument, as model text, drawn in quotes (S-L3). Replaced by the library's subject
+    /// label, unquoted, when an ask follows.
+    pub target: Option<SafeText>,
+    /// How the call ended, or `None` while it is open.
+    pub outcome: Option<ToolOutcome>,
 }
 
 impl Entry {
@@ -53,6 +71,9 @@ impl Entry {
             | Self::Reasoning(t)
             | Self::Note(t)
             | Self::Error(t) => t.len(),
+            Self::Tool(line) => {
+                line.call_id.len() + line.tool.len() + line.target.as_ref().map_or(0, SafeText::len)
+            }
         }
     }
 }
@@ -141,6 +162,9 @@ pub struct ChatState {
     flash: Option<(String, Instant)>,
     usage: Option<Usage>,
     notice: Option<SafeText>,
+    /// The answer to the open ask, waiting for the loop. STUB(0009): B2 builds the prompt; until then an
+    /// ask is denied at once.
+    ask_answer: Option<(AskId, AskAnswer)>,
 }
 
 impl Default for ChatState {
@@ -177,7 +201,13 @@ impl ChatState {
             flash: None,
             usage: None,
             notice: None,
+            ask_answer: None,
         }
+    }
+
+    /// The answer to the open ask, once. STUB(0009): B2.
+    pub fn take_ask_answer(&mut self) -> Option<(AskId, AskAnswer)> {
+        self.ask_answer.take()
     }
 
     // --- Reading ---
@@ -611,6 +641,16 @@ impl ChatState {
                 self.push_entry(Entry::Error(SafeText::line(&note)));
                 true
             }
+            // STUB(0009): B2 handles the tool lines and the prompt. Until then an ask is denied at once.
+            ChatMsg::Ask(view) => {
+                self.ask_answer = Some((view.id, AskAnswer::Deny));
+                false
+            }
+            ChatMsg::ToolStarted { .. }
+            | ChatMsg::ToolFinished { .. }
+            | ChatMsg::ToolProgress { .. }
+            | ChatMsg::ToolkitNote(_)
+            | ChatMsg::GrantNote(_) => false,
         }
     }
 
@@ -737,6 +777,8 @@ impl ChatState {
                 | Entry::Error(t) => {
                     t.trim_front(TRANSCRIPT_CAP);
                 }
+                // A tool line is small and never trimmed in place.
+                Entry::Tool(_) => {}
             }
             self.bytes = self.bytes.saturating_sub(before - last.len());
             self.trimmed = true;
@@ -916,6 +958,7 @@ mod tests {
                 Entry::Reasoning(_) => "reasoning",
                 Entry::Note(_) => "note",
                 Entry::Error(_) => "error",
+                Entry::Tool(_) => "tool",
             })
             .collect();
         assert_eq!(kinds, ["user", "reasoning", "assistant", "reasoning"]);
