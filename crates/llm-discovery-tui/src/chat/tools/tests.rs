@@ -947,6 +947,11 @@ mod rows {
             },
         ]);
         assert_eq!(result.store, Err(StoreError::Locked));
+        assert_eq!(
+            result.store_failed,
+            vec![SafeText::path(&rig.p("work").to_string_lossy())],
+            "the note can name the folder whose op failed"
+        );
         let rows = rig.file_paths();
         assert_eq!(
             rows,

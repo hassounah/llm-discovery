@@ -647,6 +647,7 @@ impl ToolsHub {
         let mut downgraded = Vec::new();
         let mut still_covered = Vec::new();
         let mut live_failed = false;
+        let mut store_failed: Vec<SafeText> = Vec::new();
         for edit in edits {
             let shown = SafeText::path(&edit.path.to_string_lossy());
             let live = self
@@ -684,6 +685,7 @@ impl ToolsHub {
                             // fail closed: the sandbox keeps its old mode, so the row keeps it too, and the
                             // apply reports a failure
                             live_failed = true;
+                            store_failed.push(shown);
                             continue;
                         }
                     }
@@ -712,13 +714,16 @@ impl ToolsHub {
                     },
                 };
                 if let Err(why) = file.apply(op, &AtomicBool::new(false)) {
-                    // the first failure is the one the note names
+                    // the first failure is the one the note names; every failed folder is listed
                     store = store.and(Err(why));
+                    let shown = SafeText::path(&edit.path.to_string_lossy());
+                    if !store_failed.contains(&shown) {
+                        store_failed.push(shown);
+                    }
                 }
             }
         }
         if live_failed {
-            // STUB(0009): the failed folders go to `ApplyResult::store_failed` when the lead adds it (#200)
             store = store.and(Err(StoreError::Io));
         }
         ApplyResult {
@@ -726,7 +731,7 @@ impl ToolsHub {
             downgraded,
             still_covered,
             store,
-            store_failed: Vec::new(), // dev-1 fills this (ID17)
+            store_failed,
         }
     }
 
