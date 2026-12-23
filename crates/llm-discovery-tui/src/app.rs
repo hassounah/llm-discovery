@@ -369,9 +369,41 @@ pub struct DirsState {
     confirm_discard: bool,
     applying: bool,
     note: Option<String>,
+    /// A load that arrived during a preview or an apply, held until it is safe to swap the rows (M4, M5).
+    pending: Option<DirsSnapshot>,
 }
 
 impl DirsState {
+    /// Replaces the rows. Edits staged on the old rows follow their folder; a preview, a discard question or
+    /// a stale mark belong to the old rows, so they end (M2).
+    fn install(&mut self, snapshot: DirsSnapshot) {
+        self.previewed = false;
+        self.also_removed.clear();
+        self.confirm_discard = false;
+        self.pending = None;
+        let old: Vec<(PathBuf, Option<DirChange>)> = self
+            .rows
+            .iter()
+            .zip(&self.staged)
+            .map(|(row, change)| (row.raw.clone(), *change))
+            .collect();
+        self.staged = snapshot
+            .rows
+            .iter()
+            .map(|row| {
+                old.iter()
+                    .find(|(path, _)| *path == row.raw)
+                    .and_then(|(_, change)| *change)
+            })
+            .collect();
+        self.rows = snapshot.rows;
+        self.read_only = snapshot.read_only;
+        self.cwd_refusal = snapshot.cwd_refusal;
+        self.loading = false;
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.rebuild();
+    }
+
     /// Rebuilds `edits` from `staged`. An edit names the row's own folder (`raw`), never its display text
     /// (ID29): a lossy, capped or escaped name still removes the grant it shows.
     fn rebuild(&mut self) {
@@ -423,6 +455,11 @@ impl DirsState {
     fn stage(&mut self, change: impl Fn(&DirRow) -> DirChange) {
         if self.applying {
             self.note = Some(copy::APPLYING_NOTE.to_owned());
+            return;
+        }
+        if self.loading {
+            // the rows are old or stale: an edit now could name a folder the reload is about to change (M3)
+            self.note = Some(copy::DIRS_STILL_CHECKING.to_owned());
             return;
         }
         let Some(row) = self.rows.get(self.selected) else {
@@ -876,29 +913,15 @@ impl App {
     /// The rows for the `/dirs` modal arrived. Edits staged on the cached rows follow their folder.
     #[allow(dead_code)] // STUB(0009): used in I1
     pub fn dirs_loaded(&mut self, snapshot: DirsSnapshot) {
-        let d = &mut self.dirs;
-        let old: Vec<(PathBuf, Option<DirChange>)> = d
-            .rows
-            .iter()
-            .zip(&d.staged)
-            .map(|(row, change)| (row.raw.clone(), *change))
-            .collect();
-        d.staged = snapshot
-            .rows
-            .iter()
-            .map(|row| {
-                old.iter()
-                    .find(|(path, _)| *path == row.raw)
-                    .and_then(|(_, change)| *change)
-            })
-            .collect();
-        d.rows = snapshot.rows;
-        d.read_only = snapshot.read_only;
-        d.cwd_refusal = snapshot.cwd_refusal;
-        d.loading = false;
-        d.selected = d.selected.min(d.rows.len().saturating_sub(1));
-        d.rebuild();
         self.dirty = true;
+        let d = &mut self.dirs;
+        if d.applying || d.previewed {
+            // never swap the rows under a preview or an apply (M4, M5): what the second `s` applies is what
+            // the first `s` showed. The rows come when the preview is left; after an apply the loop reloads.
+            d.pending = Some(snapshot);
+            return;
+        }
+        d.install(snapshot);
     }
 
     /// The advisory preview of what an apply would also revoke. An empty list applies at once; a longer one
@@ -940,6 +963,8 @@ impl App {
         d.staged = vec![None; d.rows.len()];
         d.staged_changed();
         d.confirm_discard = false;
+        // a load held during the apply is older than the apply: the loop reloads
+        d.pending = None;
         d.loading = true;
         d.note = Some(note);
         self.dirty = true;
@@ -985,6 +1010,8 @@ impl App {
             Action::DirsApply => {
                 if d.applying {
                     d.note = Some(copy::APPLYING_NOTE.to_owned());
+                } else if d.loading {
+                    d.note = Some(copy::DIRS_STILL_CHECKING.to_owned());
                 } else if !d.has_staged() {
                     d.note = Some(copy::DIRS_NOTHING_STAGED.to_owned());
                 } else if d.previewed {
@@ -999,7 +1026,14 @@ impl App {
                     // Esc goes back from the preview to the staging
                     d.previewed = false;
                     d.also_removed.clear();
-                } else if d.has_staged() && !d.applying {
+                    // a load that came meanwhile can be shown now
+                    if let Some(held) = d.pending.take() {
+                        d.install(held);
+                    }
+                } else if d.applying {
+                    // Esc never looks like a cancel: the apply goes on (L6)
+                    d.note = Some(copy::DIRS_APPLY_CONTINUES.to_owned());
+                } else if d.has_staged() {
                     d.confirm_discard = true;
                 } else {
                     self.close_dirs();
@@ -1080,7 +1114,9 @@ impl App {
                 // `v` on an approval prompt opens its viewer: the key is a prompt key, not a binding.
                 || (before == Mode::Chat && self.mode == InputMode::Modal(Modal::AskDetails))
                 // `y` on the discard question closes the folders and goes back to the chat.
-                || (before == Mode::Dirs && self.mode.keymap_mode() == Mode::Chat)
+                || (before == Mode::Dirs
+                    && self.mode.keymap_mode() == Mode::Chat
+                    && action == Action::DirsYes)
                 // `/dirs` typed and sent opens the folders modal, as Alt-W does.
                 || (before == Mode::Chat && self.mode == InputMode::Modal(Modal::Dirs))
                 // An answer key inside the viewer answers the prompt, which closes the viewer.

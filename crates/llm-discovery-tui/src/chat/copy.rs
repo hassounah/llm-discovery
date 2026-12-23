@@ -207,6 +207,11 @@ pub const DIRS_DISCARD: &str = "Discard the staged changes? y/n";
 pub const PREVIEW_AGAIN: &str = "s again to apply, Esc to go back";
 /// Prefix of the header when file tools are off.
 pub const DIRS_TOOLS_OFF: &str = "file tools are off";
+/// `d`, `m` or `s` while the rows are being checked.
+pub const DIRS_STILL_CHECKING: &str = "Still checking the folders; try again in a moment.";
+/// Esc while an apply runs.
+pub const DIRS_APPLY_CONTINUES: &str =
+    "The change is being applied and cannot be cancelled; Esc closes the list when it is done.";
 /// `s` with nothing staged.
 pub const DIRS_NOTHING_STAGED: &str =
     "Nothing is staged. d removes the selected folder, m switches its mode.";

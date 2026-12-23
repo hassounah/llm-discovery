@@ -2380,6 +2380,108 @@ mod rows {
         );
     }
 
+    /// M3: while the rows are old or stale ("checking…"), d, m and s do nothing but say so.
+    #[test]
+    fn s11k_m3_d_m_and_s_wait_while_the_rows_are_checking() {
+        let mut app = asked(100, 30, "hi");
+        app.on_key(&alt('w'));
+        app.dirs_loaded(two_dirs());
+        // reopened: the cached rows are shown, stale, until the load comes
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.on_key(&alt('w')), Effect::LoadDirs);
+        press(&mut app, 'd');
+        assert!(app.dir_edits().is_empty());
+        assert!(screen(&app, 100, 30).contains(copy::DIRS_STILL_CHECKING));
+        assert_eq!(press(&mut app, 's'), Effect::None);
+        app.dirs_loaded(two_dirs());
+        press(&mut app, 'd');
+        assert_eq!(app.dir_edits().len(), 1, "after the load it works");
+    }
+
+    /// M4, M5, M2: a load that arrives during a preview or an apply never swaps the rows under it; leaving the
+    /// preview shows it, and a load shown resets the preview and the discard question.
+    #[test]
+    fn s11k_m4_a_late_load_never_changes_what_the_second_s_applies() {
+        let mut app = with_dirs(two_dirs());
+        press(&mut app, 'd');
+        assert_eq!(press(&mut app, 's'), Effect::PreviewDirs);
+        let grant = AncestorGrant {
+            folder: SafeText::path("/home/u"),
+            covers: SafeText::path("/home/u/a"),
+            lifetime: DirLifetime::Session,
+            action: GrantAction::Write,
+        };
+        app.dirs_preview(vec![grant]);
+        // a load that lost the staged folder arrives now
+        let mut other = two_dirs();
+        other.rows.remove(0);
+        app.dirs_loaded(other);
+        assert_eq!(app.dir_edits().len(), 1, "the edits are the preview's");
+        assert!(screen(&app, 100, 30).contains("/home/u/a"));
+        assert_eq!(press(&mut app, 's'), Effect::ApplyDirs);
+        assert_eq!(
+            app.take_dir_edits()[0].path,
+            std::path::PathBuf::from("/home/u/a")
+        );
+        // M5: a load during the apply is dropped: the apply's reload replaces the rows
+        app.dirs_loaded(two_dirs());
+        app.dirs_applied("done".into());
+        assert!(screen(&app, 100, 30).contains(copy::DIRS_CHECKING));
+        app.dirs_loaded(two_dirs());
+        assert!(!screen(&app, 100, 30).contains(copy::DIRS_CHECKING));
+
+        // Esc from the preview shows the load that was held (M2: the preview ends with the swap)
+        let mut app = with_dirs(two_dirs());
+        press(&mut app, 'd');
+        press(&mut app, 's');
+        app.dirs_preview(vec![AncestorGrant {
+            folder: SafeText::path("/home/u"),
+            covers: SafeText::path("/home/u/a"),
+            lifetime: DirLifetime::Session,
+            action: GrantAction::Write,
+        }]);
+        let mut other = two_dirs();
+        other.rows.remove(1);
+        app.dirs_loaded(other);
+        app.on_key(&code(KeyCode::Esc));
+        let shown = screen(&app, 100, 30);
+        assert!(
+            !shown.contains("/home/u/b"),
+            "the held load is shown: {shown}"
+        );
+        assert!(!shown.contains(copy::PREVIEW_AGAIN));
+        // M2: a load that is shown ends the discard question (the removal of /home/u/a is still staged)
+        app.on_key(&code(KeyCode::Esc));
+        assert!(screen(&app, 100, 30).contains(copy::DIRS_DISCARD));
+        app.dirs_loaded(two_dirs());
+        assert!(!screen(&app, 100, 30).contains(copy::DIRS_DISCARD));
+    }
+
+    /// L6: Esc while an apply runs keeps the modal and says so. L8: the Dirs letters never reach the chat input.
+    #[test]
+    fn s11k_l6_esc_while_applying_keeps_the_modal_and_l8_letters_stay_out_of_the_input() {
+        let mut app = with_dirs(two_dirs());
+        press(&mut app, 'd');
+        press(&mut app, 's');
+        app.dirs_preview(Vec::new());
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Modal(Modal::Dirs));
+        assert!(screen(&app, 100, 30).contains("cannot be cancelled"));
+        app.dirs_applied("done".into());
+        app.dirs_loaded(two_dirs());
+        // letters that mean nothing in the modal do nothing, and none lands in the draft
+        for c in ['a', 'x', 'h', 'q', 'o'] {
+            press(&mut app, c);
+        }
+        app.on_key(&code(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Chat);
+        assert_eq!(
+            chat(&app).input().text(),
+            "",
+            "nothing typed in the modal reached the draft"
+        );
+    }
+
     /// Edits staged on the cached rows follow their folder when the load arrives.
     #[test]
     fn s11k_staged_edits_follow_their_folder_when_the_rows_load() {

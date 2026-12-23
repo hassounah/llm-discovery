@@ -633,3 +633,22 @@ pub fn viewer_lines(
         .map(|r| Line::styled(r.text, style_of(r.kind, styles)))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fail-closed check of `args_fit`, `subjects_fit` and `confirm_fits` on its own: a row drawn wider than
+    /// the pane, by character count or by display width, is "too wide", so those checks return false.
+    #[test]
+    fn too_wide_sees_a_row_wider_than_the_pane_by_display_width() {
+        let narrow = [row("abcd", Kind::Plain), row("", Kind::Plain)];
+        assert!(!too_wide(&narrow, 4));
+        let wide = [row("ab", Kind::Plain), row("abcde", Kind::Plain)];
+        assert!(too_wide(&wide, 4));
+        // four characters, eight columns
+        let cjk = [row("漢漢漢漢", Kind::Plain)];
+        assert!(too_wide(&cjk, 4));
+        assert!(!too_wide(&cjk, 8));
+    }
+}

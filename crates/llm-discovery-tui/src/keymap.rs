@@ -633,13 +633,14 @@ mod tests {
         }
     }
 
-    const MODES: [Mode; 6] = [
+    const MODES: [Mode; 7] = [
         Mode::Normal,
         Mode::EditTargets,
         Mode::Filter,
         Mode::Modal,
         Mode::Chat,
         Mode::AskDetails,
+        Mode::Dirs,
     ];
 
     fn alt_key(c: char, extra: KeyModifiers) -> KeyEvent {
