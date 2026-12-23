@@ -451,6 +451,70 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
 
 // ---- CLI and notes (lane A calls these) ----
 
+// ---- G3 strings for lane A (UX M1, M3, M4, M6; security M1): the old items above stay until the call sites switch ----
+
+/// The note when the last step of an apply was lost or panicked, so the live change is unknown (G3, security M1).
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+pub const NOTE_APPLY_UNKNOWN: &str =
+    "the folder change may not have taken effect; start a new chat with /new";
+
+/// A path an allow flag named does not exist. `flag` is the flag as typed.
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+#[must_use]
+pub fn cli_missing_for(flag: &str, arg: &str) -> String {
+    format!("{flag}: {arg} does not exist.")
+}
+
+/// A path an allow flag named is a file.
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+#[must_use]
+pub fn cli_not_a_folder_for(flag: &str, arg: &str) -> String {
+    format!("{flag}: {arg} is a file; give its folder.")
+}
+
+/// An allow flag named a folder that cannot be allowed whole. The flags exit with code 2, so there is no chat to
+/// answer in: the advice is a folder, or a start without the flag.
+#[cfg(feature = "chat")]
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+#[must_use]
+pub fn cli_refused_for(flag: &str, arg: &str, why: &WideRefusal) -> String {
+    format!(
+        "{flag}: {arg} cannot be allowed as a whole: {}. Name a folder under your home (a project folder), or start without {flag} and answer \"This call\" in the chat.",
+        refusal_clause(why)
+    )
+}
+
+/// The same folder was given as read-only and as read+write (UX M6).
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+#[must_use]
+pub fn merge_note_for(folder: &str) -> String {
+    format!("{folder} was given as read-only and as read+write; using read+write")
+}
+
+/// The warning when the allow flags have no chat to apply to (UX M6).
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+pub const HEADLESS_ALLOW_DIR: &str = "--allow-dir and --allow-dir-read-only do nothing without the chat (this run is headless or this build has no chat)";
+
+/// The empty `/dirs` list (UX M6).
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+pub const DIRS_NO_FOLDERS: &str = "No folders are allowed yet. Restart with --allow-dir <PATH>, or choose [a] Always in an approval to save one.";
+
+/// The `/dirs` key footer, keys only, pinned to the border (UX M4).
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+pub const DIRS_KEYS_FOOTER: &str = "↑/↓ select · d remove · m mode · s apply · Esc close";
+
+/// What an apply also does, shown only in the preview step after the first `s` (UX M4).
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+pub const DIRS_PREVIEW_CONSEQUENCES: &str = "Applying stops a running reply. Other chats' session grants for these folders are removed too.";
+
+/// The status tag for a folder that is no longer the one that was approved (UX M3). It replaces "changed".
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+pub const TAG_CHANGED_SINCE_SAVED: &str = "changed since saved";
+
+/// The note when the folder list could not be read; the previous rows stay (backend L3).
+#[allow(dead_code)] // STUB(0009): used by dev-1 in G3
+pub const DIRS_LOAD_LOST: &str = "could not read the folder list";
+
 /// A path the allow flags named does not exist.
 #[must_use]
 pub fn cli_missing(arg: &str) -> String {
