@@ -38,16 +38,7 @@ impl SafeText {
     /// different deltas: the ESC is gone by then, and what is left of the tail is plain text.
     #[must_use]
     pub fn multiline(raw: &str) -> Self {
-        let marked: String = raw
-            .chars()
-            .map(|c| {
-                if c.is_control() && c != '\n' && c != '\t' {
-                    CONTROL_MARK
-                } else {
-                    c
-                }
-            })
-            .collect();
+        let marked = mark_hidden(raw, true);
         let hid = raw.chars().any(|c| hides(c, true));
         Self(sanitize_multiline(&marked).into_owned(), hid)
     }
@@ -57,10 +48,7 @@ impl SafeText {
     /// capped at 1024 bytes.
     #[must_use]
     pub fn line(raw: &str) -> Self {
-        let marked: String = raw
-            .chars()
-            .map(|c| if c.is_control() { CONTROL_MARK } else { c })
-            .collect();
+        let marked = mark_hidden(raw, false);
         let hid = raw.chars().any(|c| hides(c, false));
         Self(sanitize_display(&marked).into_owned(), hid)
     }
@@ -131,18 +119,76 @@ impl SafeText {
     }
 }
 
-/// Whether sanitizing `c` hides it: a control character (`\n` and `\t` stay when `keep_lines`), or one the
-/// display sanitizer would drop (format, zero-width, bidi), or a joiner or variation selector, which changes
-/// how wide the characters before it are drawn after they were measured (ID23).
-fn hides(c: char, keep_lines: bool) -> bool {
-    if keep_lines && (c == '\n' || c == '\t') {
-        return false;
-    }
+/// The Unicode `Default_Ignorable_Code_Point` ranges (DerivedCoreProperties), sorted, which include the Hangul
+/// fillers U+115F, U+1160, U+3164 and U+FFA0, U+034F, the Mongolian selectors, the joiners and variation
+/// selectors, and the tag characters (ID28). Such a character is drawn as a blank, so it is never drawn as itself.
+const DEFAULT_IGNORABLE: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+];
+
+/// Whether `c` would be drawn as nothing, or as something that is not itself: a control character, a
+/// line or paragraph separator, a format character, or a default-ignorable one (ID28).
+fn is_hidden_in_display(c: char) -> bool {
+    let code = u32::from(c);
+    let listed = DEFAULT_IGNORABLE
+        .binary_search_by(|&(lo, hi)| {
+            if code < lo {
+                std::cmp::Ordering::Greater
+            } else if code > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok();
     let mut one = [0_u8; 4];
     let shown: &str = c.encode_utf8(&mut one);
     c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || listed
         || sanitize_display(shown).is_empty()
-        || matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// [`is_hidden_in_display`], except that `\n` and `\t` stay when `keep_lines`.
+fn hides(c: char, keep_lines: bool) -> bool {
+    !(keep_lines && (c == '\n' || c == '\t')) && is_hidden_in_display(c)
+}
+
+/// `raw` with every control character turned into `·` (`\n` and `\t` stay when `keep_lines`) and every other
+/// hidden character that the sanitizer does not drop shown as `⟨U+XXXX⟩`.
+fn mark_hidden(raw: &str, keep_lines: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut one = [0_u8; 4];
+    for c in raw.chars() {
+        if c.is_control() {
+            out.push(if keep_lines && (c == '\n' || c == '\t') {
+                c
+            } else {
+                CONTROL_MARK
+            });
+        } else if is_hidden_in_display(c) && !sanitize_display(c.encode_utf8(&mut one)).is_empty() {
+            out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// How a turn ended, as a backend words it (§3.8). The strings are already the TUI's own wording, but
@@ -851,5 +897,36 @@ mod tests {
         let mut joined = SafeText::path("ok");
         joined.push(&SafeText::path("a\u{200b}"));
         assert!(joined.has_hidden(), "pushing keeps the flag");
+    }
+
+    /// ID28: characters drawn as blanks are escaped in a path, never drawn as themselves in line or multiline
+    /// text, and set `has_hidden` in all three.
+    #[test]
+    fn id28_default_ignorable_characters_are_never_drawn_as_blanks() {
+        for code in [
+            0x3164_u32, 0x115F, 0x1160, 0xFFA0, 0x034F, 0x180B, 0x180F, 0xE0000, 0xE0080, 0x200D,
+            0xFE0F, 0x00AD, 0x2028,
+        ] {
+            let c = char::from_u32(code).unwrap();
+            let raw = format!("a{c}b");
+            let path = SafeText::path(&raw);
+            assert_eq!(
+                path.as_str(),
+                format!("a⟨U+{code:04X}⟩b"),
+                "path U+{code:04X}"
+            );
+            assert!(path.has_hidden(), "path U+{code:04X}");
+            for text in [SafeText::line(&raw), SafeText::multiline(&raw)] {
+                assert!(
+                    !text.as_str().contains(c),
+                    "text U+{code:04X} is not drawn raw"
+                );
+                assert!(text.has_hidden(), "text U+{code:04X}");
+            }
+        }
+        // a character the sanitizer does not drop is shown escaped, not left as a blank
+        let line = SafeText::line("a\u{3164}b");
+        assert_eq!(line.as_str(), "a⟨U+3164⟩b");
+        assert!(!SafeText::path("αβγ 日本語 é").has_hidden());
     }
 }
