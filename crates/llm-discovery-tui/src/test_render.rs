@@ -18,6 +18,8 @@ fn draw(app: &App, styles: &Styles, width: u16, height: u16) -> Buffer {
     terminal
         .draw(|frame| ui::draw(frame, app, styles))
         .expect("draw");
+    // what the loop does after a draw that worked
+    app.note_frame_shown(app.now);
     terminal.backend().buffer().clone()
 }
 

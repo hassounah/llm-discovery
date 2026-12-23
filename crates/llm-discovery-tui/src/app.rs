@@ -1003,6 +1003,14 @@ impl App {
         }
     }
 
+    /// The loop calls this right after `terminal.draw` returned Ok, with the time then: a prompt that frame
+    /// showed starts its quiet period. A frame that failed, or the too-small screen, starts nothing.
+    pub fn note_frame_shown(&self, now: Instant) {
+        if let Some(chat) = &self.chat {
+            chat.note_frame_shown(now);
+        }
+    }
+
     /// Every tick: moves the clock, lets held-back text into the transcript, and keeps the spinner and
     /// the loading label moving while a reply runs.
     pub fn chat_tick(&mut self, now: Instant) {

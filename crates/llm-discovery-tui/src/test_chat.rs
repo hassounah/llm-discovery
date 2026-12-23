@@ -1430,6 +1430,38 @@ mod rows {
         assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
     }
 
+    /// A render counts as the prompt's first draw only once the loop says the frame reached the terminal.
+    #[test]
+    fn s27c_a_frame_that_never_reached_the_terminal_does_not_start_the_quiet_period() {
+        let mut app = asked(100, 30, "hi");
+        let started = msg(&app, started("c1"));
+        app.on_chat_msg(started);
+        let ask = msg(&app, ChatMsg::Ask(view("a1", "c1", &ALL)));
+        app.on_chat_msg(ask);
+        let t0 = app.now;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &app, &plain()))
+            .expect("draw");
+        // the loop's draw failed after the render: no note_frame_shown
+        at(&mut app, t0, 5000);
+        assert_eq!(press(&mut app, 'o'), Effect::None, "never drawn: not armed");
+        // the next frame is shown, and the period starts there
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &app, &plain()))
+            .expect("draw");
+        app.note_frame_shown(t0 + ms(5000));
+        at(&mut app, t0, 5300);
+        assert_eq!(
+            press(&mut app, 'o'),
+            Effect::None,
+            "inside the quiet period"
+        );
+        at(&mut app, t0, 7000);
+        assert_eq!(press(&mut app, 'o'), Effect::AnswerAsk);
+    }
+
     /// S27b (ID23): the quiet period starts at the first draw. Keys typed while nothing was drawn, even with
     /// stamps long after the open, arm nothing.
     #[test]

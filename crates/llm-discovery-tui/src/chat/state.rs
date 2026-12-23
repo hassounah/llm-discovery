@@ -236,6 +236,8 @@ pub struct ChatState {
     /// At the last draw: the pane could show the prompt. False while the too-small screen is up, when only the
     /// deny keys work (ID23).
     visible: Cell<bool>,
+    /// The last render built the prompt; set by the render, taken by `note_frame_shown`.
+    rendered: Cell<bool>,
     /// The viewer has had the last row of the Always question on screen since it opened or the pane changed
     /// (ID23, S28b). The viewer scrolls, so `y` there needs it.
     confirm_seen: Cell<bool>,
@@ -284,6 +286,7 @@ impl ChatState {
             room: Cell::new(20),
             viewing: false,
             visible: Cell::new(true),
+            rendered: Cell::new(false),
             confirm_seen: Cell::new(false),
             store_read_only: None,
         }
@@ -349,6 +352,20 @@ impl ChatState {
     pub fn note_hidden(&self) {
         self.set_pane(0, 0, 0);
         self.visible.set(false);
+        self.rendered.set(false);
+    }
+
+    /// The render built the prompt this frame. It counts as drawn only once the frame reached the terminal:
+    /// the loop calls [`ChatState::note_frame_shown`] after `draw` returned Ok.
+    pub fn note_prompt_rendered(&self) {
+        self.rendered.set(true);
+    }
+
+    /// The frame reached the terminal at `now`: a prompt built in it was drawn (ID23, S27b).
+    pub fn note_frame_shown(&self, now: Instant) {
+        if self.rendered.replace(false) {
+            self.note_drawn(now);
+        }
     }
 
     /// The prompt was drawn at `now`. The first draw starts its quiet period (ID23, S27b).
