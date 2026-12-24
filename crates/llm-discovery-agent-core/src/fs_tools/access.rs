@@ -211,6 +211,8 @@ struct Inner {
     sandbox: Mutex<Sandbox>,
     limits: FsLimits,
     ask_writes: bool,
+    /// Name the anchor in an ask on a child of it (D317; default false).
+    anchor_asks: bool,
     permits: Arc<Semaphore>,
     locations: Mutex<Locations>,
     /// Set once the obs warning `fs_store_unprotected` was logged.
@@ -237,6 +239,7 @@ impl fmt::Debug for FsAccess {
         f.debug_struct("FsAccess")
             .field("entries", &self.sandbox().entries().len())
             .field("ask_writes", &self.inner.ask_writes)
+            .field("anchor_asks", &self.inner.anchor_asks)
             .field("max_concurrent", &self.inner.limits.max_concurrent)
             .finish()
     }
@@ -247,6 +250,7 @@ impl FsAccess {
         sandbox: Sandbox,
         limits: FsLimits,
         ask_writes: bool,
+        anchor_asks: bool,
         locations: Locations,
         warned: bool,
     ) -> Self {
@@ -256,6 +260,7 @@ impl FsAccess {
                 sandbox: Mutex::new(sandbox),
                 limits,
                 ask_writes,
+                anchor_asks,
                 permits,
                 locations: Mutex::new(locations),
                 warned: AtomicBool::new(warned),
@@ -273,6 +278,7 @@ impl FsAccess {
         Self::with_inner(
             sandbox.without_grants(),
             FsLimits::default(),
+            false,
             false,
             Locations::default(),
             false,
@@ -294,7 +300,14 @@ impl FsAccess {
     #[must_use]
     pub fn with_limits(self, limits: FsLimits) -> Self {
         let (seen, warned) = self.carried();
-        Self::with_inner(self.sandbox(), limits, self.inner.ask_writes, seen, warned)
+        Self::with_inner(
+            self.sandbox(),
+            limits,
+            self.inner.ask_writes,
+            self.inner.anchor_asks,
+            seen,
+            warned,
+        )
     }
 
     /// Ask before every write, even inside `read_write` entries (D210; default false). An approval switch, so it
@@ -302,7 +315,35 @@ impl FsAccess {
     #[must_use]
     pub fn with_ask_writes(self, yes: bool) -> Self {
         let (seen, warned) = self.carried();
-        Self::with_inner(self.sandbox(), self.inner.limits.clone(), yes, seen, warned)
+        Self::with_inner(
+            self.sandbox(),
+            self.inner.limits.clone(),
+            yes,
+            self.inner.anchor_asks,
+            seen,
+            warned,
+        )
+    }
+
+    /// Name the anchor (the working folder) in an ask for a call on a folder below it, so one approval can cover
+    /// the whole project (D317; default false).
+    #[must_use]
+    pub fn with_anchor_asks(self, yes: bool) -> Self {
+        let (seen, warned) = self.carried();
+        Self::with_inner(
+            self.sandbox(),
+            self.inner.limits.clone(),
+            self.inner.ask_writes,
+            yes,
+            seen,
+            warned,
+        )
+    }
+
+    /// Whether [`with_anchor_asks`](Self::with_anchor_asks) is on.
+    #[must_use]
+    pub fn anchor_asks(&self) -> bool {
+        self.inner.anchor_asks
     }
 
     /// A snapshot of the current sandbox (entries as of now, no grants).
@@ -512,6 +553,23 @@ mod tests {
             assert_eq!(limits.write_max_bytes, 256 * 1024);
             assert_eq!(limits.output_bytes, 11_000);
             assert_eq!(limits.with_output_bytes(5).output_bytes, 5);
+        }
+
+        /// AN12: `with_limits` and `with_ask_writes` keep `anchor_asks`, and `Debug` shows it and no path.
+        #[test]
+        fn an12_the_builders_keep_anchor_asks_and_debug_shows_no_path() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sandbox = Sandbox::for_dir(tmp.path(), crate::fs_sandbox::Access::Read).unwrap();
+            let plain = FsAccess::new(sandbox);
+            assert!(!plain.anchor_asks());
+            let on = plain.with_anchor_asks(true);
+            assert!(on.anchor_asks());
+            assert!(on.clone().with_limits(FsLimits::new()).anchor_asks());
+            assert!(on.clone().with_ask_writes(true).anchor_asks());
+            assert!(!on.clone().with_anchor_asks(false).anchor_asks());
+            let shown = format!("{on:?}");
+            assert!(shown.contains("anchor_asks: true"), "{shown}");
+            assert!(!shown.contains(tmp.path().to_str().unwrap()), "{shown}");
         }
 
         #[test]

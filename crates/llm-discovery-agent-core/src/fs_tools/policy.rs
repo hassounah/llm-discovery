@@ -6,8 +6,8 @@ use llm_discovery_client::{ToolCall, ToolSpec};
 
 use super::access::{FsAccess, STORE_UNPROTECTED};
 use super::key::{
-    TOOLKIT, acceptable, action_of, dir_components, dir_key, find_cover, is_invisible,
-    wide_cover_ok,
+    TOOLKIT, acceptable, action_of, anchor_ask_applies, dir_components, dir_key, find_cover,
+    is_invisible, wide_cover_ok,
 };
 use super::{edit, find, list, read, search_text, write};
 use crate::agent::TurnContext;
@@ -250,11 +250,17 @@ impl<P> AllowListPolicy<P> {
         {
             return Verdict::granted(grant);
         }
-        let subject = Subject::path(checked.display(), action, dir_key(checked.dir()));
-        let subject = if checked.dir().display() == checked.display() {
-            subject
+        // an ask below the anchor names the anchor, so one approval covers the project (D317, TRD 7.2)
+        let subject = if anchor_ask_applies(&self.access, &sandbox, checked, wide_ok) {
+            Subject::path(checked.display(), action, dir_key(sandbox.anchor()))
+                .with_covers(sandbox.anchor().display())
         } else {
-            subject.with_covers(checked.dir().display())
+            let subject = Subject::path(checked.display(), action, dir_key(checked.dir()));
+            if checked.dir().display() == checked.display() {
+                subject
+            } else {
+                subject.with_covers(checked.dir().display())
+            }
         };
         let scopes: &[GrantScope] = if wide_ok {
             &[

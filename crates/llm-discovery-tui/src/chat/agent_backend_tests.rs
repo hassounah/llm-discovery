@@ -101,8 +101,8 @@ fn human_texts(mock: &MockChatModel, request: usize) -> Vec<String> {
 
 #[test]
 fn insecure_applies_only_where_the_scan_did_not_verify_the_certificate() {
-    let insecure = AgentBackend::new(true, None, None);
-    let careful = AgentBackend::new(false, None, None);
+    let insecure = AgentBackend::new(true, None, None, None);
+    let careful = AgentBackend::new(false, None, None, None);
     for (tls, accepts) in [
         (TlsStatus::Verified, false),
         (TlsStatus::Unverified, true),
@@ -125,7 +125,7 @@ fn insecure_applies_only_where_the_scan_did_not_verify_the_certificate() {
 #[test]
 fn a_key_is_never_allowed_over_unverified_tls_and_the_stream_and_timers_are_set() {
     let text = options_text(
-        &AgentBackend::new(true, None, None),
+        &AgentBackend::new(true, None, None, None),
         &model_with(TlsStatus::Unverified),
     );
     assert!(
@@ -146,13 +146,13 @@ fn a_key_is_never_allowed_over_unverified_tls_and_the_stream_and_timers_are_set(
 
 #[test]
 fn the_context_length_becomes_the_slot_window() {
-    let with = AgentBackend::new(false, None, Some(8192));
+    let with = AgentBackend::new(false, None, Some(8192), None);
     assert!(
         format!("{:?}", with.slot_options()).contains("8192"),
         "{:?}",
         with.slot_options()
     );
-    let without = AgentBackend::new(false, None, None);
+    let without = AgentBackend::new(false, None, None, None);
     assert_eq!(
         format!("{:?}", without.slot_options()),
         format!("{:?}", SlotOptions::new())
@@ -160,18 +160,28 @@ fn the_context_length_becomes_the_slot_window() {
 }
 
 #[test]
-fn no_tools_are_offered_in_phase_a() {
+fn tools_go_only_to_a_card_that_reports_them_and_only_with_a_hub() {
     let mut card = record().card;
-    assert!(tool_set(&card).is_none());
+    let hub = crate::chat::tools::ToolsHub::build(crate::chat::tools::HubInput::from_env(
+        std::env::temp_dir(),
+        crate::chat::tools::CliDirs::default(),
+    ));
+    assert!(tools_for(&card, hub.as_ref()).is_none());
     card.features.insert(ModelFeature::Tools);
-    assert!(tool_set(&card).is_none());
+    assert!(tools_for(&card, None).is_none());
+    assert_eq!(tools_for(&card, hub.as_ref()).is_some(), hub.is_some());
 }
 
 // ---- refusals before a turn starts ----
 
 #[test]
 fn a_missing_ca_file_is_an_error_not_a_silent_default() {
-    let backend = AgentBackend::new(false, Some(PathBuf::from("/nonexistent/ca.pem")), None);
+    let backend = AgentBackend::new(
+        false,
+        Some(PathBuf::from("/nonexistent/ca.pem")),
+        None,
+        None,
+    );
     let mut conversation = backend.open(&record(), None);
     let error = conversation
         .start(TurnRequest::Send("hi".into()))
@@ -622,7 +632,7 @@ async fn a_turn_that_ignores_the_stop_is_aborted_after_the_grace_and_the_next_on
 
 #[test]
 fn the_debug_output_names_no_key() {
-    let backend = AgentBackend::new(true, Some(PathBuf::from("/ca.pem")), Some(4096));
+    let backend = AgentBackend::new(true, Some(PathBuf::from("/ca.pem")), Some(4096), None);
     let text = format!("{backend:?}");
     assert!(text.contains("4096") && text.contains("ca.pem"), "{text}");
 }
@@ -899,11 +909,15 @@ const HOSTILE: &str = "a\u{1b}[2Jred\u{1b}]0;pwned\u{7}\u{202e}evil\u{200b}\u{fe
 fn assert_clean(chat: &ChatState) -> usize {
     let mut checked = 0;
     for entry in chat.entries() {
-        let (Entry::User(text)
-        | Entry::Assistant(text)
-        | Entry::Reasoning(text)
-        | Entry::Note(text)
-        | Entry::Error(text)) = entry;
+        let text = match entry {
+            Entry::User(text)
+            | Entry::Assistant(text)
+            | Entry::Reasoning(text)
+            | Entry::Note(text)
+            | Entry::Error(text) => text,
+            // Tool lines hold only `SafeText` fields; their rows are checked in the state's own rows.
+            Entry::Tool(_) => continue,
+        };
         for c in text.as_str().chars() {
             assert!(
                 !c.is_control() || c == '\n' || c == '\t',

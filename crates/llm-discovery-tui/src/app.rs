@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
@@ -14,7 +15,13 @@ use llm_discovery::{
 
 use crate::advice;
 use crate::cache::{Cache, CacheEntry};
-use crate::chat::state::{ChatState, Outcome};
+use crate::chat::DirsSnapshot;
+use crate::chat::ask::{
+    AncestorGrant, AskAnswer, AskId, DirChange, DirEdit, DirLifetime, DirRow, GrantAction,
+    ToolsState,
+};
+use crate::chat::copy;
+use crate::chat::state::{AskPrompt, ChatState, Outcome};
 use crate::chat::task::ChatEnvelope;
 use crate::clipboard::Toast;
 use crate::groups;
@@ -59,6 +66,10 @@ pub enum Modal {
     Help,
     /// The scan's warnings.
     Warnings,
+    /// The allowed folders (`/dirs`).
+    Dirs,
+    /// The details of the approval prompt that is open.
+    AskDetails,
 }
 
 /// The input mode, carrying the text being edited.
@@ -84,6 +95,8 @@ impl InputMode {
             Self::Normal => Mode::Normal,
             Self::EditTargets(_) => Mode::EditTargets,
             Self::Filter(_) => Mode::Filter,
+            Self::Modal(Modal::AskDetails) => Mode::AskDetails,
+            Self::Modal(Modal::Dirs) => Mode::Dirs,
             Self::Modal(_) => Mode::Modal,
             Self::Chat => Mode::Chat,
         }
@@ -182,7 +195,23 @@ pub enum Effect {
     ClearChat,
     /// Reasoning was shown or hidden. Nothing to do but redraw.
     ToggleReasoning,
+    /// The user answered the open ask: the loop takes it with [`App::take_ask_answer`] and hands it to the
+    /// conversation. A deny-and-stop answer also stops the turn.
+    AnswerAsk,
+    /// The `/dirs` modal opened: the loop loads its rows.
+    LoadDirs,
+    /// The first `s` in `/dirs`: the loop asks every conversation what else the edits would revoke, then
+    /// calls [`App::dirs_preview`].
+    PreviewDirs,
+    /// Apply the staged `/dirs` edits ([`App::take_dir_edits`]).
+    ApplyDirs,
 }
+
+// `Effect` carries no payload, so passing it around never allocates (Δ3).
+const _: fn() = || {
+    fn is_copy<T: Copy>() {}
+    is_copy::<Effect>();
+};
 
 /// What the copy key puts on the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +314,12 @@ pub struct App {
     chat_cache: HashMap<(String, String), ChatState>,
     /// The help modal was opened from the chat, so closing it returns there.
     pub chat_behind_modal: bool,
+    /// The `/dirs` modal's state.
+    pub dirs: DirsState,
+    /// Notes from the tools that came while no chat was open, shown in the next chat (ID38).
+    pending_notes: Vec<String>,
+    /// Older notes were dropped from `pending_notes`.
+    notes_dropped: bool,
     /// The time of the last tick, for the flash, the spinner and the loading label.
     pub now: Instant,
 }
@@ -294,6 +329,9 @@ pub const MAX_WARNINGS: usize = 1000;
 
 /// How far PgUp and PgDn move.
 const PAGE: usize = 5;
+
+/// The most notes kept for the next chat while none is open (ID38).
+const PENDING_NOTES_MAX: usize = 32;
 
 /// The capabilities the mode panel lists, in execution order.
 pub const CAPABILITY_ROWS: [Capability; 5] = [
@@ -313,6 +351,145 @@ pub struct ProviderRow {
     pub name: String,
     /// Whether a scan looks for it.
     pub enabled: bool,
+}
+
+/// The state of the `/dirs` modal (B4): the rows of the last load (kept between opens, shown as "checking…"
+/// until the next load arrives), the staged edits, and where the two-phase apply is.
+#[derive(Debug, Default)]
+pub struct DirsState {
+    rows: Vec<DirRow>,
+    loading: bool,
+    selected: usize,
+    /// The staged edit of each row, by index.
+    staged: Vec<Option<DirChange>>,
+    /// The staged edits as the loop takes them, rebuilt on every change.
+    edits: Vec<DirEdit>,
+    read_only: Option<String>,
+    cwd_refusal: Option<&'static str>,
+    /// What the first `s` found the apply would also remove. Non-empty means the second `s` applies.
+    also_removed: Vec<AncestorGrant>,
+    previewed: bool,
+    /// The read-only notice was shown for what is staged now (ID34).
+    ro_noticed: bool,
+    confirm_discard: bool,
+    applying: bool,
+    note: Option<String>,
+    /// A load that arrived during a preview or an apply, held until it is safe to swap the rows (M4, M5).
+    pending: Option<DirsSnapshot>,
+}
+
+impl DirsState {
+    /// Replaces the rows. Edits staged on the old rows follow their folder; a preview, a discard question or
+    /// a stale mark belong to the old rows, so they end (M2).
+    fn install(&mut self, snapshot: DirsSnapshot) {
+        self.previewed = false;
+        self.also_removed.clear();
+        self.confirm_discard = false;
+        self.pending = None;
+        let old: Vec<(PathBuf, Option<DirChange>)> = self
+            .rows
+            .iter()
+            .zip(&self.staged)
+            .map(|(row, change)| (row.raw.clone(), *change))
+            .collect();
+        self.staged = snapshot
+            .rows
+            .iter()
+            .map(|row| {
+                old.iter()
+                    .find(|(path, _)| *path == row.raw)
+                    .and_then(|(_, change)| *change)
+            })
+            .collect();
+        self.rows = snapshot.rows;
+        self.read_only = snapshot.read_only;
+        self.cwd_refusal = snapshot.cwd_refusal;
+        self.loading = false;
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.rebuild();
+    }
+
+    /// Rebuilds `edits` from `staged`. An edit names the row's own folder (`raw`), never its display text
+    /// (ID29): a lossy, capped or escaped name still removes the grant it shows.
+    fn rebuild(&mut self) {
+        self.edits = self
+            .rows
+            .iter()
+            .zip(&self.staged)
+            .filter_map(|(row, change)| {
+                Some(DirEdit {
+                    path: row.raw.clone(),
+                    change: (*change)?,
+                })
+            })
+            .collect();
+        self.staged.resize(self.rows.len(), None);
+    }
+
+    /// A change of what is staged: the preview is stale, and so is the note.
+    fn staged_changed(&mut self) {
+        self.ro_noticed = false;
+        self.previewed = false;
+        self.also_removed.clear();
+        self.note = None;
+        self.rebuild();
+    }
+
+    /// Whether the store is read-only and an edit is staged on a saved row.
+    fn read_only_saved_staged(&self) -> bool {
+        self.read_only.is_some()
+            && self
+                .rows
+                .iter()
+                .zip(&self.staged)
+                .any(|(row, change)| change.is_some() && row.lifetime == DirLifetime::Saved)
+    }
+
+    fn has_staged(&self) -> bool {
+        self.staged.iter().any(Option::is_some)
+    }
+
+    /// What the modal draws.
+    #[must_use]
+    pub fn view<'a>(&'a self, tools_off: Option<&'a str>) -> crate::ui::dirs::DirsView<'a> {
+        crate::ui::dirs::DirsView {
+            rows: &self.rows,
+            loading: self.loading,
+            staged: &self.staged,
+            selected: self.selected,
+            read_only: self.read_only.as_deref(),
+            cwd_refusal: self.cwd_refusal,
+            tools_off,
+            also_removed: &self.also_removed,
+            confirm_discard: self.confirm_discard,
+            applying: self.applying,
+            note: self.note.as_deref(),
+        }
+    }
+
+    /// Stages `change` on the selected row, or takes the staged one back when it is the same.
+    fn stage(&mut self, change: impl Fn(&DirRow) -> DirChange) {
+        if self.applying {
+            self.note = Some(copy::APPLYING_NOTE.to_owned());
+            return;
+        }
+        if self.loading {
+            // the rows are old or stale: an edit now could name a folder the reload is about to change (M3)
+            self.note = Some(copy::DIRS_STILL_CHECKING.to_owned());
+            return;
+        }
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        let wanted = change(row);
+        let slot = &mut self.staged[self.selected];
+        *slot = if *slot == Some(wanted) {
+            None
+        } else {
+            Some(wanted)
+        };
+        self.staged_changed();
+    }
 }
 
 /// Banners in the header, as plain text.
@@ -378,6 +555,9 @@ impl App {
             chat_key: None,
             chat_cache: HashMap::new(),
             chat_behind_modal: false,
+            dirs: DirsState::default(),
+            pending_notes: Vec::new(),
+            notes_dropped: false,
             now: Instant::now(),
         }
     }
@@ -449,6 +629,9 @@ impl App {
             if layout != LayoutKind::Narrow {
                 self.overlay_open = false;
             }
+        }
+        if let Some(chat) = self.chat.as_mut() {
+            chat.restart_quiet(self.now);
         }
         self.dirty = true;
     }
@@ -649,11 +832,247 @@ impl App {
 
     /// Handles a key event.
     pub fn on_key(&mut self, event: &KeyEvent) -> Effect {
+        // While an approval prompt is open, every key event of any kind (press, release, repeat, bound or
+        // not) restarts its quiet period, whatever mode the key lands in (D358, PS-M7).
+        if let Some(chat) = self.chat.as_mut() {
+            chat.note_key_event(self.now);
+        }
         let Some(action) = keymap::dispatch(self.mode.keymap_mode(), event) else {
             return Effect::None;
         };
         self.dirty = true;
         self.apply(action)
+    }
+
+    /// Handles pasted text (PU-H5). While an approval prompt is open it is dropped in every mode and only
+    /// restarts the quiet period. Otherwise it goes into the targets editor, the filter or the chat draft,
+    /// with every control character and newline turned into a space, so a pasted newline never submits.
+    /// In any other mode it is dropped.
+    pub fn on_paste(&mut self, text: &str) -> Effect {
+        if let Some(chat) = self.chat.as_mut()
+            && chat.ask_open()
+        {
+            chat.restart_quiet(self.now);
+            return Effect::None;
+        }
+        let one_line: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        match &mut self.mode {
+            InputMode::EditTargets(input) | InputMode::Filter(input) => {
+                for c in one_line.chars() {
+                    input.apply(Action::Insert(c));
+                }
+            }
+            InputMode::Chat => {
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.paste(&one_line);
+                }
+            }
+            _ => return Effect::None,
+        }
+        self.dirty = true;
+        Effect::None
+    }
+
+    /// The terminal gained focus: restarts the approval quiet period (D358).
+    pub fn on_focus(&mut self) -> Effect {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.restart_quiet(self.now);
+        }
+        Effect::None
+    }
+
+    /// Closes the prompt and marks every open tool line stopped. The loop calls it from `end_run`.
+    pub fn finalise_open(&mut self) {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.finalise_open();
+            self.dirty = true;
+        }
+        self.sync_viewer();
+    }
+
+    /// The answer to the open ask, once.
+    pub fn take_ask_answer(&mut self) -> Option<(AskId, AskAnswer)> {
+        self.chat.as_mut().and_then(ChatState::take_ask_answer)
+    }
+
+    /// Tells the open chat why saved folders cannot change this run, or `None` when they can: the Always
+    /// prompt says "this session only" while it is set (D331).
+    pub fn set_store_read_only(&mut self, why: Option<String>) {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.set_store_read_only(why.as_deref());
+            self.dirty = true;
+        }
+    }
+
+    /// Tells the open chat whether its file tools are on (the loop asks the backend when the chat opens, when a
+    /// turn starts and after an apply), so the status line and `/dirs` can say so.
+    pub fn set_tools_state(&mut self, state: ToolsState) {
+        if let Some(chat) = self.chat.as_mut() {
+            chat.set_tools_state(state);
+            self.dirty = true;
+        }
+    }
+
+    /// The staged `/dirs` edits, without taking them: the loop reads them for the preview (first `s`) and takes
+    /// them for the apply (second `s`) (ID24).
+    pub fn dir_edits(&self) -> &[DirEdit] {
+        &self.dirs.edits
+    }
+
+    /// The staged `/dirs` edits, for the apply only. The modal keeps showing them as staged until
+    /// [`App::dirs_applied`].
+    pub fn take_dir_edits(&mut self) -> Vec<DirEdit> {
+        self.dirs.edits.clone()
+    }
+
+    /// The rows for the `/dirs` modal arrived. Edits staged on the cached rows follow their folder.
+    pub fn dirs_loaded(&mut self, snapshot: DirsSnapshot) {
+        self.dirty = true;
+        let d = &mut self.dirs;
+        if d.applying || d.previewed {
+            // never swap the rows under a preview or an apply (M4, M5): what the second `s` applies is what
+            // the first `s` showed. The rows come when the preview is left; after an apply the loop reloads.
+            d.pending = Some(snapshot);
+            return;
+        }
+        d.install(snapshot);
+    }
+
+    /// The advisory preview of what an apply would also revoke. An empty list applies at once; a longer one
+    /// is drawn, and the second `s` applies (PU-C1).
+    pub fn dirs_preview(&mut self, list: Vec<AncestorGrant>) -> Effect {
+        self.dirty = true;
+        let d = &mut self.dirs;
+        if d.applying || !d.has_staged() {
+            return Effect::None;
+        }
+        if list.is_empty() {
+            d.applying = true;
+            return Effect::ApplyDirs;
+        }
+        d.also_removed = list;
+        d.previewed = true;
+        Effect::None
+    }
+
+    /// An apply that never started (tools off, no store, a job already running): the rows and the staged edits
+    /// stay as they are, `applying` is cleared, and the note says why. Unlike [`App::dirs_applied`], it never
+    /// draws a change that did not happen.
+    pub fn dirs_not_applied(&mut self, note: String) {
+        let d = &mut self.dirs;
+        d.applying = false;
+        d.note = Some(note);
+        self.dirty = true;
+    }
+
+    /// The result note of a `/dirs` apply: the staged edits are done, and the rows show them.
+    pub fn dirs_applied(&mut self, note: String) {
+        let d = &mut self.dirs;
+        d.applying = false;
+        // The rows are never built from the staged edits: an edit that failed live or in the store must stay
+        // listed (ID32). They are marked stale, and the loop reloads them from the hub, which replaces them.
+        d.staged = vec![None; d.rows.len()];
+        d.staged_changed();
+        d.confirm_discard = false;
+        // a load held during the apply is older than the apply: the loop reloads
+        d.pending = None;
+        d.loading = true;
+        d.note = Some(note);
+        self.dirty = true;
+    }
+
+    /// Opens the `/dirs` modal at its top with the cached rows, which say "checking…" until the load comes.
+    fn open_dirs(&mut self) -> Effect {
+        let d = &mut self.dirs;
+        d.loading = true;
+        d.selected = d.selected.min(d.rows.len().saturating_sub(1));
+        d.confirm_discard = false;
+        d.previewed = false;
+        d.also_removed.clear();
+        d.note = None;
+        self.open_modal(Modal::Dirs);
+        Effect::LoadDirs
+    }
+
+    /// A key in the `/dirs` modal.
+    fn apply_dirs(&mut self, action: Action) -> Effect {
+        self.dirty = true;
+        let d = &mut self.dirs;
+        if d.confirm_discard {
+            // the discard question: y discards and closes; anything else goes back
+            d.confirm_discard = false;
+            if action == Action::DirsYes {
+                d.staged = vec![None; d.rows.len()];
+                d.staged_changed();
+                self.close_dirs();
+            }
+            return Effect::None;
+        }
+        match action {
+            Action::Up => d.selected = d.selected.saturating_sub(1),
+            Action::Down => d.selected = (d.selected + 1).min(d.rows.len().saturating_sub(1)),
+            Action::DirsRemove => d.stage(|_| DirChange::Remove),
+            Action::DirsMode => d.stage(|row| {
+                DirChange::SetMode(match row.mode {
+                    GrantAction::Write => GrantAction::Read,
+                    GrantAction::Read => GrantAction::Write,
+                })
+            }),
+            Action::DirsApply => {
+                if d.applying {
+                    d.note = Some(copy::APPLYING_NOTE.to_owned());
+                } else if d.loading {
+                    d.note = Some(copy::DIRS_STILL_CHECKING.to_owned());
+                } else if !d.has_staged() {
+                    d.note = Some(copy::DIRS_NOTHING_STAGED.to_owned());
+                } else if d.previewed {
+                    d.applying = true;
+                    return Effect::ApplyDirs;
+                } else if !d.ro_noticed && d.read_only_saved_staged() {
+                    // The user can always take access away, but with a read-only store a saved folder comes
+                    // back at the next start: say so before the preview (ID34).
+                    d.ro_noticed = true;
+                    let why = d.read_only.clone().unwrap_or_default();
+                    d.note = Some(copy::dirs_read_only_notice(&why));
+                } else {
+                    return Effect::PreviewDirs;
+                }
+            }
+            Action::CloseModal => {
+                if d.previewed {
+                    // Esc goes back from the preview to the staging
+                    d.previewed = false;
+                    d.also_removed.clear();
+                    // a load that came meanwhile can be shown now
+                    if let Some(held) = d.pending.take() {
+                        d.install(held);
+                    }
+                } else if d.applying {
+                    // Esc never looks like a cancel: the apply goes on (L6)
+                    d.note = Some(copy::DIRS_APPLY_CONTINUES.to_owned());
+                } else if d.has_staged() {
+                    d.confirm_discard = true;
+                } else {
+                    self.close_dirs();
+                }
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
+    /// Closes the `/dirs` modal for the chat behind it. A prompt that was open is quiet again from the key
+    /// that closed it: every key restarts the period before it is handled (row s12k).
+    fn close_dirs(&mut self) {
+        self.mode = if self.chat.is_some() {
+            InputMode::Chat
+        } else {
+            InputMode::Normal
+        };
+        self.chat_behind_modal = false;
     }
 
     fn apply(&mut self, action: Action) -> Effect {
@@ -672,9 +1091,15 @@ impl App {
                 Effect::None
             }
             InputMode::Chat => self.apply_chat(action),
+            InputMode::Modal(Modal::AskDetails) => self.apply_viewer(action),
+            InputMode::Modal(Modal::Dirs) => self.apply_dirs(action),
             InputMode::Modal(_) => {
                 match action {
                     Action::CloseModal => {
+                        // Closing a modal over an approval prompt re-arms it (D303).
+                        if let Some(chat) = self.chat.as_mut() {
+                            chat.restart_quiet(self.now);
+                        }
                         // Help opened from the chat returns to it, draft and scroll untouched.
                         self.mode = if self.chat_behind_modal && self.chat.is_some() {
                             InputMode::Chat
@@ -706,8 +1131,104 @@ impl App {
                 || (before == Mode::Modal
                     && self.mode.keymap_mode() == Mode::Chat
                     && had_chat_behind)
+                // `v` on an approval prompt opens its viewer: the key is a prompt key, not a binding.
+                || (before == Mode::Chat && self.mode == InputMode::Modal(Modal::AskDetails))
+                // `y` on the discard question closes the folders and goes back to the chat.
+                || (before == Mode::Dirs
+                    && self.mode.keymap_mode() == Mode::Chat
+                    && action == Action::DirsYes)
+                // `/dirs` typed and sent opens the folders modal, as Alt-W does.
+                || (before == Mode::Chat && self.mode == InputMode::Modal(Modal::Dirs))
+                // An answer key inside the viewer answers the prompt, which closes the viewer.
+                || (before == Mode::AskDetails && self.mode.keymap_mode() == Mode::Chat)
         );
         effect
+    }
+
+    /// A key in the approval viewer. Esc goes back to the prompt and re-arms it; it never denies. Scroll
+    /// keys move the viewer. The answer keys go to the prompt's own state machine, with its arming and
+    /// scope rules; every other key does nothing.
+    fn apply_viewer(&mut self, action: Action) -> Effect {
+        if !self.chat.as_ref().is_some_and(ChatState::ask_open) {
+            self.close_viewer();
+            return Effect::None;
+        }
+        match action {
+            Action::CloseModal => {
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.leave_viewer();
+                    chat.restart_quiet(self.now);
+                }
+                self.close_viewer();
+                Effect::None
+            }
+            Action::Up
+            | Action::Down
+            | Action::PageUp
+            | Action::PageDown
+            | Action::Home
+            | Action::End => {
+                self.scroll_modal(action);
+                // what was on screen is not any more: the next frame says what is
+                if let Some(chat) = self.chat.as_ref() {
+                    chat.note_viewer_drawn(false, false);
+                }
+                Effect::None
+            }
+            // `a` and `y` are the Always question, which the viewer shows whole (ID12).
+            Action::Insert(c)
+                if matches!(
+                    c.to_ascii_lowercase(),
+                    'o' | 't' | 's' | 'a' | 'y' | 'n' | 'x'
+                ) =>
+            {
+                let outcome = self
+                    .chat
+                    .as_mut()
+                    .map_or(Outcome::None, |chat| chat.apply_in_viewer(action, self.now));
+                if outcome == Outcome::Answer {
+                    self.close_viewer();
+                    Effect::AnswerAsk
+                } else {
+                    // a question that just opened is the first thing to read
+                    if matches!(action, Action::Insert('a' | 'A'))
+                        && self
+                            .chat
+                            .as_ref()
+                            .and_then(ChatState::ask)
+                            .is_some_and(AskPrompt::confirming)
+                    {
+                        self.modal_scroll = 0;
+                    }
+                    Effect::None
+                }
+            }
+            _ => Effect::None,
+        }
+    }
+
+    /// Leaves the viewer for the chat behind it.
+    fn close_viewer(&mut self) {
+        self.mode = if self.chat.is_some() {
+            InputMode::Chat
+        } else {
+            InputMode::Normal
+        };
+        self.chat_behind_modal = false;
+        self.dirty = true;
+    }
+
+    /// The prompt closed under an open viewer (the call finished, or the reply was stopped), or a new ask
+    /// replaced it (the viewer was opened for the old one only): the viewer goes back to the chat.
+    fn sync_viewer(&mut self) {
+        let opened_for_this_ask = self
+            .chat
+            .as_ref()
+            .and_then(ChatState::ask)
+            .is_some_and(AskPrompt::viewer_opened);
+        if self.mode == InputMode::Modal(Modal::AskDetails) && !opened_for_this_ask {
+            self.close_viewer();
+        }
     }
 
     // --- Chat ---
@@ -744,6 +1265,7 @@ impl App {
         {
             self.dirty = true;
         }
+        self.sync_viewer();
     }
 
     /// Sets the key notice of the open chat (D34).
@@ -755,10 +1277,19 @@ impl App {
     }
 
     /// Adds a note to the open chat's transcript.
+    ///
+    /// With no chat open the note is kept and shown in the next chat that opens, once (ID38): the tools hand
+    /// their notes over only once, so a note dropped here would be lost. The list is capped.
     pub fn push_chat_note(&mut self, note: &str) {
         if let Some(chat) = &mut self.chat {
             chat.push_note(note);
             self.dirty = true;
+        } else {
+            if self.pending_notes.len() >= PENDING_NOTES_MAX {
+                self.pending_notes.remove(0);
+                self.notes_dropped = true;
+            }
+            self.pending_notes.push(note.to_owned());
         }
     }
 
@@ -782,12 +1313,29 @@ impl App {
         }
     }
 
+    /// Moves the clock the arming reads to `now`. It never moves back, so a stale stamp cannot make an old
+    /// quiet period look longer. The loop stamps every input and chat event as it takes it, so that after a
+    /// stall an ask and the keys queued behind it get the time they really arrived, not the last tick's (ID9).
+    pub fn stamp(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
+    /// The loop calls this right after `terminal.draw` returned Ok, with the time then: a prompt that frame
+    /// showed starts its quiet period. A frame that failed, or the too-small screen, starts nothing.
+    pub fn note_frame_shown(&self, now: Instant) {
+        if let Some(chat) = &self.chat {
+            chat.note_frame_shown(now);
+        }
+    }
+
     /// Every tick: moves the clock, lets held-back text into the transcript, and keeps the spinner and
     /// the loading label moving while a reply runs.
     pub fn chat_tick(&mut self, now: Instant) {
-        self.now = now;
+        self.stamp(now);
         if let Some(chat) = &mut self.chat
-            && (chat.tick(now) || chat.streaming())
+            && (chat.tick(now) || chat.streaming() || chat.ask_arming(now))
         {
             self.dirty = true;
         }
@@ -808,11 +1356,17 @@ impl App {
                 self.close_chat();
                 Effect::CloseChat
             }
+            Outcome::Dirs => self.open_dirs(),
             Outcome::Help => {
                 self.open_modal(Modal::Help);
                 Effect::None
             }
             Outcome::Cleared { .. } => Effect::ClearChat,
+            Outcome::Answer => Effect::AnswerAsk,
+            Outcome::Details => {
+                self.open_modal(Modal::AskDetails);
+                Effect::None
+            }
         }
     }
 
@@ -840,7 +1394,15 @@ impl App {
             return Effect::None;
         };
         let key = (origin, id);
-        self.chat = Some(self.chat_cache.remove(&key).unwrap_or_default());
+        let mut chat = self.chat_cache.remove(&key).unwrap_or_default();
+        // notes that came while no chat was open show now, once
+        if std::mem::take(&mut self.notes_dropped) {
+            chat.push_note(copy::NOTES_DROPPED);
+        }
+        for note in self.pending_notes.drain(..) {
+            chat.push_note(&note);
+        }
+        self.chat = Some(chat);
         self.chat_model = Some(model);
         self.chat_key = Some(key);
         self.overlay_open = false;

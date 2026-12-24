@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌llama3.2:latest · Ollama · http://192.168.1.20:11434─────────────* generating…┐
+│You: hi                                                                       │
+│                                                                              │
+│tool: write_file "/home/u/src/app/notes.md" · waiting for you                 │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│┌Approval needed · write_file · keys ready in 1 s────────────────────────────┐│
+││Always allow this folder in every chat?                                     ││
+││This question needs more room than the prompt has. Press v to read it whole.││
+││[v] Details  [n] Deny                                                       ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+v read details first · n deny · x deny and stop · Alt-H help

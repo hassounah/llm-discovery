@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 use super::access::FsAccess;
 use super::run::refuse;
-use crate::fs_sandbox::{Access, CanonicalDir, Checked, Sandbox, Standing};
-use crate::policy::{Grant, GrantKey, GrantScope, GrantsView, SubjectAction};
+use crate::fs_sandbox::{Access, CanonicalDir, Checked, LexicalRefusal, Sandbox, Standing};
+use crate::policy::{
+    Grant, GrantKey, GrantScope, GrantsView, MAX_LABEL_BYTES, SubjectAction, tidy,
+};
 use crate::tool::{CallAdmission, ToolError};
 
 /// The toolkit name.
@@ -459,11 +461,171 @@ pub fn wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
     };
     // The canonical home excuses the one entry it sits under, so `/home` linked to `/var/home` still works.
     let home = sandbox.home_path().and_then(|home| components_of(&home));
-    sandbox.path_always_eligible(dir)
-        && !never_always_for(&comps, home.as_deref())
-        && !ancestor_of_never_always(&comps)
-        && !under_windows_temp(&comps, home.as_deref())
-        && key_round_trips(dir)
+    p_lexical(sandbox, dir).is_none()
+        && p_not_network(dir).is_none()
+        && p_not_never_always(&comps, home.as_deref()).is_none()
+        && p_not_above_never_always(&comps).is_none()
+        && p_not_windows_temp(&comps, home.as_deref()).is_none()
+        && p_key_round_trips(dir).is_none()
+}
+
+/// Why a folder cannot carry a wider-than-Once grant. Returned by [`wide_grant_refusal`].
+///
+/// `SystemOrTemp` holds a path. Log [`describe`](Self::describe), never the `Debug` form, so no path reaches a log.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WideRefusal {
+    /// `/` or a drive root.
+    Root,
+    /// The home folder itself.
+    Home,
+    /// A folder above home (`/home`, `/Users`, `C:\Users`).
+    AboveHome,
+    /// Home is not known and the folder is too shallow to tell.
+    UnknownHome,
+    /// `~/bin`, which is on the user's PATH.
+    HomeBin,
+    /// On or under a system or temp folder; `folder` is that folder (`/mnt`, `/tmp`, `C:\Windows`, `%TEMP%`).
+    #[non_exhaustive]
+    SystemOrTemp {
+        /// The system or temp folder the refused folder is on or under.
+        folder: PathBuf,
+    },
+    /// Above a system or temp folder (`/private`, `<home>\AppData`).
+    AboveSystem,
+    /// In or under a protected, secret or auto-run folder.
+    Protected,
+    /// A name with unusual characters, a display too long to show whole, or a path too long for a grant key.
+    UnusualName,
+    /// A network (UNC) path, or one with no drive letter. Windows only.
+    Network,
+    /// Not a canonical absolute path (relative, `..`, not UTF-8).
+    NotCanonical,
+}
+
+impl WideRefusal {
+    /// A short, path-free English sentence for logs and UIs ("inside a system or temp folder").
+    #[must_use]
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Root => "the root of a drive",
+            Self::Home => "your home folder",
+            Self::AboveHome => "a folder above your home folder",
+            Self::UnknownHome => "too close to the top to tell where your home folder is",
+            Self::HomeBin => "your bin folder, which is on the search path for programs",
+            Self::SystemOrTemp { .. } => "inside a system or temp folder",
+            Self::AboveSystem => "above a system or temp folder",
+            Self::Protected => "inside a protected, secret or auto-run folder",
+            Self::UnusualName => "its name has unusual characters or is too long",
+            Self::Network => "a network path, or one with no drive letter",
+            Self::NotCanonical => "cannot be allowed as a whole",
+        }
+    }
+}
+
+/// `None` when [`wide_grant_eligible`] holds, else the first of its rules that fails, in the order it checks them.
+/// Both functions are built from the same five named predicates (D348).
+///
+/// Log [`WideRefusal::describe`], never the `Debug` form.
+#[must_use]
+pub fn wide_grant_refusal(sandbox: &Sandbox, dir: &Path) -> Option<WideRefusal> {
+    let Some(comps) = components_of(dir) else {
+        return Some(WideRefusal::NotCanonical);
+    };
+    let home = sandbox.home_path().and_then(|home| components_of(&home));
+    p_lexical(sandbox, dir)
+        .or_else(|| p_not_network(dir))
+        .or_else(|| p_not_never_always(&comps, home.as_deref()))
+        .or_else(|| p_not_above_never_always(&comps))
+        .or_else(|| p_not_windows_temp(&comps, home.as_deref()))
+        .or_else(|| p_key_round_trips(dir))
+}
+
+/// Predicate 1 of the wide-grant rule: the sandbox's lexical rule (`path_always_eligible`), with its reason.
+fn p_lexical(sandbox: &Sandbox, dir: &Path) -> Option<WideRefusal> {
+    sandbox.path_refusal(dir).map(|why| match why {
+        LexicalRefusal::Root => WideRefusal::Root,
+        LexicalRefusal::Home => WideRefusal::Home,
+        LexicalRefusal::AboveHome => WideRefusal::AboveHome,
+        LexicalRefusal::UnknownHome => WideRefusal::UnknownHome,
+        LexicalRefusal::HomeBin => WideRefusal::HomeBin,
+        LexicalRefusal::Protected => WideRefusal::Protected,
+        LexicalRefusal::UnusualName => WideRefusal::UnusualName,
+        LexicalRefusal::NotCanonical => WideRefusal::NotCanonical,
+    })
+}
+
+/// Whether the path is a Windows network path: `\\server\share` or the verbatim `\\?\UNC\server\share`. A verbatim
+/// drive path (`\\?\C:\x`) is local. Always `false` elsewhere, where a backslash is an ordinary character.
+fn is_unc(path: &Path) -> bool {
+    cfg!(windows) && unc_text(path.to_str().unwrap_or(""))
+}
+
+/// The text rule of [`is_unc`], with no platform test so a row can run it anywhere.
+fn unc_text(text: &str) -> bool {
+    text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\"))
+}
+
+/// Predicate 1b: not a network path. Checked before the never-always list, so `\\srv\share` is `Network` and not
+/// the unix `/srv` (the list is for paths with a drive or a root, and is unchanged for them).
+fn p_not_network(dir: &Path) -> Option<WideRefusal> {
+    is_unc(dir).then_some(WideRefusal::Network)
+}
+
+/// Predicate 2: not on the never-always list (unless excused). The refusal names the list entry.
+fn p_not_never_always(comps: &[String], home: Option<&[String]>) -> Option<WideRefusal> {
+    if !never_always_for(comps, home) {
+        return None;
+    }
+    let entry = never_entry(comps).unwrap_or_default();
+    let drive = comps.first().is_some_and(|first| first.ends_with(':'));
+    let folder = if drive {
+        format!("{}\\{}", comps[0], entry.join("\\"))
+    } else {
+        format!("/{}", entry.join("/"))
+    };
+    Some(WideRefusal::SystemOrTemp {
+        folder: PathBuf::from(folder),
+    })
+}
+
+/// Predicate 3: not a strict ancestor of a never-always entry.
+fn p_not_above_never_always(comps: &[String]) -> Option<WideRefusal> {
+    ancestor_of_never_always(comps).then_some(WideRefusal::AboveSystem)
+}
+
+/// Predicate 4: not in, under or above a Windows temp folder. Always `None` elsewhere. On Windows the two halves
+/// are told apart: under a temp root is `SystemOrTemp`, above one is `AboveSystem` (D354).
+fn p_not_windows_temp(comps: &[String], home: Option<&[String]>) -> Option<WideRefusal> {
+    if !under_windows_temp(comps, home) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let roots = windows_temp_roots(home);
+        for root in &roots {
+            if under_any(comps, std::slice::from_ref(root)) {
+                return Some(WideRefusal::SystemOrTemp {
+                    folder: PathBuf::from(root.join("\\")),
+                });
+            }
+        }
+        debug_assert!(above_any(comps, &roots));
+    }
+    Some(WideRefusal::AboveSystem)
+}
+
+/// Predicate 5: the key of the dir decodes back to it. A path with no drive letter (a UNC path) is `Network`, which
+/// only Windows can produce; every other failure, a path too long for a key included, is `UnusualName` (D354).
+fn p_key_round_trips(dir: &Path) -> Option<WideRefusal> {
+    if key_round_trips(dir) {
+        return None;
+    }
+    Some(if drive_based(&shown_form(dir)) {
+        WideRefusal::UnusualName
+    } else {
+        WideRefusal::Network
+    })
 }
 
 /// Whether the key of the dir `dir` decodes back to it: a path too long for a key, or one a key cannot spell (a
@@ -550,6 +712,119 @@ pub(super) fn wide_cover_ok(sandbox: &Sandbox, checked: &Checked) -> bool {
     checked.grant_dir().is_some() && wide_grant_eligible(sandbox, checked.dir().path())
 }
 
+/// Whether `dir` is strictly below `anchor`, component by component.
+fn strictly_below(anchor: &[String], dir: &[String]) -> bool {
+    dir.len() > anchor.len() && within(anchor, dir)
+}
+
+/// Whether an ask for this call names the anchor, so one approval can cover the whole project (TRD 7.2, D317,
+/// D350). All of these must hold, and `find_cover` has already found nothing:
+/// 1. `anchor_asks()` is on;
+/// 2. the standing is `Outside` or `NeedsWrite` (a link suggestion is denied before this is asked);
+/// 3. the call's folder is strictly below the anchor, component by component;
+/// 4. `wide_ok` (`wide_cover_ok` on the call's own folder) holds;
+/// 5. the anchor itself passes `wide_grant_eligible`;
+/// 6. for `NeedsWrite` only: the covering read entry is the anchor or an ancestor of it.
+pub(super) fn anchor_ask_applies(
+    access: &FsAccess,
+    sandbox: &Sandbox,
+    checked: &Checked,
+    wide_ok: bool,
+) -> bool {
+    if !access.anchor_asks() {
+        return false;
+    }
+    let needs_write = match checked.standing() {
+        Standing::Outside => false,
+        Standing::NeedsWrite => true,
+        _ => return false,
+    };
+    let (Some(anchor), Some(dir)) = (
+        dir_components(sandbox.anchor()),
+        dir_components(checked.dir()),
+    ) else {
+        return false;
+    };
+    if !strictly_below(&anchor, &dir) || !wide_ok {
+        return false;
+    }
+    if !wide_grant_eligible(sandbox, sandbox.anchor().path()) {
+        return false;
+    }
+    if needs_write {
+        let Some(entry) = checked.entry().and_then(|e| dir_components(e.dir())) else {
+            return false;
+        };
+        if !within(&entry, &anchor) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The grant a Once answer to an anchor ask gives to the tool, when it still covers this call (TRD 7.2, D349,
+/// SD-M1). `find_cover` found nothing among the admitted grants; an admitted grant `g` covers the call only when
+/// all of these hold at run time:
+/// 1. `anchor_asks()` is on;
+/// 2. `g` is in `own`, is `Once`, its action covers the need, and its key is `dir_key(anchor)`;
+/// 3. `g.tool()` is not empty (recorded from an ask, never a seed);
+/// 4. the call's folder is strictly below the anchor;
+/// 5. `wide_cover_ok` holds for the call's folder;
+/// 6. the anchor passes `wide_grant_eligible`;
+/// 7. label binding: `checked.display() == g.label()`, and it fails closed when the display is cut by the label
+///    cap, or when `g.label()` ends in the cap's `…`.
+///
+/// `None` when none does; the caller then answers `CHANGED`.
+fn anchor_once_grant(
+    access: &FsAccess,
+    base: &Sandbox,
+    checked: &Checked,
+    own: &[&Grant],
+    action: SubjectAction,
+) -> Option<crate::fs_sandbox::Grant> {
+    if !access.anchor_asks() {
+        return None;
+    }
+    let anchor_key = dir_key(base.anchor());
+    let (anchor, dir) = (
+        dir_components(base.anchor())?,
+        dir_components(checked.dir())?,
+    );
+    if !strictly_below(&anchor, &dir)
+        || !wide_cover_ok(base, checked)
+        || !wide_grant_eligible(base, base.anchor().path())
+    {
+        return None;
+    }
+    let bound = own.iter().any(|g| {
+        g.scope() == GrantScope::Once
+            && g.action().covers(action)
+            && g.key() == &anchor_key
+            && !g.tool().is_empty()
+            && label_bound(g, checked)
+    });
+    bound.then(|| checked.grant_once())
+}
+
+/// The label binding of a Once answer to an ask (D349, condition 7): the grant's label is exactly the path this
+/// call resolves to now. It fails closed when that path is cut by the label cap, or when the label ends in the
+/// cap's `…`, so a cut label never matches.
+fn label_bound(grant: &Grant, checked: &Checked) -> bool {
+    let (_, cut) = tidy(checked.display(), MAX_LABEL_BYTES);
+    !cut && !grant.label().ends_with('…') && grant.label() == checked.display()
+}
+
+/// Whether `grant` is a Once answer to an ask that named the anchor (or a folder whose ask recorded a label), that
+/// no longer matches what this call resolves to. `find_cover` must never count it, whatever its key says: a swapped
+/// link could bring the call's folder to the anchor itself. Off with `anchor_asks`, so today's behaviour is kept.
+fn unbound_once(access: &FsAccess, base: &Sandbox, grant: &Grant, checked: &Checked) -> bool {
+    access.anchor_asks()
+        && grant.scope() == GrantScope::Once
+        && !grant.tool().is_empty()
+        && grant.key() == &dir_key(base.anchor())
+        && !label_bound(grant, checked)
+}
+
 /// The subject action of an access need.
 pub(super) fn action_of(need: Access) -> SubjectAction {
     match need {
@@ -607,11 +882,21 @@ pub(super) fn sandbox_with(
             let dir = dir_components(checked.dir()).ok_or_else(|| ToolError::failed(CHANGED))?;
             let action = action_of(need);
             let wide_ok = wide_cover_ok(&base, &checked);
-            let Some(found) = find_cover(&base, own.iter().copied(), &dir, action, wide_ok) else {
+            let usable = || {
+                own.iter()
+                    .copied()
+                    .filter(|g| !unbound_once(access, &base, g, &checked))
+            };
+            let Some(found) = find_cover(&base, usable(), &dir, action, wide_ok) else {
+                // an answer of "this call" to an anchor ask (D349); with the flag off this is `None`
+                if let Some(minted) = anchor_once_grant(access, &base, &checked, &own, action) {
+                    return base
+                        .with_grant(&minted)
+                        .map_err(|_| ToolError::failed(REFUSED));
+                }
                 // a wide grant above this folder exists, but the folder cannot be covered by one: it needs its own
                 // approval; with no grant at all the grants changed since the call was admitted
-                let wide_exists =
-                    find_cover(&base, own.iter().copied(), &dir, action, true).is_some();
+                let wide_exists = find_cover(&base, usable(), &dir, action, true).is_some();
                 return Err(ToolError::failed(if wide_exists {
                     OWN_APPROVAL
                 } else {
@@ -644,8 +929,326 @@ pub(super) fn sandbox_with(
 mod tests {
     use super::*;
 
+    /// The `f6ad1b2` body of [`wide_grant_eligible`], copied token for token (0009 C1, D348, PS-H3). It differs
+    /// in one place: it calls the sandbox's legacy rule, not `path_always_eligible`. It reads the frozen helpers
+    /// only, never a predicate that C1 added. Delete it once 0.1.4 is published. Only the unix rows use it.
+    #[cfg(unix)]
+    fn legacy_wide_grant_eligible(sandbox: &Sandbox, dir: &Path) -> bool {
+        let Some(comps) = components_of(dir) else {
+            return false;
+        };
+        // The canonical home excuses the one entry it sits under, so `/home` linked to `/var/home` still works.
+        let home = sandbox.home_path().and_then(|home| components_of(&home));
+        sandbox.legacy_path_always_eligible(dir)
+            && !never_always_for(&comps, home.as_deref())
+            && !ancestor_of_never_always(&comps)
+            && !under_windows_temp(&comps, home.as_deref())
+            && key_round_trips(dir)
+    }
+
     mod rows {
         use super::*;
+
+        /// Every path of 1 to 3 components over `alphabet`, and one in `stride` of those with 4, as absolute
+        /// paths, plus the root and the relative forms of the shorter ones.
+        #[cfg(unix)]
+        fn corpus(alphabet: &[Vec<String>], stride: usize) -> Vec<PathBuf> {
+            let join = |picked: &[&Vec<String>]| -> String {
+                picked
+                    .iter()
+                    .flat_map(|token| token.iter())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            let mut paths = vec![PathBuf::from("/"), PathBuf::from("")];
+            let mut index = 0_usize;
+            let mut push = |picked: &[&Vec<String>], depth: usize| {
+                let body = join(picked);
+                paths.push(PathBuf::from(format!("/{body}")));
+                if depth <= 2 {
+                    paths.push(PathBuf::from(&body));
+                }
+            };
+            for a in alphabet {
+                push(&[a], 1);
+                for b in alphabet {
+                    push(&[a, b], 2);
+                    for c in alphabet {
+                        push(&[a, b, c], 3);
+                        for d in alphabet {
+                            index += 1;
+                            if index.is_multiple_of(stride) {
+                                push(&[a, b, c, d], 4);
+                            }
+                        }
+                    }
+                }
+            }
+            paths
+        }
+
+        #[cfg(unix)]
+        fn token(parts: &[&str]) -> Vec<String> {
+            parts.iter().map(|p| (*p).to_owned()).collect()
+        }
+
+        #[cfg(unix)]
+        fn comps_of_dir(dir: &Path) -> Vec<String> {
+            components_of(dir).unwrap()
+        }
+
+        /// WR02: each variant is returned for its case, with the home known and unknown.
+        #[cfg(unix)]
+        #[test]
+        fn wr02_each_refusal_is_returned_for_its_case() {
+            let tmp = crate::fs_tools::fixture::eligible_tmp();
+            let root = CanonicalDir::new(tmp.path()).unwrap();
+            let home_dir = root.path().join("home").join("u");
+            std::fs::create_dir_all(&home_dir).unwrap();
+            let prot = root.path().join("prot");
+            let known = Sandbox::builder(root.clone())
+                .protect(&prot)
+                .home(&home_dir)
+                .build()
+                .unwrap();
+            let unknown = known.without_home();
+            let home = CanonicalDir::new(&home_dir).unwrap().path().to_path_buf();
+            let refusal = |sandbox: &Sandbox, dir: &Path| wide_grant_refusal(sandbox, dir);
+            assert_eq!(refusal(&known, Path::new("/")), Some(WideRefusal::Root));
+            assert_eq!(refusal(&known, &home), Some(WideRefusal::Home));
+            assert_eq!(
+                refusal(&known, home.parent().unwrap()),
+                Some(WideRefusal::AboveHome)
+            );
+            assert_eq!(
+                refusal(&known, &home.join("bin")),
+                Some(WideRefusal::HomeBin)
+            );
+            assert_eq!(
+                refusal(&unknown, Path::new("/srv/p")),
+                Some(WideRefusal::UnknownHome)
+            );
+            assert_eq!(
+                refusal(&known, &prot.join("x")),
+                Some(WideRefusal::Protected)
+            );
+            assert_eq!(
+                refusal(&known, &root.path().join("a\u{202E}b")),
+                Some(WideRefusal::UnusualName)
+            );
+            assert_eq!(
+                refusal(&known, Path::new("rel/dir")),
+                Some(WideRefusal::NotCanonical)
+            );
+            assert_eq!(
+                refusal(&known, &root.path().join("..").join("x")),
+                Some(WideRefusal::NotCanonical)
+            );
+            assert_eq!(
+                refusal(&known, Path::new("/mnt/data/proj")),
+                Some(WideRefusal::SystemOrTemp {
+                    folder: PathBuf::from("/mnt")
+                })
+            );
+            assert_eq!(
+                refusal(&known, Path::new("/tmp/x")),
+                Some(WideRefusal::SystemOrTemp {
+                    folder: PathBuf::from("/tmp")
+                })
+            );
+            assert_eq!(
+                refusal(&known, Path::new("/private")),
+                Some(WideRefusal::AboveSystem)
+            );
+            // an eligible folder has no refusal
+            assert_eq!(refusal(&known, &root.path().join("proj")), None);
+            // a path too long for a key is `UnusualName`, never `Network` (SD-L8)
+            let long = PathBuf::from(format!("/srv/{}", "a".repeat(2_000)));
+            assert_eq!(refusal(&known, &long), Some(WideRefusal::UnusualName));
+            assert!(!wide_grant_eligible(&known, &long));
+            // every refusal has a path-free sentence
+            for why in [
+                WideRefusal::Root,
+                WideRefusal::Home,
+                WideRefusal::AboveHome,
+                WideRefusal::UnknownHome,
+                WideRefusal::HomeBin,
+                WideRefusal::AboveSystem,
+                WideRefusal::Protected,
+                WideRefusal::UnusualName,
+                WideRefusal::Network,
+                WideRefusal::NotCanonical,
+                WideRefusal::SystemOrTemp {
+                    folder: PathBuf::from("/mnt"),
+                },
+            ] {
+                let text = why.describe();
+                assert!(!text.is_empty() && !text.contains('/'), "{text}");
+            }
+        }
+
+        /// WR03 (Windows only): the Windows cases of the mapping (D354, SD-L8).
+        #[cfg(windows)]
+        #[test]
+        fn wr03_the_windows_refusals() {
+            let tmp = crate::fs_tools::fixture::eligible_tmp();
+            let root = CanonicalDir::new(tmp.path()).unwrap();
+            let home_dir = root.path().join("home").join("u");
+            std::fs::create_dir_all(&home_dir).unwrap();
+            let sandbox = Sandbox::builder(root.clone())
+                .no_protected_dirs()
+                .home(&home_dir)
+                .build()
+                .unwrap();
+            assert!(matches!(
+                wide_grant_refusal(&sandbox, Path::new(r"C:\Windows\x")),
+                Some(WideRefusal::SystemOrTemp { .. })
+            ));
+            let home = components_of(&sandbox.home_path().unwrap()).unwrap();
+            let roots = windows_temp_roots(Some(&home));
+            let under = PathBuf::from(format!(r"{}\x", roots.last().unwrap().join(r"\")));
+            assert!(matches!(
+                wide_grant_refusal(&sandbox, &under),
+                Some(WideRefusal::SystemOrTemp { .. })
+            ));
+            let above = PathBuf::from(format!(r"{}\AppData\Local", home.join(r"\")));
+            assert_eq!(
+                wide_grant_refusal(&sandbox, &above),
+                Some(WideRefusal::AboveSystem)
+            );
+            let appdata = PathBuf::from(format!(r"{}\AppData", home.join(r"\")));
+            assert_eq!(
+                wide_grant_refusal(&sandbox, &appdata),
+                Some(WideRefusal::AboveSystem)
+            );
+            assert_eq!(
+                wide_grant_refusal(&sandbox, Path::new(r"\\srv\share")),
+                Some(WideRefusal::Network)
+            );
+            let long = PathBuf::from(format!(r"C:\{}", "a".repeat(2_000)));
+            assert_eq!(
+                wide_grant_refusal(&sandbox, &long),
+                Some(WideRefusal::UnusualName)
+            );
+        }
+
+        /// WR05 (CI fix): a network path is told by its text, before the never-always list is read, so the list is
+        /// unchanged for every other path (`/etc`, `/var/log`, `\\?\C:\x` stay what they were).
+        #[test]
+        fn wr05_a_network_path_is_told_by_its_text() {
+            assert!(unc_text(r"\\srv\share"));
+            assert!(unc_text(r"\\?\UNC\srv\share\x"));
+            assert!(!unc_text(r"\\?\C:\x"));
+            assert!(!unc_text(r"C:\x"));
+            assert!(!unc_text("/etc"));
+            assert!(!unc_text("/var/log"));
+            assert_eq!(is_unc(Path::new(r"\\srv\share")), cfg!(windows));
+            assert_eq!(p_not_network(Path::new("/etc")), None);
+        }
+
+        /// WR04: `always_eligible` and `path_always_eligible` still answer as the `f6ad1b2` rule does.
+        #[cfg(unix)]
+        #[test]
+        fn wr04_the_public_lexical_rules_are_unchanged() {
+            let tmp = crate::fs_tools::fixture::eligible_tmp();
+            let root = CanonicalDir::new(tmp.path()).unwrap();
+            let home_dir = root.path().join("home");
+            std::fs::create_dir_all(home_dir.join("bin")).unwrap();
+            std::fs::create_dir_all(root.path().join("proj")).unwrap();
+            let sandbox = Sandbox::builder(root.clone())
+                .no_protected_dirs()
+                .home(&home_dir)
+                .build()
+                .unwrap();
+            for sub in ["", "home", "home/bin", "proj"] {
+                let dir = CanonicalDir::new(root.path().join(sub)).unwrap();
+                assert_eq!(
+                    sandbox.always_eligible(&dir),
+                    sandbox.legacy_path_always_eligible(dir.path()),
+                    "{sub}"
+                );
+                assert_eq!(
+                    sandbox.path_always_eligible(dir.path()),
+                    sandbox.legacy_path_always_eligible(dir.path()),
+                    "{sub}"
+                );
+            }
+            assert!(sandbox.always_eligible(&CanonicalDir::new(root.path().join("proj")).unwrap()));
+            assert!(!sandbox.always_eligible(&CanonicalDir::new(&home_dir).unwrap()));
+        }
+
+        /// WR01 (D348, PS-H3): the refactored rule equals the `f6ad1b2` rule on a generated corpus, with the
+        /// home unknown and known. The oracle is the copy above and in `fs_sandbox`, which share only the
+        /// frozen helpers with the code under test.
+        #[cfg(unix)]
+        #[test]
+        fn wr01_the_rule_equals_the_f6ad1b2_oracle_on_a_generated_corpus() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = CanonicalDir::new(tmp.path()).unwrap();
+            let home_dir = root.path().join("home").join("u");
+            std::fs::create_dir_all(&home_dir).unwrap();
+            let prot_dir = root.path().join("prot");
+            let known = Sandbox::builder(root.clone())
+                .protect(&prot_dir)
+                .home(&home_dir)
+                .build()
+                .unwrap();
+            let unknown = known.without_home();
+            let home = comps_of_dir(CanonicalDir::new(&home_dir).unwrap().path());
+            let home_parent = home[..home.len() - 1].to_vec();
+            let prot = comps_of_dir(&prot_dir);
+            let alphabet: Vec<Vec<String>> = vec![
+                home,
+                home_parent,
+                token(&["bin"]),
+                token(&[".local", "bin"]),
+                token(&["etc"]),
+                token(&["ETC"]),
+                token(&["private"]),
+                token(&["private", "etc"]),
+                token(&["mnt"]),
+                token(&["tmp"]),
+                token(&["var", "home", "u"]),
+                prot,
+                token(&["a\u{202E}b"]),
+                vec!["n".repeat(300)],
+                token(&[".."]),
+                token(&["."]),
+                token(&["srv"]),
+                token(&["data"]),
+            ];
+            let paths = corpus(&alphabet, 11);
+            assert!(paths.len() >= 1000, "{}", paths.len());
+            for (name, sandbox) in [("known", &known), ("unknown", &unknown)] {
+                let (mut yes, mut no) = (0_usize, 0_usize);
+                for path in &paths {
+                    let legacy = legacy_wide_grant_eligible(sandbox, path);
+                    let shown = path.display();
+                    assert_eq!(wide_grant_eligible(sandbox, path), legacy, "{name} {shown}");
+                    assert_eq!(
+                        wide_grant_refusal(sandbox, path).is_none(),
+                        legacy,
+                        "{name} {shown}"
+                    );
+                    assert_eq!(
+                        sandbox.path_always_eligible(path),
+                        sandbox.legacy_path_always_eligible(path),
+                        "{name} {shown}"
+                    );
+                    if legacy {
+                        yes += 1;
+                    } else {
+                        no += 1;
+                    }
+                }
+                assert!(
+                    yes > 0 && no > 0,
+                    "{name}: {} paths, {yes} eligible, {no} refused",
+                    paths.len()
+                );
+            }
+        }
 
         fn seed(value: &str, action: SubjectAction, scope: GrantScope) -> Grant {
             Grant::seed(

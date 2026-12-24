@@ -25,7 +25,10 @@ mod walk;
 mod write;
 
 pub use access::{FsAccess, FsLimits};
-pub use key::{KEY_DIR, KEY_OWNER, TOOLKIT, dir_key, entry_of, wide_grant_eligible};
+pub use key::{
+    KEY_DIR, KEY_OWNER, TOOLKIT, WideRefusal, dir_key, entry_of, wide_grant_eligible,
+    wide_grant_refusal,
+};
 pub use policy::AllowListPolicy;
 
 /// The toolkit's guide (TRD 4.4, D268): what the descriptions cannot say. `anchor` is the working folder as the

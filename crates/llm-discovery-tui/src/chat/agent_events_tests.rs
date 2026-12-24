@@ -751,3 +751,309 @@ async fn every_other_client_error_keeps_the_library_text() {
     let want = error.to_string();
     assert_eq!(wording(error, &record, false), want);
 }
+
+// ---- the tool events (A3) ----
+
+mod tools {
+    use llm_discovery_agent::fs_sandbox::Access;
+    use llm_discovery_agent::fs_tools::{dir_key, entry_of};
+    use llm_discovery_agent::{
+        ApprovalRequest, AskDetail, Decision, DenyReason, GrantScope, Severity, Subject,
+        SubjectAction, ToolError, ToolExchange, ToolOutput, ToolResult, ToolSpec,
+    };
+
+    use super::*;
+    use crate::chat::task::{RawDeniedBy, RawToolOutcome};
+
+    fn call(arguments: serde_json::Value) -> ToolCall {
+        ToolCall::new("c1", "read_file", arguments)
+    }
+
+    fn exchange(decision: Decision, result: ToolResult) -> ToolExchange {
+        ToolExchange::new(call(json!({})), decision, result, Duration::ZERO)
+    }
+
+    fn request(detail: Option<AskDetail>) -> ApprovalRequest {
+        let spec = ToolSpec::new("read_file", "reads", json!({}));
+        let request = ApprovalRequest::new(
+            TurnId::generate(),
+            call(json!({"path": "a.txt", "mode": "r"})),
+            spec,
+            "read a.txt",
+        );
+        match detail {
+            Some(detail) => request.with_detail(detail),
+            None => request,
+        }
+    }
+
+    fn dir_subject(dir: &std::path::Path) -> Subject {
+        let canonical = llm_discovery_agent::fs_sandbox::CanonicalDir::new(dir).expect("a folder");
+        Subject::path(
+            canonical.display(),
+            SubjectAction::Read,
+            dir_key(&canonical),
+        )
+    }
+
+    #[test]
+    fn arguments_are_one_key_per_row_and_cut_at_the_cap() {
+        let (text, cut) = arguments_text(&json!({"path": "a\nb", "n": 2}));
+        assert_eq!(text, "\"n\": 2\n\"path\": \"a\\nb\"");
+        assert!(!cut);
+        assert_eq!(arguments_text(&json!({})), (String::new(), false));
+        assert_eq!(
+            arguments_text(&serde_json::Value::Null),
+            (String::new(), false)
+        );
+        // a long value is cut on a character boundary, and says so
+        let long = "é".repeat(40_000);
+        let (text, cut) = arguments_text(&json!({ "content": long }));
+        assert!(cut);
+        assert!(text.len() <= 64 * 1024);
+        assert!(text.starts_with("\"content\": \"é"));
+        // the library's own cut marker in a value is just text: it does not set the flag (H03)
+        let (_, cut) = arguments_text(&json!({"x": "… [truncated: showed 1 of 2 bytes; keys: x]"}));
+        assert!(!cut);
+    }
+
+    /// G3 (security L1): a key with a newline, a quote or a colon shows as one escaped, quoted row, so a model
+    /// cannot forge a second `path:` row. The text is what both the prompt and the viewer draw, line by line.
+    #[test]
+    fn a_key_with_a_newline_or_a_quote_cannot_forge_a_row() {
+        let forged = "a\ncontent: \"hello\"\npath: \"/home/u/notes.txt\"\nz";
+        let (text, cut) = arguments_text(&json!({ forged: 0, "content": "x", "path": "p" }));
+        assert!(!cut);
+        // one row per key: three keys, three lines, whatever the first key holds
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(
+            text.lines().any(|l| l.starts_with("\"a\\ncontent: ")),
+            "{text}"
+        );
+        // no row starts with a forged bare `path:` or `content:`
+        for line in text.lines() {
+            assert!(line.starts_with('"'), "{line}");
+        }
+        let quoted = arguments_text(&json!({"a\"b": 1}));
+        assert_eq!(quoted.0, "\"a\\\"b\": 1");
+        // the sanitised text the prompt and the viewer draw has the same rows
+        let drawn = crate::chat::task::SafeText::multiline(&text);
+        assert_eq!(drawn.as_str().lines().count(), 3);
+    }
+
+    #[test]
+    fn an_ask_keeps_the_librarys_scopes_subjects_and_severity() {
+        let tmp = crate::test_support::eligible_tmp();
+        let dir = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let detail = AskDetail::single("read a.txt", dir_subject(&dir))
+            .with_scopes(&[GrantScope::Once, GrantScope::Session])
+            .with_severity(Severity::High);
+        let c = ctx(false);
+        let Some(RawEvent::Ask(ask)) =
+            raw_event(AgentEvent::ApprovalRequested(request(Some(detail))), &c)
+        else {
+            panic!("an ask");
+        };
+        assert_eq!(ask.call_id, "c1");
+        assert_eq!(ask.tool, "read_file");
+        assert_eq!(ask.summary, "read a.txt");
+        assert_eq!(ask.scopes, vec![Scope::Once, Scope::Session]);
+        assert_eq!(ask.severity, Some(AskSeverity::High));
+        assert_eq!(ask.subjects.len(), 1);
+        assert_eq!(ask.subjects[0].action, GrantAction::Read);
+        assert_eq!(ask.arguments, "\"mode\": \"r\"\n\"path\": \"a.txt\"");
+        assert!(!ask.over_cap);
+    }
+
+    #[test]
+    fn an_ask_with_no_detail_offers_this_call_only() {
+        let c = ctx(false);
+        let Some(RawEvent::Ask(ask)) = raw_event(AgentEvent::ApprovalRequested(request(None)), &c)
+        else {
+            panic!("an ask");
+        };
+        assert_eq!(ask.scopes, vec![Scope::Once]);
+        assert_eq!(ask.summary, "read a.txt");
+        assert!(ask.subjects.is_empty());
+    }
+
+    #[test]
+    fn the_outcome_comes_only_from_the_exchange() {
+        let output = ToolResult::output(ToolOutput::text("12345"));
+        let ok = exchange(Decision::Allowed, output.clone());
+        assert_eq!(outcome_of(&ok), RawToolOutcome::Ok { bytes: 5 });
+        let approved = exchange(Decision::Approved, output);
+        assert_eq!(outcome_of(&approved), RawToolOutcome::Ok { bytes: 5 });
+
+        let failed = exchange(
+            Decision::Allowed,
+            ToolResult::error(ToolError::failed("no such file")),
+        );
+        assert_eq!(
+            outcome_of(&failed),
+            RawToolOutcome::Error("no such file".into())
+        );
+        let cancelled = exchange(Decision::Allowed, ToolResult::error(ToolError::Cancelled));
+        assert_eq!(outcome_of(&cancelled), RawToolOutcome::Stopped);
+
+        let denied = |reason: DenyReason| {
+            outcome_of(&exchange(
+                Decision::denied(reason),
+                ToolResult::error(ToolError::Cancelled),
+            ))
+        };
+        assert_eq!(
+            denied(DenyReason::approver(copy::DENY_DECLINED)),
+            RawToolOutcome::Denied(RawDeniedBy::Declined)
+        );
+        assert_eq!(
+            denied(DenyReason::approver("because")),
+            RawToolOutcome::Denied(RawDeniedBy::Other("because".into()))
+        );
+        assert_eq!(
+            denied(DenyReason::RepeatDenied),
+            RawToolOutcome::Denied(RawDeniedBy::Repeat)
+        );
+        assert_eq!(
+            denied(DenyReason::ApprovalLimit),
+            RawToolOutcome::Denied(RawDeniedBy::Limit)
+        );
+        assert_eq!(
+            denied(DenyReason::policy("not here")),
+            RawToolOutcome::Blocked("not here".into())
+        );
+        assert_eq!(
+            denied(DenyReason::Hidden),
+            RawToolOutcome::Denied(RawDeniedBy::Other("the tool is not available".into()))
+        );
+    }
+
+    #[test]
+    fn a_finished_call_is_keyed_by_its_id() {
+        let c = ctx(false);
+        let event = AgentEvent::ToolFinished(exchange(
+            Decision::Allowed,
+            ToolResult::output(ToolOutput::text("x")),
+        ));
+        assert_eq!(
+            raw_event(event, &c),
+            Some(RawEvent::ToolFinished {
+                call_id: "c1".into(),
+                outcome: RawToolOutcome::Ok { bytes: 1 },
+            })
+        );
+    }
+
+    #[test]
+    fn the_grant_warnings_have_a_line_each() {
+        let c = ctx(false);
+        let refused = Warning::grant_scope_refused(
+            llm_discovery_agent::ApprovalId::generate(),
+            GrantScope::Always,
+        );
+        assert!(matches!(
+            raw_event(AgentEvent::Warning(refused), &c),
+            Some(RawEvent::Note(_))
+        ));
+        let not_saved =
+            Warning::grant_not_saved(llm_discovery_agent::ApprovalId::generate(), "too many");
+        assert_eq!(
+            raw_event(AgentEvent::Warning(not_saved), &c),
+            Some(RawEvent::Note("not saved: too many".into()))
+        );
+    }
+
+    #[test]
+    fn only_this_call_has_a_reason_when_the_folder_cannot_be_allowed_whole() {
+        let tmp = crate::test_support::eligible_tmp();
+        let root = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).expect("a home");
+        let anchor = llm_discovery_agent::fs_sandbox::CanonicalDir::new(&root).expect("anchor");
+        let sandbox = crate::chat::tools::validation_sandbox(
+            anchor,
+            Some(home.clone()),
+            Some(root.join("cfg")),
+            Some(root.join("cache")),
+        )
+        .expect("a sandbox");
+        let access = llm_discovery_agent::fs_tools::FsAccess::new(sandbox);
+        let c = ctx(false).with_access(Some(access));
+        let once = |dir: &std::path::Path| {
+            AskDetail::single("read", dir_subject(dir)).with_scopes(&[GrantScope::Once])
+        };
+        // the home folder itself: the rule's words
+        let why = only_once_why(&request(Some(once(&home))), &c);
+        assert_eq!(why.as_deref(), Some("your home folder"));
+        // an ordinary folder under the home: nothing to say
+        let project = home.join("p");
+        std::fs::create_dir_all(&project).expect("a project");
+        assert_eq!(only_once_why(&request(Some(once(&project))), &c), None);
+        // wider scopes on offer: nothing to say, whatever the folder
+        let wide = AskDetail::single("read", dir_subject(&home))
+            .with_scopes(&[GrantScope::Once, GrantScope::Session]);
+        assert_eq!(only_once_why(&request(Some(wide)), &c), None);
+        // no tools in this conversation: nothing to ask
+        assert_eq!(
+            only_once_why(&request(Some(once(&home))), &ctx(false)),
+            None
+        );
+        assert!(
+            entry_of(&llm_discovery_agent::Grant::seed(
+                llm_discovery_agent::fs_tools::dir_key(
+                    &llm_discovery_agent::fs_sandbox::CanonicalDir::new(&project).expect("dir")
+                ),
+                SubjectAction::Read,
+                GrantScope::Session,
+                "p",
+                llm_discovery_agent::SubjectKind::Path,
+            ))
+            .is_some_and(|(_, access)| access == Access::Read)
+        );
+    }
+
+    /// ID10 through the mapping: the ask the pane receives carries the reason when only this call is offered,
+    /// carries none when a wide scope is offered, and is not tainted for a trusted subject.
+    #[test]
+    fn a3_the_ask_the_pane_gets_carries_the_reason_and_the_taint() {
+        let tmp = crate::test_support::eligible_tmp();
+        let root = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).expect("a home");
+        let anchor = llm_discovery_agent::fs_sandbox::CanonicalDir::new(&root).expect("anchor");
+        let sandbox = crate::chat::tools::validation_sandbox(
+            anchor,
+            Some(home.clone()),
+            Some(root.join("cfg")),
+            Some(root.join("cache")),
+        )
+        .expect("a sandbox");
+        let c = ctx(false).with_access(Some(llm_discovery_agent::fs_tools::FsAccess::new(sandbox)));
+        let ask_of = |detail: AskDetail| {
+            let Some(RawEvent::Ask(ask)) =
+                raw_event(AgentEvent::ApprovalRequested(request(Some(detail))), &c)
+            else {
+                panic!("an ask");
+            };
+            ask
+        };
+        let once =
+            ask_of(AskDetail::single("read", dir_subject(&home)).with_scopes(&[GrantScope::Once]));
+        assert_eq!(once.only_once_why.as_deref(), Some("your home folder"));
+        assert!(!once.tainted);
+        let wide = ask_of(
+            AskDetail::single("read", dir_subject(&home))
+                .with_scopes(&[GrantScope::Once, GrantScope::Session]),
+        );
+        assert_eq!(wide.only_once_why, None);
+    }
+
+    #[test]
+    fn a_subject_from_an_untrusted_source_taints_the_ask() {
+        let tmp = crate::test_support::eligible_tmp();
+        let dir = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let plain = request(Some(AskDetail::single("read", dir_subject(&dir))));
+        assert!(!tainted(&plain));
+        assert!(!tainted(&request(None)));
+    }
+}

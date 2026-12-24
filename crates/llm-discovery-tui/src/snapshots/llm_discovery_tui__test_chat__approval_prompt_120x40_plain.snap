@@ -1,0 +1,44 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌Providers───────────────────┐┌llama3.2:latest · Ollama · http://192.168.1.20:11434───────────────────────* generating…┐
+│  [x] TabbyAPI              ││You: hi                                                                                 │
+│  [x] KoboldCpp             ││                                                                                        │
+│  [x] LocalAI               ││tool: write_file "/home/u/src/app/notes.md" · waiting for you                           │
+│  [x] LiteLLM               ││                                                                                        │
+│  [x] Xinference            ││                                                                                        │
+│  [x] SGLang                ││                                                                                        │
+│  [x] Text Generation Infere││                                                                                        │
+│  [x] llama.cpp             ││                                                                                        │
+│  [x] vLLM                  ││                                                                                        │
+│  [x] LM Studio             ││                                                                                        │
+│  [x] Ollama                ││                                                                                        │
+│  [x] OpenAI-compatible     ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││┌Approval needed · write_file──────────────────────────────────────────────────────────┐│
+└────────────────────────────┘││The model wants to change your files                                                  ││
+┌Targets─────────────────────┐││path:   /home/u/src/app/notes.md                                                      ││
+│(local)                     │││covers: /home/u/src/app and everything below it                                       ││
+│                            │││arguments (from the model):                                                           ││
+└────────────────────────────┘││  path: notes.md                                                                      ││
+┌Mode────────────────────────┐││  mode: overwrite                                                                     ││
+│Preset: Standard            │││  content: # Notes                                                                    ││
+│  [ ] Hints                 │││    - item one                                                                        ││
+│  [ ] HostAlive             │││    - item two                                                                        ││
+│  [x] PortSweep             │││[o/Enter] This call  [t] Rest of this turn  [s] This session  [a] Always (saved)      ││
+│  [x] Identify              │││[n/Esc] Deny  [x] Deny and stop  [v] Details                                          ││
+│  [x] Enrich                ││└──────────────────────────────────────────────────────────────────────────────────────┘│
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────┘
+o approve · n deny · x deny and stop · v details · Alt-H help

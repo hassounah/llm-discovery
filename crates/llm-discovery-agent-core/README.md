@@ -52,6 +52,8 @@ implementation can serve `Agent<()>` and `Agent<YourApp>`.
   and grants live where the app decides; seeding, revoking and the "why was I asked?" recipe.
 - `fs_tools_guide` (feature `fs-tools`): the fs toolkit. `list_files`, `find_files`, `search_text`, `read_file`,
   `write_file` and `edit_file` inside allowed folders, the allow-list policy that asks about the rest, and the
-  session store the app must keep out of the model's reach.
+  session store the app must keep out of the model's reach. Opt-ins: `FsAccess::with_anchor_asks` names the
+  working folder in an ask below it, and `wide_grant_refusal` says why a folder cannot carry a wide grant.
+  `Notices::denied_repeat` and `denied_approval_limit` give two denials a text of their own.
 
 See the facade crate's README for the quick start, the configuration table and the security notes.

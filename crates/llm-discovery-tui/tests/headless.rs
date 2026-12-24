@@ -431,3 +431,111 @@ fn sigint_flushes_the_rest_prints_scan_cancelled_and_exits_1() {
     assert_eq!(finished["event"], "finished");
     assert_eq!(finished["cancelled"], true);
 }
+
+/// The allow flags (0009 A2): checked before anything starts, warned about when there is no chat.
+#[cfg(feature = "chat")]
+mod rows {
+    use super::*;
+
+    /// A folder where a wide grant is possible (not under `/tmp`), made for one row.
+    fn eligible_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp folder")
+    }
+
+    /// HL01: a folder that cannot be allowed, a missing one and a file each exit 2 with the text of the
+    /// check on stderr and nothing on stdout; `--no-tools` with an allow flag is clap's conflict error.
+    #[cfg(feature = "chat")]
+    #[test]
+    fn hl01_a_bad_allow_flag_exits_2_with_its_text_and_an_empty_stdout() {
+        let file = env!("CARGO_BIN_EXE_llm-discovery-tui");
+        // a system folder and a missing one that exist or not on this platform: `/etc` is no folder on Windows
+        let (system, missing) = if cfg!(windows) {
+            (r"C:\Windows", r"C:\definitely\not\here")
+        } else {
+            ("/etc", "/definitely/not/here")
+        };
+        let system_text = format!("--allow-dir: {system} cannot be allowed as a whole");
+        let missing_text = format!("--allow-dir: {missing} does not exist.");
+        let cases: [(&str, &str); 3] = [
+            (system, &system_text),
+            (missing, &missing_text),
+            (file, "is a file; give its folder."),
+        ];
+        for (arg, expected) in cases {
+            for headless in [true, false] {
+                let mut args = vec!["--no-cache", "--allow-dir", arg];
+                if headless {
+                    args.push("--json");
+                }
+                let o = run(&args, &[]);
+                assert_eq!(o.status.code(), Some(2), "{arg}: {}", text(&o.stderr));
+                assert_eq!(text(&o.stdout), "", "{arg}");
+                assert!(
+                    text(&o.stderr).contains(expected),
+                    "{arg}: {}",
+                    text(&o.stderr)
+                );
+            }
+        }
+        let dir = eligible_dir();
+        let path = dir.path().to_str().expect("utf8 path");
+        let o = run(&["--allow-dir", path, "--no-tools"], &[]);
+        assert_eq!(o.status.code(), Some(2));
+        assert_eq!(text(&o.stdout), "");
+        assert!(
+            text(&o.stderr).contains("cannot be used with"),
+            "{}",
+            text(&o.stderr)
+        );
+    }
+
+    /// HL02: a headless run with an allow flag says once that the flag is only for the chat and goes on with
+    /// exit 0; the same folder given twice also prints the merge note.
+    #[cfg(feature = "chat")]
+    #[test]
+    fn hl02_headless_runs_warn_once_and_merge_notes_are_printed() {
+        let dir = eligible_dir();
+        let path = std::fs::canonicalize(dir.path()).expect("canonical");
+        // the note shows the folder as `D:\x`, not as the verbatim `\\?\D:\x` that `canonicalize` gives on Windows
+        let path = path.to_str().expect("utf8 path");
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let o = run(
+            &["127.0.0.1", "--no-cache", "--json", "--allow-dir", path],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        assert_eq!(
+            text(&o.stderr),
+            "--allow-dir and --allow-dir-read-only do nothing without the chat (this run is headless or this build has no chat)\n",
+            "exactly one line"
+        );
+        assert_eq!(last_json_line(&text(&o.stdout))["event"], "finished");
+
+        let o = run(
+            &[
+                "127.0.0.1",
+                "--no-cache",
+                "--json",
+                "--allow-dir",
+                path,
+                "--allow-dir-read-only",
+                path,
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        let err = text(&o.stderr);
+        assert_eq!(
+            err.matches("do nothing without the chat").count(),
+            1,
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "{path} was given as read-only and as read+write; using read+write"
+            )),
+            "{err}"
+        );
+        assert_eq!(err.lines().count(), 2, "{err}");
+    }
+}

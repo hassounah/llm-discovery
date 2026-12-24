@@ -109,6 +109,19 @@ pub struct Cli {
     #[arg(long, value_name = "TOKENS", value_parser = parse_context_length)]
     pub context_length: Option<u64>,
 
+    /// Let the chat's file tools read and write PATH without asking, for this run (repeatable). Home, / and system
+    /// or temp folders are refused. See /dirs in the chat.
+    #[arg(long = "allow-dir", value_name = "PATH")]
+    pub allow_dirs: Vec<PathBuf>,
+
+    /// Let the chat's file tools read PATH without asking, for this run (repeatable); a write there still asks.
+    #[arg(long = "allow-dir-read-only", value_name = "PATH")]
+    pub allow_dirs_read_only: Vec<PathBuf>,
+
+    /// Offer no file tools to any model in the chat.
+    #[arg(long, conflicts_with_all = ["allow_dirs", "allow_dirs_read_only"])]
+    pub no_tools: bool,
+
     /// Allow public addresses.
     #[arg(long)]
     pub allow_public: bool,

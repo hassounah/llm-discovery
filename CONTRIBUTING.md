@@ -150,6 +150,13 @@ The pty test does not run on Windows. In Windows Terminal, and once more in the 
 - [ ] Resizing the window below 80x24 shows "terminal too small", and enlarging it redraws.
 - [ ] `set LLM_DISCOVERY_TUI_TEST_PANIC=1` then running it prints the panic message on the normal
       screen, with the prompt usable afterwards (type a command to check that input is not hidden).
+- [ ] In a chat with a tool-capable model, started without `--allow-dir` in a project folder under
+      your profile, a write is asked about. The keys do nothing for the first second, then `o`
+      approves it (open the details with `v` first if the path does not fit) and the file is written.
+- [ ] Answering `a` then `y` to a later ask creates `%APPDATA%\llm-discovery\allowed-dirs.json`, and
+      `/dirs` (or Alt-W) lists that folder.
+- [ ] A chat starts, `Esc` stops a reply and leaves the prompt usable, and quitting restores the
+      terminal.
 - [ ] `NO_COLOR=1` draws no colour, and the selected row is still marked with `>` and reverse video.
 
 ## Recording fixtures

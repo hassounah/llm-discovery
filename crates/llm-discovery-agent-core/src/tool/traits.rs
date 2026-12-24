@@ -477,6 +477,17 @@ impl ToolResult {
                             ("available", &available.join(", ")),
                         ],
                     ),
+                    // An app text for these two reasons is used as set, with no placeholders (D318, D353).
+                    ToolError::Denied {
+                        reason: DenyReason::RepeatDenied,
+                    } if notices.denied_repeat.is_some() => {
+                        notices.denied_repeat.clone().unwrap_or_default()
+                    }
+                    ToolError::Denied {
+                        reason: DenyReason::ApprovalLimit,
+                    } if notices.denied_approval_limit.is_some() => {
+                        notices.denied_approval_limit.clone().unwrap_or_default()
+                    }
                     ToolError::Denied { reason } => {
                         render(&notices.denied, &[("reason", &reason.to_string())])
                     }
@@ -751,6 +762,70 @@ mod tests {
 
     mod rows {
         use super::*;
+
+        fn denied_text(reason: DenyReason, notices: &Notices) -> String {
+            let msg = ToolResult::error(ToolError::denied(reason)).to_message(&call(), notices);
+            let ToolOutput::Text { text, .. } = msg.result else {
+                unreachable!("text")
+            };
+            text
+        }
+
+        /// DN01: with the default notices the two denials read as before.
+        #[test]
+        fn dn01_default_notices_keep_the_two_denial_texts() {
+            let notices = Notices::default();
+            assert_eq!(
+                denied_text(DenyReason::RepeatDenied, &notices),
+                "this call was not allowed: this call was denied before"
+            );
+            assert_eq!(
+                denied_text(DenyReason::ApprovalLimit, &notices),
+                "this call was not allowed: the approval limit of this turn is reached"
+            );
+        }
+
+        /// DN02: a set text is the whole message, verbatim, even with a `{reason}` in it (SD-L5); other denials do
+        /// not change.
+        #[test]
+        fn dn02_set_texts_are_used_verbatim() {
+            let notices = Notices::default()
+                .with_denied_repeat("again? {reason}")
+                .with_denied_approval_limit("limit {reason} {name}");
+            assert_eq!(
+                denied_text(DenyReason::RepeatDenied, &notices),
+                "again? {reason}"
+            );
+            assert_eq!(
+                denied_text(DenyReason::ApprovalLimit, &notices),
+                "limit {reason} {name}"
+            );
+            assert_eq!(
+                denied_text(DenyReason::policy("not today"), &notices),
+                "this call was not allowed: not today"
+            );
+        }
+
+        /// DN03: the new fields add no key to the serialised default notices.
+        #[test]
+        fn dn03_the_defaults_serialise_without_the_new_keys() {
+            let value = serde_json::to_value(Notices::default()).unwrap();
+            assert!(value.get("denied_repeat").is_none());
+            assert!(value.get("denied_approval_limit").is_none());
+            let set = serde_json::to_value(Notices::default().with_denied_repeat("x")).unwrap();
+            assert_eq!(set["denied_repeat"], "x");
+        }
+
+        /// DN04: a `Notices` from 0.1.3 decodes, with the new fields unset.
+        #[test]
+        fn dn04_a_013_notices_json_decodes_with_the_new_fields_unset() {
+            let mut value = serde_json::to_value(Notices::default()).unwrap();
+            value.as_object_mut().unwrap().remove("denied_repeat");
+            let back: Notices = serde_json::from_value(value).unwrap();
+            assert_eq!(back.denied_repeat, None);
+            assert_eq!(back.denied_approval_limit, None);
+            assert_eq!(back, Notices::default());
+        }
 
         /// Y07: a 0.1.3 reader decodes an exchange that carries `scope`, and reads `Decision::Approved`.
         #[test]

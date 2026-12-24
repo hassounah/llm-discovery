@@ -8,11 +8,13 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use super::state::{ChatState, Entry, Status};
+use super::copy;
+use super::state::{ChatState, Entry, Status, ToolLine};
 use super::task::SafeText;
 use crate::app::{App, InputMode};
 use crate::groups;
 use crate::style::Styles;
+use crate::ui::approval;
 use crate::ui::modals::wrap_rows;
 
 /// The role label of what the user sent.
@@ -41,7 +43,7 @@ pub const NO_MODEL: &str = "chat";
 pub const EMPTY_HINT: &str = "Type a message and press Enter. Alt-H shows the keys.";
 
 /// The footer with every key, at full width.
-pub const FOOTER_FULL: &str = "Enter send · Esc stop · Alt-S reasoning · Alt-A retry · Alt-X new · Alt-H help · Ctrl-D close · Ctrl-C quit";
+pub const FOOTER_FULL: &str = "Enter send · Esc stop · Alt-S reasoning · Alt-A retry · Alt-X new · Alt-H help · Alt-W folders · Ctrl-D close · Ctrl-C quit";
 /// The same, with the separators shrunk to two spaces.
 pub const FOOTER_COMPACT: &str = "Enter send  Esc stop  Alt-S reasoning  Alt-A retry  Alt-X new  Alt-H help  Ctrl-D close  Ctrl-C quit";
 /// The keys that stay below that width; the help modal holds the rest.
@@ -89,12 +91,48 @@ pub fn transcript_rows(chat: &ChatState, width: usize, styles: &Styles) -> Vec<L
             Entry::Reasoning(_) => rows.push(Line::styled(THINKING_HIDDEN, styles.dim())),
             Entry::Note(t) => rows.extend(wrap_rows(t.as_str(), width, styles.dim())),
             Entry::Error(t) => rows.extend(wrap_rows(t.as_str(), width, styles.error())),
+            Entry::Tool(line) => {
+                let style = if line.waiting && line.outcome.is_none() {
+                    styles.warn()
+                } else {
+                    styles.dim()
+                };
+                rows.extend(wrap_rows(&tool_line_text(line), width, style));
+            }
         }
     }
     if chat.trimmed() {
         rows.insert(0, Line::styled(TRIMMED, styles.dim()));
     }
     rows
+}
+
+/// The text of a tool line (H17): `tool: <name> "<path>" · <outcome>`. A path the model chose is drawn
+/// in quotes, with its own quotes and backslashes escaped, so it cannot end early and pose as the
+/// outcome segment. The outcome segment comes from the library's exchange only. The subject label the
+/// library gave for an ask is drawn the same way, since it began as a model path too.
+fn tool_line_text(line: &ToolLine) -> String {
+    let quoted = |t: &SafeText| {
+        format!(
+            "\"{}\"",
+            t.as_str().replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    };
+    let mut text = format!("tool: {}", line.tool.as_str());
+    if let Some(shown) = line.label.as_ref().or(line.target.as_ref()) {
+        text.push(' ');
+        text.push_str(&quoted(shown));
+    }
+    if let Some(outcome) = &line.outcome {
+        text.push_str(" · ");
+        text.push_str(&copy::outcome(outcome));
+    } else if line.waiting {
+        text.push_str(" · ");
+        text.push_str(copy::WAITING_FOR_YOU);
+    } else if line.progress {
+        text.push('…');
+    }
+    text
 }
 
 /// `text` under `label`: each paragraph wrapped to `width`, and the label drawn in `label_style` on
@@ -182,8 +220,20 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     if let Some(status) = status_text(chat, app, styles) {
         block = block.title(Line::styled(status, styles.warn()).right_aligned());
     }
-    if chat.new_below() && !chat.follow() {
+    let new_below = chat.new_below() && !chat.follow();
+    if new_below {
         block = block.title_bottom(Line::styled(NEW_BELOW, styles.warn()));
+    }
+    // The file tools' state, dim, on the right of the bottom border: it takes no row, and it gives way to the
+    // "new text below" marker (PU-H2).
+    let taken = if new_below {
+        NEW_BELOW.chars().count() + 2
+    } else {
+        0
+    };
+    let room = usize::from(area.width).saturating_sub(2 + taken);
+    if let Some(line) = copy::status_line(chat.tools_state(), room) {
+        block = block.title_bottom(Line::styled(line, styles.dim()).right_aligned());
     }
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
@@ -199,10 +249,38 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
     let notice_height = u16::try_from(notice_rows.len())
         .unwrap_or(u16::MAX)
         .min(inner.height.saturating_sub(4));
+    // An open prompt replaces the input box; the draft is kept. The transcript gives up rows first.
+    let prompt = chat.ask().map(|p| {
+        let opts = approval::Opts {
+            confirm: p.confirming(),
+            ready: chat.ask_ready(app.now),
+            armed: p.armed(app.now),
+            read_only: chat.store_read_only(),
+            tainted: chat.read_text_this_turn(),
+        };
+        let built = approval::build(
+            &p.view,
+            &opts,
+            inner.width.saturating_sub(2),
+            inner.height,
+            inner.height.saturating_sub(notice_height),
+        );
+        chat.set_pane(
+            inner.width.saturating_sub(2),
+            inner.height,
+            inner.height.saturating_sub(notice_height),
+        );
+        // the first draw starts the quiet period, once the frame is on the terminal (ID23)
+        chat.note_prompt_rendered();
+        (p, opts, built)
+    });
+    let bottom = prompt
+        .as_ref()
+        .map_or(3.min(inner.height), |(_, _, built)| built.height);
     let [notice_area, transcript_area, input_area] = Layout::vertical([
         Constraint::Length(notice_height),
         Constraint::Min(0),
-        Constraint::Length(3.min(inner.height)),
+        Constraint::Length(bottom),
     ])
     .areas(inner);
     frame.render_widget(
@@ -215,10 +293,18 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         notice_area,
     );
     draw_transcript(frame, transcript_area, chat, styles);
-    draw_input(frame, input_area, app, chat, styles);
+    if let Some((p, opts, built)) = &prompt {
+        let at_prompt = matches!(app.mode, InputMode::Chat);
+        approval::draw(frame, input_area, &p.view, built, opts, at_prompt, styles);
+    } else {
+        draw_input(frame, input_area, app, chat, styles);
+    }
 }
 
 fn draw_transcript(frame: &mut Frame, area: Rect, chat: &ChatState, styles: &Styles) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
     let height = usize::from(area.height);
     let mut rows = transcript_rows(chat, usize::from(area.width), styles);
     if rows.is_empty() {
@@ -269,6 +355,18 @@ pub fn draw_footer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         Line::styled(super::state::CONFIRM_NEW, styles.warn())
     } else if let Some(flash) = chat.flash(app.now) {
         Line::styled(flash.to_owned(), styles.warn())
+    } else if let Some(prompt) = chat.ask() {
+        // While a prompt is open the footer lists its keys, never the chat's (PU-H6, PU-H7).
+        // A question the prompt shows cut says nothing of `y`: it is answered in the viewer (ID12).
+        let text = if prompt.confirming() && !chat.confirm_cut() {
+            copy::ALWAYS_CONFIRM_KEYS
+        } else if chat.ask_gated() {
+            // the approve keys do nothing now: the footer must not list them (UX H1)
+            copy::FOOTER_ASK_GATED
+        } else {
+            copy::FOOTER_ASK
+        };
+        Line::styled(text, styles.dim())
     } else {
         Line::styled(footer_text(usize::from(area.width)), styles.dim())
     };

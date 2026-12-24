@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render_with_styles(app, &colour(), w, h)"
+---
+{Cyan+bold|llm-discovery}  {DarkGray|done}
+┌{Cyan+bold|llama3.2:latest · Ollama · http://192.168.1.20:11434}─────────────{Yellow+bold|| generating…}┐
+│{Cyan+bold|You:} hi                                                                       │
+│                                                                              │
+│{Yellow+bold|tool: write_file "/home/u/src/app/notes.md" · waiting for you}                 │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│┌{Cyan+bold|Approval needed · write_file}────────────────────────────────────────────────┐│
+││{Cyan+bold|The model wants to change your files}                                        ││
+││path:   /home/u/src/app/notes.md                                            ││
+││covers: /home/u/src/app and everything below it                             ││
+││{DarkGray|arguments (from the model):}                                                 ││
+││  path: notes.md                                                            ││
+││{DarkGray|… 4 more lines · v to read all}                                              ││
+││[o/Enter] This call  [t] Rest of this turn  [s] This session                ││
+││[a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details            ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+{DarkGray|o approve · n deny · x deny and stop · v details · Alt-H help}

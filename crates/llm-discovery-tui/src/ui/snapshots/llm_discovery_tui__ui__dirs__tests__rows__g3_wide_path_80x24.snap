@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/ui/dirs.rs
+expression: "screen(&view, 80, 24)"
+---
+┌Allowed folders───────────────────────────────────────────────────────────────┐
+│> /home/u/漢 字 漢 字 漢 字 漢 字 漢 字 漢 字 漢 字 漢 字 漢 字 漢 字                             │
+│    read+write · saved · [missing] (will remove)                              │
+│  /home/u/ascii  read · this run (--allow-dir)                                │
+│                                                                              │
+│[missing] the folder is not on disk now                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└↑/↓ select · d remove · m mode · s apply · Esc close──────────────────────────┘

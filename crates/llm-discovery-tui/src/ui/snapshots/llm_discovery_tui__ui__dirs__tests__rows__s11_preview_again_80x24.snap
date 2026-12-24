@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/ui/dirs.rs
+expression: "screen(&view, 80, 24)"
+---
+┌Allowed folders───────────────────────────────────────────────────────────────┐
+│> /home/u/src/app  read+write · this run (--allow-dir)                        │
+│  /home/u/docs  read · saved · [active at next start]                         │
+│  /mnt/old  read · saved · [missing] · [changed since saved] (will remove)    │
+│  /home/u/notes  read+write · this session                                    │
+│                                                                              │
+│[active at next start] saved, but not live in this run                        │
+│[missing] the folder is not on disk now                                       │
+│[changed since saved] not the folder that was approved (moved, replaced or    │
+│refused), so it is not used                                                   │
+│                                                                              │
+│also removed: this session's write approval for /home/u/src (it covered       │
+│/home/u/src/app)                                                              │
+│Applying stops a running reply. Other chats' session grants for these folders │
+│are removed too.                                                              │
+│s again to apply, Esc to go back                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└↑/↓ select · d remove · m mode · s apply · Esc close──────────────────────────┘

@@ -54,11 +54,11 @@ pub const CHAT_CACHED: &str = "this endpoint came from the cache and this scan h
 /// Enter on a model that is no longer in the results.
 pub const CHAT_NO_MODEL: &str = "that model is no longer in the results";
 /// The chat help's line about the typed fallback (D58).
-pub const CHAT_HELP_TYPED: &str =
-    "If Alt does not reach the TUI, type /reasoning, /retry, /new or /help as the whole line.";
+pub const CHAT_HELP_TYPED: &str = "If Alt does not reach the TUI, type /reasoning, /retry, /new, /dirs or /help as the whole line.";
 /// The chat help's line about input and tools (D58, D59).
-pub const CHAT_HELP_ONE_LINE: &str =
-    "Input is one line. Tools the model requests are shown, never run.";
+pub const CHAT_HELP_ONE_LINE: &str = "Input is one line. The model's file tools work only in the folders you allow, and a prompt asks before it reads or writes anywhere new. /dirs lists and changes them.";
+/// The chat help's line about the approval prompt's keys, and the case rule.
+pub const CHAT_HELP_PROMPT: &str = "At an approval prompt: o or Enter this call only, t this turn, s this session, a always (asks again), v details, n or Esc deny, x deny and stop. A key counts after one second without typing; capitals work the same.";
 /// The chat help's line about context (D59).
 pub const CHAT_HELP_CONTEXT: &str =
     "Ollama truncates silently at its context size, so a long chat can forget its start.";

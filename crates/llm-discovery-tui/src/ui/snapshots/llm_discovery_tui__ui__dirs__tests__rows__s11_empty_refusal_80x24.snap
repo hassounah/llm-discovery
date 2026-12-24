@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/ui/dirs.rs
+expression: "screen(&view, 80, 24)"
+---
+┌Allowed folders───────────────────────────────────────────────────────────────┐
+│No folders are allowed yet. Restart with --allow-dir <PATH>, or choose [a]    │
+│Always in an approval to save one.                                            │
+│The working folder cannot be allowed whole: it is in the temporary folder.    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

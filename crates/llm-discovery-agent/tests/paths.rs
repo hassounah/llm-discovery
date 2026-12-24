@@ -347,8 +347,8 @@ mod toolkit_paths {
 #[cfg(feature = "fs-tools")]
 mod fs_tools_paths {
     use llm_discovery_agent::fs_tools::{
-        AllowListPolicy, FsAccess, FsLimits, KEY_DIR, KEY_OWNER, TOOLKIT, dir_key, entry_of,
-        wide_grant_eligible,
+        AllowListPolicy, FsAccess, FsLimits, KEY_DIR, KEY_OWNER, TOOLKIT, WideRefusal, dir_key,
+        entry_of, wide_grant_eligible, wide_grant_refusal,
     };
 
     #[test]
@@ -357,6 +357,7 @@ mod fs_tools_paths {
         let _: Option<FsLimits> = None;
         let _: Option<AllowListPolicy<llm_discovery_agent::AllowAll>> = None;
         let _ = (KEY_DIR, KEY_OWNER, TOOLKIT);
-        let _ = (dir_key, entry_of, wide_grant_eligible);
+        let _ = (dir_key, entry_of, wide_grant_eligible, wide_grant_refusal);
+        let _: Option<WideRefusal> = None;
     }
 }

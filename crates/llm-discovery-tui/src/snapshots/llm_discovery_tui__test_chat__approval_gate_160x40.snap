@@ -1,0 +1,44 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌Providers───────────────────┐┌llama3.2:latest · Ollama · http://192.168.1.20:11434───────────────────────────────────────────────────────────────* generating…┐
+│  [x] TabbyAPI              ││You: hi                                                                                                                         │
+│  [x] KoboldCpp             ││                                                                                                                                │
+│  [x] LocalAI               ││tool: write_file "/p/notes.md" · waiting for you                                                                                │
+│  [x] LiteLLM               ││                                                                                                                                │
+│  [x] Xinference            ││                                                                                                                                │
+│  [x] SGLang                ││                                                                                                                                │
+│  [x] Text Generation Infere││                                                                                                                                │
+│  [x] llama.cpp             ││                                                                                                                                │
+│  [x] vLLM                  ││                                                                                                                                │
+│  [x] LM Studio             ││                                                                                                                                │
+│  [x] Ollama                ││                                                                                                                                │
+│  [x] OpenAI-compatible     ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+│                            ││                                                                                                                                │
+└────────────────────────────┘│                                                                                                                                │
+┌Targets─────────────────────┐│┌Approval needed · write_file──────────────────────────────────────────────────────────────────────────────────────────────────┐│
+│(local)                     │││The model wants to change your files                                                                                          ││
+│                            │││path:   /p/notes.md                                                                                                           ││
+└────────────────────────────┘││arguments (from the model):                                                                                                   ││
+┌Mode────────────────────────┐││  path: notes.md                                                                                                              ││
+│Preset: Standard            │││  mode: overwrite                                                                                                             ││
+│  [ ] Hints                 │││  content: # Notes                                                                                                            ││
+│  [ ] HostAlive             │││    - item one                                                                                                                ││
+│  [x] PortSweep             │││    - item two                                                                                                                ││
+│  [x] Identify              │││[o/Enter] This call  [t] Rest of this turn  [s] This session  [a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details││
+│  [x] Enrich                ││└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+o approve · n deny · x deny and stop · v details · Alt-H help

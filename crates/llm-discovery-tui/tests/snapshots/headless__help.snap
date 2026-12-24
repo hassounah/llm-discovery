@@ -50,6 +50,15 @@ Options:
       --context-length <TOKENS>
           The model's context window in tokens for chat; it replaces the size the server reports
 
+      --allow-dir <PATH>
+          Let the chat's file tools read and write PATH without asking, for this run (repeatable). Home, / and system or temp folders are refused. See /dirs in the chat
+
+      --allow-dir-read-only <PATH>
+          Let the chat's file tools read PATH without asking, for this run (repeatable); a write there still asks
+
+      --no-tools
+          Offer no file tools to any model in the chat
+
       --allow-public
           Allow public addresses
 

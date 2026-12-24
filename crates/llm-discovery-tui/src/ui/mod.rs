@@ -1,5 +1,7 @@
 //! Drawing. Reads the state, never changes it.
 
+pub mod approval;
+pub mod dirs;
 pub mod header;
 pub mod modals;
 pub mod mode;
@@ -14,6 +16,7 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use crate::app::{App, InputMode, SelectionKey};
 use crate::chat;
+use crate::chat::copy;
 use crate::layout::{self, LayoutKind};
 use crate::style::Styles;
 use crate::view;
@@ -25,7 +28,7 @@ const TARGETS_HEIGHT: u16 = 4;
 pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
     let area = frame.area();
     let Some(areas) = layout::areas(area, app.layout, app.overlay_open) else {
-        draw_too_small(frame, area, styles);
+        draw_too_small(frame, area, app, styles);
         return;
     };
     frame.render_widget(Paragraph::new(header::line(app, styles)), areas.header);
@@ -52,9 +55,16 @@ pub fn draw(frame: &mut Frame, app: &App, styles: &Styles) {
     }
 }
 
-fn draw_too_small(frame: &mut Frame, area: Rect, styles: &Styles) {
+fn draw_too_small(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
+    let mut lines = vec![Line::styled(view::TOO_SMALL, styles.warn())];
+    // A prompt that is open stays open: say what Esc does, since the pane cannot show it.
+    if let Some(chat) = app.chat.as_ref().filter(|c| c.ask_open()) {
+        // nothing of the prompt is on screen: only the deny keys work until it is drawn again (ID23)
+        chat.note_hidden();
+        lines.push(Line::styled(copy::TOO_SMALL_ASK, styles.warn()));
+    }
     frame.render_widget(
-        Paragraph::new(Line::styled(view::TOO_SMALL, styles.warn()))
+        Paragraph::new(lines)
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: true }),
         area,

@@ -6,23 +6,38 @@
 //! fields, numbers, environment variable names and the library's already-scrubbed messages. Strings stay
 //! as they are: [`forward`](super::task::forward) is the one place that makes them safe to draw (D59).
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use std::path::Path;
+
 use llm_discovery::{DiscoveredModel, ProviderId, credential_env_var};
+use llm_discovery_agent::fs_tools::{FsAccess, KEY_DIR, KEY_OWNER, wide_grant_refusal};
 use llm_discovery_agent::{
-    AdmissionError, AgentError, AgentEvent, CancelReason, ChatEvent, ClientError, ErrorKind,
-    FinishReason, FitReport, InputRejection, ModelFailure, ModelInfo, ResetReason, RunOutcome,
-    StopReason, UsageTotals, Warning, WindowSource,
+    AdmissionError, AgentError, AgentEvent, ApprovalRequest, CancelReason, ChatEvent, ClientError,
+    Decision, DenyReason, ErrorKind, FinishReason, FitReport, Grant, GrantScope, InputRejection,
+    LoadVia, ModelFailure, ModelInfo, ResetReason, RunOutcome, Severity, StopReason, SubjectAction,
+    ToolError, ToolExchange, ToolOutput, ToolResult, UsageTotals, Warning, WindowSource,
 };
 
+use super::ask::{AskSeverity, GrantAction, Scope};
+use super::copy;
 use super::key_choice;
-use super::task::{RawEvent, RawStop, Usage};
+use super::task::{
+    RawAskView, RawDeniedBy, RawEvent, RawStop, RawSubjectView, RawToolOutcome, Usage,
+};
+
+/// The most bytes of a call's arguments the pane keeps for the viewer (TRD §3.4).
+const ARGUMENTS_CAP: usize = 64 * 1024;
+
+use super::copy::{
+    NOTE_GRANT_NOT_SAVED, NOTE_GRANT_REVOKED, NOTE_SCOPE_REFUSED, NOTE_TOOLKIT_LOADED,
+};
 
 /// What a conversation knows that the wording needs. The two `*_noted` flags make the window notes
 /// appear once per conversation, so one `Ctx` lives as long as its conversation and is shared by its
 /// turns.
-#[derive(Debug)]
 pub struct Ctx {
     key_sent: bool,
     max_attempts: u32,
@@ -30,6 +45,18 @@ pub struct Ctx {
     key_var: Option<String>,
     window_noted: AtomicBool,
     fit_noted: AtomicBool,
+    /// The file tools' live access, to ask the wide-grant rule about the folder of an ask.
+    access: Option<FsAccess>,
+}
+
+impl std::fmt::Debug for Ctx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ctx")
+            .field("key_sent", &self.key_sent)
+            .field("max_attempts", &self.max_attempts)
+            .field("tools", &self.access.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Ctx {
@@ -49,7 +76,15 @@ impl Ctx {
             key_var,
             window_noted: AtomicBool::new(false),
             fit_noted: AtomicBool::new(false),
+            access: None,
         }
+    }
+
+    /// The same context, with the file tools' access for the wide-grant rule on asks.
+    #[must_use]
+    pub fn with_access(mut self, access: Option<FsAccess>) -> Self {
+        self.access = access;
+        self
     }
 
     /// True the first time it is asked, false after.
@@ -92,9 +127,259 @@ pub fn raw_event(event: AgentEvent, ctx: &Ctx) -> Option<RawEvent> {
             usage: usage_of(&outcome),
         }),
         AgentEvent::Failed(error) => Some(RawEvent::Error(describe_error(&error, ctx))),
-        // The turn's start, skills, `StepFinished`, `Status`, the pool refresh, sub-agents and the tool
-        // events (no tools are offered in Phase A) show nothing, and neither does any event added later.
+        AgentEvent::ToolStarted { call, .. } => Some(RawEvent::ToolStarted {
+            call_id: call.id,
+            tool: call.name,
+            target: call
+                .arguments
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        }),
+        AgentEvent::ApprovalRequested(request) => Some(RawEvent::Ask(ask_view(&request, ctx))),
+        AgentEvent::ToolUpdate {
+            call_id,
+            update: llm_discovery_agent::ToolProgress::Note { text, .. },
+            ..
+        } => Some(RawEvent::ToolProgress { call_id, text }),
+        AgentEvent::ToolFinished(exchange) => Some(RawEvent::ToolFinished {
+            call_id: exchange.call.id.clone(),
+            outcome: outcome_of(&exchange),
+        }),
+        // a toolkit the model loaded itself; the preloaded one needs no line
+        AgentEvent::ToolkitLoaded { name, via, .. } => match via {
+            LoadVia::Preload | LoadVia::Restored => None,
+            _ => Some(RawEvent::ToolkitNote(format!(
+                "{NOTE_TOOLKIT_LOADED} {}",
+                name.as_str()
+            ))),
+        },
+        AgentEvent::GrantRecorded { grant, saved, .. } => {
+            (!saved).then(|| RawEvent::GrantNote(grant_note(&grant, NOTE_GRANT_NOT_SAVED)))
+        }
+        AgentEvent::GrantRevoked { grant, .. } => Some(RawEvent::GrantNote(format!(
+            "{NOTE_GRANT_REVOKED} {}",
+            grant.label()
+        ))),
+        // The turn's start, skills, `StepFinished`, `Status`, the pool refresh, sub-agents and the other
+        // events show nothing, and neither does any event added later.
         _ => None,
+    }
+}
+
+/// A grant, then what happened to it.
+fn grant_note(grant: &Grant, what: &str) -> String {
+    format!("{} {what}", grant.label())
+}
+
+/// The scope the pane shows for a library scope; one added later is not offered.
+fn scope_of(scope: GrantScope) -> Option<Scope> {
+    match scope {
+        GrantScope::Once => Some(Scope::Once),
+        GrantScope::Turn => Some(Scope::Turn),
+        GrantScope::Session => Some(Scope::Session),
+        GrantScope::Always => Some(Scope::Always),
+        _ => None,
+    }
+}
+
+/// What a subject does: an action the pane has no word for counts as a write, so it is never shown as less.
+fn action_of(action: SubjectAction) -> GrantAction {
+    match action {
+        SubjectAction::Read => GrantAction::Read,
+        _ => GrantAction::Write,
+    }
+}
+
+/// A writer that takes at most [`ARGUMENTS_CAP`] bytes and fails the write that would pass it, so a huge value
+/// is never copied whole (G3, backend L6).
+#[derive(Default)]
+struct Capped {
+    buf: Vec<u8>,
+    cut: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let room = ARGUMENTS_CAP.saturating_sub(self.buf.len());
+        if data.len() > room {
+            self.buf.extend_from_slice(&data[..room]);
+            self.cut = true;
+            return Err(std::io::Error::other("the arguments cap"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the rows into `out`; fails when the cap is passed.
+fn write_arguments(out: &mut Capped, arguments: &serde_json::Value) -> std::io::Result<()> {
+    match arguments {
+        serde_json::Value::Object(map) => {
+            for (index, (key, value)) in map.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b"\n")?;
+                }
+                serde_json::to_writer(&mut *out, key.as_str())?;
+                out.write_all(b": ")?;
+                serde_json::to_writer(&mut *out, value)?;
+            }
+        }
+        serde_json::Value::Null => {}
+        other => serde_json::to_writer(&mut *out, other)?,
+    }
+    Ok(())
+}
+
+/// The call's arguments, one top-level key per row, cut at [`ARGUMENTS_CAP`] bytes (TRD §3.4). A key is a JSON
+/// string and a value is compact JSON, so a newline, a quote or a colon in either shows as escaped text and
+/// cannot forge a row (G3, security L1). The flag says the text was cut.
+#[must_use]
+pub fn arguments_text(arguments: &serde_json::Value) -> (String, bool) {
+    let mut out = Capped::default();
+    // an error here is the cap, which `cut` records
+    let _ = write_arguments(&mut out, arguments);
+    let Capped { buf, cut } = out;
+    // the cut may fall inside a character: keep what is valid
+    let text = match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+    };
+    (text, cut)
+}
+
+/// The folder an ask's subject would cover, from its key: the key is the folder's path.
+fn subject_folder(subject: &llm_discovery_agent::Subject) -> Option<&Path> {
+    let key = subject.key();
+    (key.owner() == KEY_OWNER && key.kind() == KEY_DIR).then(|| Path::new(key.value()))
+}
+
+/// Why only "This call" is offered, in the rule's words, when the ask offers nothing wider and a folder of it
+/// cannot carry a wide grant (ID10). `None` when wider scopes are offered or the library gave no folder.
+#[must_use]
+pub fn only_once_why(request: &ApprovalRequest, ctx: &Ctx) -> Option<String> {
+    let detail = request.detail.as_ref()?;
+    let access = ctx.access.as_ref()?;
+    if detail
+        .scopes()
+        .iter()
+        .any(|s| matches!(s, GrantScope::Session | GrantScope::Always))
+    {
+        return None;
+    }
+    let sandbox = access.sandbox();
+    detail
+        .subjects()
+        .iter()
+        .filter_map(subject_folder)
+        .find_map(|folder| wide_grant_refusal(&sandbox, folder))
+        .map(|why| why.describe().to_owned())
+}
+
+/// Whether any subject of the ask comes from an untrusted source (Q-13, D80).
+#[must_use]
+pub fn tainted(request: &ApprovalRequest) -> bool {
+    request.detail.as_ref().is_some_and(|d| {
+        d.subjects()
+            .iter()
+            .any(llm_discovery_agent::Subject::untrusted)
+    })
+}
+
+/// The approval request as the pane's raw ask. A request with no detail is a string ask: the reason is the
+/// summary and "This call" is the only scope.
+fn ask_view(request: &ApprovalRequest, ctx: &Ctx) -> RawAskView {
+    let (arguments, over_cap) = arguments_text(&request.call.arguments);
+    let (summary, subjects, scopes, severity) = match &request.detail {
+        Some(detail) => (
+            detail.summary().to_owned(),
+            detail
+                .subjects()
+                .iter()
+                .map(|s| RawSubjectView {
+                    label: s.label().to_owned(),
+                    action: action_of(s.action()),
+                    covers: s.covers().map(str::to_owned),
+                    untrusted: s.untrusted().then(|| request.reason.clone()),
+                    truncated: s.truncated(),
+                    changed: s.changed(),
+                })
+                .collect(),
+            detail
+                .scopes()
+                .iter()
+                .copied()
+                .filter_map(scope_of)
+                .collect(),
+            detail.severity().map(|s| match s {
+                Severity::High => AskSeverity::High,
+                _ => AskSeverity::Normal,
+            }),
+        ),
+        None => (request.reason.clone(), Vec::new(), vec![Scope::Once], None),
+    };
+    // Only this call is always possible; an ask the library gave no scope for still offers it.
+    let scopes = if scopes.is_empty() {
+        vec![Scope::Once]
+    } else {
+        scopes
+    };
+    RawAskView {
+        id: request.approval_id.as_str().to_owned(),
+        call_id: request.call.id.clone(),
+        tool: request.call.name.clone(),
+        summary,
+        subjects,
+        scopes,
+        severity,
+        arguments,
+        over_cap,
+        only_once_why: only_once_why(request, ctx),
+        tainted: tainted(request),
+    }
+}
+
+/// How a call ended, from the library's exchange only (D345). A call that ran and returned output is `Ok`
+/// with its size: the pane's "the model read file text" notice (D294) counts those.
+#[must_use]
+pub fn outcome_of(exchange: &ToolExchange) -> RawToolOutcome {
+    if let Decision::Denied { reason, .. } = &exchange.decision {
+        return match reason {
+            DenyReason::RepeatDenied => RawToolOutcome::Denied(RawDeniedBy::Repeat),
+            DenyReason::ApprovalLimit => RawToolOutcome::Denied(RawDeniedBy::Limit),
+            DenyReason::Approver { message, .. } if message == copy::DENY_DECLINED => {
+                RawToolOutcome::Denied(RawDeniedBy::Declined)
+            }
+            DenyReason::Approver { message, .. } => {
+                RawToolOutcome::Denied(RawDeniedBy::Other(message.clone()))
+            }
+            DenyReason::Policy { message, .. } => RawToolOutcome::Blocked(message.clone()),
+            other => RawToolOutcome::Denied(RawDeniedBy::Other(other.to_string())),
+        };
+    }
+    match &exchange.result {
+        ToolResult::Output { output, .. } => RawToolOutcome::Ok {
+            bytes: match output {
+                ToolOutput::Text { text, .. } => text.len() as u64,
+                ToolOutput::Json { value, .. } => value.to_string().len() as u64,
+                _ => 0,
+            },
+        },
+        ToolResult::Error {
+            error: ToolError::Cancelled,
+            ..
+        } => RawToolOutcome::Stopped,
+        ToolResult::Error { error, .. } => RawToolOutcome::Error(error.to_string()),
+        _ => RawToolOutcome::Error("the call did not finish".to_owned()),
     }
 }
 
@@ -185,6 +470,8 @@ fn warning_note(warning: &Warning, ctx: &Ctx) -> Option<String> {
         Warning::ReplyTruncated { limit, .. } => {
             Some(format!("the reply was cut at {limit} bytes"))
         }
+        Warning::GrantScopeRefused { .. } => Some(NOTE_SCOPE_REFUSED.to_owned()),
+        Warning::GrantNotSaved { reason, .. } => Some(format!("not saved: {reason}")),
         _ => None,
     }
 }

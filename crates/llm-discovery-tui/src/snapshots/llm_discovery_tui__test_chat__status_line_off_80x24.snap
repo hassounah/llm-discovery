@@ -1,0 +1,28 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌Providers───────────────────┐┌llama3.2:latest · Ollama · http://1* generating…┐
+│  [x] TabbyAPI              ││You: hi                                         │
+│  [x] KoboldCpp             ││                                                │
+│  [x] LocalAI               ││                                                │
+│  [x] LiteLLM               ││                                                │
+│  [x] Xinference            ││                                                │
+│  [x] SGLang                ││                                                │
+│  [x] Text Generation Infere││                                                │
+│  [x] llama.cpp             ││                                                │
+└────────────────────────────┘│                                                │
+┌Targets─────────────────────┐│                                                │
+│(local)                     ││                                                │
+│                            ││                                                │
+└────────────────────────────┘│                                                │
+┌Mode────────────────────────┐│                                                │
+│Preset: Standard            ││                                                │
+│  [ ] Hints                 ││                                                │
+│  [ ] HostAlive             ││                                                │
+│  [x] PortSweep             ││┌Message───────────────────────────────────────┐│
+│  [x] Identify              │││>                                             ││
+│  [x] Enrich                ││└──────────────────────────────────────────────┘│
+└────────────────────────────┘└────────────────────file tools: off (--no-tools)┘
+Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit

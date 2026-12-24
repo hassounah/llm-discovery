@@ -14,7 +14,7 @@ const MAX_SUMMARY_BYTES: usize = 200;
 /// The most subjects in one detail.
 const MAX_SUBJECTS: usize = 8;
 /// The longest label or `covers` text, in bytes.
-const MAX_LABEL_BYTES: usize = 256;
+pub(crate) const MAX_LABEL_BYTES: usize = 256;
 /// The longest tool `source`, in bytes.
 const MAX_SOURCE_BYTES: usize = 64;
 /// The longest network host, in bytes.

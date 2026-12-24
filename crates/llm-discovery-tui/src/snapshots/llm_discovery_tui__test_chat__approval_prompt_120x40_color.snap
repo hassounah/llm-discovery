@@ -1,0 +1,44 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "render_with_styles(app, &colour(), w, h)"
+---
+{Cyan+bold|llm-discovery}  {DarkGray|done}
+┌Providers───────────────────┐┌{Cyan+bold|llama3.2:latest · Ollama · http://192.168.1.20:11434}───────────────────────{Yellow+bold|| generating…}┐
+│  [x] TabbyAPI              ││{Cyan+bold|You:} hi                                                                                 │
+│  [x] KoboldCpp             ││                                                                                        │
+│  [x] LocalAI               ││{Yellow+bold|tool: write_file "/home/u/src/app/notes.md" · waiting for you}                           │
+│  [x] LiteLLM               ││                                                                                        │
+│  [x] Xinference            ││                                                                                        │
+│  [x] SGLang                ││                                                                                        │
+│  [x] Text Generation Infere││                                                                                        │
+│  [x] llama.cpp             ││                                                                                        │
+│  [x] vLLM                  ││                                                                                        │
+│  [x] LM Studio             ││                                                                                        │
+│  [x] Ollama                ││                                                                                        │
+│  [x] OpenAI-compatible     ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││                                                                                        │
+│                            ││┌{Cyan+bold|Approval needed · write_file}──────────────────────────────────────────────────────────┐│
+└────────────────────────────┘││{Cyan+bold|The model wants to change your files}                                                  ││
+┌Targets─────────────────────┐││path:   /home/u/src/app/notes.md                                                      ││
+│(local)                     │││covers: /home/u/src/app and everything below it                                       ││
+│                            │││{DarkGray|arguments (from the model):}                                                           ││
+└────────────────────────────┘││  path: notes.md                                                                      ││
+┌Mode────────────────────────┐││  mode: overwrite                                                                     ││
+│Preset: Standard            │││  content: # Notes                                                                    ││
+│  [ ] Hints                 │││    - item one                                                                        ││
+│  [ ] HostAlive             │││    - item two                                                                        ││
+│  [x] PortSweep             │││[o/Enter] This call  [t] Rest of this turn  [s] This session  [a] Always (saved)      ││
+│  [x] Identify              │││[n/Esc] Deny  [x] Deny and stop  [v] Details                                          ││
+│  [x] Enrich                ││└──────────────────────────────────────────────────────────────────────────────────────┘│
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────┘
+{DarkGray|o approve · n deny · x deny and stop · v details · Alt-H help}

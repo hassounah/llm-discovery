@@ -11,6 +11,8 @@ mod chat;
 mod cli;
 mod clipboard;
 mod clock;
+#[cfg(feature = "chat")]
+mod config;
 mod event_loop;
 mod forwarder;
 mod groups;
@@ -29,6 +31,8 @@ mod test_chat;
 mod test_render;
 #[cfg(test)]
 mod test_results;
+#[cfg(test)]
+mod test_support;
 mod ui;
 mod view;
 
@@ -36,6 +40,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write, stdout};
 use std::process::ExitCode;
+#[cfg(feature = "chat")]
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{CommandFactory, Parser, error::ErrorKind};
@@ -44,6 +50,8 @@ use crossterm::terminal::size;
 use llm_discovery::Providers;
 
 use crate::app::App;
+#[cfg(feature = "chat")]
+use crate::chat::tools::{CliDirs, HubInput, ToolsHub};
 use crate::cli::Cli;
 use crate::clock::SystemClock;
 use crate::event_loop::Starter;
@@ -100,15 +108,46 @@ where
         .collect()
 }
 
-/// The hooks with the chat agent behind them: `--insecure`, `--ca-file` and `--context-length` reach it,
-/// nothing else does.
+/// Whether any `--allow-dir` flag was given.
+fn has_allow_flags(cli: &Cli) -> bool {
+    !cli.allow_dirs.is_empty() || !cli.allow_dirs_read_only.is_empty()
+}
+
+/// Checks the allow flags (D338) before anything starts: a folder that is missing, is a file or cannot be
+/// allowed whole is a usage error, so a headless run refuses it too.
 #[cfg(feature = "chat")]
-fn with_chat_backend(hooks: Session<SystemClock>, cli: &Cli) -> Session<SystemClock> {
-    hooks.with_chat(Box::new(chat::agent_backend::AgentBackend::new(
-        cli.insecure,
-        cli.ca_file.clone(),
-        cli.context_length,
-    )))
+fn check_allow_flags(cli: &Cli) -> Result<CliDirs, String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    chat::tools::validate_flags(&cwd, &cli.allow_dirs, &cli.allow_dirs_read_only)
+}
+
+/// The one file-tools hub of this process (D275), or `None` with `--no-tools` or when no folder can anchor it.
+#[cfg(feature = "chat")]
+fn build_tools(cli: &Cli, dirs: CliDirs) -> Option<Arc<ToolsHub>> {
+    if cli.no_tools {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    ToolsHub::build(HubInput::from_env(cwd, dirs))
+}
+
+/// The hooks with the chat agent behind them: `--insecure`, `--ca-file`, `--context-length` and the file-tools
+/// hub reach it, nothing else does.
+#[cfg(feature = "chat")]
+fn with_chat_backend(
+    hooks: Session<SystemClock>,
+    cli: &Cli,
+    tools: Option<Arc<ToolsHub>>,
+) -> Session<SystemClock> {
+    hooks.with_chat(Box::new(
+        chat::agent_backend::AgentBackend::new(
+            cli.insecure,
+            cli.ca_file.clone(),
+            cli.context_length,
+            tools,
+        )
+        .with_no_tools_flag(cli.no_tools),
+    ))
 }
 
 /// Without the `chat` feature the hooks keep their `DisabledBackend`.
@@ -127,8 +166,27 @@ async fn main() -> anyhow::Result<ExitCode> {
         clear_cache()?;
         return Ok(ExitCode::SUCCESS);
     }
+    // The allow flags are checked before the headless branch, so a bad folder exits 2 there too (HL01).
+    #[cfg(feature = "chat")]
+    let dirs = match check_allow_flags(&cli) {
+        Ok(dirs) => dirs,
+        Err(message) => Cli::command()
+            .error(ErrorKind::ValueValidation, message)
+            .exit(),
+    };
+    let headless = !stdout().is_terminal() || cli.json.is_some();
+    // The flags mean nothing without a chat: say so once and go on (PU-H3).
+    if has_allow_flags(&cli) && (headless || cfg!(not(feature = "chat"))) {
+        eprintln!("{}", chat::copy::HEADLESS_ALLOW_DIR);
+    }
+    #[cfg(feature = "chat")]
+    if headless {
+        for note in &dirs.merged {
+            eprintln!("{note}");
+        }
+    }
     let vars = utf8_vars(std::env::vars_os());
-    if !stdout().is_terminal() || cli.json.is_some() {
+    if headless {
         let code = headless::run(&cli, &vars).await;
         return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
     }
@@ -161,6 +219,9 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     let mut starter: Box<Starter<'_>> =
         Box::new(|app, tx, generation| session::start_scan(app, &cli, tx, generation));
+    #[cfg(feature = "chat")]
+    let mut hooks = with_chat_backend(Session::new(clock), &cli, build_tools(&cli, dirs));
+    #[cfg(not(feature = "chat"))]
     let mut hooks = with_chat_backend(Session::new(clock), &cli);
     let result = event_loop::run_with(
         guard.terminal(),

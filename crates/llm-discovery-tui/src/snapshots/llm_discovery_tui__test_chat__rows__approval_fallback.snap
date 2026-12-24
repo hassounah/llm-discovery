@@ -1,0 +1,7 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "rows.join(\"\\n\")"
+---
+The model wants to change your files
+path:   d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/
+[v] Details  [n] Deny

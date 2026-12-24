@@ -5,10 +5,15 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use super::ask::{
+    AskAnswer, AskId, AskSeverity, AskView, OffReason, Scope, ToolOutcome, ToolsState,
+};
+use super::copy;
 use super::keys::{self, Line};
 use super::task::{ChatEnvelope, ChatMsg, SafeText, Stop, Usage};
 use crate::input::TextInput;
 use crate::keymap::Action;
+use crate::ui::approval::{MIN_ROWS, args_fit, budget, confirm_fits, subjects_fit};
 
 /// The transcript is capped at this many bytes of rendered text.
 pub const TRANSCRIPT_CAP: usize = 1024 * 1024;
@@ -25,6 +30,9 @@ pub const DEFAULT_PAGE: usize = 10;
 pub const FLASH_CLOSE: &str = "Ctrl-D to close";
 /// The question Alt-X and `/new` ask.
 pub const CONFIRM_NEW: &str = "Clear this conversation? y/n";
+/// How long with no key, paste, focus or resize event before the approve keys act (D320, D358).
+pub const ARM_AFTER: Duration = Duration::from_secs(1);
+
 /// The flash when there is nothing to send again.
 pub const FLASH_NO_RETRY: &str = "nothing to retry";
 /// The flash when a message is sent while a reply is running.
@@ -43,6 +51,34 @@ pub enum Entry {
     Note(SafeText),
     /// The turn failed or could not start. Drawn as an error.
     Error(SafeText),
+    /// A tool call, from its start to its outcome.
+    Tool(ToolLine),
+}
+
+/// One tool call in the transcript (D298, D322).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLine {
+    /// The call's id, to match its later events.
+    pub call_id: SafeText,
+    /// The tool's name.
+    pub tool: SafeText,
+    /// The `path` argument, as model text, drawn in quotes (S-L3).
+    pub target: Option<SafeText>,
+    /// The library's subject label, drawn unquoted instead of `target` once an ask names it.
+    pub label: Option<SafeText>,
+    /// An ask for this call is waiting for the user.
+    pub waiting: bool,
+    /// The tool reported progress while it ran.
+    pub progress: bool,
+    /// How the call ended, or `None` while it is open.
+    pub outcome: Option<ToolOutcome>,
+}
+
+impl ToolLine {
+    fn len(&self) -> usize {
+        let opt = |t: &Option<SafeText>| t.as_ref().map_or(0, SafeText::len);
+        self.call_id.len() + self.tool.len() + opt(&self.target) + opt(&self.label)
+    }
 }
 
 impl Entry {
@@ -53,7 +89,46 @@ impl Entry {
             | Self::Reasoning(t)
             | Self::Note(t)
             | Self::Error(t) => t.len(),
+            Self::Tool(line) => line.len(),
         }
+    }
+}
+
+/// The approval prompt that is open (D320, D358). The draft and the transcript are untouched while it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskPrompt {
+    /// What the library asked, made safe to draw.
+    pub view: AskView,
+    /// The last key, paste, focus or resize event, or the open. The approve keys act 1 s after it.
+    quiet_since: Instant,
+    /// When the prompt was first drawn. The quiet period counts from there, never from the open: a key typed
+    /// while nothing was on screen arms nothing (ID23, S27b).
+    drawn_at: Cell<Option<Instant>>,
+    /// The Always confirm is showing.
+    confirm: bool,
+    /// `v` was pressed for this ask: the cut-arguments gate stays open from then on (D359).
+    viewer_opened: bool,
+}
+
+impl AskPrompt {
+    /// Whether the prompt has been drawn and the quiet period is over at `now`.
+    #[must_use]
+    pub fn armed(&self, now: Instant) -> bool {
+        self.drawn_at.get().is_some_and(|drawn| {
+            now.saturating_duration_since(drawn.max(self.quiet_since)) >= ARM_AFTER
+        })
+    }
+
+    /// Whether the Always confirm is showing.
+    #[must_use]
+    pub fn confirming(&self) -> bool {
+        self.confirm
+    }
+
+    /// Whether the viewer was opened for this ask.
+    #[must_use]
+    pub fn viewer_opened(&self) -> bool {
+        self.viewer_opened
     }
 }
 
@@ -90,11 +165,17 @@ pub enum Outcome {
     },
     /// Open the help modal.
     Help,
+    /// Open the allowed folders (`/dirs`, Alt-W).
+    Dirs,
     /// The conversation was cleared. When `cancel` is set, stop the running turn.
     Cleared {
         /// Whether a running turn must be stopped.
         cancel: bool,
     },
+    /// The ask was answered: the answer waits in [`ChatState::take_ask_answer`].
+    Answer,
+    /// Open the details viewer for the ask.
+    Details,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +222,35 @@ pub struct ChatState {
     flash: Option<(String, Instant)>,
     usage: Option<Usage>,
     notice: Option<SafeText>,
+    /// The prompt that is open, if any.
+    ask: Option<AskPrompt>,
+    /// The answer to the ask, waiting for the loop.
+    ask_answer: Option<(AskId, AskAnswer)>,
+    /// Whether the prompt was armed just before the key event being handled (the event itself restarts
+    /// the period, so the answer keys must see the state from before it).
+    ask_was_armed: bool,
+    /// At the last draw: the inner width of the prompt and the inner height of the chat pane. The cut gate
+    /// counts wrapped rows at this width, against half this height.
+    pane: Cell<(u16, u16)>,
+    /// At the last draw: the rows that were free for the prompt. Below [`MIN_ROWS`] only the fallback fits,
+    /// and approving then goes through the viewer (D339).
+    room: Cell<u16>,
+    /// The key being handled came from the details viewer, which shows the Always question whole (ID12).
+    viewing: bool,
+    /// At the last draw: the pane could show the prompt. False while the too-small screen is up, when only the
+    /// deny keys work (ID23).
+    visible: Cell<bool>,
+    /// The last render built the prompt; set by the render, taken by `note_frame_shown`.
+    rendered: Cell<bool>,
+    /// The viewer has had the last row of the Always question on screen since it opened or the pane changed
+    /// (ID23, S28b). The viewer scrolls, so `y` there needs it.
+    confirm_seen: Cell<bool>,
+    /// The viewer is shorter than the Always question, so scrolling can never show it whole.
+    confirm_too_tall: Cell<bool>,
+    /// Why saved folders cannot change this run, when the store is read-only (D331).
+    store_read_only: Option<String>,
+    /// Whether the file tools are on for this chat, and with how many folders: the status line says it.
+    tools: ToolsState,
 }
 
 impl Default for ChatState {
@@ -177,6 +287,414 @@ impl ChatState {
             flash: None,
             usage: None,
             notice: None,
+            ask: None,
+            ask_answer: None,
+            ask_was_armed: false,
+            pane: Cell::new((76, 20)),
+            room: Cell::new(20),
+            viewing: false,
+            visible: Cell::new(true),
+            rendered: Cell::new(false),
+            confirm_seen: Cell::new(false),
+            confirm_too_tall: Cell::new(false),
+            store_read_only: None,
+            tools: ToolsState::Off(OffReason::NoBackend),
+        }
+    }
+
+    /// Sets whether the file tools are on for this chat (the loop asks the backend when the chat opens and when
+    /// the folders change).
+    pub fn set_tools_state(&mut self, state: ToolsState) {
+        self.tools = state;
+    }
+
+    /// Whether the file tools are on for this chat.
+    #[must_use]
+    pub fn tools_state(&self) -> &ToolsState {
+        &self.tools
+    }
+
+    // --- The approval prompt ---
+
+    /// The answer to the ask, once.
+    pub fn take_ask_answer(&mut self) -> Option<(AskId, AskAnswer)> {
+        self.ask_answer.take()
+    }
+
+    /// The prompt that is open.
+    #[must_use]
+    pub fn ask(&self) -> Option<&AskPrompt> {
+        self.ask.as_ref()
+    }
+
+    /// Whether a prompt is open.
+    #[must_use]
+    pub fn ask_open(&self) -> bool {
+        self.ask.is_some()
+    }
+
+    /// Whether the approve keys would act at `now`: the quiet period is over and the cut gate is open.
+    #[must_use]
+    pub fn ask_ready(&self, now: Instant) -> bool {
+        self.ask
+            .as_ref()
+            .is_some_and(|p| p.armed(now) && !self.gated(p))
+    }
+
+    /// A key event of any kind (press, release, repeat, bound or not) arrived: remember whether the prompt
+    /// was armed, then restart the quiet period (D358, PS-M7).
+    pub fn note_key_event(&mut self, now: Instant) {
+        if let Some(prompt) = &mut self.ask {
+            self.ask_was_armed = prompt.armed(now);
+            prompt.quiet_since = now;
+        }
+    }
+
+    /// A paste, a focus change or a resize arrived: restart the quiet period. Nothing is answered.
+    pub fn restart_quiet(&mut self, now: Instant) {
+        if let Some(prompt) = &mut self.ask {
+            prompt.quiet_since = now;
+        }
+    }
+
+    /// The view tells the state how big the pane is, so the cut gate counts wrapped rows at its width:
+    /// the prompt's inner width, the pane's inner height, and the rows free for the prompt.
+    pub fn set_pane(&self, width: u16, height: u16, room: u16) {
+        if self.pane.get() != (width, height) || self.room.get() != room {
+            // what the viewer showed was for another size
+            self.confirm_seen.set(false);
+        }
+        self.pane.set((width, height));
+        self.room.set(room);
+        self.visible.set(true);
+    }
+
+    /// The too-small screen is up: the prompt is not on screen, so nothing but the deny keys works until it is
+    /// drawn again (ID23).
+    pub fn note_hidden(&self) {
+        self.set_pane(0, 0, 0);
+        self.visible.set(false);
+        self.rendered.set(false);
+    }
+
+    /// The render built the prompt this frame. It counts as drawn only once the frame reached the terminal:
+    /// the loop calls [`ChatState::note_frame_shown`] after `draw` returned Ok.
+    pub fn note_prompt_rendered(&self) {
+        self.rendered.set(true);
+    }
+
+    /// The frame reached the terminal at `now`: a prompt built in it was drawn (ID23, S27b).
+    pub fn note_frame_shown(&self, now: Instant) {
+        if self.rendered.replace(false) {
+            self.note_drawn(now);
+        }
+    }
+
+    /// The prompt was drawn at `now`. The first draw starts its quiet period (ID23, S27b).
+    pub fn note_drawn(&self, now: Instant) {
+        if let Some(prompt) = &self.ask
+            && prompt.drawn_at.get().is_none()
+        {
+            prompt.drawn_at.set(Some(now));
+        }
+    }
+
+    /// The viewer was drawn, and `seen_end` says the last row of the Always question was on screen.
+    pub fn note_viewer_drawn(&self, seen_end: bool, too_tall: bool) {
+        // from the current frame only: a question seen once and scrolled away is not seen (ID33)
+        self.confirm_seen.set(seen_end);
+        self.confirm_too_tall.set(too_tall);
+    }
+
+    /// The rows the prompt gets at the last draw, borders included (the render's own number).
+    fn budget(&self) -> u16 {
+        budget(self.pane.get().1, self.room.get())
+    }
+
+    /// Only the fallback fits at the last draw.
+    fn fallback(&self) -> bool {
+        self.room.get() < MIN_ROWS
+    }
+
+    /// Whether the Always question fits the prompt whole at the last draw (ID12). The same function the
+    /// render uses, so the question is never accepted on the prompt with a row of it cut.
+    fn confirm_fits(&self, prompt: &AskPrompt) -> bool {
+        confirm_fits(
+            &prompt.view,
+            self.store_read_only.as_deref(),
+            self.pane.get().0,
+            self.budget(),
+        )
+    }
+
+    /// A key from the details viewer: the same state machine as the prompt's, except that the Always question
+    /// is whole there (ID12).
+    pub fn apply_in_viewer(&mut self, action: Action, now: Instant) -> Outcome {
+        self.viewing = true;
+        let outcome = self.apply(action, now);
+        self.viewing = false;
+        outcome
+    }
+
+    /// The viewer closed: an Always question that is open and would not fit the prompt is cancelled, because
+    /// the prompt would have to show it cut.
+    pub fn leave_viewer(&mut self) {
+        if self.confirm_cut() {
+            self.ask_confirm(false);
+        }
+    }
+
+    /// Whether the Always question is open and the prompt cannot show it whole at the last draw (ID12): it
+    /// can only be read and answered in the viewer.
+    #[must_use]
+    pub fn confirm_cut(&self) -> bool {
+        self.ask
+            .as_ref()
+            .is_some_and(|p| p.confirm && !self.confirm_fits(p))
+    }
+
+    /// Whether the quiet period of the open prompt started less than `ARM_AFTER` plus a tick ago: the
+    /// title says "keys ready in 1 s" until then, so the loop keeps redrawing for that long.
+    #[must_use]
+    pub fn ask_arming(&self, now: Instant) -> bool {
+        self.ask.as_ref().is_some_and(|p| {
+            // not drawn yet: the title is not on screen, and the next draw starts the period
+            p.drawn_at.get().is_none_or(|drawn| {
+                now.saturating_duration_since(drawn.max(p.quiet_since))
+                    < ARM_AFTER + Duration::from_millis(500)
+            })
+        })
+    }
+
+    /// Sets why saved folders cannot change this run, or `None` when they can.
+    pub fn set_store_read_only(&mut self, why: Option<&str>) {
+        self.store_read_only = why.map(str::to_owned);
+    }
+
+    /// Why saved folders cannot change this run, when the store is read-only.
+    #[must_use]
+    pub fn store_read_only(&self) -> Option<&str> {
+        self.store_read_only.as_deref()
+    }
+
+    /// Whether the cut-arguments gate holds the approve keys: the arguments do not fit and the severity is
+    /// high or unknown, and the viewer was not opened for this ask (D329, D359).
+    fn gated(&self, prompt: &AskPrompt) -> bool {
+        // Nothing is on screen (the too-small screen): only the deny keys work, even after `v` (ID23).
+        if !self.visible.get() {
+            return true;
+        }
+        if prompt.viewer_opened {
+            return false;
+        }
+        // The fallback shows no approve buttons: approving goes through the viewer, whatever the severity.
+        if self.fallback() || prompt.view.over_cap {
+            return true;
+        }
+        let (width, _) = self.pane.get();
+        if matches!(prompt.view.severity, Some(AskSeverity::Normal)) {
+            // never gated by its arguments, but its folder must be on screen whole (M4)
+            return !subjects_fit(&prompt.view, width, self.budget());
+        }
+        !args_fit(&prompt.view, width, self.budget())
+    }
+
+    /// Closes the prompt and marks every open tool line stopped. The one place that does it, for stop,
+    /// `x`, close, clear, retry, a generation bump, `Done` and `Error` (D322).
+    pub fn finalise_open(&mut self) {
+        self.ask = None;
+        self.ask_answer = None;
+        for entry in &mut self.entries {
+            if let Entry::Tool(line) = entry
+                && line.outcome.is_none()
+            {
+                line.outcome = Some(ToolOutcome::Stopped);
+                line.waiting = false;
+            }
+        }
+    }
+
+    fn answer(&mut self, answer: AskAnswer, now: Instant) -> Outcome {
+        let Some(prompt) = self.ask.take() else {
+            return Outcome::None;
+        };
+        match answer {
+            AskAnswer::Deny => self.set_flash(copy::FLASH_DENIED_STOP, now),
+            // the reply is already stopped: the flash must not tell the user to press `x` again (UX M5)
+            AskAnswer::DenyAndStop => self.set_flash(copy::FLASH_DENY_STOPPED, now),
+            AskAnswer::Scope(_) => {}
+        }
+        if answer == AskAnswer::DenyAndStop {
+            // The loop ends the run; the state stops it too, so no event of this turn lands after.
+            self.halt(Some(copy::NOTE_DENY_STOPPED));
+        }
+        // The question is answered: the tool line no longer says it waits for the user (it ran or was refused,
+        // and `ToolFinished` says which).
+        if let Some(line) = self.tool_line_mut(&prompt.view.call_id) {
+            line.waiting = false;
+        }
+        self.ask_answer = Some((prompt.view.id, answer));
+        Outcome::Answer
+    }
+
+    /// Whether `scope` can be chosen now: offered, the quiet period over, the gate open.
+    fn approve(&mut self, scope: Scope, now: Instant) -> Outcome {
+        let ok = self
+            .ask
+            .as_ref()
+            .is_some_and(|p| self.ask_was_armed && p.view.offers(scope) && !self.gated(p));
+        if ok {
+            self.answer(AskAnswer::Scope(scope), now)
+        } else {
+            self.flash_if_gated(scope, now);
+            Outcome::None
+        }
+    }
+
+    /// An approve key was refused. When the only reason is the closed gate (armed, offered, gated), says so, so
+    /// the key is not silently ignored (G3, UX H1). The same predicates as `approve` decide.
+    fn flash_if_gated(&mut self, scope: Scope, now: Instant) {
+        let refused_by_gate = self
+            .ask
+            .as_ref()
+            .is_some_and(|p| self.ask_was_armed && p.view.offers(scope) && self.gated(p));
+        if refused_by_gate {
+            self.set_flash(copy::FLASH_READ_FIRST, now);
+        }
+    }
+
+    /// Whether the cut-arguments gate holds the approve keys of the open prompt (the footer reads it).
+    #[must_use]
+    pub fn ask_gated(&self) -> bool {
+        self.ask.as_ref().is_some_and(|p| self.gated(p))
+    }
+
+    /// A key while a prompt is open. `None` means the key is not the prompt's and goes on as usual (chords
+    /// like Alt-H, Alt-A and Ctrl-D keep their meaning).
+    fn apply_ask(&mut self, action: Action, now: Instant) -> Option<Outcome> {
+        let confirming = self.ask.as_ref().is_some_and(|p| p.confirm);
+        let edit_key = matches!(
+            action,
+            Action::Backspace
+                | Action::Delete
+                | Action::CursorLeft
+                | Action::CursorRight
+                | Action::CursorHome
+                | Action::CursorEnd
+        );
+        match action {
+            Action::PageUp => {
+                self.scroll_up(self.page.get());
+                return Some(Outcome::None);
+            }
+            Action::PageDown => {
+                self.scroll_down(self.page.get());
+                return Some(Outcome::None);
+            }
+            Action::End => {
+                self.scroll.set(0);
+                self.follow = true;
+                self.new_below = false;
+                return Some(Outcome::None);
+            }
+            Action::Insert('x' | 'X') => return Some(self.answer(AskAnswer::DenyAndStop, now)),
+            _ => {}
+        }
+        if confirming {
+            // The question is accepted only when it is on screen whole: on the prompt when it fits, or in the
+            // viewer (ID12).
+            // In the viewer it scrolls: the question counts as seen once its last row was on screen (S28b).
+            let whole = self.visible.get()
+                && if self.viewing {
+                    self.confirm_seen.get()
+                } else {
+                    self.ask.as_ref().is_some_and(|p| self.confirm_fits(p))
+                };
+            return match action {
+                Action::Insert('y' | 'Y') if self.ask_was_armed && whole => {
+                    self.ask_confirm(false);
+                    Some(self.answer(AskAnswer::Scope(Scope::Always), now))
+                }
+                // The prompt shows it cut (a resize since it opened): `v` reads it whole, in the viewer.
+                Action::Insert('v' | 'V') if !whole => {
+                    if let Some(prompt) = &mut self.ask {
+                        prompt.viewer_opened = true;
+                    }
+                    Some(Outcome::Details)
+                }
+                // `y` too early, or with the question cut: nothing happens, and nothing is accepted.
+                Action::Insert('y' | 'Y') => {
+                    // a viewer shorter than the question can never show it whole: say what to do
+                    if self.viewing && self.confirm_too_tall.get() {
+                        self.set_flash(copy::FLASH_TOO_TALL, now);
+                    }
+                    Some(Outcome::None)
+                }
+                // Any other key goes back to the prompt: Esc and Enter included, never a deny.
+                Action::Insert(_) | Action::ChatStop | Action::ChatSend => {
+                    self.ask_confirm(false);
+                    Some(Outcome::None)
+                }
+                _ if edit_key => {
+                    self.ask_confirm(false);
+                    Some(Outcome::None)
+                }
+                _ => None,
+            };
+        }
+        match action {
+            Action::ChatStop | Action::Insert('n' | 'N') => Some(self.answer(AskAnswer::Deny, now)),
+            Action::ChatSend | Action::Insert('o' | 'O') => Some(self.approve(Scope::Once, now)),
+            Action::Insert('t' | 'T') => Some(self.approve(Scope::Turn, now)),
+            Action::Insert('s' | 'S') => Some(self.approve(Scope::Session, now)),
+            Action::Insert('a' | 'A') => {
+                let open = self.ask.as_ref().is_some_and(|p| {
+                    self.ask_was_armed && p.view.offers(Scope::Always) && !self.gated(p)
+                });
+                if !open {
+                    self.flash_if_gated(Scope::Always, now);
+                    return Some(Outcome::None);
+                }
+                self.ask_confirm(true);
+                // The question that does not fit the prompt opens in the viewer, which shows it whole
+                // (ID12, D339). Only `v` opens the cut-arguments gate, never this (M6).
+                let fits = self.viewing || self.ask.as_ref().is_some_and(|p| self.confirm_fits(p));
+                Some(if fits {
+                    Outcome::None
+                } else {
+                    Outcome::Details
+                })
+            }
+            Action::Insert('v' | 'V') => {
+                if let Some(prompt) = &mut self.ask {
+                    prompt.viewer_opened = true;
+                }
+                Some(Outcome::Details)
+            }
+            Action::Insert(_) => {
+                self.set_flash(copy::ASK_KEY_HINT, now);
+                Some(Outcome::None)
+            }
+            _ if edit_key => Some(Outcome::None),
+            _ => None,
+        }
+    }
+
+    fn ask_confirm(&mut self, on: bool) {
+        if let Some(prompt) = &mut self.ask {
+            prompt.confirm = on;
+        }
+        // a question that opens has not been read yet
+        self.confirm_seen.set(false);
+    }
+
+    /// Pasted text, already made single-line. Dropped while a prompt or a question is open.
+    pub fn paste(&mut self, text: &str) {
+        if self.ask.is_some() || self.confirm_new {
+            return;
+        }
+        for c in text.chars() {
+            self.input.apply(Action::Insert(c));
         }
     }
 
@@ -186,6 +704,17 @@ impl ChatState {
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// Whether a tool returned text to the model since the last message the user sent: a write asked now
+    /// may be steered by that text, so its prompt says so (D294).
+    #[must_use]
+    pub fn read_text_this_turn(&self) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|e| !matches!(e, Entry::User(_)))
+            .any(|e| matches!(e, Entry::Tool(line) if matches!(line.outcome, Some(ToolOutcome::Ok { .. }))))
     }
 
     /// The last message sent: what retry runs again.
@@ -343,8 +872,26 @@ impl ChatState {
 
     /// Takes an action in chat mode.
     pub fn apply(&mut self, action: Action, now: Instant) -> Outcome {
+        // The deny keys stay live over a "/new" question: they answer the prompt, and the question is dropped.
+        if self.confirm_new
+            && self.ask.is_some()
+            && matches!(
+                action,
+                Action::Insert('x' | 'X' | 'n' | 'N') | Action::ChatStop
+            )
+        {
+            self.confirm_new = false;
+            if let Some(outcome) = self.apply_ask(action, now) {
+                return outcome;
+            }
+        }
         if self.confirm_new {
             return self.answer_new(action, now);
+        }
+        if self.ask.is_some()
+            && let Some(outcome) = self.apply_ask(action, now)
+        {
+            return outcome;
         }
         match action {
             Action::Insert(_)
@@ -375,7 +922,10 @@ impl ChatState {
                     }
                     Outcome::Close { cancel }
                 } else {
-                    self.input.apply(Action::Delete);
+                    // With a prompt open the draft is not touched: the key is not the draft's (D320)
+                    if self.ask.is_none() {
+                        self.input.apply(Action::Delete);
+                    }
                     Outcome::None
                 }
             }
@@ -389,6 +939,7 @@ impl ChatState {
                 Outcome::None
             }
             Action::ChatHelp => Outcome::Help,
+            Action::ChatDirs => Outcome::Dirs,
             Action::PageUp => {
                 self.scroll_up(self.page.get());
                 Outcome::None
@@ -419,6 +970,7 @@ impl ChatState {
                 if cancel {
                     self.halt(None);
                 }
+                self.finalise_open();
                 self.entries.clear();
                 self.last_user = None;
                 self.previous_user = None;
@@ -490,6 +1042,7 @@ impl ChatState {
     }
 
     fn begin(&mut self, now: Instant, cancel_previous: bool) -> Outcome {
+        self.finalise_open();
         self.generation += 1;
         self.streaming = true;
         self.started = Some(now);
@@ -611,7 +1164,82 @@ impl ChatState {
                 self.push_entry(Entry::Error(SafeText::line(&note)));
                 true
             }
+            ChatMsg::ToolStarted {
+                call_id,
+                tool,
+                target,
+            } => {
+                self.flush();
+                self.push_entry(Entry::Tool(ToolLine {
+                    call_id,
+                    tool,
+                    target,
+                    label: None,
+                    waiting: false,
+                    progress: false,
+                    outcome: None,
+                }));
+                true
+            }
+            ChatMsg::Ask(view) => {
+                self.flush();
+                if let Some(line) = self.tool_line_mut(&view.call_id) {
+                    line.label = view.subjects.first().map(|s| s.label.clone());
+                    line.waiting = true;
+                }
+                // A replacement prompt starts its own quiet period at the open (SD-L6), and nothing typed
+                // before it counts as "armed". A "/new" question that was open is dropped: the prompt is the
+                // question now.
+                self.ask_was_armed = false;
+                self.confirm_new = false;
+                self.confirm_seen.set(false);
+                self.ask = Some(AskPrompt {
+                    view,
+                    quiet_since: now,
+                    drawn_at: Cell::new(None),
+                    confirm: false,
+                    viewer_opened: false,
+                });
+                true
+            }
+            ChatMsg::ToolFinished { call_id, outcome } => {
+                let closes = self.ask.as_ref().is_some_and(|p| p.view.call_id == call_id);
+                if closes {
+                    self.ask = None;
+                }
+                let found = match self.tool_line_mut(&call_id) {
+                    // the first outcome stands: a repeat (a late duplicate) changes nothing
+                    Some(line) if line.outcome.is_none() => {
+                        line.outcome = Some(outcome);
+                        line.waiting = false;
+                        true
+                    }
+                    Some(_) | None => false,
+                };
+                found || closes
+            }
+            ChatMsg::ToolProgress { call_id, .. } => match self.tool_line_mut(&call_id) {
+                Some(line) if line.outcome.is_none() && !line.progress => {
+                    line.progress = true;
+                    true
+                }
+                _ => false,
+            },
+            ChatMsg::ToolkitNote(note) | ChatMsg::GrantNote(note) => {
+                self.flush();
+                self.push_entry(Entry::Note(note));
+                true
+            }
         }
+    }
+
+    /// The newest tool line with this call id. A late or unknown id finds none, and the caller does
+    /// nothing (D322).
+    fn tool_line_mut(&mut self, call_id: &SafeText) -> Option<&mut ToolLine> {
+        self.entries.iter_mut().rev().find_map(|entry| match entry {
+            Entry::Tool(line) if line.call_id == *call_id => Some(line),
+            _ => None,
+        })
     }
 
     fn coalesce(&mut self, kind: Kind, text: SafeText) -> bool {
@@ -676,8 +1304,10 @@ impl ChatState {
             for gone in self.entries.drain(from..) {
                 self.bytes = self.bytes.saturating_sub(gone.len());
                 // A note the step itself raised ("no reply yet; trying again") says why it starts over:
-                // the user keeps it.
-                if matches!(gone, Entry::Note(_)) {
+                // the user keeps it. So does a tool line, including one of this step (D298 names the earlier
+                // steps; a line of the step being reset is kept too, because the call has run or is running
+                // and the user must still see what it did, ID21).
+                if matches!(gone, Entry::Note(_) | Entry::Tool(_)) {
                     notes.push(gone);
                 }
             }
@@ -690,6 +1320,7 @@ impl ChatState {
     /// The reply ended.
     fn finish_turn(&mut self) {
         self.streaming = false;
+        self.finalise_open();
     }
 
     /// The reply was cut short: what was said so far stays on screen, because the user saw it.
@@ -707,6 +1338,7 @@ impl ChatState {
         self.pending = None;
         self.streaming = false;
         self.generation += 1;
+        self.finalise_open();
     }
 
     fn push_entry(&mut self, entry: Entry) {
@@ -737,6 +1369,8 @@ impl ChatState {
                 | Entry::Error(t) => {
                     t.trim_front(TRANSCRIPT_CAP);
                 }
+                // A tool line is small and never trimmed in place.
+                Entry::Tool(_) => {}
             }
             self.bytes = self.bytes.saturating_sub(before - last.len());
             self.trimmed = true;
@@ -916,6 +1550,7 @@ mod tests {
                 Entry::Reasoning(_) => "reasoning",
                 Entry::Note(_) => "note",
                 Entry::Error(_) => "error",
+                Entry::Tool(_) => "tool",
             })
             .collect();
         assert_eq!(kinds, ["user", "reasoning", "assistant", "reasoning"]);
