@@ -10,6 +10,12 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/hassounah/llm-discovery/compare/v0.1.6...v0.1.7) - 2026-12-24
+
+### Added
+
+- *(tui)* File tools in the chat, with approvals, allowed folders and /dirs ([#43](https://github.com/hassounah/llm-discovery/pull/43))
+
 ## [0.1.6](https://github.com/hassounah/llm-discovery/compare/v0.1.4...v0.1.6) - 2026-12-21
 
 ### Fixed
