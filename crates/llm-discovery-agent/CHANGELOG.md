@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-v0.1.3...llm-discovery-agent-v0.1.4) - 2026-12-24
+
+### Added
+
+- *(agent)* Toolkits, approval grants and the fs toolkit ([#41](https://github.com/hassounah/llm-discovery/pull/41))
+- *(tui)* File tools in the chat, with approvals, allowed folders and /dirs ([#43](https://github.com/hassounah/llm-discovery/pull/43))
+
 ## [0.1.3](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-v0.1.1...llm-discovery-agent-v0.1.3) - 2026-12-21
 
 ### Added
