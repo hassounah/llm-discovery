@@ -1,0 +1,62 @@
+---
+source: crates/llm-discovery/src/pipeline/enrich/tests.rs
+expression: text
+---
+_negative/grafana: no models
+_negative/hostile-strings: good:latest []
+_negative/impostor-401: no models
+_negative/jupyter: not identified
+_negative/nginx-default: not identified
+koboldcpp/auth-ok: koboldcpp/llama-3.1-8b [Embedding]
+koboldcpp/auth-required: no models
+koboldcpp/default: koboldcpp/mistral-7b-instruct [Vision]
+koboldcpp/trap-ollama-emulation-api-version: koboldcpp/mistral-7b-instruct []
+litellm/auth-ok: embed-small [Embedding]
+litellm/auth-required: no models
+litellm/default: gpt-4o [Tools, Vision]
+litellm/default: local-llama []
+llama_cpp/auth-ok: llama-3.2-1b-instruct-q8_0.gguf []
+llama_cpp/auth-required: no models
+llama_cpp/router: gemma-3-4b-it [Vision]
+llama_cpp/router: qwen2.5-7b-instruct [Vision]
+llama_cpp/single: gemma-2-2b-it-Q4_K_M.gguf []
+llama_cpp/trap-impostor-props: gateway-model []
+lm_studio/auth-ok: gemma-3-4b-it [Vision]
+lm_studio/auth-required: no models
+lm_studio/hostile-display-name: model-a []
+lm_studio/v0: qwen2.5-7b-instruct []
+lm_studio/v0: llava-v1.5-7b [Vision]
+lm_studio/v0: text-embedding-nomic-embed-text-v1.5 [Embedding]
+lm_studio/v1: qwen2.5-7b-instruct [Tools]
+lm_studio/v1: text-embedding-nomic-embed-text-v1.5 [Embedding]
+localai/auth-ok: llama-3.2-1b-instruct:q4_k_m []
+localai/auth-required: no models
+localai/default: gpt-4 []
+localai/default: bert-embeddings []
+localai/trap-version-and-health-look-like-vllm: gpt-4 []
+ollama/auth-ok: qwen2.5:7b []
+ollama/auth-required: no models
+ollama/default: llama3.2:latest []
+ollama/default: nomic-embed-text:latest []
+sglang/auth-ok: BAAI/bge-m3 [Embedding]
+sglang/auth-required: no models
+sglang/default: Qwen/Qwen2.5-7B-Instruct [Chat]
+sglang/legacy-get-server-info: Qwen/Qwen2.5-7B-Instruct [Tools]
+sglang/server-info-only: Qwen/Qwen2.5-7B-Instruct [Chat, Tools]
+sglang/tool-parser: Qwen/Qwen2.5-7B-Instruct [Chat, Tools]
+sglang/trap-ollama-root-route: Qwen/Qwen2.5-7B-Instruct [Chat]
+tabby_api/auth-ok: Llama-3.1-8B-exl2 [Vision]
+tabby_api/auth-required: no models
+tabby_api/default: Qwen2.5-7B-Instruct-exl2 []
+tabby_api/trap-extra-version-without-protected: Qwen2.5-7B-Instruct-exl2 []
+tgi/auth-ok: mistralai/Mistral-7B-Instruct-v0.3 []
+tgi/auth-required: no models
+tgi/default: meta-llama/Llama-3.1-8B-Instruct []
+vllm/auth-ok: meta-llama/Llama-3.1-8B-Instruct []
+vllm/auth-ok: my-lora []
+vllm/auth-required: no models
+vllm/default: Qwen/Qwen2.5-7B-Instruct []
+xinference/auth-ok: llama-3.1-instruct [Chat, Vision]
+xinference/auth-required: no models
+xinference/default: qwen2.5-instruct [Chat, Completion, Tools]
+xinference/default: bge-m3 [Embedding]

@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use serde_json::json;
@@ -5,11 +6,13 @@ use serde_json::json;
 use super::*;
 use crate::credentials::Credential;
 use crate::http::transport::{Origin, Scheme};
+use crate::model::ModelFeature;
 use crate::model::tests::sample_endpoint;
 use crate::options::Limits;
 use crate::pipeline::identify::{Identified, identify_endpoint};
 use crate::pipeline::test_rig::{HOST, Rig, target};
 use crate::provider::dsl::{Check, Expect, FieldMap, ModelListSpec, Rule};
+use crate::provider::matrix_tests::{self as matrix, Placement};
 use crate::provider::{ProviderDefBuilder, ProviderId, Providers};
 use crate::test_support::fake_transport::{Canned, Failure as Scripted, RouteBuilder};
 use crate::test_support::logcap::capture;
@@ -553,4 +556,259 @@ async fn the_remote_flag_survives_a_full_identify_and_enrich_without_leaking() {
         !all.contains(SECRET_HOST) && !all.contains("api_base"),
         "{all}"
     );
+}
+
+// ---- SGLang tool detection (0010 D361-D366) --------------------------------------------------
+
+const SGLANG: u16 = 30000;
+const QWEN: &str = "Qwen/Qwen2.5-7B-Instruct";
+
+fn sglang_ctx(rig: &Rig) -> EndpointCtx {
+    ctx(rig, ProviderId::SGLANG, SGLANG, &[QWEN])
+}
+
+fn sglang_info(parser: Option<serde_json::Value>) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    body.insert("model_path".into(), json!(QWEN));
+    body.insert("is_generation".into(), json!(true));
+    if let Some(parser) = parser {
+        body.insert("tool_call_parser".into(), parser);
+    }
+    serde_json::Value::Object(body)
+}
+
+fn sglang_paths(rig: &Rig) -> Vec<String> {
+    rig.ft.requests().into_iter().map(|r| r.path).collect()
+}
+
+fn has_tools(report: &EnrichReport) -> bool {
+    card(report, QWEN).features.contains(&ModelFeature::Tools)
+}
+
+#[tokio::test]
+async fn sglang_without_a_parser_reports_chat_and_no_tools() {
+    let rig = Rig::new();
+    rig.json(SGLANG, "/model_info", sglang_info(None));
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(card(&report, QWEN).features.contains(&ModelFeature::Chat));
+    assert!(!has_tools(&report));
+}
+
+#[tokio::test]
+async fn sglang_model_info_alone_reports_tools() {
+    let rig = Rig::new();
+    rig.json(SGLANG, "/model_info", sglang_info(Some(json!("qwen25"))));
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(has_tools(&report));
+    assert!(card(&report, QWEN).features.contains(&ModelFeature::Chat));
+}
+
+#[tokio::test]
+async fn sglang_server_info_alone_reports_tools() {
+    let rig = Rig::new();
+    rig.json(SGLANG, "/model_info", sglang_info(None));
+    rig.json(
+        SGLANG,
+        "/server_info",
+        json!({"version": "0.5.10", "tool_call_parser": "qwen25"}),
+    );
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(has_tools(&report));
+    assert!(card(&report, QWEN).features.contains(&ModelFeature::Chat));
+}
+
+#[tokio::test]
+async fn sglang_legacy_get_server_info_reports_tools_and_the_404_is_silent() {
+    let rig = Rig::new();
+    rig.json(SGLANG, "/model_info", sglang_info(None));
+    rig.json(
+        SGLANG,
+        "/get_server_info",
+        json!({"version": "0.4.6", "tool_call_parser": "llama3"}),
+    );
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(has_tools(&report));
+    assert!(sglang_paths(&rig).contains(&"/server_info".to_owned()));
+    assert!(warnings(&report).is_empty());
+}
+
+#[tokio::test]
+async fn sglang_empty_or_odd_parsers_add_no_tools_and_a_scalar_true_does() {
+    for (what, parser, tools) in [
+        ("empty string", json!(""), false),
+        ("empty array", json!([]), false),
+        ("empty object", json!({}), false),
+        ("null", json!(null), false),
+        ("true", json!(true), true),
+    ] {
+        let rig = Rig::new();
+        rig.json(SGLANG, "/model_info", sglang_info(Some(parser)));
+        let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+        assert_eq!(has_tools(&report), tools, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn sglang_info_routes_that_demand_a_credential_are_skipped_silently() {
+    let secret = Credential::bearer("tok-test");
+    let rig = Rig::new();
+    rig.json(SGLANG, "/model_info", sglang_info(None));
+    for path in ["/server_info", "/get_server_info"] {
+        rig.ft.route(
+            RouteBuilder::get(HOST, SGLANG, path)
+                .requires(&secret)
+                .respond(json_ok(json!({"tool_call_parser": "qwen25"}))),
+        );
+    }
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(card(&report, QWEN).features.contains(&ModelFeature::Chat));
+    assert!(!has_tools(&report));
+    assert!(warnings(&report).is_empty());
+    assert_eq!(report.models.len(), 1);
+}
+
+fn json_ok(body: serde_json::Value) -> Canned {
+    Canned::json(200, body)
+}
+
+#[tokio::test]
+async fn sglang_oversize_server_info_is_skipped_without_a_failure() {
+    let mut rig = Rig::new();
+    rig.ft = crate::test_support::fake_transport::FakeTransport::new()
+        .with_404_for_unrouted_paths()
+        .with_caps(64 * 1024, 512);
+    rig.json(SGLANG, "/model_info", sglang_info(None));
+    rig.json(
+        SGLANG,
+        "/server_info",
+        json!({"tool_call_parser": "qwen25", "pad": "x".repeat(2000)}),
+    );
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(!has_tools(&report));
+    // The existing per-endpoint resource warning is the only event; nothing fails.
+    let kinds: Vec<_> = warnings(&report).iter().map(|w| w.kind()).collect();
+    assert_eq!(kinds, ["response_too_large"]);
+    assert_eq!(report.models.len(), 1);
+
+    // With the parser on the small `/model_info`, Tools stays.
+    let mut rig = Rig::new();
+    rig.ft = crate::test_support::fake_transport::FakeTransport::new()
+        .with_404_for_unrouted_paths()
+        .with_caps(64 * 1024, 512);
+    rig.json(SGLANG, "/model_info", sglang_info(Some(json!("qwen25"))));
+    rig.json(
+        SGLANG,
+        "/server_info",
+        json!({"tool_call_parser": "qwen25", "pad": "x".repeat(2000)}),
+    );
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(has_tools(&report));
+}
+
+#[tokio::test]
+async fn sglang_server_info_is_fetched_with_the_session_credential() {
+    let secret = Credential::bearer("tok-test");
+    let rig = Rig::new();
+    for (path, body) in [
+        ("/model_info", sglang_info(None)),
+        ("/server_info", json!({"tool_call_parser": "qwen25"})),
+    ] {
+        rig.ft.route(
+            RouteBuilder::get(HOST, SGLANG, path)
+                .requires(&secret)
+                .respond(json_ok(body)),
+        );
+    }
+    let mut with = sglang_ctx(&rig);
+    with.credential = Some(secret);
+    let report = enrich_endpoint(&rig.env(), &with).await;
+    assert!(has_tools(&report));
+    let seen = rig.ft.requests();
+    let server_info = seen.iter().find(|r| r.path == "/server_info").unwrap();
+    assert!(server_info.auth.is_some());
+}
+
+#[tokio::test]
+async fn sglang_enrich_makes_exactly_three_gets() {
+    let rig = Rig::new();
+    rig.json(SGLANG, "/model_info", sglang_info(Some(json!("qwen25"))));
+    rig.json(
+        SGLANG,
+        "/server_info",
+        json!({"tool_call_parser": "qwen25"}),
+    );
+    rig.json(
+        SGLANG,
+        "/get_server_info",
+        json!({"tool_call_parser": "qwen25"}),
+    );
+    enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert_eq!(
+        sglang_paths(&rig),
+        ["/model_info", "/server_info", "/get_server_info"]
+    );
+}
+
+#[tokio::test]
+async fn the_legacy_server_info_key_is_kept_out_of_cards_events_and_logs() {
+    // Built at run time so no literal looks like a credential.
+    let planted = format!("legacy-{}-{}", "plain", 7731);
+    let (_guard, logs) = capture();
+    tracing::debug!("control line");
+    let rig = Rig::new();
+    rig.json(SGLANG, "/model_info", sglang_info(None));
+    rig.json(
+        SGLANG,
+        "/get_server_info",
+        json!({"tool_call_parser": "qwen25", "api_key": planted}),
+    );
+    let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+    assert!(has_tools(&report));
+    let cards = serde_json::to_string(&report.models).unwrap();
+    let events = serde_json::to_string(&report.events).unwrap();
+    let debug = format!("{report:?}");
+    let logged = logs.text();
+    assert!(logged.contains("control line"), "{logged}");
+    for (what, text) in [
+        ("cards", &cards),
+        ("events", &events),
+        ("debug", &debug),
+        ("logs", &logged),
+    ] {
+        assert!(!text.contains(&planted), "{what} holds the planted value");
+    }
+}
+
+// ---- every fixture, identified then enriched (D378) -------------------------------------------
+
+#[tokio::test]
+async fn enrich_features_per_fixture() {
+    let mut text = String::new();
+    for fixture in matrix::load() {
+        let placement = matrix::native(&fixture);
+        let mut rig = Rig::new();
+        if let Placement::Affine(id) = &placement {
+            rig.providers = Providers::builtin()
+                .set_ports(id.clone(), [placement.port()])
+                .expect("a built-in id");
+        }
+        matrix::install(&rig, placement.port(), &fixture);
+        let found = identify_endpoint(&rig.env(), &target(placement.port()), rig.host_ctx()).await;
+        let name = &fixture.name;
+        let Ok(identified) = found.result else {
+            writeln!(text, "{name}: not identified").unwrap();
+            continue;
+        };
+        let report = enrich_endpoint(&rig.env(), &from_identified(&rig, identified)).await;
+        if report.models.is_empty() {
+            writeln!(text, "{name}: no models").unwrap();
+        }
+        for card in &report.models {
+            let mut features: Vec<String> =
+                card.features.iter().map(|f| format!("{f:?}")).collect();
+            features.sort();
+            writeln!(text, "{name}: {} [{}]", card.id, features.join(", ")).unwrap();
+        }
+    }
+    insta::assert_snapshot!("enrich_features", text);
 }

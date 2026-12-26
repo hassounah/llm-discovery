@@ -256,6 +256,14 @@ The table is generated from the built-in provider definitions by `cargo xtask do
 
 Anything else that answers `/v1/models` is reported as the generic OpenAI-compatible provider.
 
+Tools signal (when a model is reported with `ModelFeature::Tools`):
+
+- Ollama, LM Studio, LiteLLM and Xinference report it per model from their own capability fields.
+- SGLang reports it when `tool_call_parser` is non-empty in `/model_info`, `/server_info` or
+  `/get_server_info` (the first reports it from 0.5.18, the second from 0.5.6, the last on every version).
+  A server that hides these routes behind a credential the scan does not hold reports no tools.
+- Other providers expose no tools signal, so a model on them is reported without `Tools`.
+
 ## Glossary
 
 | Term | Meaning |
