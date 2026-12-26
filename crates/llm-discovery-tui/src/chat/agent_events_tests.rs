@@ -387,6 +387,42 @@ fn a_model_failure_ends_the_turn_with_its_wording() {
     );
 }
 
+/// D373: a failed turn on a chat the user turned the tools on for says how to turn them off again; a failure
+/// that has nothing to do with tools, and a chat that was not forced, do not.
+#[test]
+fn a_failed_forced_turn_names_the_toggle() {
+    let failed = |kind: ErrorKind| {
+        stop(json!({
+            "type": "model_failed",
+            "failure": serde_json::to_value(failure(kind, "bad request")).expect("json"),
+        }))
+    };
+    let forced = ctx(false).with_by_user(true);
+    let RawStop::Failure(text) = describe_stop(&failed(ErrorKind::Server), &forced) else {
+        panic!("a failure");
+    };
+    assert!(text.starts_with("server error: bad request"), "{text}");
+    assert!(
+        text.ends_with("If this keeps failing, /tools turns the file tools off."),
+        "{text}"
+    );
+    for kind in [
+        ErrorKind::Auth,
+        ErrorKind::Tls,
+        ErrorKind::Timeout,
+        ErrorKind::Connect,
+    ] {
+        let RawStop::Failure(text) = describe_stop(&failed(kind), &forced) else {
+            panic!("a failure");
+        };
+        assert!(!text.contains("/tools"), "{kind:?}: {text}");
+    }
+    let RawStop::Failure(plain) = describe_stop(&failed(ErrorKind::Server), &ctx(false)) else {
+        panic!("a failure");
+    };
+    assert!(!plain.contains("/tools"), "{plain}");
+}
+
 #[test]
 fn a_refused_input_says_why() {
     let c = ctx(false);

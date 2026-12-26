@@ -10,14 +10,14 @@ use llm_discovery::{ModelFeature, ProviderId, TlsStatus};
 use llm_discovery_agent::fs_tools::WideRefusal;
 use llm_discovery_agent::mock::MockChatModel;
 use llm_discovery_agent::{
-    AiMessage, ChatModel, ChatResponse, FinishReason, ToolCall, Usage as ClientUsage,
+    AiMessage, ChatModel, ChatResponse, FinishReason, Support, ToolCall, Usage as ClientUsage,
 };
 use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
 use crate::chat::ask::{AllowedBy, DeniedBy, Scope, ToolOutcome};
-use crate::chat::task::{RawDeniedBy, RawToolOutcome};
+use crate::chat::task::{RawDeniedBy, RawStop, RawToolOutcome};
 use crate::chat::tools::{CliDirs, HubInput, validate_with};
 use crate::chat::{RUN_END_BOUND, RunEndOutcome};
 use crate::test_support::{eligible_tmp, plain_canonical};
@@ -1222,4 +1222,509 @@ async fn g3_a_lost_load_and_a_lost_notes_task_are_not_silent() {
         vec![copy::NOTE_NOTES_LOST.to_owned()]
     );
     assert_eq!(notes_of(Ok(vec!["a".to_owned()])), vec!["a".to_owned()]);
+}
+
+// ---- 0010: the `/tools` toggle (TRD §8.2, §8.4) ----
+
+/// A mock for a card that does not report tools: the real client's answer for an enriched card (§7).
+fn plain_mock() -> MockChatModel {
+    MockChatModel::new("tiny").with_support(ModelFeature::Tools, Support::NotReported)
+}
+
+/// What the `index`th request offered: no tools at all, or the six file tools (and the toolkit's own).
+fn offered(mock: &MockChatModel, index: usize) -> usize {
+    let names: Vec<String> = mock.requests()[index]
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    if names.is_empty() {
+        return 0;
+    }
+    for tool in [
+        "edit_file",
+        "find_files",
+        "list_files",
+        "read_file",
+        "search_text",
+        "write_file",
+    ] {
+        assert!(names.iter().any(|n| n == tool), "{tool} in {names:?}");
+    }
+    6
+}
+
+/// How the last event of a turn ended it.
+fn ended(events: &[RawEvent]) -> &RawStop {
+    match events.last() {
+        Some(RawEvent::Done { stop, .. }) => stop,
+        other => panic!("the turn did not end with Done: {other:?}"),
+    }
+}
+
+/// A record of `id` at `base`, on a card that does not report tools.
+fn plain_at(base: &str, id: &str) -> DiscoveredModel {
+    let mut model = DiscoveredModel::at(base, id).expect("record");
+    model.endpoint = model.endpoint.with_provider(ProviderId::OLLAMA);
+    model.endpoint.tls = TlsStatus::Verified;
+    model
+}
+
+fn tools_state_of(backend: &AgentBackend, model: &DiscoveredModel) -> ToolsState {
+    backend.tools_state(model)
+}
+
+/// TT01: the default is unchanged: a card without Tools gets none.
+#[tokio::test]
+async fn tt01_the_default_is_the_cards() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(plain_mock().reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
+    assert_eq!(
+        tools_state_of(&backend, &plain_record()),
+        ToolsState::Off(OffReason::NotReported)
+    );
+    let mut conversation = backend.open(&plain_record(), None);
+    turn(&mut conversation, "hi", &[]).await;
+    assert_eq!(offered(&mock, 0), 0);
+}
+
+/// TT02: `/tools` on a model that does not report them offers the six file tools, even though the mock says
+/// the slot's support for Tools is not reported (agent-core keeps the tools, §7).
+#[tokio::test]
+async fn tt02_toggling_on_offers_the_six_tools_to_a_card_without_tools() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(plain_mock().reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
+    assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
+    assert_eq!(
+        tools_state_of(&backend, &plain_record()),
+        ToolsState::OnByUser {
+            folders: hub.live_folders()
+        }
+    );
+    let mut conversation = backend.open(&plain_record(), None);
+    turn(&mut conversation, "hi", &[]).await;
+    assert_eq!(offered(&mock, 0), 6);
+}
+
+/// TT03: a toggle during a turn leaves that turn as it was; the next turn has the tools and the session.
+#[tokio::test]
+async fn tt03_a_toggle_during_a_turn_applies_from_the_next_one() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(plain_mock().hang().reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&plain_record(), None);
+    let mut handle = conversation
+        .start(TurnRequest::Send("first question".into()))
+        .expect("starts");
+    for _ in 0..500 {
+        if !mock.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(mock.requests().len(), 1, "the first request went out");
+    assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
+    handle.stop();
+    run(&mut conversation, &mut handle, &[]).await;
+    turn(&mut conversation, "second", &[]).await;
+    assert_eq!(offered(&mock, 0), 0, "the running request kept its toolkit");
+    assert_eq!(offered(&mock, 1), 6);
+    let sent = format!("{:?}", mock.requests()[1].messages);
+    assert!(
+        sent.contains("first question"),
+        "the session is kept: {sent}"
+    );
+}
+
+/// TT04: a second toggle turns them off; the entry is gone, and a history that holds tool calls goes to an
+/// agent built without tools.
+#[tokio::test]
+async fn tt04_a_second_toggle_turns_them_off_and_the_history_goes_on() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        plain_mock()
+            .reply(calls(vec![read("c1", "src/main.rs")]))
+            .reply(text_reply("done"))
+            .reply(text_reply("later")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
+    let mut conversation = backend.open(&plain_record(), None);
+    let events = turn(
+        &mut conversation,
+        "one",
+        &[AskAnswer::Scope(Scope::Session)],
+    )
+    .await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    assert_eq!(
+        backend.toggle_tools(&plain_record()),
+        ToolsToggle::TurnedOff
+    );
+    assert_eq!(
+        backend.choice(&plain_record()),
+        None,
+        "the entry is removed"
+    );
+    assert_eq!(
+        tools_state_of(&backend, &plain_record()),
+        ToolsState::Off(OffReason::NotReported)
+    );
+    let events = turn(&mut conversation, "two", &[]).await;
+    assert_eq!(ended(&events), &RawStop::Completed, "{events:?}");
+    let last = mock.requests().len() - 1;
+    assert_eq!(offered(&mock, last), 0);
+    let sent = format!("{:?}", mock.requests()[last].messages);
+    assert!(
+        sent.contains("read_file"),
+        "the history keeps the call: {sent}"
+    );
+}
+
+/// TT05 (OQ-1): on a model that reports Tools, `/tools` turns them off, and again turns them back on as the
+/// card's own `On`.
+#[tokio::test]
+async fn tt05_the_toggle_is_symmetric() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(text_reply("a"))
+            .reply(text_reply("b")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    assert_eq!(
+        backend.toggle_tools(&tools_record()),
+        ToolsToggle::TurnedOff
+    );
+    assert_eq!(
+        tools_state_of(&backend, &tools_record()),
+        ToolsState::Off(OffReason::ByUser)
+    );
+    let mut conversation = backend.open(&tools_record(), None);
+    turn(&mut conversation, "hi", &[]).await;
+    assert_eq!(offered(&mock, 0), 0);
+    assert_eq!(backend.toggle_tools(&tools_record()), ToolsToggle::TurnedOn);
+    assert!(matches!(
+        tools_state_of(&backend, &tools_record()),
+        ToolsState::On { .. }
+    ));
+    turn(&mut conversation, "again", &[]).await;
+    assert_eq!(offered(&mock, 1), 6);
+}
+
+/// TT06 and TT07: with no hub the toggle changes nothing, and says why.
+#[test]
+fn tt06_tt07_without_a_hub_the_toggle_is_refused() {
+    let mock = Arc::new(MockChatModel::new("tiny"));
+    let flagged = backend_over(&mock, None).with_no_tools_flag(true);
+    assert_eq!(
+        flagged.toggle_tools(&plain_record()),
+        ToolsToggle::Refused(ToggleRefusal::NoTools(OffReason::Flag))
+    );
+    assert_eq!(
+        tools_state_of(&flagged, &plain_record()),
+        ToolsState::Off(OffReason::Flag)
+    );
+    let unreadable = backend_over(&mock, None);
+    assert_eq!(
+        unreadable.toggle_tools(&plain_record()),
+        ToolsToggle::Refused(ToggleRefusal::NoTools(OffReason::CwdUnreadable))
+    );
+    assert_eq!(unreadable.choice(&plain_record()), None);
+}
+
+/// TT08: a window too small for the schemas wins over the toggle: turning on is refused, turning off is not.
+#[tokio::test]
+async fn tt08_a_window_that_is_too_small_cannot_be_overridden() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(plain_mock().reply(text_reply("ok")));
+    let mut backend = backend_over(&mock, Some(&hub));
+    backend.context_length = Some(WINDOW);
+    assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
+    let mut conversation = backend.open(&plain_record(), None);
+    turn(&mut conversation, "hi", &[]).await;
+    assert_eq!(offered(&mock, 0), 0);
+    let window = ToolsState::Off(OffReason::Window {
+        tokens: WINDOW as usize,
+    });
+    assert_eq!(tools_state_of(&backend, &plain_record()), window);
+    assert_eq!(
+        backend.toggle_tools(&plain_record()),
+        ToolsToggle::TurnedOff
+    );
+    assert_eq!(backend.choice(&plain_record()), None);
+    assert_eq!(
+        backend.toggle_tools(&plain_record()),
+        ToolsToggle::Refused(ToggleRefusal::Window {
+            tokens: WINDOW as usize
+        })
+    );
+}
+
+/// TT09: the approval rules are the ones of a reported model: the first read asks, a deny is a denial, and
+/// nothing is written or granted behind the user's back.
+#[tokio::test]
+async fn tt09_a_toggled_on_chat_asks_exactly_as_a_reported_one() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        plain_mock()
+            .reply(calls(vec![read("c1", "src/main.rs")]))
+            .reply(text_reply("ok")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    let before = saved_file(&world);
+    assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
+    let mut conversation = backend.open(&plain_record(), None);
+    assert!(conversation.dir_rows().is_empty(), "no grant is seeded");
+    let events = turn(&mut conversation, "hi", &[AskAnswer::Deny]).await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    assert!(
+        matches!(outcomes(&events)[0], RawToolOutcome::Denied(_)),
+        "{events:?}"
+    );
+    assert!(conversation.dir_rows().is_empty());
+    assert_eq!(saved_file(&world), before);
+}
+
+/// TT10: a server that refuses the tools fails the turn with the hint; after `/tools` the next turn works.
+#[tokio::test]
+async fn tt10_a_refused_forced_turn_says_what_to_do() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        plain_mock()
+            .fail_with_body(400, "tools param requires --jinja flag")
+            .reply(text_reply("ok")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    backend.toggle_tools(&plain_record());
+    let mut conversation = backend.open(&plain_record(), None);
+    let events = turn(&mut conversation, "hi", &[]).await;
+    let RawStop::Failure(text) = ended(&events) else {
+        panic!("{events:?}");
+    };
+    assert!(text.contains("/tools turns the file tools off"), "{text}");
+    assert_eq!(
+        backend.toggle_tools(&plain_record()),
+        ToolsToggle::TurnedOff
+    );
+    let events = turn(&mut conversation, "again", &[]).await;
+    assert_eq!(ended(&events), &RawStop::Completed, "{events:?}");
+}
+
+/// TT11: a model that prints a tool call as text gets text, not a tool run and not an ask.
+#[tokio::test]
+async fn tt11_a_call_printed_as_text_stays_text() {
+    let world = World::new();
+    let hub = world.hub();
+    let printed = r#"<tool_call>{"name":"read_file"}</tool_call>"#;
+    let mock = Arc::new(plain_mock().reply(text_reply(printed)));
+    let backend = backend_over(&mock, Some(&hub));
+    backend.toggle_tools(&plain_record());
+    let mut conversation = backend.open(&plain_record(), None);
+    let events = turn(&mut conversation, "hi", &[]).await;
+    assert!(
+        events.contains(&RawEvent::Text(printed.to_owned())),
+        "{events:?}"
+    );
+    assert!(asks(&events).is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RawEvent::ToolStarted { .. })),
+        "{events:?}"
+    );
+}
+
+/// TT12: the choice is per model and per origin.
+#[test]
+fn tt12_the_choice_is_per_model_and_per_origin() {
+    let world = World::new();
+    let hub = world.hub();
+    let backend = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    let a = plain_at("https://127.0.0.1:9", "a");
+    let b = plain_at("https://127.0.0.1:9", "b");
+    let a_elsewhere = plain_at("https://127.0.0.1:10", "a");
+    assert_eq!(backend.toggle_tools(&a), ToolsToggle::TurnedOn);
+    assert!(matches!(
+        tools_state_of(&backend, &a),
+        ToolsState::OnByUser { .. }
+    ));
+    for other in [&b, &a_elsewhere] {
+        assert_eq!(
+            tools_state_of(&backend, other),
+            ToolsState::Off(OffReason::NotReported)
+        );
+    }
+}
+
+/// TT13: `/new` and closing keep the choice; a changed trust fact clears it; a kept rebind does not.
+#[test]
+fn tt13_the_choice_survives_new_and_is_cleared_by_a_restart() {
+    let world = World::new();
+    let hub = world.hub();
+    let backend = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    let model = plain_record();
+    backend.toggle_tools(&model);
+    let mut conversation = backend.open(&model, None);
+    conversation.clear();
+    drop(conversation);
+    let mut reopened = backend.open(&model, None);
+    assert!(matches!(
+        tools_state_of(&backend, &model),
+        ToolsState::OnByUser { .. }
+    ));
+    assert_eq!(reopened.rebind(&model, Some("k".into())), Rebound::Kept);
+    assert!(matches!(
+        tools_state_of(&backend, &model),
+        ToolsState::OnByUser { .. }
+    ));
+    let mut other = model.clone();
+    other.endpoint = other.endpoint.with_provider(ProviderId::VLLM);
+    assert_eq!(reopened.rebind(&other, None), Rebound::Restarted);
+    assert_eq!(
+        tools_state_of(&backend, &model),
+        ToolsState::Off(OffReason::NotReported)
+    );
+}
+
+/// TT14: nothing is written: a fresh backend has no choice, and toggling creates no file.
+#[test]
+fn tt14_the_choice_is_never_written() {
+    let world = World::new();
+    let hub = world.hub();
+    let list = || {
+        let mut names: Vec<_> = walk(&world.root);
+        names.sort();
+        names
+    };
+    let backend = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    assert_eq!(backend.choice(&plain_record()), None);
+    let before = list();
+    backend.toggle_tools(&plain_record());
+    backend.toggle_tools(&tools_record());
+    assert_eq!(list(), before);
+    let fresh = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    assert_eq!(fresh.choice(&plain_record()), None);
+}
+
+/// Every file under `dir`, with its size.
+fn walk(dir: &std::path::Path) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            let size = entry.metadata().map_or(0, |m| m.len());
+            out.push((path, size));
+        }
+    }
+    out
+}
+
+/// TT15: after a toggle-driven rebuild the session's grants are still seen and revoked.
+#[tokio::test]
+async fn tt15_a_rebuild_keeps_the_sessions_grants() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(calls(vec![read("c1", "src/main.rs")]))
+            .reply(text_reply("done"))
+            .reply(text_reply("later")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let events = turn(
+        &mut conversation,
+        "one",
+        &[AskAnswer::Scope(Scope::Session)],
+    )
+    .await;
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    assert_eq!(
+        backend.toggle_tools(&tools_record()),
+        ToolsToggle::TurnedOff
+    );
+    turn(&mut conversation, "two", &[]).await;
+    assert_eq!(offered(&mock, mock.requests().len() - 1), 0, "rebuilt");
+    assert!(
+        !conversation.dir_rows().is_empty(),
+        "the grant is still listed"
+    );
+    let edits = [DirEdit {
+        path: world.p("proj"),
+        change: DirChange::Remove,
+    }];
+    let report = conversation.revoke_dir(&edits).await;
+    assert_eq!((report.revoked, report.errors), (1, 0), "{report:?}");
+}
+
+/// TT16: the first-run note comes on the first turn with tools after the toggle, once.
+#[tokio::test]
+async fn tt16_the_first_run_note_follows_the_toggle() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        plain_mock()
+            .reply(text_reply("a"))
+            .reply(text_reply("b"))
+            .reply(text_reply("c")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&plain_record(), None);
+    let notes = |events: &[RawEvent]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, RawEvent::ToolkitNote(_)))
+            .count()
+    };
+    assert_eq!(notes(&turn(&mut conversation, "one", &[]).await), 0);
+    backend.toggle_tools(&plain_record());
+    assert_eq!(notes(&turn(&mut conversation, "two", &[]).await), 1);
+    assert_eq!(notes(&turn(&mut conversation, "three", &[]).await), 0);
+}
+
+/// A choice left over from before a rescan that made the card report Tools does not make the failed-turn hint
+/// say the server did not report them.
+#[tokio::test]
+async fn a_stale_choice_does_not_blame_a_server_that_now_reports_tools() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(MockChatModel::new("tiny").fail_with_body(400, "bad request"));
+    let backend = backend_over(&mock, Some(&hub));
+    backend.toggle_tools(&plain_record());
+    let mut conversation = backend.open(&plain_record(), None);
+    conversation.rebind(&tools_record(), None);
+    let events = turn(&mut conversation, "hi", &[]).await;
+    let RawStop::Failure(text) = ended(&events) else {
+        panic!("{events:?}");
+    };
+    assert!(!text.contains("/tools"), "{text}");
+}
+
+/// TH03: a rescan that changes the card never writes or clears a choice.
+#[test]
+fn th03_a_rescan_changes_no_choice() {
+    let world = World::new();
+    let hub = world.hub();
+    let backend = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    let model = plain_record();
+    let mut conversation = backend.open(&model, None);
+    conversation.rebind(&tools_record(), None);
+    assert_eq!(backend.choice(&model), None, "no entry appears");
+    backend.toggle_tools(&model);
+    assert_eq!(backend.choice(&model), Some(true));
+    conversation.rebind(&tools_record(), None);
+    assert_eq!(backend.choice(&model), Some(true), "no entry is cleared");
 }

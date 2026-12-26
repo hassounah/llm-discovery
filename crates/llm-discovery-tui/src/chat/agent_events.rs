@@ -47,6 +47,8 @@ pub struct Ctx {
     fit_noted: AtomicBool,
     /// The file tools' live access, to ask the wide-grant rule about the folder of an ask.
     access: Option<FsAccess>,
+    /// Whether the user turned the file tools on for a model that did not report them (D373).
+    by_user: bool,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -77,7 +79,15 @@ impl Ctx {
             window_noted: AtomicBool::new(false),
             fit_noted: AtomicBool::new(false),
             access: None,
+            by_user: false,
         }
+    }
+
+    /// The same context, marking that the file tools are on because the user turned them on (D373).
+    #[must_use]
+    pub fn with_by_user(mut self, by_user: bool) -> Self {
+        self.by_user = by_user;
+        self
     }
 
     /// The same context, with the file tools' access for the wide-grant rule on asks.
@@ -490,6 +500,9 @@ fn usage_of(outcome: &RunOutcome) -> Option<Usage> {
     })
 }
 
+/// What a failed turn adds when the user, not the server, turned the file tools on (D373).
+const BY_USER_HINT: &str = "This server did not report tool support. If this keeps failing, /tools turns the file tools off.";
+
 /// How a turn that ran ended, in the TUI's words.
 #[must_use]
 pub fn describe_stop(stop: &StopReason, ctx: &Ctx) -> RawStop {
@@ -522,7 +535,20 @@ pub fn describe_stop(stop: &StopReason, ctx: &Ctx) -> RawStop {
             };
             RawStop::Failure(text)
         }
-        StopReason::ModelFailed { failure, .. } => RawStop::Failure(describe_failure(failure, ctx)),
+        StopReason::ModelFailed { failure, .. } => {
+            let mut text = describe_failure(failure, ctx);
+            // a server that was not known to do tools may be what refused (D373); a key, TLS, timeout or
+            // connection failure says nothing about tools
+            let unrelated = matches!(
+                failure.kind,
+                ErrorKind::Auth | ErrorKind::Tls | ErrorKind::Timeout | ErrorKind::Connect
+            );
+            if ctx.by_user && !unrelated {
+                text.push_str(". ");
+                text.push_str(BY_USER_HINT);
+            }
+            RawStop::Failure(text)
+        }
         StopReason::InputRejected { reason, .. } => RawStop::Failure(format!(
             "the message was refused: {}",
             describe_rejection(reason)

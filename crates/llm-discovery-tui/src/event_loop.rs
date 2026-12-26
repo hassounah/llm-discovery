@@ -918,6 +918,7 @@ mod chat_tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::chat::ask::{OffReason, ToolsState, ToolsToggle};
     use crate::chat::task::RawEvent;
     use crate::style::ColorMode;
     use crate::test_results::found;
@@ -953,6 +954,12 @@ mod chat_tests {
         note_during_turn: std::sync::atomic::AtomicBool,
         /// Whether a turn makes the tools hold a note and then keeps running until it is stopped.
         note_and_hold: std::sync::atomic::AtomicBool,
+        /// How many times `toggle_tools` was called.
+        toggles: AtomicUsize,
+        /// Whether the model's window is too small for the tools once a turn has started (TE03).
+        window_after_start: std::sync::atomic::AtomicBool,
+        /// Whether a turn's text is `/tools` (TH01).
+        say_tools: std::sync::atomic::AtomicBool,
     }
 
     /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
@@ -972,8 +979,21 @@ mod chat_tests {
             Box::new(ScriptedChat(Arc::clone(&self.0)))
         }
 
-        fn tools_state(&self, _: &DiscoveredModel) -> crate::chat::ask::ToolsState {
-            crate::chat::ask::ToolsState::Off(crate::chat::ask::OffReason::Flag)
+        fn tools_state(&self, _: &DiscoveredModel) -> ToolsState {
+            if self.0.toggles.load(Ordering::SeqCst) == 0 {
+                return ToolsState::Off(OffReason::Flag);
+            }
+            if self.0.window_after_start.load(Ordering::SeqCst)
+                && self.0.starts.load(Ordering::SeqCst) > 0
+            {
+                return ToolsState::Off(OffReason::Window { tokens: 2048 });
+            }
+            ToolsState::OnByUser { folders: 2 }
+        }
+
+        fn toggle_tools(&self, _: &DiscoveredModel) -> ToolsToggle {
+            self.0.toggles.fetch_add(1, Ordering::SeqCst);
+            ToolsToggle::TurnedOn
         }
 
         fn take_notes(&self) -> crate::chat::BoxFut<Vec<String>> {
@@ -1011,7 +1031,12 @@ mod chat_tests {
             let counts_in = Arc::clone(&self.0);
             let task = tokio::spawn(async move {
                 let _guard = guard;
-                let _ = tx.send(RawEvent::Text("partial".into())).await;
+                let said = if counts_in.say_tools.load(Ordering::SeqCst) {
+                    "/tools"
+                } else {
+                    "partial"
+                };
+                let _ = tx.send(RawEvent::Text(said.into())).await;
                 if counts_in.note_and_hold.load(Ordering::SeqCst) {
                     counts_in.has_note.store(true, Ordering::SeqCst);
                 }
@@ -1157,6 +1182,116 @@ mod chat_tests {
             1,
             "the task is gone"
         );
+    }
+
+    /// `/tools` and Enter, typed.
+    fn type_tools() -> Vec<Event> {
+        let mut keys: Vec<Event> = "/tools".chars().map(|c| plain(KeyCode::Char(c))).collect();
+        keys.push(plain(KeyCode::Enter));
+        keys
+    }
+
+    fn open_chat_keys() -> Vec<Event> {
+        vec![
+            plain(KeyCode::Down),
+            plain(KeyCode::Down),
+            plain(KeyCode::Enter),
+        ]
+    }
+
+    fn shown_entries(app: &App) -> String {
+        format!("{:?}", app.chat.as_ref().expect("open").entries())
+    }
+
+    /// TE01: `/tools` calls the backend once, adds one note and sets the state; with no chat open the handler
+    /// does nothing.
+    #[tokio::test]
+    async fn te01_the_toggle_calls_the_backend_once_and_says_so() {
+        let mut hooks = ChatHooks(Scripted::new());
+        let mut keys = open_chat_keys();
+        keys.extend(type_tools());
+        keys.push(plain(KeyCode::Char('x')));
+        let app = play_with(&mut hooks, keys).await;
+        assert_eq!(hooks.0.0.toggles.load(Ordering::SeqCst), 1);
+        let note = copy::toggled_note(&ToolsToggle::TurnedOn, false).expect("a note");
+        let shown = shown_entries(&app);
+        assert_eq!(shown.matches(&note).count(), 1, "{shown}");
+        assert_eq!(
+            app.chat.as_ref().expect("open").tools_state(),
+            &ToolsState::OnByUser { folders: 2 }
+        );
+
+        let hooks = ChatHooks(Scripted::new());
+        let mut app = found(100, 30);
+        toggle_tools(&mut app, &hooks);
+        assert_eq!(
+            hooks.0.0.toggles.load(Ordering::SeqCst),
+            0,
+            "no chat: no call"
+        );
+    }
+
+    /// TE02: a toggle while a reply runs stops nothing and says the change applies from the next message.
+    #[tokio::test]
+    async fn te02_a_toggle_during_a_reply_stops_nothing() {
+        // the loop's own end stops the run once; the baseline has no toggle
+        let mut baseline = ChatHooks(Scripted::new());
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Char('x')));
+        play_with(&mut baseline, keys).await;
+        let mut hooks = ChatHooks(Scripted::new());
+        let mut keys = open_and_send();
+        keys.extend(type_tools());
+        keys.push(plain(KeyCode::Char('x')));
+        let app = play_with(&mut hooks, keys).await;
+        assert_eq!(hooks.0.0.toggles.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hooks.0.0.stops.load(Ordering::SeqCst),
+            baseline.0.0.stops.load(Ordering::SeqCst),
+            "the toggle stopped nothing"
+        );
+        assert_eq!(hooks.0.0.starts.load(Ordering::SeqCst), 1, "no new turn");
+        let note = copy::toggled_note(&ToolsToggle::TurnedOn, true).expect("a note");
+        let shown = shown_entries(&app);
+        assert!(shown.contains(&note), "{shown}");
+    }
+
+    /// TE03: the next turn re-reads the state, so a window that cannot hold the tools shows as off.
+    #[tokio::test]
+    async fn te03_the_next_turn_rereads_the_state() {
+        let scripted = Scripted::new();
+        scripted.0.window_after_start.store(true, Ordering::SeqCst);
+        let mut hooks = ChatHooks(scripted);
+        let mut keys = open_chat_keys();
+        keys.extend(type_tools());
+        keys.extend([
+            plain(KeyCode::Char('h')),
+            plain(KeyCode::Char('i')),
+            plain(KeyCode::Enter),
+            plain(KeyCode::Char('x')),
+        ]);
+        let app = play_with(&mut hooks, keys).await;
+        assert_eq!(
+            app.chat.as_ref().expect("open").tools_state(),
+            &ToolsState::Off(OffReason::Window { tokens: 2048 })
+        );
+    }
+
+    /// TH01: a reply that says `/tools` is text: it never calls the backend's toggle.
+    #[tokio::test]
+    async fn th01_a_reply_that_says_tools_does_not_toggle() {
+        let scripted = Scripted::new();
+        scripted.0.say_tools.store(true, Ordering::SeqCst);
+        let mut hooks = ChatHooks(scripted);
+        let mut keys = open_and_send();
+        keys.push(plain(KeyCode::Char('x')));
+        let app = play_with(&mut hooks, keys).await;
+        assert_eq!(hooks.0.0.toggles.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            app.chat.as_ref().expect("open").tools_state(),
+            &ToolsState::Off(OffReason::Flag)
+        );
+        assert!(shown_entries(&app).contains("/tools"), "the text is shown");
     }
 
     /// A backend whose first draw blocks for longer than the quiet period, and then has an approve key and

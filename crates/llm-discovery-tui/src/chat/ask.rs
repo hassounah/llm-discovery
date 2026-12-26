@@ -266,7 +266,6 @@ pub enum OffReason {
     /// The backend has no tools at all. Draws nothing.
     NoBackend,
     /// The user turned them off with `/tools` (D376).
-    #[allow(dead_code)] // STUB(0010): B1 constructs it
     ByUser,
 }
 
@@ -279,7 +278,6 @@ pub enum ToolsState {
         folders: usize,
     },
     /// On because the user turned them on with `/tools`; the card does not report them (D368).
-    #[allow(dead_code)] // STUB(0010): B1 constructs it
     OnByUser {
         /// The number of folders.
         folders: usize,
@@ -292,10 +290,8 @@ pub enum ToolsState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolsToggle {
     /// The file tools are now on for the model.
-    #[allow(dead_code)] // STUB(0010): B1 constructs it
     TurnedOn,
     /// The file tools are now off for the model.
-    #[allow(dead_code)] // STUB(0010): B1 constructs it
     TurnedOff,
     /// Nothing changed.
     Refused(ToggleRefusal),
@@ -307,7 +303,6 @@ pub enum ToggleRefusal {
     /// There is no toolkit to offer, for this reason.
     NoTools(OffReason),
     /// The schema does not fit the model's context window.
-    #[allow(dead_code)] // STUB(0010): B1 constructs it
     Window {
         /// The tokens the tool schemas need.
         tokens: usize,
