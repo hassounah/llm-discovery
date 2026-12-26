@@ -963,6 +963,8 @@ mod chat_tests {
         window_after_start: std::sync::atomic::AtomicBool,
         /// Whether a turn's text is `/tools` (TH01).
         say_tools: std::sync::atomic::AtomicBool,
+        /// Whether the model's card reports Tools (the toggle then turns off first).
+        reported_card: std::sync::atomic::AtomicBool,
     }
 
     /// A backend whose conversations start a task that says "partial" and then waits to be stopped.
@@ -1000,7 +1002,15 @@ mod chat_tests {
                 .lock()
                 .expect("lock")
                 .push(model.card.id.to_string());
-            self.0.toggles.fetch_add(1, Ordering::SeqCst);
+            let before = self.0.toggles.fetch_add(1, Ordering::SeqCst);
+            if self.0.reported_card.load(Ordering::SeqCst) {
+                // a card that reports Tools: off first, then on again (H2)
+                return if before.is_multiple_of(2) {
+                    ToolsToggle::TurnedOff
+                } else {
+                    ToolsToggle::TurnedOnAgain
+                };
+            }
             ToolsToggle::TurnedOn
         }
 
@@ -1245,6 +1255,25 @@ mod chat_tests {
             0,
             "no chat: no call"
         );
+    }
+
+    /// H2: `/tools` twice on a card that reports Tools says "on again", and never that the server did not
+    /// report tool support.
+    #[tokio::test]
+    async fn h2_toggling_a_reported_card_twice_never_says_it_did_not_report() {
+        let scripted = Scripted::new();
+        scripted.0.reported_card.store(true, Ordering::SeqCst);
+        let mut hooks = ChatHooks(scripted);
+        let mut keys = open_chat_keys();
+        keys.extend(type_tools());
+        keys.extend(type_tools());
+        keys.push(plain(KeyCode::Char('x')));
+        let app = play_with(&mut hooks, keys).await;
+        assert_eq!(hooks.0.0.toggles.load(Ordering::SeqCst), 2);
+        let shown = shown_entries(&app);
+        let again = copy::toggled_note(&ToolsToggle::TurnedOnAgain, false).expect("a note");
+        assert_eq!(shown.matches(&again).count(), 1, "{shown}");
+        assert!(!shown.contains("did not report"), "{shown}");
     }
 
     /// TE02: a toggle while a reply runs stops nothing and says the change applies from the next message.

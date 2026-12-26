@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use llm_discovery::{DiscoveredModel, ModelFeature, TlsStatus};
+use llm_discovery::{DiscoveredModel, Identification, ModelFeature, ProviderId, TlsStatus};
 use llm_discovery_agent::fs_tools::{TOOLKIT, entry_of};
 use llm_discovery_agent::{
     Agent, AgentConfig, AgentError, ApiKey, CancelReason, ClientOptions, Grant, GrantScope,
@@ -68,9 +68,42 @@ pub struct AgentBackend {
     window_off: Arc<Mutex<HashMap<String, u64>>>,
     /// What `/tools` chose per model, for this process only and never written anywhere (D368). A model is
     /// absent while it follows its card; an entry always differs from what the card reports.
-    choices: Arc<Mutex<HashMap<String, bool>>>,
+    choices: Arc<Mutex<HashMap<String, Choice>>>,
     #[cfg(test)]
     models: Option<ModelFactory>,
+}
+
+/// What a server's trust rests on: an opt-in made for one server is not carried to another (D368).
+#[derive(Debug, Clone, PartialEq)]
+struct TrustFacts {
+    tls_verified: bool,
+    provider: Option<ProviderId>,
+    identification: Identification,
+}
+
+impl TrustFacts {
+    fn of(model: &DiscoveredModel) -> Self {
+        Self {
+            tls_verified: model.endpoint.tls == TlsStatus::Verified,
+            provider: model.endpoint.provider.clone(),
+            identification: model.endpoint.identification.clone(),
+        }
+    }
+
+    /// Whether `now` is not the server these facts were taken from: the certificate was verified and is not
+    /// now, or another provider or identification answers.
+    fn differ_from(&self, now: &Self) -> bool {
+        (self.tls_verified && !now.tls_verified)
+            || self.provider != now.provider
+            || self.identification != now.identification
+    }
+}
+
+/// What `/tools` chose for a model, with the facts it was chosen under.
+#[derive(Debug, Clone)]
+struct Choice {
+    on: bool,
+    facts: TrustFacts,
 }
 
 impl std::fmt::Debug for AgentBackend {
@@ -149,27 +182,31 @@ impl AgentBackend {
 
     /// Whether a chat with `model` is to get file tools: the user's choice, else the card (D368).
     fn wanted(&self, model: &DiscoveredModel) -> bool {
-        self.choices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&Self::window_key(model))
-            .copied()
-            .unwrap_or_else(|| Self::reported(model))
+        self.choice(model).unwrap_or_else(|| Self::reported(model))
+    }
+
+    /// What the user chose for `model` and is still in force. An opt-out always holds. An opt-in made for a
+    /// server that is no longer the same (D368), and an entry that now equals the card, are dropped here.
+    fn choice(&self, model: &DiscoveredModel) -> Option<bool> {
+        let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::honoured(&mut choices, model)
+    }
+
+    fn honoured(choices: &mut HashMap<String, Choice>, model: &DiscoveredModel) -> Option<bool> {
+        let key = Self::window_key(model);
+        let choice = choices.get(&key)?;
+        let stale = choice.on && choice.facts.differ_from(&TrustFacts::of(model));
+        // an opt-in the card now reports says nothing more; an opt-out is kept whatever the card says
+        if stale || (choice.on && Self::reported(model)) {
+            choices.remove(&key);
+            return None;
+        }
+        Some(choice.on)
     }
 
     /// The hub when this chat gets file tools: the user's choice for the model, else the card (D368).
     fn tools_hub_for(&self, model: &DiscoveredModel) -> Option<&Arc<ToolsHub>> {
         self.wanted(model).then_some(self.tools.as_ref()).flatten()
-    }
-
-    /// Forgets the user's opt-in for `model`: a changed trust fact makes it a different server, and a vouch
-    /// must not carry over to it (D368). An opt-out is kept: the user only ever asked for less.
-    fn forget_opt_in(&self, model: &DiscoveredModel) {
-        let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = Self::window_key(model);
-        if choices.get(&key) == Some(&true) {
-            choices.remove(&key);
-        }
     }
 
     /// The client options for `model`: the timers, the stream cap, `--ca-file`, and `--insecure` only
@@ -404,22 +441,31 @@ impl ChatBackend for AgentBackend {
                 OffReason::CwdUnreadable
             }));
         }
-        let key = Self::window_key(model);
-        let reported = Self::reported(model);
-        let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
-        let turn_on = !choices.get(&key).copied().unwrap_or(reported);
-        // a window that cannot hold the schemas stays off; only turning on is refused (D371)
-        if turn_on && let Some(window) = self.window_of(model) {
+        // a window that cannot hold the schemas leaves the tools off whatever is chosen, so the toggle
+        // would change nothing the user could see: it is refused both ways, and the choice is left alone (D371)
+        if let Some(window) = self.window_of(model) {
             return ToolsToggle::Refused(ToggleRefusal::Window {
                 tokens: usize::try_from(window).unwrap_or(usize::MAX),
             });
         }
+        let key = Self::window_key(model);
+        let reported = Self::reported(model);
+        let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
+        let turn_on = !Self::honoured(&mut choices, model).unwrap_or(reported);
         if turn_on == reported {
             choices.remove(&key);
         } else {
-            choices.insert(key, turn_on);
+            choices.insert(
+                key,
+                Choice {
+                    on: turn_on,
+                    facts: TrustFacts::of(model),
+                },
+            );
         }
-        if turn_on {
+        if turn_on && reported {
+            ToolsToggle::TurnedOnAgain
+        } else if turn_on {
             ToolsToggle::TurnedOn
         } else {
             ToolsToggle::TurnedOff
@@ -428,15 +474,6 @@ impl ChatBackend for AgentBackend {
 }
 
 impl AgentBackend {
-    /// What the user chose for `model`, if anything.
-    fn choice(&self, model: &DiscoveredModel) -> Option<bool> {
-        self.choices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&Self::window_key(model))
-            .copied()
-    }
-
     /// The window `model` was found too small with, if it was.
     fn window_of(&self, model: &DiscoveredModel) -> Option<u64> {
         self.window_off
@@ -495,14 +532,13 @@ impl AgentConversation {
     /// changed: then the history is not sent to it, and a fresh session starts.
     pub fn rebind(&mut self, model: &DiscoveredModel, key: Option<String>) -> Rebound {
         let restart = trust_changed(&self.model, model);
-        let before = std::mem::replace(&mut self.model, model.clone());
+        self.model = model.clone();
         self.key = key;
+        // an opt-in made for another server is dropped when the choice is next read (D368), so a
+        // restart needs nothing more here
         self.ctx = Arc::new(ctx_for(&self.backend, model, self.key.is_some()));
         self.agent = None;
         if restart {
-            // not the server the user vouched for (D368)
-            self.backend.forget_opt_in(&before);
-            self.backend.forget_opt_in(model);
             self.clear();
             Rebound::Restarted
         } else {
@@ -513,18 +549,21 @@ impl AgentConversation {
     /// The agent, built on first use. A build error is the turn's start error, worded for the pane.
     fn agent(&mut self) -> Result<ChatAgent, String> {
         let wanted = self.backend.wanted(&self.model);
-        if let Some(agent) = &self.agent {
-            if self.built_wanted == wanted {
-                return Ok(agent.clone());
-            }
-            // `/tools` changed since the build: build again, with the session and its grants kept (D369)
-            self.agent = None;
-            self.ctx = Arc::new(ctx_for(&self.backend, &self.model, self.key.is_some()));
+        if let Some(agent) = &self.agent
+            && self.built_wanted == wanted
+        {
+            return Ok(agent.clone());
         }
+        // A build, whether the first or after a `/tools` change (D369): the wording context is made with it, so
+        // it never describes a toolkit the agent does not have. The session and its grants are kept.
+        self.agent = None;
+        self.ctx = Arc::new(ctx_for(&self.backend, &self.model, self.key.is_some()));
         let (agent, tools_on) = self
             .backend
             .build_agent(&self.model, self.key.as_deref(), &self.book, true)
             .map_err(|error| agent_events::describe_error(&error, &self.ctx))?;
+        // the build may have found the window too small for the tools: the wording follows what was built
+        self.ctx = Arc::new(ctx_for(&self.backend, &self.model, self.key.is_some()));
         self.agent = Some(agent.clone());
         self.tools_on = tools_on;
         self.built_wanted = wanted;
@@ -635,7 +674,8 @@ fn ctx_for(backend: &AgentBackend, model: &DiscoveredModel, key_sent: bool) -> C
     .with_by_user(
         backend.tools.is_some()
             && !AgentBackend::reported(model)
-            && backend.choice(model) == Some(true),
+            && backend.choice(model) == Some(true)
+            && backend.window_of(model).is_none(),
     )
 }
 
@@ -917,6 +957,13 @@ async fn drive(turn: Turn) {
     attach_stop(&stopper, run.stop_handle());
     let mut receiving = true;
     while let Some(event) = run.next().await {
+        // the hint is a line of its own, ahead of the error it explains
+        if let Some(hint) = agent_events::failure_hint(&event, &ctx)
+            && receiving
+            && tx.send(RawEvent::Note(hint.to_owned())).await.is_err()
+        {
+            receiving = false;
+        }
         if let Some(raw) = agent_events::raw_event(event, &ctx)
             && receiving
             && tx.send(raw).await.is_err()

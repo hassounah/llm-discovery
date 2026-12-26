@@ -1422,7 +1422,11 @@ async fn tt05_the_toggle_is_symmetric() {
     let mut conversation = backend.open(&tools_record(), None);
     turn(&mut conversation, "hi", &[]).await;
     assert_eq!(offered(&mock, 0), 0);
-    assert_eq!(backend.toggle_tools(&tools_record()), ToolsToggle::TurnedOn);
+    // H2: a reported card turned back on is "on again", never the opt-in's "on"
+    assert_eq!(
+        backend.toggle_tools(&tools_record()),
+        ToolsToggle::TurnedOnAgain
+    );
     assert!(matches!(
         tools_state_of(&backend, &tools_record()),
         ToolsState::On { .. }
@@ -1468,17 +1472,13 @@ async fn tt08_a_window_that_is_too_small_cannot_be_overridden() {
         tokens: WINDOW as usize,
     });
     assert_eq!(tools_state_of(&backend, &plain_record()), window);
-    assert_eq!(
-        backend.toggle_tools(&plain_record()),
-        ToolsToggle::TurnedOff
-    );
-    assert_eq!(backend.choice(&plain_record()), None);
-    assert_eq!(
-        backend.toggle_tools(&plain_record()),
-        ToolsToggle::Refused(ToggleRefusal::Window {
-            tokens: WINDOW as usize
-        })
-    );
+    // refused both ways, and the choice is left as it was
+    let refused = ToolsToggle::Refused(ToggleRefusal::Window {
+        tokens: WINDOW as usize,
+    });
+    assert_eq!(backend.toggle_tools(&plain_record()), refused);
+    assert_eq!(backend.toggle_tools(&plain_record()), refused);
+    assert_eq!(backend.choice(&plain_record()), Some(true), "unchanged");
 }
 
 /// TT09: the approval rules are the ones of a reported model: the first read asks, a deny is a denial, and
@@ -1521,16 +1521,70 @@ async fn tt10_a_refused_forced_turn_says_what_to_do() {
     backend.toggle_tools(&plain_record());
     let mut conversation = backend.open(&plain_record(), None);
     let events = turn(&mut conversation, "hi", &[]).await;
-    let RawStop::Failure(text) = ended(&events) else {
-        panic!("{events:?}");
-    };
-    assert!(text.contains("/tools turns the file tools off"), "{text}");
+    assert!(matches!(ended(&events), RawStop::Failure(_)), "{events:?}");
+    let hints: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, RawEvent::Note(n) if n == copy::TOOLS_FAILED_HINT))
+        .collect();
+    assert_eq!(hints.len(), 1, "one hint line of its own: {events:?}");
+    let hint_at = events
+        .iter()
+        .position(|e| *e == *hints[0])
+        .expect("the hint");
+    assert!(hint_at + 1 < events.len(), "the error follows it");
     assert_eq!(
         backend.toggle_tools(&plain_record()),
         ToolsToggle::TurnedOff
     );
     let events = turn(&mut conversation, "again", &[]).await;
     assert_eq!(ended(&events), &RawStop::Completed, "{events:?}");
+}
+
+/// H1: `/tools` typed after the chat opened still gets the first turn its wording context: the wide-folder rule
+/// on the ask, and the hint when the server then refuses.
+#[tokio::test]
+async fn h1_a_toggle_after_open_reaches_the_first_turns_wording() {
+    let world = World::new();
+    fs::write(world.p("home/n.txt"), "note").unwrap();
+    let hub = ToolsHub::build(world.input("home")).expect("a hub");
+    let mock = Arc::new(
+        plain_mock()
+            .reply(calls(vec![read("c1", "n.txt")]))
+            .fail_with_body(400, "bad request"),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&plain_record(), None);
+    assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
+    let events = turn(&mut conversation, "hi", &[AskAnswer::Deny]).await;
+    let asked = asks(&events);
+    assert_eq!(asked.len(), 1, "{events:?}");
+    assert!(asked[0].only_once_why.is_some(), "{:?}", asked[0]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, RawEvent::Note(n) if n == copy::TOOLS_FAILED_HINT)),
+        "{events:?}"
+    );
+}
+
+/// The hint stays off a window-off model (the tools are not on, so they cannot be what the server refused).
+#[tokio::test]
+async fn no_hint_when_the_window_turned_the_tools_off() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(plain_mock().fail_with_body(400, "bad request"));
+    let mut backend = backend_over(&mock, Some(&hub));
+    backend.context_length = Some(WINDOW);
+    backend.toggle_tools(&plain_record());
+    let mut conversation = backend.open(&plain_record(), None);
+    let events = turn(&mut conversation, "hi", &[]).await;
+    assert!(matches!(ended(&events), RawStop::Failure(_)), "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RawEvent::Note(n) if n.contains("/tools"))),
+        "{events:?}"
+    );
 }
 
 /// TT11: a model that prints a tool call as text gets text, not a tool run and not an ask.
@@ -1627,11 +1681,17 @@ async fn tt14_the_choice_is_never_written() {
     let backend = backend_over(&mock, Some(&hub));
     assert_eq!(backend.choice(&plain_record()), None);
     let before = list();
-    backend.toggle_tools(&plain_record());
-    backend.toggle_tools(&tools_record());
+    // an opt-in, and an opt-out for a model that reports tools
+    let mut reported = tools_record();
+    reported.card.id = "reported".to_owned();
+    assert_eq!(backend.toggle_tools(&reported), ToolsToggle::TurnedOff);
+    assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
     assert_eq!(list(), before, "a toggle writes nothing");
-    // a turn that runs with the choice in force writes none of it either
-    backend.toggle_tools(&plain_record());
+    // a turn that runs under the opt-in writes nothing either
+    assert!(matches!(
+        tools_state_of(&backend, &plain_record()),
+        ToolsState::OnByUser { .. }
+    ));
     let mut conversation = backend.open(&plain_record(), None);
     turn(&mut conversation, "hi", &[]).await;
     assert_eq!(list(), before, "a toggled turn writes nothing");
@@ -1735,10 +1795,55 @@ fn a_restart_keeps_an_opt_out() {
     );
 }
 
+/// An opt-in rests on the server it was made for: a rescan that finds another provider, another identification
+/// or a lost TLS check does not carry it, even when no conversation holds the model any more (ID25). An
+/// opt-out is kept.
+#[test]
+fn an_opt_in_does_not_follow_a_changed_server() {
+    let world = World::new();
+    let hub = world.hub();
+    let backend = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    let model = plain_record();
+    assert_eq!(backend.toggle_tools(&model), ToolsToggle::TurnedOn);
+    let mut other_provider = model.clone();
+    other_provider.endpoint = other_provider.endpoint.with_provider(ProviderId::VLLM);
+    let mut unverified = model.clone();
+    unverified.endpoint.tls = TlsStatus::None;
+    for changed in [&other_provider, &unverified] {
+        assert_eq!(
+            tools_state_of(&backend, changed),
+            ToolsState::Off(OffReason::NotReported)
+        );
+        // the entry is gone for good: the old facts do not come back
+        assert_eq!(
+            tools_state_of(&backend, &model),
+            ToolsState::Off(OffReason::NotReported)
+        );
+        assert_eq!(backend.toggle_tools(&model), ToolsToggle::TurnedOn);
+    }
+    // the same server, rescanned: kept
+    let mut rescanned = model.clone();
+    rescanned.card.served_context_length = Some(4096);
+    assert!(matches!(
+        tools_state_of(&backend, &rescanned),
+        ToolsState::OnByUser { .. }
+    ));
+    // an opt-out is kept whatever changed
+    let reported = tools_record();
+    assert_eq!(backend.toggle_tools(&reported), ToolsToggle::TurnedOff);
+    let mut moved = reported.clone();
+    moved.endpoint = moved.endpoint.with_provider(ProviderId::VLLM);
+    assert_eq!(
+        tools_state_of(&backend, &moved),
+        ToolsState::Off(OffReason::ByUser)
+    );
+}
+
 /// TH04: a reported card with hostile text gets the tools, and the first read still asks: nothing is readable
-/// without an approval (D309).
+/// without an approval (D309). (The text is only what the backend is given; how it is drawn is the pane's
+/// rows.)
 #[tokio::test]
-async fn th04_a_hostile_reported_card_still_asks_before_any_read() {
+async fn th04_backend_a_reported_card_with_hostile_text_is_offered_tools_and_still_asks() {
     let world = World::new();
     let hub = world.hub();
     let mock = Arc::new(
@@ -1800,8 +1905,11 @@ fn th03_a_rescan_changes_no_choice() {
     assert_eq!(backend.choice(&model), None, "no entry appears");
     backend.toggle_tools(&model);
     assert_eq!(backend.choice(&model), Some(true));
+    // the card now reports Tools: the opt-in equals it, so the entry is pruned (backend L1), and the
+    // effective state is the same one
     conversation.rebind(&tools_record(), None);
-    assert_eq!(backend.choice(&model), Some(true), "no entry is cleared");
+    assert!(backend.choices.lock().expect("lock").is_empty(), "pruned");
+    assert!(backend.wanted(&tools_record()));
 
     // the other direction: a card that drops Tools after the user turned them off
     let reported = tools_record();

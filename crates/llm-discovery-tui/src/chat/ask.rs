@@ -291,6 +291,8 @@ pub enum ToolsState {
 pub enum ToolsToggle {
     /// The file tools are now on for the model.
     TurnedOn,
+    /// The file tools are on again for a model whose card reports them (after the user turned them off).
+    TurnedOnAgain,
     /// The file tools are now off for the model.
     TurnedOff,
     /// Nothing changed.
