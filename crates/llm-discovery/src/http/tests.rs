@@ -1,11 +1,11 @@
 //! Transport properties 1 to 6 and 1b (TRD 3.6.7), TLS behaviour, error classification, proxy
 //! isolation and body handling, against local listeners only.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 use tokio::sync::Barrier;
 
 use super::classify::UnpinnedHost;
@@ -1532,6 +1532,37 @@ async fn tls_case(leaf_names: &[&str], expired: bool, self_signed_leaf: bool) ->
     .expect_err("must fail")
 }
 
+/// A fetch to a loopback port nothing listens on.
+///
+/// The port comes from a listener that is bound and dropped. A parallel test's server can take
+/// the freed port before the connect, and then the fetch fails some other way. So this tries a
+/// few fresh ports and keeps the first refusal. Holding a bound socket that never listens is not
+/// an option: macOS drops the SYN for such a port, so the connect times out instead of being
+/// refused.
+async fn refused_case() -> FetchError {
+    let mut last = None;
+    for _ in 0..5 {
+        let listener = TcpListener::bind((LOCAL4, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let err = fetch(
+            &plain_scan(),
+            &ip_origin(false, port),
+            "/",
+            None,
+            5 * SECOND,
+        )
+        .await
+        .expect_err("refused");
+        // Windows may report a refused loopback connect as timed out (the table allows it).
+        if err.kind() == "connect-refused" || (cfg!(windows) && err.kind() == "connect-timed-out") {
+            return err;
+        }
+        last = Some(err);
+    }
+    last.expect("at least one attempt")
+}
+
 async fn run_case(case: &str) -> FetchError {
     match case {
         "accept_never_answer" => plain_case(Behaviour::AcceptNeverAnswer).await,
@@ -1541,23 +1572,7 @@ async fn run_case(case: &str) -> FetchError {
         "lying_content_length" => plain_case(Behaviour::LyingContentLength).await,
         "truncated_chunked" => plain_case(Behaviour::TruncatedChunked).await,
         "huge_header" => plain_case(Behaviour::HugeHeader(2 * 1024 * 1024)).await,
-        "refused" => {
-            // Bound but never listening, and held for the whole fetch: the connect is refused,
-            // and no parallel test's listener can take the port. Dropping a listener instead
-            // frees the port, and another test's server once answered on it.
-            let held = TcpSocket::new_v4().expect("socket");
-            held.bind(SocketAddr::from((LOCAL4, 0))).expect("bind");
-            let port = held.local_addr().expect("addr").port();
-            fetch(
-                &plain_scan(),
-                &ip_origin(false, port),
-                "/",
-                None,
-                5 * SECOND,
-            )
-            .await
-            .expect_err("refused")
-        }
+        "refused" => refused_case().await,
         "http400_to_tls_client" => {
             let server = RawServer::start(Behaviour::Http400).await;
             fetch(
