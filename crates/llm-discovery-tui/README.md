@@ -178,12 +178,17 @@ Then press Enter on a model.
   the clipboard is readable by other programs, so copy with care.
 - **Tools are off?** The status line names the reason: the model does not report tool support, you turned them
   off, its context window is too small for the tools (set `--context-length`), or the working folder cannot be
-  read.
+  read. If the server can do tools but does not report them, start it with tool parsing first (SGLang:
+  `--tool-call-parser <name>`; llama.cpp: `--jinja`), then rescan. `/tools` is the override for a server you
+  know supports them.
 - **`/tools`.** Typed as the whole line (there is no key), it turns the file tools on or off for the current
   model until you quit; nothing is saved. It can turn them on for a model whose server does not report tool
   support (the server may then reject the request, and the pane says how to turn them off again), and off for
-  one that does. It applies from your next message, never to a reply that is running. Folder access still asks
-  first. It cannot override `--no-tools` or a context window that is too small for the tools.
+  one that does. It applies from your next message, never to a reply that is running. Approvals work as
+  before: a use outside the allowed folders asks first, and inside them it does not. It cannot override
+  `--no-tools` or a context window that is too small for the tools. If the server's identity or certificate
+  check changes during the session, the chat restarts and a choice to turn tools on is dropped (a choice to
+  turn them off is kept).
 
 - **Context window.** Older messages are left out of a request when the conversation outgrows the model's
   window, and the pane says so in a note the first time. A server that does not report its window is

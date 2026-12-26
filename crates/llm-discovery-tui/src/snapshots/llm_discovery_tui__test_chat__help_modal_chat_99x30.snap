@@ -24,10 +24,10 @@ llm-discovery  done
 │        │Input is one line. The model's file tools work only in the folders you allow, │         │
 │        │and a prompt asks before it reads or writes anywhere new. /dirs lists and     │         │
 │        │changes them.                                                                 │         │
-│        │/tools turns the file tools on or off for this model until you quit. A chat   │         │
-│        │starts with what the server reports.                                          │         │
 │        │At an approval prompt: o or Enter this call only, t this turn, s this session,│         │
-│┌Message│a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│────────┐│
+│        │a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│         │
+│        │after one second without typing; capitals work the same.                      │         │
+│┌Message│Type /tools alone to turn file tools on or off for this model until you quit. │────────┐│
 ││>      └↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘        ││
 │└───────────────────────────────────────────────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘

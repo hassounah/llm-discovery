@@ -603,6 +603,23 @@ async fn sglang_model_info_alone_reports_tools() {
     assert!(card(&report, QWEN).features.contains(&ModelFeature::Chat));
 }
 
+/// Features are only ever added: a later 200 route with no parser (or a null one) cannot take Tools away.
+#[tokio::test]
+async fn a_later_info_route_without_the_parser_keeps_tools() {
+    for later in [
+        json!({"version": "0.5.10"}),
+        json!({"version": "0.5.10", "tool_call_parser": null}),
+    ] {
+        let rig = Rig::new();
+        rig.json(SGLANG, "/model_info", sglang_info(Some(json!("qwen25"))));
+        rig.json(SGLANG, "/server_info", later.clone());
+        rig.json(SGLANG, "/get_server_info", later);
+        let report = enrich_endpoint(&rig.env(), &sglang_ctx(&rig)).await;
+        assert!(has_tools(&report));
+        assert!(card(&report, QWEN).features.contains(&ModelFeature::Chat));
+    }
+}
+
 #[tokio::test]
 async fn sglang_server_info_alone_reports_tools() {
     let rig = Rig::new();

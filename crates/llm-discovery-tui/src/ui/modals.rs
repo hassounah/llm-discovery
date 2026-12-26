@@ -38,8 +38,8 @@ pub fn help_lines(origin: Mode) -> Vec<String> {
     if origin == Mode::Chat {
         lines.push(view::CHAT_HELP_TYPED.to_owned());
         lines.push(view::CHAT_HELP_ONE_LINE.to_owned());
-        lines.push(view::CHAT_HELP_TOOLS.to_owned());
         lines.push(view::CHAT_HELP_PROMPT.to_owned());
+        lines.push(view::CHAT_HELP_TOOLS.to_owned());
         lines.push(view::CHAT_HELP_CONTEXT.to_owned());
     }
     lines

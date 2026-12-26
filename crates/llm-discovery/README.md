@@ -262,7 +262,15 @@ Tools signal (when a model is reported with `ModelFeature::Tools`):
 - SGLang reports it when `tool_call_parser` is non-empty in `/model_info`, `/server_info` or
   `/get_server_info` (the first reports it from 0.5.18, the second from 0.5.6, the last on every version).
   A server that hides these routes behind a credential the scan does not hold reports no tools.
-- Other providers expose no tools signal, so a model on them is reported without `Tools`.
+- llama.cpp reports it when `/props` has `chat_template_caps.supports_tool_calls` set to true, on builds
+  recent enough to report the template's capabilities. The flag belongs to the whole server, so every
+  model on that endpoint gets it. A server started with `--no-jinja` can still report it and then reject
+  tools.
+- Other providers expose no tools signal that a scan can read, so a model on them is reported without
+  `Tools`: vLLM, TGI, TabbyAPI, KoboldCpp, LocalAI and the generic OpenAI-compatible fallback.
+
+A missing `Tools` means *not reported*, not *unsupported*. The TUI's `/tools` lets a user turn the file tools
+on anyway.
 
 ## Glossary
 

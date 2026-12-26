@@ -1152,6 +1152,21 @@ mod rows {
         assert_eq!(app.chat_last_user(), Some("/tools  "));
     }
 
+    /// TH02b (D374): a paste of exactly `/tools` only fills the input; the user's own Enter toggles. A paste
+    /// can never toggle by itself.
+    #[test]
+    fn th02b_a_pasted_tools_needs_the_users_enter() {
+        let mut app = opened(100, 30);
+        assert_eq!(
+            app.on_paste("/tools"),
+            Effect::None,
+            "the paste alone does nothing"
+        );
+        assert_eq!(chat(&app).input().text(), "/tools");
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::ToggleTools);
+        assert_eq!(app.chat_last_user(), None, "nothing was sent to the model");
+    }
+
     #[test]
     fn s25_a_deny_flashes_the_stop_hint_for_three_seconds() {
         let (mut chat, now) = streaming();
@@ -2927,7 +2942,7 @@ mod rows {
         app.set_tools_state(ToolsState::OnByUser { folders: 2 });
         let at_80 = screen(&app, 80, 24);
         assert!(at_80.contains("on by you"), "{at_80}");
-        assert!(at_80.contains("/dirs"), "{at_80}");
+        assert!(at_80.contains("/tools"), "{at_80}");
         snap("status_line_by_user_80x24", &app, 80, 24);
         let wide = screen(&app, 140, 30);
         assert!(wide.contains("did not report"), "{wide}");
@@ -2940,6 +2955,18 @@ mod rows {
         app.set_tools_state(ToolsState::Off(OffReason::ByUser));
         let shown = screen(&app, 140, 30);
         assert!(shown.contains("you turned them off"), "{shown}");
+    }
+
+    /// The status line while a reply that has the tools is running and the user turned them off.
+    #[test]
+    fn s13d_the_status_line_says_off_after_this_reply_while_streaming() {
+        let mut app = opened(100, 30);
+        app.set_tools_state(ToolsState::OnByUser { folders: 2 });
+        type_text(&mut app, "hi");
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::SendChat);
+        app.set_tools_state(ToolsState::Off(OffReason::ByUser));
+        let shown = screen(&app, 80, 24);
+        assert!(shown.contains("off by you (after this reply)"), "{shown}");
     }
 
     /// TU03 at the app: a typed `/tools` asks the loop to toggle and puts nothing in the transcript.
