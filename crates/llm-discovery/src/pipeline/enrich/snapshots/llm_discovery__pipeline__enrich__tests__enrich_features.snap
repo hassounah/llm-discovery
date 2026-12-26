@@ -20,6 +20,7 @@ llama_cpp/auth-required: no models
 llama_cpp/router: gemma-3-4b-it [Vision]
 llama_cpp/router: qwen2.5-7b-instruct [Vision]
 llama_cpp/single: gemma-2-2b-it-Q4_K_M.gguf []
+llama_cpp/tool-caps: qwen2.5-7b-instruct-q4_k_m.gguf [Tools]
 llama_cpp/trap-impostor-props: gateway-model []
 lm_studio/auth-ok: gemma-3-4b-it [Vision]
 lm_studio/auth-required: no models

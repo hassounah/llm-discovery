@@ -779,6 +779,37 @@ async fn the_legacy_server_info_key_is_kept_out_of_cards_events_and_logs() {
     }
 }
 
+// ---- llama.cpp tool detection (0010 OQ-4) -----------------------------------------------------
+
+#[tokio::test]
+async fn llama_cpp_reports_tools_from_the_template_caps_and_nothing_else_does() {
+    const LLAMA: u16 = 8080;
+    for (what, caps, tools) in [
+        (
+            "true",
+            Some(json!({"supports_tools": true, "supports_tool_calls": true})),
+            true,
+        ),
+        ("false", Some(json!({"supports_tool_calls": false})), false),
+        ("flag only", Some(json!({"supports_tools": true})), false),
+        ("absent", None, false),
+    ] {
+        let rig = Rig::new();
+        let mut props = serde_json::Map::new();
+        props.insert("build_info".into(), json!("b8300-1a2b3c4"));
+        if let Some(caps) = caps {
+            props.insert("chat_template_caps".into(), caps);
+        }
+        rig.json(LLAMA, "/props", serde_json::Value::Object(props));
+        let report =
+            enrich_endpoint(&rig.env(), &ctx(&rig, ProviderId::LLAMA_CPP, LLAMA, &["m"])).await;
+        let got = card(&report, "m").features.contains(&ModelFeature::Tools);
+        assert_eq!(got, tools, "{what}");
+        // `/props` is the one request: the rule adds none.
+        assert_eq!(rig.ft.requests().len(), 1, "{what}");
+    }
+}
+
 // ---- every fixture, identified then enriched (D378) -------------------------------------------
 
 #[tokio::test]

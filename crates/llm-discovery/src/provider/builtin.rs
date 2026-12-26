@@ -507,6 +507,11 @@ fn llama_cpp() -> ProviderDef {
                         ptr("/modalities/vision"),
                         ModelFeature::Vision,
                     ))
+                    // Builds that report the template's capabilities default Jinja on (TRD 3.4).
+                    .with_feature(FeatureRule::new(
+                        ptr("/chat_template_caps/supports_tool_calls"),
+                        ModelFeature::Tools,
+                    ))
                     .with_state(sleeping),
             )),
     )
