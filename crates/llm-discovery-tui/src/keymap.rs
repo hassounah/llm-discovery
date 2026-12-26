@@ -132,6 +132,9 @@ pub enum Action {
     ChatHelp,
     /// Open the allowed folders (`/dirs`, Alt-W).
     ChatDirs,
+    /// Turn the file tools on or off for the model (`/tools`, typed only).
+    #[allow(dead_code)] // STUB(0010): B2 adds `/tools` to COMMANDS
+    ChatTools,
     /// In the folders modal: stage the removal of the selected folder, or take it back.
     DirsRemove,
     /// In the folders modal: stage the other mode for the selected folder, or take it back.

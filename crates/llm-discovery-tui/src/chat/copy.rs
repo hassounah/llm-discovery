@@ -10,7 +10,7 @@ use super::ApplyNote;
 use super::RunEndOutcome;
 use super::ask::{
     AllowedBy, AncestorGrant, DeniedBy, DirLifetime, DirStatus, GrantAction, OffReason, Scope,
-    ToolOutcome, ToolsState,
+    ToggleRefusal, ToolOutcome, ToolsState, ToolsToggle,
 };
 use super::task::SafeText;
 
@@ -472,8 +472,28 @@ pub fn off_why(reason: &OffReason) -> String {
         OffReason::Flag => OFF_FLAG.to_owned(),
         OffReason::Window { tokens } => window_off(*tokens),
         OffReason::CwdUnreadable => OFF_CWD.to_owned(),
+        // STUB(0010): B2 writes the words (TRD §4.6).
+        OffReason::ByUser => "off (you turned them off)".to_owned(),
         _ => OFF_NOT_REPORTED.to_owned(),
     }
+}
+
+/// The transcript note for what `/tools` did; `None` when there is nothing to say. `running` adds the
+/// next-message clause.
+// STUB(0010): B2 writes the words (TRD §4.6).
+#[must_use]
+pub fn toggled_note(outcome: &ToolsToggle, running: bool) -> Option<String> {
+    let text = match outcome {
+        ToolsToggle::TurnedOn => "File tools are on for this model.",
+        ToolsToggle::TurnedOff => "File tools are off for this model.",
+        ToolsToggle::Refused(ToggleRefusal::NoTools(OffReason::NoBackend)) => return None,
+        ToolsToggle::Refused(_) => "File tools cannot be changed for this model.",
+    };
+    let mut note = text.to_owned();
+    if running && matches!(outcome, ToolsToggle::TurnedOn | ToolsToggle::TurnedOff) {
+        note.push_str(" They apply from your next message.");
+    }
+    Some(note)
 }
 
 /// The status line for the notice row, cut to `width` by dropping the parenthesis, then the count.
@@ -498,6 +518,8 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
                 "file tools: on".to_owned(),
             ]
         }
+        // STUB(0010): B2 writes the candidates (TRD §4.6).
+        ToolsState::OnByUser { .. } => vec!["file tools: on by you".to_owned()],
         ToolsState::Off(OffReason::NoBackend) => return None,
         ToolsState::Off(reason) => {
             let why = off_why(reason);

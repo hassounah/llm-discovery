@@ -15,6 +15,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{App, CopyPayload, Effect};
 use crate::chat::ask::AskAnswer;
+use crate::chat::state::ChatState;
 use crate::chat::task::{ChatEnvelope, ChatMsg, forward as forward_chat};
 use crate::chat::{
     ChatBackend, ChatHandle, Conversation, DISABLED_MESSAGE, DirsMsg, DisabledBackend, Rebound,
@@ -94,6 +95,20 @@ fn end_run(app: &mut App, run: &mut Option<ChatRun>, conversations: &mut Convers
         }
     }
     app.finalise_open();
+}
+
+/// `/tools`: flips the file tools for the open chat's model, says what happened, and refreshes the status
+/// line. The conversation picks the change up at its next turn start (D369).
+fn toggle_tools(app: &mut App, hooks: &dyn Hooks) {
+    let Some(model) = app.chat_model.clone() else {
+        return;
+    };
+    let outcome = hooks.chat().toggle_tools(&model);
+    let running = app.chat.as_ref().is_some_and(ChatState::streaming);
+    if let Some(note) = copy::toggled_note(&outcome, running) {
+        app.push_chat_note(&note);
+    }
+    app.set_tools_state(hooks.chat().tools_state(&model));
 }
 
 /// Delivers the app's answer to the open ask, once. An answer the app no longer holds (the ask was finalised
@@ -390,6 +405,7 @@ where
                     Effect::AnswerAsk => {
                         answer_ask(app, &mut chat_run, &mut conversations);
                     }
+                    Effect::ToggleTools => toggle_tools(app, &*hooks),
                     Effect::LoadDirs => dirs_job::load(&mut dirs_cx!()),
                     Effect::PreviewDirs => {
                         // the first `s` only looks: the staged edits stay until the apply takes them (ID24)

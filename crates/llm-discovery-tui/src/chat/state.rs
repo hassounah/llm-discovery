@@ -167,6 +167,8 @@ pub enum Outcome {
     Help,
     /// Open the allowed folders (`/dirs`, Alt-W).
     Dirs,
+    /// Turn the file tools on or off for the model (`/tools`).
+    Tools,
     /// The conversation was cleared. When `cancel` is set, stop the running turn.
     Cleared {
         /// Whether a running turn must be stopped.
@@ -940,6 +942,7 @@ impl ChatState {
             }
             Action::ChatHelp => Outcome::Help,
             Action::ChatDirs => Outcome::Dirs,
+            Action::ChatTools => Outcome::Tools,
             Action::PageUp => {
                 self.scroll_up(self.page.get());
                 Outcome::None
