@@ -1,11 +1,11 @@
 //! Transport properties 1 to 6 and 1b (TRD 3.6.7), TLS behaviour, error classification, proxy
 //! isolation and body handling, against local listeners only.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Barrier;
 
 use super::classify::UnpinnedHost;
@@ -1542,9 +1542,12 @@ async fn run_case(case: &str) -> FetchError {
         "truncated_chunked" => plain_case(Behaviour::TruncatedChunked).await,
         "huge_header" => plain_case(Behaviour::HugeHeader(2 * 1024 * 1024)).await,
         "refused" => {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-            let port = listener.local_addr().expect("addr").port();
-            drop(listener);
+            // Bound but never listening, and held for the whole fetch: the connect is refused,
+            // and no parallel test's listener can take the port. Dropping a listener instead
+            // frees the port, and another test's server once answered on it.
+            let held = TcpSocket::new_v4().expect("socket");
+            held.bind(SocketAddr::from((LOCAL4, 0))).expect("bind");
+            let port = held.local_addr().expect("addr").port();
             fetch(
                 &plain_scan(),
                 &ip_origin(false, port),

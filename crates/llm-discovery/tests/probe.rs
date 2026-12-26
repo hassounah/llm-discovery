@@ -8,19 +8,26 @@
 
 mod support;
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 
 use llm_discovery::{
     Credentials, ProbeError, Providers, ScanOptions, Scanner, UnreachableKind, probe, probe_with,
 };
 use support::{Behaviour, RawServer, http_response, ollama};
 
-/// A loopback port nothing listens on.
-async fn closed_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    listener.local_addr().unwrap().port()
+/// A loopback port nothing listens on, held for as long as the returned socket lives.
+///
+/// The socket is bound but never listens, so a connect to it is refused. Holding it means no
+/// other test's listener can take the port in the meantime. Binding a listener and dropping it
+/// instead frees the port, and a parallel test's server can answer on it.
+fn closed_port() -> (TcpSocket, u16) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 fn options(
@@ -71,7 +78,7 @@ async fn the_free_function_and_a_scanner_agree() {
 
 #[tokio::test]
 async fn a_closed_port_is_unreachable_refused() {
-    let port = closed_port().await;
+    let (_held, port) = closed_port();
     let err = probe(&format!("127.0.0.1:{port}")).await.unwrap_err();
     // Windows can report a refused loopback connect only after its retry timeout, so it is
     // allowed to classify it as timed out (the variance table from Gate 0).
