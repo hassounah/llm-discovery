@@ -1329,6 +1329,14 @@ async fn tt03_a_toggle_during_a_turn_applies_from_the_next_one() {
     }
     assert_eq!(mock.requests().len(), 1, "the first request went out");
     assert_eq!(backend.toggle_tools(&plain_record()), ToolsToggle::TurnedOn);
+    // the toggle did not end, cancel or restart the running turn: its channel is open and no second
+    // request went out
+    while handle.events.try_recv().is_ok() {}
+    assert_eq!(
+        handle.events.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+    assert_eq!(mock.requests().len(), 1, "no second request");
     handle.stop();
     run(&mut conversation, &mut handle, &[]).await;
     turn(&mut conversation, "second", &[]).await;
@@ -1384,6 +1392,10 @@ async fn tt04_a_second_toggle_turns_them_off_and_the_history_goes_on() {
     assert!(
         sent.contains("read_file"),
         "the history keeps the call: {sent}"
+    );
+    assert!(
+        sent.contains("fn main"),
+        "the history keeps the call's result: {sent}"
     );
 }
 
@@ -1543,6 +1555,9 @@ async fn tt11_a_call_printed_as_text_stays_text() {
             .any(|e| matches!(e, RawEvent::ToolStarted { .. })),
         "{events:?}"
     );
+    // nothing was run, so no tool-result step followed
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(ended(&events), &RawStop::Completed);
 }
 
 /// TT12: the choice is per model and per origin.
@@ -1597,36 +1612,43 @@ fn tt13_the_choice_survives_new_and_is_cleared_by_a_restart() {
     );
 }
 
-/// TT14: nothing is written: a fresh backend has no choice, and toggling creates no file.
-#[test]
-fn tt14_the_choice_is_never_written() {
+/// TT14: nothing is written: a fresh backend has no choice, and neither a toggle nor a turn under it changes
+/// any file's bytes.
+#[tokio::test]
+async fn tt14_the_choice_is_never_written() {
     let world = World::new();
     let hub = world.hub();
     let list = || {
-        let mut names: Vec<_> = walk(&world.root);
-        names.sort();
-        names
+        let mut files: Vec<_> = walk(&world.root);
+        files.sort();
+        files
     };
-    let backend = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    let mock = Arc::new(plain_mock().reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
     assert_eq!(backend.choice(&plain_record()), None);
     let before = list();
     backend.toggle_tools(&plain_record());
     backend.toggle_tools(&tools_record());
-    assert_eq!(list(), before);
+    assert_eq!(list(), before, "a toggle writes nothing");
+    // a turn that runs with the choice in force writes none of it either
+    backend.toggle_tools(&plain_record());
+    let mut conversation = backend.open(&plain_record(), None);
+    turn(&mut conversation, "hi", &[]).await;
+    assert_eq!(list(), before, "a toggled turn writes nothing");
     let fresh = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
     assert_eq!(fresh.choice(&plain_record()), None);
 }
 
-/// Every file under `dir`, with its size.
-fn walk(dir: &std::path::Path) -> Vec<(PathBuf, u64)> {
+/// Every file under `dir`, with its bytes.
+fn walk(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
             out.extend(walk(&path));
         } else {
-            let size = entry.metadata().map_or(0, |m| m.len());
-            out.push((path, size));
+            let bytes = fs::read(&path).unwrap_or_default();
+            out.push((path, bytes));
         }
     }
     out
@@ -1695,6 +1717,59 @@ async fn tt16_the_first_run_note_follows_the_toggle() {
     assert_eq!(notes(&turn(&mut conversation, "three", &[]).await), 0);
 }
 
+/// A trust change drops an opt-in (the vouch) but keeps an opt-out (the user only asked for less).
+#[test]
+fn a_restart_keeps_an_opt_out() {
+    let world = World::new();
+    let hub = world.hub();
+    let backend = backend_over(&Arc::new(MockChatModel::new("tiny")), Some(&hub));
+    let model = tools_record();
+    assert_eq!(backend.toggle_tools(&model), ToolsToggle::TurnedOff);
+    let mut conversation = backend.open(&model, None);
+    let mut other = model.clone();
+    other.endpoint = other.endpoint.with_provider(ProviderId::VLLM);
+    assert_eq!(conversation.rebind(&other, None), Rebound::Restarted);
+    assert_eq!(
+        tools_state_of(&backend, &model),
+        ToolsState::Off(OffReason::ByUser)
+    );
+}
+
+/// TH04: a reported card with hostile text gets the tools, and the first read still asks: nothing is readable
+/// without an approval (D309).
+#[tokio::test]
+async fn th04_a_hostile_reported_card_still_asks_before_any_read() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(calls(vec![read("c1", "src/main.rs")]))
+            .reply(text_reply("done")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    let mut model = tools_record();
+    model.endpoint = model.endpoint.with_provider(ProviderId::SGLANG);
+    model.card.display_name = Some("evil\u{1b}[2J\u{202e}name \u{0}".to_owned());
+    let mut conversation = backend.open(&model, None);
+    let events = turn(&mut conversation, "hi", &[AskAnswer::Deny]).await;
+    assert_eq!(offered(&mock, 0), 6, "reported, so offered");
+    assert_eq!(asks(&events).len(), 1, "{events:?}");
+    let ask_at = events
+        .iter()
+        .position(|e| matches!(e, RawEvent::Ask(_)))
+        .expect("an ask");
+    assert!(
+        events[..ask_at]
+            .iter()
+            .all(|e| !matches!(e, RawEvent::ToolFinished { .. })),
+        "no tool finished before the ask: {events:?}"
+    );
+    assert!(
+        matches!(outcomes(&events)[0], RawToolOutcome::Denied(_)),
+        "{events:?}"
+    );
+}
+
 /// A choice left over from before a rescan that made the card report Tools does not make the failed-turn hint
 /// say the server did not report them.
 #[tokio::test]
@@ -1727,4 +1802,45 @@ fn th03_a_rescan_changes_no_choice() {
     assert_eq!(backend.choice(&model), Some(true));
     conversation.rebind(&tools_record(), None);
     assert_eq!(backend.choice(&model), Some(true), "no entry is cleared");
+
+    // the other direction: a card that drops Tools after the user turned them off
+    let reported = tools_record();
+    let mut conversation = backend.open(&reported, None);
+    assert_eq!(backend.toggle_tools(&reported), ToolsToggle::TurnedOff);
+    assert_eq!(backend.choice(&reported), Some(false));
+    conversation.rebind(&plain_record(), None);
+    assert_eq!(backend.choice(&reported), Some(false), "the entry stays");
+    assert_eq!(
+        backend.choice(&plain_at("https://127.0.0.1:9", "other")),
+        None
+    );
+}
+
+/// TH01: a tool result that says `/tools` is data: it never changes the choice.
+#[tokio::test]
+async fn th01_a_tool_result_that_says_tools_does_not_toggle() {
+    let world = World::new();
+    fs::write(world.p("proj/src/main.rs"), "/tools\n").unwrap();
+    let hub = world.hub();
+    let mock = Arc::new(
+        plain_mock()
+            .reply(calls(vec![read("c1", "src/main.rs")]))
+            .reply(text_reply("done")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    backend.toggle_tools(&plain_record());
+    let mut conversation = backend.open(&plain_record(), None);
+    let events = turn(
+        &mut conversation,
+        "read it",
+        &[AskAnswer::Scope(Scope::Session)],
+    )
+    .await;
+    let sent = format!("{:?}", mock.requests().last().expect("a request").messages);
+    assert!(
+        sent.contains("/tools"),
+        "the result reached the model: {sent}"
+    );
+    assert_eq!(ended(&events), &RawStop::Completed, "{events:?}");
+    assert_eq!(backend.choice(&plain_record()), Some(true), "unchanged");
 }

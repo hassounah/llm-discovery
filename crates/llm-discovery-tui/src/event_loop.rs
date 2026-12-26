@@ -172,7 +172,6 @@ fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations
     };
     let choice = key_choice::choose(&model, |name| hooks.env(name));
     app.set_chat_notice(choice.notice.as_deref());
-    app.set_tools_state(hooks.chat().tools_state(&model));
     let key = choice.key.map(key_choice::ChatKey::into_string);
     match conversations.get_mut(&id) {
         Some(conversation) if conversation.matches(&model, key.as_deref()) => {}
@@ -186,6 +185,8 @@ fn open_chat(app: &mut App, hooks: &dyn Hooks, conversations: &mut Conversations
             conversations.insert(id, hooks.chat().open(&model, key));
         }
     }
+    // after the rebind: a restart changes what the backend wants for the model (D368)
+    app.set_tools_state(hooks.chat().tools_state(&model));
 }
 
 /// `/new`: the run is aborted and the chat starts a fresh session. A refused conversation (ID25) is dropped
@@ -956,6 +957,8 @@ mod chat_tests {
         note_and_hold: std::sync::atomic::AtomicBool,
         /// How many times `toggle_tools` was called.
         toggles: AtomicUsize,
+        /// The model ids `toggle_tools` was called with.
+        toggled: std::sync::Mutex<Vec<String>>,
         /// Whether the model's window is too small for the tools once a turn has started (TE03).
         window_after_start: std::sync::atomic::AtomicBool,
         /// Whether a turn's text is `/tools` (TH01).
@@ -991,7 +994,12 @@ mod chat_tests {
             ToolsState::OnByUser { folders: 2 }
         }
 
-        fn toggle_tools(&self, _: &DiscoveredModel) -> ToolsToggle {
+        fn toggle_tools(&self, model: &DiscoveredModel) -> ToolsToggle {
+            self.0
+                .toggled
+                .lock()
+                .expect("lock")
+                .push(model.card.id.to_string());
             self.0.toggles.fetch_add(1, Ordering::SeqCst);
             ToolsToggle::TurnedOn
         }
@@ -1077,6 +1085,8 @@ mod chat_tests {
         fn rebind(&mut self, _: &DiscoveredModel, _: Option<String>) -> Rebound {
             self.0.rebinds.fetch_add(1, Ordering::SeqCst);
             if self.0.restarting.load(Ordering::SeqCst) {
+                // a restart forgets the user's opt-in, as the real backend does
+                self.0.toggles.store(0, Ordering::SeqCst);
                 Rebound::Restarted
             } else {
                 Rebound::Kept
@@ -1213,6 +1223,12 @@ mod chat_tests {
         keys.push(plain(KeyCode::Char('x')));
         let app = play_with(&mut hooks, keys).await;
         assert_eq!(hooks.0.0.toggles.load(Ordering::SeqCst), 1);
+        let chat_model = app.chat_model.as_ref().expect("a chat model");
+        assert_eq!(
+            *hooks.0.0.toggled.lock().expect("lock"),
+            vec![chat_model.card.id.to_string()],
+            "called with the chat's model"
+        );
         let note = copy::toggled_note(&ToolsToggle::TurnedOn, false).expect("a note");
         let shown = shown_entries(&app);
         assert_eq!(shown.matches(&note).count(), 1, "{shown}");
@@ -1691,6 +1707,26 @@ mod chat_tests {
             "the old transcript stays on screen: {shown}"
         );
         assert!(shown.contains(RESTARTED_NOTE), "{shown}");
+    }
+
+    /// After a restarting rebind the status line shows what the backend now says, not what it said before.
+    #[tokio::test]
+    async fn a_restarted_rebind_refreshes_the_tools_status_line() {
+        let mut hooks = ChatHooks(Scripted::new());
+        hooks.0.0.matching.store(false, Ordering::SeqCst);
+        hooks.0.0.restarting.store(true, Ordering::SeqCst);
+        let mut keys = open_chat_keys();
+        keys.extend(type_tools());
+        keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        keys.push(plain(KeyCode::Enter));
+        keys.push(plain(KeyCode::Char('x')));
+        let app = play_with(&mut hooks, keys).await;
+        assert_eq!(hooks.0.0.rebinds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.chat.as_ref().expect("open").tools_state(),
+            &ToolsState::Off(OffReason::Flag),
+            "the state read after the restart"
+        );
     }
 
     #[tokio::test]

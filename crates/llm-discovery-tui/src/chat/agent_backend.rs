@@ -162,12 +162,14 @@ impl AgentBackend {
         self.wanted(model).then_some(self.tools.as_ref()).flatten()
     }
 
-    /// Forgets the user's choice for `model`: a changed trust fact makes it a different server (D368).
-    fn forget_choice(&self, model: &DiscoveredModel) {
-        self.choices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&Self::window_key(model));
+    /// Forgets the user's opt-in for `model`: a changed trust fact makes it a different server, and a vouch
+    /// must not carry over to it (D368). An opt-out is kept: the user only ever asked for less.
+    fn forget_opt_in(&self, model: &DiscoveredModel) {
+        let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = Self::window_key(model);
+        if choices.get(&key) == Some(&true) {
+            choices.remove(&key);
+        }
     }
 
     /// The client options for `model`: the timers, the stream cap, `--ca-file`, and `--insecure` only
@@ -499,8 +501,8 @@ impl AgentConversation {
         self.agent = None;
         if restart {
             // not the server the user vouched for (D368)
-            self.backend.forget_choice(&before);
-            self.backend.forget_choice(model);
+            self.backend.forget_opt_in(&before);
+            self.backend.forget_opt_in(model);
             self.clear();
             Rebound::Restarted
         } else {
