@@ -1866,6 +1866,32 @@ mod tests {
         assert!(chat.confirming_new());
     }
 
+    /// TU03: `/tools` is a command, never a message, and it works while a reply streams.
+    #[test]
+    fn a_typed_tools_asks_for_the_toggle_and_sends_nothing() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        typed(&mut chat, "/tools", now);
+        assert_eq!(chat.apply(Action::ChatSend, now), Outcome::Tools);
+        assert_eq!(chat.input().text(), "");
+        assert!(!chat.entries().iter().any(|e| matches!(e, Entry::User(_))));
+        assert_eq!(chat.last_user(), None);
+
+        send(&mut chat, "hello", now);
+        assert!(chat.streaming());
+        typed(&mut chat, "/tools", now);
+        assert_eq!(chat.apply(Action::ChatSend, now), Outcome::Tools);
+        assert!(chat.streaming(), "the running reply is not stopped");
+        assert_eq!(chat.flash(now), None, "no busy flash");
+        assert_eq!(chat.input().text(), "");
+        let users = chat
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, Entry::User(_)))
+            .count();
+        assert_eq!(users, 1);
+    }
+
     #[test]
     fn a_typed_new_while_streaming_behaves_like_alt_x() {
         let now = t0();

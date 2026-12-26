@@ -1141,6 +1141,17 @@ mod rows {
         assert_eq!(chat(&app).input().text(), "a bc  d e");
     }
 
+    /// TH02: a paste of `/tools` plus a newline never toggles. The control characters become spaces, so the
+    /// line is no longer exactly `/tools` and Enter sends it as text.
+    #[test]
+    fn th02_a_pasted_tools_line_is_text_not_a_command() {
+        let mut app = opened(100, 30);
+        assert_eq!(app.on_paste("/tools\r\n"), Effect::None);
+        assert_eq!(chat(&app).input().text(), "/tools  ");
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::SendChat);
+        assert_eq!(app.chat_last_user(), Some("/tools  "));
+    }
+
     #[test]
     fn s25_a_deny_flashes_the_stop_hint_for_three_seconds() {
         let (mut chat, now) = streaming();
@@ -2907,6 +2918,37 @@ mod rows {
         }
         app.set_tools_state(ToolsState::Off(OffReason::Flag));
         snap("status_line_off_80x24", &app, 80, 24);
+    }
+
+    /// TU04/TU05: the new states at the common size, and the wide form of "on by you".
+    #[test]
+    fn s13b_the_status_line_for_a_user_choice_and_a_model_that_does_not_report() {
+        let mut app = asked(100, 30, "hi");
+        app.set_tools_state(ToolsState::OnByUser { folders: 2 });
+        let at_80 = screen(&app, 80, 24);
+        assert!(at_80.contains("on by you"), "{at_80}");
+        assert!(at_80.contains("/dirs"), "{at_80}");
+        snap("status_line_by_user_80x24", &app, 80, 24);
+        let wide = screen(&app, 140, 30);
+        assert!(wide.contains("did not report"), "{wide}");
+
+        app.set_tools_state(ToolsState::Off(OffReason::NotReported));
+        let at_80 = screen(&app, 80, 24);
+        assert!(at_80.contains("/tools"), "{at_80}");
+        snap("status_line_not_reported_80x24", &app, 80, 24);
+
+        app.set_tools_state(ToolsState::Off(OffReason::ByUser));
+        let shown = screen(&app, 140, 30);
+        assert!(shown.contains("you turned them off"), "{shown}");
+    }
+
+    /// TU03 at the app: a typed `/tools` asks the loop to toggle and puts nothing in the transcript.
+    #[test]
+    fn s13c_a_typed_tools_is_an_effect_not_a_message() {
+        let mut app = asked(100, 30, "hi");
+        type_text(&mut app, "/tools");
+        assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::ToggleTools);
+        assert!(!screen(&app, 100, 30).contains("You: /tools"));
     }
 
     #[test]
