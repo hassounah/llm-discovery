@@ -10,7 +10,7 @@ use super::ApplyNote;
 use super::RunEndOutcome;
 use super::ask::{
     AllowedBy, AncestorGrant, DeniedBy, DirLifetime, DirStatus, GrantAction, OffReason, Scope,
-    ToolOutcome, ToolsState,
+    ToggleRefusal, ToolOutcome, ToolsState, ToolsToggle,
 };
 use super::task::SafeText;
 
@@ -453,7 +453,10 @@ pub const NO_CONFIG_DIR: &str = "saved folders are off: no config folder on this
 /// `file tools: off (--no-tools)`'s reason for the flag.
 pub const OFF_FLAG: &str = "off (--no-tools)";
 /// The reason when the card has no tool support.
-pub const OFF_NOT_REPORTED: &str = "off (this model does not report tool support)";
+pub const OFF_NOT_REPORTED: &str =
+    "off (this model does not report tool support; /tools turns them on)";
+/// The reason when the user turned them off with `/tools`.
+pub const OFF_BY_USER: &str = "off (you turned them off; /tools turns them on)";
 /// The reason when there is no working folder.
 pub const OFF_CWD: &str = "off (the current folder cannot be read)";
 
@@ -472,8 +475,85 @@ pub fn off_why(reason: &OffReason) -> String {
         OffReason::Flag => OFF_FLAG.to_owned(),
         OffReason::Window { tokens } => window_off(*tokens),
         OffReason::CwdUnreadable => OFF_CWD.to_owned(),
+        OffReason::ByUser => OFF_BY_USER.to_owned(),
         _ => OFF_NOT_REPORTED.to_owned(),
     }
+}
+
+/// The note when `/tools` turned the file tools on for a model that did not report them (D368).
+pub const TOOLS_NOTE_ON: &str = "File tools are on for this model. The server did not report tool support, so you turned them on; /tools turns them off. Approvals are unchanged: outside the folders you allowed, each read or write asks first (/dirs).";
+/// The line before a failed turn's error when the user turned the file tools on for a server that did not report
+/// them: the server may be what refused, and this says how to fix it or undo the choice.
+pub const TOOLS_FAILED_HINT: &str = "You turned the file tools on and this server did not report tool support. If it keeps failing, start the server with tool parsing (SGLang: --tool-call-parser <name>; llama.cpp: --jinja), or type /tools to turn them off.";
+/// The note when `/tools` turned the file tools back on for a model whose card reports them.
+pub const TOOLS_NOTE_AGAIN: &str = "File tools are on again for this model.";
+/// The note when `/tools` turned the file tools off.
+pub const TOOLS_NOTE_OFF: &str =
+    "File tools are off for this model until you turn them on again with /tools.";
+/// Added to either note while a reply is running (D369).
+pub const TOOLS_NOTE_NEXT: &str = " The reply in progress keeps its tools; the change starts with your next message. Esc stops it.";
+/// The refusal when the tools were switched off at start (`--no-tools`).
+pub const TOOLS_REFUSED_FLAG: &str =
+    "File tools stay off: they were turned off with --no-tools. Restart without it to use them.";
+/// The refusal when there is no working folder.
+pub const TOOLS_REFUSED_CWD: &str =
+    "File tools stay off: the current folder cannot be read, so there is nowhere to allow.";
+/// The refusal for any other reason there is no toolkit.
+pub const TOOLS_REFUSED_OTHER: &str =
+    "File tools cannot be changed for this model right now; the status line says why.";
+/// The note when the chat has no toolkit at all.
+pub const TOOLS_NOTE_NO_BACKEND: &str = "This chat has no file tools to turn on or off.";
+
+/// The refusal when the tool schemas do not fit the model's window (the wording of [`window_off`]).
+#[must_use]
+pub fn tools_refused_window(tokens: usize) -> String {
+    format!(
+        "File tools stay off: this model's context window, {tokens} tokens, is too small for them; pass --context-length <N> if the server allows more."
+    )
+}
+
+/// The transcript note for what `/tools` did. `running` adds the next-message clause to the toggles. It is
+/// `Some` for every outcome now (a chat with no toolkit says so); the `Option` is kept for callers.
+#[must_use]
+pub fn toggled_note(outcome: &ToolsToggle, running: bool) -> Option<String> {
+    let mut note = match outcome {
+        ToolsToggle::TurnedOn => TOOLS_NOTE_ON.to_owned(),
+        ToolsToggle::TurnedOnAgain => TOOLS_NOTE_AGAIN.to_owned(),
+        ToolsToggle::TurnedOff => TOOLS_NOTE_OFF.to_owned(),
+        ToolsToggle::Refused(ToggleRefusal::NoTools(OffReason::NoBackend)) => {
+            return Some(TOOLS_NOTE_NO_BACKEND.to_owned());
+        }
+        ToolsToggle::Refused(ToggleRefusal::NoTools(OffReason::Flag)) => {
+            return Some(TOOLS_REFUSED_FLAG.to_owned());
+        }
+        ToolsToggle::Refused(ToggleRefusal::NoTools(OffReason::CwdUnreadable)) => {
+            return Some(TOOLS_REFUSED_CWD.to_owned());
+        }
+        ToolsToggle::Refused(ToggleRefusal::Window { tokens }) => {
+            return Some(tools_refused_window(*tokens));
+        }
+        ToolsToggle::Refused(_) => return Some(TOOLS_REFUSED_OTHER.to_owned()),
+    };
+    if running {
+        note.push_str(TOOLS_NOTE_NEXT);
+    }
+    Some(note)
+}
+
+/// The status line while a reply that started with the file tools is still running and the user has turned them
+/// off: the reply keeps them, so the line says the change comes after it.
+#[must_use]
+pub fn status_line_after_reply(width: usize) -> String {
+    let forms = [
+        "file tools: off by you (after this reply)",
+        "file tools: off (after this reply)",
+        "file tools: off",
+    ];
+    forms
+        .iter()
+        .find(|f| f.chars().count() <= width)
+        .unwrap_or(&forms[2])
+        .to_string()
 }
 
 /// The status line for the notice row, cut to `width` by dropping the parenthesis, then the count.
@@ -482,6 +562,8 @@ pub fn off_why(reason: &OffReason) -> String {
 pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
     let candidates: Vec<String> = match state {
         ToolsState::On { folders: 0 } => vec![
+            "file tools: on · no folder allowed yet · /dirs or Alt-W to add · /tools to turn off"
+                .to_owned(),
             "file tools: on · no folder allowed yet · /dirs or Alt-W to add".to_owned(),
             "file tools: on · no folder allowed yet · /dirs to add".to_owned(),
             "file tools: on · no folder allowed yet (/dirs, Alt-W)".to_owned(),
@@ -491,6 +573,9 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
         ToolsState::On { folders } => {
             let noun = if *folders == 1 { "folder" } else { "folders" };
             vec![
+                format!(
+                    "file tools: on · {folders} {noun} · /dirs or Alt-W to change · /tools to turn off"
+                ),
                 format!("file tools: on · {folders} {noun} · /dirs or Alt-W to change"),
                 format!("file tools: on · {folders} {noun} · /dirs to change"),
                 format!("file tools: on · {folders} {noun} (/dirs, Alt-W)"),
@@ -498,10 +583,37 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
                 "file tools: on".to_owned(),
             ]
         }
+        ToolsState::OnByUser { folders } => {
+            let count = match folders {
+                0 => "no folder yet".to_owned(),
+                1 => "1 folder".to_owned(),
+                n => format!("{n} folders"),
+            };
+            // `/tools` is the way out of this state, so it outranks `/dirs` (the folders have Alt-W and the help).
+            // The chat pane has about 46 columns of room at 80x24, so the pointer needs short forms.
+            vec![
+                format!(
+                    "file tools: on by you (the server did not report them) · {count} · /tools to undo"
+                ),
+                format!("file tools: on by you (not reported) · {count} · /tools"),
+                format!("file tools: on by you · {count} · /tools"),
+                format!("file tools: on by you · {count} · /dirs"),
+                format!("file tools: on by you · {count}"),
+                "file tools: on by you".to_owned(),
+            ]
+        }
         ToolsState::Off(OffReason::NoBackend) => return None,
         ToolsState::Off(reason) => {
-            let why = off_why(reason);
-            vec![format!("file tools: {why}"), "file tools: off".to_owned()]
+            let mut forms = vec![format!("file tools: {}", off_why(reason))];
+            if matches!(reason, OffReason::NotReported) {
+                forms.push("file tools: off (not reported; /tools turns them on)".to_owned());
+                forms.push("file tools: off (not reported; /tools)".to_owned());
+            }
+            if matches!(reason, OffReason::NotReported | OffReason::ByUser) {
+                forms.push("file tools: off (/tools to turn on)".to_owned());
+            }
+            forms.push("file tools: off".to_owned());
+            forms
         }
     };
     let fits = candidates.iter().find(|c| c.chars().count() <= width);
@@ -633,6 +745,10 @@ mod rows {
         let on = ToolsState::On { folders: 3 };
         assert_eq!(
             status_line(&on, 80).as_deref(),
+            Some("file tools: on · 3 folders · /dirs or Alt-W to change · /tools to turn off")
+        );
+        assert_eq!(
+            status_line(&on, 60).as_deref(),
             Some("file tools: on · 3 folders · /dirs or Alt-W to change")
         );
         assert_eq!(
@@ -658,6 +774,136 @@ mod rows {
             status_line(&on, 41).as_deref(),
             Some("file tools: on · 2 folders (/dirs, Alt-W)")
         );
+    }
+
+    /// TU06: a user's choice has its own words; the `_` fallback never swallows it.
+    #[test]
+    fn off_by_user_has_its_own_words() {
+        let by_user = off_why(&OffReason::ByUser);
+        assert!(by_user.contains("you turned them off"), "{by_user}");
+        assert_ne!(by_user, off_why(&OffReason::NotReported));
+        assert!(off_why(&OffReason::NotReported).contains("/tools"));
+    }
+
+    /// TU04/TU05: the 80x24 forms and the wide form.
+    #[test]
+    fn the_by_user_and_not_reported_lines_name_their_way_out() {
+        let on = ToolsState::OnByUser { folders: 2 };
+        let narrow = status_line(&on, 78).expect("a line");
+        assert!(
+            narrow.contains("on by you") && narrow.contains("/tools"),
+            "{narrow}"
+        );
+        // M2: the way out outranks the folders pointer; `/dirs` returns only where `/tools` no longer fits
+        let at_46 = status_line(&on, 46).expect("a line");
+        assert_eq!(at_46, "file tools: on by you · 2 folders · /tools");
+        assert_eq!(
+            status_line(&on, 41).as_deref(),
+            Some("file tools: on by you · 2 folders · /dirs")
+        );
+        let wide = status_line(&on, 140).expect("a line");
+        assert!(wide.contains("did not report"), "{wide}");
+        assert!(
+            status_line(&ToolsState::OnByUser { folders: 0 }, 78)
+                .expect("a line")
+                .contains("no folder yet")
+        );
+        let off = status_line(&ToolsState::Off(OffReason::NotReported), 78).expect("a line");
+        assert_eq!(off, "file tools: off (not reported; /tools turns them on)");
+        // M2: where the long form does not fit, the reason is kept next to the pointer
+        let off_46 = status_line(&ToolsState::Off(OffReason::NotReported), 46).expect("a line");
+        assert_eq!(off_46, "file tools: off (not reported; /tools)");
+        // the reported model's line names the way out where it fits
+        let on = status_line(&ToolsState::On { folders: 2 }, 78).expect("a line");
+        assert!(on.ends_with("/tools to turn off"), "{on}");
+    }
+
+    /// TU07: whatever the width, the line fits, and the pointer stays while a form with it fits.
+    #[test]
+    fn the_new_status_lines_fit_every_width_and_keep_their_pointer() {
+        let cases = [
+            (ToolsState::OnByUser { folders: 2 }, "/tools", 42_usize),
+            (ToolsState::Off(OffReason::NotReported), "/tools", 36),
+            (ToolsState::Off(OffReason::ByUser), "/tools", 36),
+        ];
+        for (state, pointer, keeps_from) in cases {
+            for width in [20, 30, 36, 41, 52, 60, 78] {
+                let line = status_line(&state, width).expect("a line");
+                if width >= 24 {
+                    assert!(line.chars().count() <= width, "{width}: {line}");
+                }
+                if width >= keeps_from {
+                    assert!(line.contains(pointer), "{width}: {line}");
+                }
+            }
+        }
+    }
+
+    /// TU09: what each toggle says.
+    #[test]
+    fn the_toggle_notes_say_what_happened() {
+        let on = toggled_note(&ToolsToggle::TurnedOn, false).expect("a note");
+        assert!(
+            on.contains("did not report") && on.contains("you turned them on"),
+            "{on}"
+        );
+        // the undo path is in the note; the server advice lives in the failure hint
+        assert!(on.contains("/tools turns them off"), "{on}");
+        assert!(!on.contains("--tool-call-parser"), "{on}");
+        // M1: no false claim that folder access always asks
+        assert!(!on.contains("still asks first"), "{on}");
+        assert!(
+            on.contains("Approvals are unchanged: outside the folders you allowed"),
+            "{on}"
+        );
+        assert!(!on.contains("next message"));
+        let on_running = toggled_note(&ToolsToggle::TurnedOn, true).expect("a note");
+        assert!(
+            on_running.ends_with(
+                "The reply in progress keeps its tools; the change starts with your next message. Esc stops it."
+            ),
+            "{on_running}"
+        );
+        // H2: a re-enable on a card that reports Tools never says it did not report
+        let again = toggled_note(&ToolsToggle::TurnedOnAgain, false).expect("a note");
+        assert_eq!(again, "File tools are on again for this model.");
+        assert!(!again.contains("did not report"));
+        assert!(
+            toggled_note(&ToolsToggle::TurnedOnAgain, true)
+                .expect("a note")
+                .contains("Esc stops it")
+        );
+        let off = toggled_note(&ToolsToggle::TurnedOff, false).expect("a note");
+        assert!(off.contains("off") && off.contains("/tools"), "{off}");
+        assert!(
+            toggled_note(&ToolsToggle::TurnedOff, true)
+                .expect("a note")
+                .contains("next message")
+        );
+        let refusal = |reason: ToggleRefusal| toggled_note(&ToolsToggle::Refused(reason), true);
+        assert_eq!(
+            refusal(ToggleRefusal::NoTools(OffReason::NoBackend)).as_deref(),
+            Some("This chat has no file tools to turn on or off.")
+        );
+        let other = refusal(ToggleRefusal::NoTools(OffReason::NotReported)).expect("a note");
+        assert!(other.contains("status line says why"), "{other}");
+        assert!(
+            refusal(ToggleRefusal::NoTools(OffReason::Flag))
+                .expect("a note")
+                .contains("--no-tools")
+        );
+        assert!(
+            refusal(ToggleRefusal::NoTools(OffReason::CwdUnreadable))
+                .expect("a note")
+                .contains("folder")
+        );
+        let window = refusal(ToggleRefusal::Window { tokens: 2048 }).expect("a note");
+        assert!(
+            window.contains("2048") && window.contains("--context-length"),
+            "{window}"
+        );
+        // a refusal never carries the next-message clause
+        assert!(!window.contains("next message"));
     }
 
     #[test]

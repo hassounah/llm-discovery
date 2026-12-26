@@ -160,7 +160,7 @@ pub(crate) enum Placement {
 }
 
 impl Placement {
-    fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         match self {
             Self::Affine(_) => PLACED,
             Self::Unclaimed => UNCLAIMED,
@@ -370,7 +370,7 @@ fn disambiguation_every_provider_has_a_default_and_auth_set() {
 }
 
 /// The native placement of a fixture: its own provider's port, else an unclaimed port.
-fn native(fixture: &Fixture) -> Placement {
+pub(crate) fn native(fixture: &Fixture) -> Placement {
     match fixture.expected_provider() {
         Some(id) if id != ProviderId::OPENAI_COMPATIBLE => Placement::Affine(id),
         _ => Placement::Unclaimed,

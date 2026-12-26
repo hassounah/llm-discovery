@@ -232,7 +232,12 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         0
     };
     let room = usize::from(area.width).saturating_sub(2 + taken);
-    if let Some(line) = copy::status_line(chat.tools_state(), room) {
+    let line = if chat.tools_off_after_reply() {
+        Some(copy::status_line_after_reply(room))
+    } else {
+        copy::status_line(chat.tools_state(), room)
+    };
+    if let Some(line) = line {
         block = block.title_bottom(Line::styled(line, styles.dim()).right_aligned());
     }
     let inner = block.inner(area);

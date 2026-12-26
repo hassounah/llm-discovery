@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use llm_discovery::{DiscoveredModel, ModelFeature, TlsStatus};
+use llm_discovery::{DiscoveredModel, Identification, ModelFeature, ProviderId, TlsStatus};
 use llm_discovery_agent::fs_tools::{TOOLKIT, entry_of};
 use llm_discovery_agent::{
     Agent, AgentConfig, AgentError, ApiKey, CancelReason, ClientOptions, Grant, GrantScope,
-    Message, ModelCard, ModelPool, Notices, Record, RunContext, Seq, Session as AgentSession,
-    SlotOptions, StopHandle, ToolkitConfig, ToolkitName, TurnInput,
+    Message, ModelPool, Notices, Record, RunContext, Seq, Session as AgentSession, SlotOptions,
+    StopHandle, ToolkitConfig, ToolkitName, TurnInput,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use super::agent_events::{self, Ctx};
 use super::ask::{
     AncestorGrant, AskAnswer, AskId, DirChange, DirEdit, DirLifetime, DirRow, GrantAction,
-    OffReason, ToolsState,
+    OffReason, ToggleRefusal, ToolsState, ToolsToggle,
 };
 use super::task::{RawEvent, SafeText};
 use super::tools::{AskBook, ToolsHub, TuiApprover, TuiSink, related};
@@ -66,8 +66,44 @@ pub struct AgentBackend {
     no_tools_flag: bool,
     /// The models whose window was too small for the file tools' schemas, with that window (D292, U-M9).
     window_off: Arc<Mutex<HashMap<String, u64>>>,
+    /// What `/tools` chose per model, for this process only and never written anywhere (D368). A model is
+    /// absent while it follows its card; an entry always differs from what the card reports.
+    choices: Arc<Mutex<HashMap<String, Choice>>>,
     #[cfg(test)]
     models: Option<ModelFactory>,
+}
+
+/// What a server's trust rests on: an opt-in made for one server is not carried to another (D368).
+#[derive(Debug, Clone, PartialEq)]
+struct TrustFacts {
+    tls_verified: bool,
+    provider: Option<ProviderId>,
+    identification: Identification,
+}
+
+impl TrustFacts {
+    fn of(model: &DiscoveredModel) -> Self {
+        Self {
+            tls_verified: model.endpoint.tls == TlsStatus::Verified,
+            provider: model.endpoint.provider.clone(),
+            identification: model.endpoint.identification.clone(),
+        }
+    }
+
+    /// Whether `now` is not the server these facts were taken from: the certificate was verified and is not
+    /// now, or another provider or identification answers.
+    fn differ_from(&self, now: &Self) -> bool {
+        (self.tls_verified && !now.tls_verified)
+            || self.provider != now.provider
+            || self.identification != now.identification
+    }
+}
+
+/// What `/tools` chose for a model, with the facts it was chosen under.
+#[derive(Debug, Clone)]
+struct Choice {
+    on: bool,
+    facts: TrustFacts,
 }
 
 impl std::fmt::Debug for AgentBackend {
@@ -99,6 +135,7 @@ impl AgentBackend {
             tools,
             no_tools_flag: false,
             window_off: Arc::default(),
+            choices: Arc::default(),
             #[cfg(test)]
             models: None,
         }
@@ -136,6 +173,40 @@ impl AgentBackend {
     /// The window of `model` for the status line, and the key `window_off` keeps it under.
     fn window_key(model: &DiscoveredModel) -> String {
         format!("{}\u{0}{}", model.endpoint.base_url, model.card.id)
+    }
+
+    /// Whether the card of `model` reports tool support.
+    fn reported(model: &DiscoveredModel) -> bool {
+        model.card.features.contains(&ModelFeature::Tools)
+    }
+
+    /// Whether a chat with `model` is to get file tools: the user's choice, else the card (D368).
+    fn wanted(&self, model: &DiscoveredModel) -> bool {
+        self.choice(model).unwrap_or_else(|| Self::reported(model))
+    }
+
+    /// What the user chose for `model` and is still in force. An opt-out always holds. An opt-in made for a
+    /// server that is no longer the same (D368), and an entry that now equals the card, are dropped here.
+    fn choice(&self, model: &DiscoveredModel) -> Option<bool> {
+        let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::honoured(&mut choices, model)
+    }
+
+    fn honoured(choices: &mut HashMap<String, Choice>, model: &DiscoveredModel) -> Option<bool> {
+        let key = Self::window_key(model);
+        let choice = choices.get(&key)?;
+        let stale = choice.on && choice.facts.differ_from(&TrustFacts::of(model));
+        // an opt-in the card now reports says nothing more; an opt-out is kept whatever the card says
+        if stale || (choice.on && Self::reported(model)) {
+            choices.remove(&key);
+            return None;
+        }
+        Some(choice.on)
+    }
+
+    /// The hub when this chat gets file tools: the user's choice for the model, else the card (D368).
+    fn tools_hub_for(&self, model: &DiscoveredModel) -> Option<&Arc<ToolsHub>> {
+        self.wanted(model).then_some(self.tools.as_ref()).flatten()
     }
 
     /// The client options for `model`: the timers, the stream cap, `--ca-file`, and `--insecure` only
@@ -191,7 +262,7 @@ impl AgentBackend {
         book: &Arc<AskBook>,
         record: bool,
     ) -> Result<(ChatAgent, bool), AgentError> {
-        let Some(hub) = tools_for(&model.card, self.tools.as_ref()) else {
+        let Some(hub) = self.tools_hub_for(model) else {
             return Ok((self.assemble(model, key, None)?, false));
         };
         let agent = self.assemble(model, key, Some((hub, book)))?;
@@ -255,14 +326,6 @@ impl AgentBackend {
         }
         builder.build()
     }
-}
-
-/// The hub when this chat gets file tools: the model reports tool support and the process has a hub (D274).
-fn tools_for<'a>(card: &ModelCard, hub: Option<&'a Arc<ToolsHub>>) -> Option<&'a Arc<ToolsHub>> {
-    card.features
-        .contains(&ModelFeature::Tools)
-        .then_some(hub)
-        .flatten()
 }
 
 /// The rows of a load. A lost task is `load_failed`, so the loop keeps the last good rows and says so, and does
@@ -350,21 +413,74 @@ impl ChatBackend for AgentBackend {
                 OffReason::CwdUnreadable
             });
         };
-        if tools_for(&model.card, Some(hub)).is_none() {
-            return ToolsState::Off(OffReason::NotReported);
-        }
-        let off = self
-            .window_off
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(window) = off.get(&Self::window_key(model)) {
-            return ToolsState::Off(OffReason::Window {
-                tokens: usize::try_from(*window).unwrap_or(usize::MAX),
+        if !self.wanted(model) {
+            return ToolsState::Off(if self.choice(model) == Some(false) {
+                OffReason::ByUser
+            } else {
+                OffReason::NotReported
             });
         }
-        ToolsState::On {
-            folders: hub.live_folders(),
+        if let Some(window) = self.window_of(model) {
+            return ToolsState::Off(OffReason::Window {
+                tokens: usize::try_from(window).unwrap_or(usize::MAX),
+            });
         }
+        let folders = hub.live_folders();
+        if Self::reported(model) {
+            ToolsState::On { folders }
+        } else {
+            ToolsState::OnByUser { folders }
+        }
+    }
+
+    fn toggle_tools(&self, model: &DiscoveredModel) -> ToolsToggle {
+        if self.tools.is_none() {
+            return ToolsToggle::Refused(ToggleRefusal::NoTools(if self.no_tools_flag {
+                OffReason::Flag
+            } else {
+                OffReason::CwdUnreadable
+            }));
+        }
+        // a window that cannot hold the schemas leaves the tools off whatever is chosen, so the toggle
+        // would change nothing the user could see: it is refused both ways, and the choice is left alone (D371)
+        if let Some(window) = self.window_of(model) {
+            return ToolsToggle::Refused(ToggleRefusal::Window {
+                tokens: usize::try_from(window).unwrap_or(usize::MAX),
+            });
+        }
+        let key = Self::window_key(model);
+        let reported = Self::reported(model);
+        let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
+        let turn_on = !Self::honoured(&mut choices, model).unwrap_or(reported);
+        if turn_on == reported {
+            choices.remove(&key);
+        } else {
+            choices.insert(
+                key,
+                Choice {
+                    on: turn_on,
+                    facts: TrustFacts::of(model),
+                },
+            );
+        }
+        if turn_on && reported {
+            ToolsToggle::TurnedOnAgain
+        } else if turn_on {
+            ToolsToggle::TurnedOn
+        } else {
+            ToolsToggle::TurnedOff
+        }
+    }
+}
+
+impl AgentBackend {
+    /// The window `model` was found too small with, if it was.
+    fn window_of(&self, model: &DiscoveredModel) -> Option<u64> {
+        self.window_off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&Self::window_key(model))
+            .copied()
     }
 }
 
@@ -388,6 +504,9 @@ pub struct AgentConversation {
     run_end: Option<RunEnd>,
     /// Whether the agent was built with the file tools.
     tools_on: bool,
+    /// What the backend wanted for the model when the agent was built: a `/tools` toggle since then makes
+    /// the next turn build it again, keeping the session (D369).
+    built_wanted: bool,
 }
 
 impl AgentConversation {
@@ -404,6 +523,7 @@ impl AgentConversation {
             book: AskBook::new(),
             run_end: None,
             tools_on: false,
+            built_wanted: false,
         }
     }
 
@@ -414,6 +534,8 @@ impl AgentConversation {
         let restart = trust_changed(&self.model, model);
         self.model = model.clone();
         self.key = key;
+        // an opt-in made for another server is dropped when the choice is next read (D368), so a
+        // restart needs nothing more here
         self.ctx = Arc::new(ctx_for(&self.backend, model, self.key.is_some()));
         self.agent = None;
         if restart {
@@ -426,15 +548,25 @@ impl AgentConversation {
 
     /// The agent, built on first use. A build error is the turn's start error, worded for the pane.
     fn agent(&mut self) -> Result<ChatAgent, String> {
-        if let Some(agent) = &self.agent {
+        let wanted = self.backend.wanted(&self.model);
+        if let Some(agent) = &self.agent
+            && self.built_wanted == wanted
+        {
             return Ok(agent.clone());
         }
+        // A build, whether the first or after a `/tools` change (D369): the wording context is made with it, so
+        // it never describes a toolkit the agent does not have. The session and its grants are kept.
+        self.agent = None;
+        self.ctx = Arc::new(ctx_for(&self.backend, &self.model, self.key.is_some()));
         let (agent, tools_on) = self
             .backend
             .build_agent(&self.model, self.key.as_deref(), &self.book, true)
             .map_err(|error| agent_events::describe_error(&error, &self.ctx))?;
+        // the build may have found the window too small for the tools: the wording follows what was built
+        self.ctx = Arc::new(ctx_for(&self.backend, &self.model, self.key.is_some()));
         self.agent = Some(agent.clone());
         self.tools_on = tools_on;
+        self.built_wanted = wanted;
         Ok(agent)
     }
 
@@ -538,7 +670,13 @@ fn ctx_for(backend: &AgentBackend, model: &DiscoveredModel, key_sent: bool) -> C
         key_sent,
         AgentConfig::default().retry.max_attempts.get(),
     )
-    .with_access(tools_for(&model.card, backend.tools.as_ref()).map(|hub| hub.access().clone()))
+    .with_access(backend.tools_hub_for(model).map(|hub| hub.access().clone()))
+    .with_by_user(
+        backend.tools.is_some()
+            && !AgentBackend::reported(model)
+            && backend.choice(model) == Some(true)
+            && backend.window_of(model).is_none(),
+    )
 }
 
 impl Conversation for AgentConversation {
@@ -819,6 +957,13 @@ async fn drive(turn: Turn) {
     attach_stop(&stopper, run.stop_handle());
     let mut receiving = true;
     while let Some(event) = run.next().await {
+        // the hint is a line of its own, ahead of the error it explains
+        if let Some(hint) = agent_events::failure_hint(&event, &ctx)
+            && receiving
+            && tx.send(RawEvent::Note(hint.to_owned())).await.is_err()
+        {
+            receiving = false;
+        }
         if let Some(raw) = agent_events::raw_event(event, &ctx)
             && receiving
             && tx.send(raw).await.is_err()

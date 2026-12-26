@@ -161,15 +161,17 @@ fn the_context_length_becomes_the_slot_window() {
 
 #[test]
 fn tools_go_only_to_a_card_that_reports_them_and_only_with_a_hub() {
-    let mut card = record().card;
+    let mut model = record();
     let hub = crate::chat::tools::ToolsHub::build(crate::chat::tools::HubInput::from_env(
         std::env::temp_dir(),
         crate::chat::tools::CliDirs::default(),
     ));
-    assert!(tools_for(&card, hub.as_ref()).is_none());
-    card.features.insert(ModelFeature::Tools);
-    assert!(tools_for(&card, None).is_none());
-    assert_eq!(tools_for(&card, hub.as_ref()).is_some(), hub.is_some());
+    let with_hub = AgentBackend::new(false, None, None, hub.clone());
+    let without = AgentBackend::new(false, None, None, None);
+    assert!(with_hub.tools_hub_for(&model).is_none());
+    model.card.features.insert(ModelFeature::Tools);
+    assert!(without.tools_hub_for(&model).is_none());
+    assert_eq!(with_hub.tools_hub_for(&model).is_some(), hub.is_some());
 }
 
 // ---- refusals before a turn starts ----

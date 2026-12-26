@@ -538,7 +538,9 @@ pub enum ModelFeature {
     Rerank,
     /// Image input.
     Vision,
-    /// Tool calling.
+    /// Tool calling. Set only from the provider's own signal (a capability field, SGLang's
+    /// `tool_call_parser` or llama.cpp's chat-template caps). A missing `Tools` means *not reported*,
+    /// not *unsupported*.
     Tools,
     /// Reasoning traces.
     Reasoning,

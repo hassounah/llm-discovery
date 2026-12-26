@@ -353,6 +353,14 @@ fn sglang() -> ProviderDef {
             )],
         )
     };
+    // A non-empty `tool_call_parser` means the server parses tool calls (TRD 3.1).
+    let tools = || {
+        feature(
+            ptr("/tool_call_parser").transform(Transform::NonEmpty),
+            ModelFeature::Tools,
+            FeatureWhen::Truthy,
+        )
+    };
     built(
         ProviderDefBuilder::new(ProviderId::SGLANG, "SGLang")
             .ports([30000])
@@ -396,7 +404,18 @@ fn sglang() -> ProviderDef {
                         ptr("/is_generation"),
                         ModelFeature::Chat,
                         FeatureWhen::Equals(Value::Bool(true)),
-                    )),
+                    ))
+                    .with_feature(tools()),
+            ))
+            // 0.5.6 and later; a 404 on older servers skips the spec silently (TRD 3.3).
+            .enrich(EnrichSpec::endpoint(
+                Request::get("/server_info"),
+                ModelFields::new().with_feature(tools()),
+            ))
+            // The deprecated alias, the only route before 0.5.6 (OQ-3).
+            .enrich(EnrichSpec::endpoint(
+                Request::get("/get_server_info"),
+                ModelFields::new().with_feature(tools()),
             )),
     )
 }
@@ -487,6 +506,11 @@ fn llama_cpp() -> ProviderDef {
                     .with_feature(FeatureRule::new(
                         ptr("/modalities/vision"),
                         ModelFeature::Vision,
+                    ))
+                    // Builds that report the template's capabilities default Jinja on (TRD 3.4).
+                    .with_feature(FeatureRule::new(
+                        ptr("/chat_template_caps/supports_tool_calls"),
+                        ModelFeature::Tools,
                     ))
                     .with_state(sleeping),
             )),
@@ -841,6 +865,35 @@ mod tests {
         assert_eq!(strengths(&ProviderId::LM_STUDIO), [Strong, Strong]);
         assert_eq!(strengths(&ProviderId::OLLAMA), [Weak]);
         assert_eq!(strengths(&ProviderId::OPENAI_COMPATIBLE), [Weak]);
+    }
+
+    #[test]
+    fn sglang_reads_the_tool_call_parser_from_three_info_routes() {
+        let defs = definitions();
+        let def = defs.iter().find(|d| d.id() == &ProviderId::SGLANG).unwrap();
+        let routes: Vec<&str> = def
+            .enrich()
+            .iter()
+            .map(|spec| match spec {
+                EnrichSpec::Endpoint {
+                    request, fields, ..
+                } => {
+                    assert!(
+                        fields.features.iter().any(|r| {
+                            r.feature == ModelFeature::Tools
+                                && r.when == FeatureWhen::Truthy
+                                && r.field.pointer == "/tool_call_parser"
+                                && r.field.transform == Some(Transform::NonEmpty)
+                        }),
+                        "{}",
+                        request.path
+                    );
+                    request.path.as_str()
+                }
+                other => panic!("unexpected spec {other:?}"),
+            })
+            .collect();
+        assert_eq!(routes, ["/model_info", "/server_info", "/get_server_info"]);
     }
 
     #[test]

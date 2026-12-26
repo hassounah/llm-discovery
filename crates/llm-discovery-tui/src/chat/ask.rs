@@ -265,6 +265,8 @@ pub enum OffReason {
     CwdUnreadable,
     /// The backend has no tools at all. Draws nothing.
     NoBackend,
+    /// The user turned them off with `/tools` (D376).
+    ByUser,
 }
 
 /// Whether the chat has file tools.
@@ -275,8 +277,38 @@ pub enum ToolsState {
         /// The number of folders.
         folders: usize,
     },
+    /// On because the user turned them on with `/tools`; the card does not report them (D368).
+    OnByUser {
+        /// The number of folders.
+        folders: usize,
+    },
     /// Off, for this reason.
     Off(OffReason),
+}
+
+/// What `/tools` did (D368).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolsToggle {
+    /// The file tools are now on for the model.
+    TurnedOn,
+    /// The file tools are on again for a model whose card reports them (after the user turned them off).
+    TurnedOnAgain,
+    /// The file tools are now off for the model.
+    TurnedOff,
+    /// Nothing changed.
+    Refused(ToggleRefusal),
+}
+
+/// Why `/tools` changed nothing (D371).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleRefusal {
+    /// There is no toolkit to offer, for this reason.
+    NoTools(OffReason),
+    /// The schema does not fit the model's context window.
+    Window {
+        /// The tokens the tool schemas need.
+        tokens: usize,
+    },
 }
 
 #[cfg(all(test, feature = "chat"))]

@@ -17,10 +17,34 @@ use llm_discovery::{
 };
 use support::{Behaviour, RawServer, http_response, ollama};
 
-/// A loopback port nothing listens on.
+/// A loopback port nothing listens on, at the moment it is returned.
+///
+/// A parallel test's server can take the freed port before the caller connects, so callers that
+/// need a refusal retry with a fresh port (see `a_closed_port_is_unreachable_refused`). Holding a
+/// bound socket that never listens does not work: macOS drops the SYN for such a port, so the
+/// connect times out instead of being refused.
 async fn closed_port() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// A refused connect, or the Windows form of one (it may report a refused loopback connect only
+/// after its retry timeout, as timed out: the variance table from Gate 0).
+fn is_refused(err: &ProbeError) -> bool {
+    matches!(
+        err,
+        ProbeError::Unreachable {
+            kind: UnreachableKind::Refused,
+            ..
+        }
+    ) || (cfg!(windows)
+        && matches!(
+            err,
+            ProbeError::Unreachable {
+                kind: UnreachableKind::TimedOut { .. },
+                ..
+            }
+        ))
 }
 
 fn options(
@@ -71,27 +95,17 @@ async fn the_free_function_and_a_scanner_agree() {
 
 #[tokio::test]
 async fn a_closed_port_is_unreachable_refused() {
-    let port = closed_port().await;
-    let err = probe(&format!("127.0.0.1:{port}")).await.unwrap_err();
-    // Windows can report a refused loopback connect only after its retry timeout, so it is
-    // allowed to classify it as timed out (the variance table from Gate 0).
-    assert!(
-        matches!(
-            err,
-            ProbeError::Unreachable {
-                kind: UnreachableKind::Refused,
-                ..
-            }
-        ) || (cfg!(windows)
-            && matches!(
-                err,
-                ProbeError::Unreachable {
-                    kind: UnreachableKind::TimedOut { .. },
-                    ..
-                }
-            )),
-        "{err:?}"
-    );
+    // A freed port can be taken by a parallel test's server, so try a few fresh ones.
+    let mut errors = Vec::new();
+    for _ in 0..5 {
+        let port = closed_port().await;
+        let err = probe(&format!("127.0.0.1:{port}")).await.unwrap_err();
+        if is_refused(&err) {
+            return;
+        }
+        errors.push(err);
+    }
+    panic!("no attempt was refused: {errors:?}");
 }
 
 #[tokio::test]
