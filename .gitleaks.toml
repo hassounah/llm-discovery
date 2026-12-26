@@ -46,6 +46,16 @@ condition = "AND"
 paths = ['''^crates/llm-discovery-agent-core/tests/approvals\.rs$''']
 regexes = ['''^(?:label-for-y09-7c1f|value-for-y09-3b8e)$''']
 
+# The enrich features snapshot prints one `<fixture>: <model id> [features]` line per fixture. The
+# generic-api-key rule reads an `auth-ok:` fixture name as a key name and a high-entropy model id as
+# its value (first committed in c691d9e). These are public model ids, not secrets. Only these exact
+# literals, only in that snapshot file.
+[[allowlists]]
+description = "Enrich features snapshot, model ids after auth-ok fixture names"
+condition = "AND"
+paths = ['''^crates/llm-discovery/src/pipeline/enrich/snapshots/llm_discovery__pipeline__enrich__tests__enrich_features\.snap$''']
+regexes = ['''^(?:llama-3\.2-1b-instruct-q8_0\.gguf|Llama-3\.1-8B-exl2|llama-3\.1-instruct)$''']
+
 # Step 0.3a value patterns: things the recorder's scrubber replaces, searched for again in committed
 # fixtures. The one allowed address is the synthetic LiteLLM `api_base` placeholder.
 
