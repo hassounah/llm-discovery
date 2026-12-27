@@ -205,6 +205,8 @@ pub enum Effect {
     PreviewDirs,
     /// Apply the staged `/dirs` edits ([`App::take_dir_edits`]).
     ApplyDirs,
+    /// `/tools`: the loop asks the backend to flip the file tools for the chat's model.
+    ToggleTools,
 }
 
 // `Effect` carries no payload, so passing it around never allocates (Δ3).
@@ -1357,6 +1359,7 @@ impl App {
                 Effect::CloseChat
             }
             Outcome::Dirs => self.open_dirs(),
+            Outcome::Tools => Effect::ToggleTools,
             Outcome::Help => {
                 self.open_modal(Modal::Help);
                 Effect::None

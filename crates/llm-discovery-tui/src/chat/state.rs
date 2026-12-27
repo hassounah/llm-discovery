@@ -167,6 +167,8 @@ pub enum Outcome {
     Help,
     /// Open the allowed folders (`/dirs`, Alt-W).
     Dirs,
+    /// Turn the file tools on or off for the model (`/tools`).
+    Tools,
     /// The conversation was cleared. When `cancel` is set, stop the running turn.
     Cleared {
         /// Whether a running turn must be stopped.
@@ -251,6 +253,9 @@ pub struct ChatState {
     store_read_only: Option<String>,
     /// Whether the file tools are on for this chat, and with how many folders: the status line says it.
     tools: ToolsState,
+    /// Whether the file tools were on when the current reply began. A reply keeps the toolkit it started with,
+    /// so a `/tools` off during it takes effect only for the next message.
+    reply_had_tools: bool,
 }
 
 impl Default for ChatState {
@@ -299,6 +304,7 @@ impl ChatState {
             confirm_too_tall: Cell::new(false),
             store_read_only: None,
             tools: ToolsState::Off(OffReason::NoBackend),
+            reply_had_tools: false,
         }
     }
 
@@ -312,6 +318,13 @@ impl ChatState {
     #[must_use]
     pub fn tools_state(&self) -> &ToolsState {
         &self.tools
+    }
+
+    /// Whether the user turned the file tools off while a reply that started with them is still running: the
+    /// reply keeps its tools, so the status line says the change comes after it.
+    #[must_use]
+    pub fn tools_off_after_reply(&self) -> bool {
+        self.streaming && self.reply_had_tools && self.tools == ToolsState::Off(OffReason::ByUser)
     }
 
     // --- The approval prompt ---
@@ -940,6 +953,7 @@ impl ChatState {
             }
             Action::ChatHelp => Outcome::Help,
             Action::ChatDirs => Outcome::Dirs,
+            Action::ChatTools => Outcome::Tools,
             Action::PageUp => {
                 self.scroll_up(self.page.get());
                 Outcome::None
@@ -1045,6 +1059,10 @@ impl ChatState {
         self.finalise_open();
         self.generation += 1;
         self.streaming = true;
+        self.reply_had_tools = matches!(
+            self.tools,
+            ToolsState::On { .. } | ToolsState::OnByUser { .. }
+        );
         self.started = Some(now);
         self.first_byte = None;
         self.step_mark = None;
@@ -1861,6 +1879,57 @@ mod tests {
         typed(&mut chat, "/new", now);
         chat.apply(Action::ChatSend, now);
         assert!(chat.confirming_new());
+    }
+
+    /// TU03: `/tools` is a command, never a message, and it works while a reply streams.
+    #[test]
+    fn a_typed_tools_asks_for_the_toggle_and_sends_nothing() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        typed(&mut chat, "/tools", now);
+        assert_eq!(chat.apply(Action::ChatSend, now), Outcome::Tools);
+        assert_eq!(chat.input().text(), "");
+        assert!(!chat.entries().iter().any(|e| matches!(e, Entry::User(_))));
+        assert_eq!(chat.last_user(), None);
+
+        send(&mut chat, "hello", now);
+        assert!(chat.streaming());
+        typed(&mut chat, "/tools", now);
+        assert_eq!(chat.apply(Action::ChatSend, now), Outcome::Tools);
+        assert!(chat.streaming(), "the running reply is not stopped");
+        assert_eq!(chat.flash(now), None, "no busy flash");
+        assert_eq!(chat.input().text(), "");
+        let users = chat
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, Entry::User(_)))
+            .count();
+        assert_eq!(users, 1);
+    }
+
+    /// A `/tools` off during a reply that started with the tools is "after this reply"; one that started
+    /// without them, or no reply at all, is not.
+    #[test]
+    fn tools_turned_off_during_a_reply_say_after_this_reply() {
+        let now = t0();
+        let mut chat = ChatState::new();
+        chat.set_tools_state(ToolsState::OnByUser { folders: 1 });
+        send(&mut chat, "hello", now);
+        assert!(!chat.tools_off_after_reply(), "still on");
+        chat.set_tools_state(ToolsState::Off(OffReason::ByUser));
+        assert!(chat.tools_off_after_reply());
+
+        let mut idle = ChatState::new();
+        idle.set_tools_state(ToolsState::Off(OffReason::ByUser));
+        assert!(!idle.tools_off_after_reply(), "no reply running");
+
+        let mut without = ChatState::new();
+        without.set_tools_state(ToolsState::Off(OffReason::ByUser));
+        send(&mut without, "hello", now);
+        assert!(
+            !without.tools_off_after_reply(),
+            "the reply never had the tools"
+        );
     }
 
     #[test]
