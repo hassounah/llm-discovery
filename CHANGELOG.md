@@ -10,6 +10,12 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/hassounah/llm-discovery/compare/v0.1.7...v0.1.8) - 2026-12-27
+
+### Added
+
+- Tool detection for SGLang and llama.cpp, and a /tools toggle in the chat ([#45](https://github.com/hassounah/llm-discovery/pull/45))
+
 ## [0.1.7](https://github.com/hassounah/llm-discovery/compare/v0.1.6...v0.1.7) - 2026-12-24
 
 ### Added
