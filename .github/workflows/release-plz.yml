@@ -39,7 +39,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install --profile minimal
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app-token
         with:
           client-id: ${{ vars.RELEASE_PLZ_CLIENT_ID }}
@@ -77,7 +77,7 @@ jobs:
       - name: Skip while a tagged version awaits publication
         id: pending
         run: bash .github/scripts/release-set.sh pending >> "$GITHUB_OUTPUT"
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         if: steps.pending.outputs.skip != 'true'
         id: app-token
         with:
