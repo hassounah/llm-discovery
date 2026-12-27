@@ -47,6 +47,8 @@ pub struct Ctx {
     fit_noted: AtomicBool,
     /// The file tools' live access, to ask the wide-grant rule about the folder of an ask.
     access: Option<FsAccess>,
+    /// Whether the user turned the file tools on for a model that did not report them (D373).
+    by_user: bool,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -77,7 +79,15 @@ impl Ctx {
             window_noted: AtomicBool::new(false),
             fit_noted: AtomicBool::new(false),
             access: None,
+            by_user: false,
         }
+    }
+
+    /// The same context, marking that the file tools are on because the user turned them on (D373).
+    #[must_use]
+    pub fn with_by_user(mut self, by_user: bool) -> Self {
+        self.by_user = by_user;
+        self
     }
 
     /// The same context, with the file tools' access for the wide-grant rule on asks.
@@ -488,6 +498,25 @@ fn usage_of(outcome: &RunOutcome) -> Option<Usage> {
         input: input_tokens,
         output: output_tokens,
     })
+}
+
+/// The line a failed turn gets of its own, before the error, when the user (not the server) turned the file
+/// tools on and the failure is one a tools request can cause (D373): the server answered with an error, did not
+/// follow the protocol, refused the request or sent output nobody can use. A key, TLS, timeout or connection
+/// failure says nothing about tools.
+#[must_use]
+pub fn failure_hint(event: &AgentEvent, ctx: &Ctx) -> Option<&'static str> {
+    let AgentEvent::Finished(outcome) = event else {
+        return None;
+    };
+    let StopReason::ModelFailed { failure, .. } = &outcome.stop else {
+        return None;
+    };
+    let related = matches!(
+        failure.kind,
+        ErrorKind::Server | ErrorKind::Protocol | ErrorKind::Unsupported | ErrorKind::Output
+    );
+    (ctx.by_user && related).then_some(copy::TOOLS_FAILED_HINT)
 }
 
 /// How a turn that ran ended, in the TUI's words.

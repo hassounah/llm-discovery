@@ -387,6 +387,50 @@ fn a_model_failure_ends_the_turn_with_its_wording() {
     );
 }
 
+/// D373: a failed turn on a chat the user turned the tools on for says how to turn them off again; a failure
+/// that has nothing to do with tools, and a chat that was not forced, do not.
+#[test]
+fn a_failed_forced_turn_gets_a_hint_line_of_its_own() {
+    let failed = |kind: ErrorKind| {
+        AgentEvent::Finished(outcome(stop(json!({
+            "type": "model_failed",
+            "failure": serde_json::to_value(failure(kind, "bad request")).expect("json"),
+        }))))
+    };
+    let forced = ctx(false).with_by_user(true);
+    for kind in [
+        ErrorKind::Server,
+        ErrorKind::Protocol,
+        ErrorKind::Unsupported,
+        ErrorKind::Output,
+    ] {
+        let hint = failure_hint(&failed(kind), &forced).expect("a hint");
+        assert_eq!(hint, copy::TOOLS_FAILED_HINT, "{kind:?}");
+    }
+    for kind in [
+        ErrorKind::Auth,
+        ErrorKind::Tls,
+        ErrorKind::Timeout,
+        ErrorKind::Connect,
+        ErrorKind::Config,
+        ErrorKind::Limit,
+    ] {
+        assert_eq!(failure_hint(&failed(kind), &forced), None, "{kind:?}");
+    }
+    // not forced, or not a failure: no hint, and the error line itself never carries one
+    assert_eq!(failure_hint(&failed(ErrorKind::Server), &ctx(false)), None);
+    let completed = AgentEvent::Finished(outcome(StopReason::Completed));
+    assert_eq!(failure_hint(&completed, &forced), None);
+    let RawEvent::Done {
+        stop: RawStop::Failure(text),
+        ..
+    } = raw_event(failed(ErrorKind::Server), &forced).expect("an event")
+    else {
+        panic!("a failure");
+    };
+    assert!(!text.contains("/tools"), "{text}");
+}
+
 #[test]
 fn a_refused_input_says_why() {
     let c = ctx(false);

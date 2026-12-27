@@ -39,6 +39,7 @@ pub fn help_lines(origin: Mode) -> Vec<String> {
         lines.push(view::CHAT_HELP_TYPED.to_owned());
         lines.push(view::CHAT_HELP_ONE_LINE.to_owned());
         lines.push(view::CHAT_HELP_PROMPT.to_owned());
+        lines.push(view::CHAT_HELP_TOOLS.to_owned());
         lines.push(view::CHAT_HELP_CONTEXT.to_owned());
     }
     lines
@@ -331,6 +332,7 @@ mod tests {
             "/new",
             "/help",
             "/dirs",
+            view::CHAT_HELP_TOOLS,
             view::CHAT_HELP_ONE_LINE,
             view::CHAT_HELP_PROMPT,
             "Ollama",

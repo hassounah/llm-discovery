@@ -27,7 +27,7 @@ llm-discovery  done
 │Preset: S│At an approval prompt: o or Enter this call only, t this turn, s this session,│         │
 │  [ ] Hin│a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│         │
 │  [ ] Hos│after one second without typing; capitals work the same.                      │         │
-│  [x] Por│Ollama truncates silently at its context size, so a long chat can forget its  │────────┐│
+│  [x] Por│Type /tools alone to turn file tools on or off for this model until you quit. │────────┐│
 │  [x] Ide└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘        ││
 │  [x] Enrich                ││└──────────────────────────────────────────────────────────────────┘│
 └────────────────────────────┘└────────────────────────────────────────────────────────────────────┘

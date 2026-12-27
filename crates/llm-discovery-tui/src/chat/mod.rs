@@ -26,7 +26,10 @@ use llm_discovery::DiscoveredModel;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
-use ask::{AncestorGrant, AskAnswer, AskId, DirEdit, DirRow, OffReason, ToolsState};
+use ask::{
+    AncestorGrant, AskAnswer, AskId, DirEdit, DirRow, OffReason, ToggleRefusal, ToolsState,
+    ToolsToggle,
+};
 use task::{RawEvent, SafeText};
 
 /// A boxed future that owns everything it needs, so the event loop can spawn it (0009).
@@ -502,6 +505,11 @@ pub trait ChatBackend: Send + Sync {
     /// Whether a chat with `model` has file tools, and why not.
     fn tools_state(&self, _model: &DiscoveredModel) -> ToolsState {
         ToolsState::Off(OffReason::NoBackend)
+    }
+
+    /// Flips whether chats with `model` get file tools, for this process (D368). Fails closed by default.
+    fn toggle_tools(&self, _model: &DiscoveredModel) -> ToolsToggle {
+        ToolsToggle::Refused(ToggleRefusal::NoTools(OffReason::NoBackend))
     }
 
     /// The notes the tools hold for the user (a folder given twice, a store problem, a revoke that failed
