@@ -350,10 +350,10 @@ jobs:
       - name: Client and agent crates (skipped while unpublished)
         run: |
           for crate in llm-discovery-client llm-discovery-agent-core llm-discovery-agent; do
-            # the client has no fs-sandbox feature; the agent crates are checked with it
+            # the client has no fs-sandbox or fs-tools feature; the agent crates are checked with both
             features="blocking,schemars"
             if [ "$crate" != "llm-discovery-client" ]; then
-              features="blocking,schemars,fs-sandbox"
+              features="blocking,schemars,fs-sandbox,fs-tools"
             fi
             status=$(curl -sS --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
               -o /dev/null -w '%{http_code}' \
