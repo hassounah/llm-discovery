@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
-use super::find::slash_hint;
+use super::find::glob_hint;
 use super::glob::Glob;
 use super::key::sandbox_with;
 use super::run::{Stop, blocking, in_range, refuse};
@@ -88,8 +88,7 @@ pub(super) fn spec() -> ToolSpec {
                 "pattern": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 256,
-                    "description": "text to find inside files"
+                    "maxLength": 256
                 },
                 "regex": {"type": "boolean", "description": "pattern is a regex"},
                 "path": {"type": "string"},
@@ -97,7 +96,7 @@ pub(super) fn spec() -> ToolSpec {
                     "type": "string",
                     "description": "glob such as \"*.rs\" or \"src/**/*.rs\"; not the text to find"
                 },
-                "output": {"type": "string", "enum": ["lines", "files", "count"]},
+                "output": {"type": "string", "enum": ["lines", "files", "count"], "description": "files or count: which files match"},
                 "case_insensitive": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200}
             },
@@ -110,18 +109,53 @@ pub(super) fn spec() -> ToolSpec {
 /// Test probe: the lines the matcher has been run on, per thread.
 #[cfg(test)]
 mod probe {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    use llm_discovery::CancelToken;
 
     thread_local! {
         static LINES: Cell<usize> = const { Cell::new(0) };
+        static SPEND_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        static CANCEL_AFTER: RefCell<Option<(usize, CancelToken)>> = const { RefCell::new(None) };
     }
 
+    /// One line has been run through the matcher.
     pub(super) fn note_line() {
-        LINES.with(|count| count.set(count.get() + 1));
+        let count = LINES.with(|count| {
+            count.set(count.get() + 1);
+            count.get()
+        });
+        CANCEL_AFTER.with(|slot| {
+            if let Some((after, token)) = slot.borrow().as_ref()
+                && count >= *after
+            {
+                token.cancel();
+            }
+        });
     }
 
-    /// The count so far, reset to zero.
+    /// Whether the matching time is spent: it runs out after `lines` lines, however long they took, so a row can end
+    /// a file mid-way without depending on the clock.
+    pub(super) fn budget_gone() -> bool {
+        SPEND_AFTER
+            .with(Cell::get)
+            .is_some_and(|after| LINES.with(Cell::get) >= after)
+    }
+
+    /// Spends the matching time once `lines` lines have been matched.
+    pub(super) fn spend_budget_after(lines: usize) {
+        SPEND_AFTER.with(|slot| slot.set(Some(lines)));
+    }
+
+    /// Cancels `token` once `lines` lines have been matched.
+    pub(super) fn cancel_after(lines: usize, token: &CancelToken) {
+        CANCEL_AFTER.with(|slot| *slot.borrow_mut() = Some((lines, token.clone())));
+    }
+
+    /// The count so far, reset to zero with both triggers.
     pub(super) fn take() -> usize {
+        SPEND_AFTER.with(|slot| slot.set(None));
+        CANCEL_AFTER.with(|slot| *slot.borrow_mut() = None);
         LINES.with(|count| count.replace(0))
     }
 }
@@ -231,13 +265,30 @@ pub(super) struct Footer {
     /// Folders the walk could not read.
     pub(super) folders: usize,
     pub(super) in_parts: bool,
+    /// A `[truncated: ...]` or `[stopped: ...]` line is present, so a `count` total covers only the files listed.
+    pub(super) cut: bool,
+}
+
+/// `1 file`, `2 files`.
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
 }
 
 /// The last line of a search: what was searched, the skips by reason (zeros left out), the folders, the parts.
 pub(super) fn footer(info: &Footer) -> String {
-    let mut text = format!("[searched {} files", info.searched);
+    let mut text = format!("[searched {}", plural(info.searched, "file"));
     if let Some((lines, files)) = info.total {
-        text.push_str(&format!("; {lines} matching lines in {files} files"));
+        let lines = plural(lines, "matching line");
+        let files = plural(files, "file");
+        if info.cut {
+            text.push_str(&format!("; {lines} in the {files} listed"));
+        } else {
+            text.push_str(&format!("; {lines} in {files}"));
+        }
     }
     let classes: Vec<String> = [
         (info.binary, "binary"),
@@ -252,7 +303,10 @@ pub(super) fn footer(info: &Footer) -> String {
         text.push_str(&format!("; skipped: {}", classes.join(", ")));
     }
     if info.folders > 0 {
-        text.push_str(&format!("; {} folder(s) could not be read", info.folders));
+        text.push_str(&format!(
+            "; {} could not be read",
+            plural(info.folders, "folder")
+        ));
     }
     if info.in_parts {
         text.push_str(IN_PARTS);
@@ -373,6 +427,10 @@ impl Search<'_> {
         for (index, raw) in lines(&bytes).enumerate() {
             if index % STOP_EVERY == 0 && self.stop.is_set() {
                 return self.end(Why::Cancelled);
+            }
+            #[cfg(test)]
+            if probe::budget_gone() {
+                self.spent = self.limits.regex_time_budget;
             }
             if self.spent >= self.limits.regex_time_budget {
                 return self.end(Why::Budget);
@@ -516,9 +574,11 @@ pub(super) fn run(
     if search.matches == 0 && search.why.is_none() {
         out.push_line(&format!("no lines match \"{}\"", echo(&args.pattern)));
         // a path glob that let no file through is the likely cause (D387)
-        if search.files == 0 && args.glob.as_deref().is_some_and(|glob| glob.contains('/')) {
+        if let (0, Some(glob)) = (search.files, args.glob.as_deref()) {
             let shown_path = if base.is_empty() { "." } else { &base };
-            out.push_tail(&slash_hint(&echo(shown_path)));
+            if let Some(hint) = glob_hint(shown_path, glob, summary.end == End::VisitCap) {
+                out.push_tail(&hint);
+            }
         }
     }
     match search.why {
@@ -548,6 +608,7 @@ pub(super) fn run(
         unreadable: search.unreadable,
         folders: summary.unreadable,
         in_parts: search.in_parts,
+        cut: search.why.is_some() || summary.end == End::VisitCap,
     }));
     Ok(out.finish())
 }
@@ -1142,7 +1203,10 @@ mod tests {
             let text = search(&tree, &a);
             assert!(text.starts_with("f0: 2 lines\nf1: 2 lines\n"), "{text}");
             assert!(text.contains(&limit_text(Output::Count, 2)), "{text}");
-            assert!(text.contains("4 matching lines in 2 files"), "{text}");
+            assert!(
+                text.contains("4 matching lines in the 2 files listed"),
+                "{text}"
+            );
         }
 
         #[test]
@@ -1195,17 +1259,112 @@ mod tests {
 
         #[test]
         fn sm08_count_does_not_list_a_file_the_budget_cut() {
+            // the budget runs out after 5 lines: `a` (2 lines) is counted whole, `f` is cut after 3 hits
             let tree = Tree::new();
-            tree.put("f", "a".repeat(REGEX_WINDOW * 4) + "\n");
+            tree.put("a", "hit\nhit\n");
+            tree.put("f", "hit\n".repeat(10));
+            probe::take();
+            probe::spend_budget_after(5);
+            let text = search(&tree, &with(Output::Count, "hit"));
+            probe::take();
+            assert!(text.starts_with("a: 2 lines\n"), "{text}");
+            assert!(
+                !text.contains("f:"),
+                "the partly counted file is not listed: {text}"
+            );
+            assert!(text.contains(TOO_SLOW), "{text}");
+            assert!(
+                text.contains("; 2 matching lines in the 1 file listed"),
+                "the total leaves the cut file out: {text}"
+            );
+            // `lines` keeps what it printed before the stop
+            probe::spend_budget_after(5);
+            let text = search(&tree, &args("hit"));
+            probe::take();
+            assert!(
+                text.starts_with("a:1: hit\na:2: hit\nf:1: hit\nf:2: hit\nf:3: hit\n"),
+                "{text}"
+            );
+            assert!(text.contains(TOO_SLOW), "{text}");
+        }
+
+        #[test]
+        fn sm08b_a_cancel_after_hits_ends_a_count_search_with_cancelled() {
+            let tree = Tree::new();
+            tree.put("f", "hit\n".repeat(300));
+            let token = llm_discovery::CancelToken::new();
+            let stop = Stop::from_token(&token);
+            probe::take();
+            probe::cancel_after(5, &token);
+            let result = run(&tree.sandbox, &limits(), &with(Output::Count, "hit"), &stop);
+            probe::take();
+            assert!(matches!(result, Err(ToolError::Cancelled)), "{result:?}");
+        }
+
+        #[test]
+        fn sm13_the_byte_total_ends_files_and_count_without_listing_the_cut_file() {
+            let tree = Tree::new();
+            // the first line matches: an early hit must not list a file the total cut
+            tree.put("big", "line x\n".repeat(2_000));
             let mut limits = limits();
-            limits.regex_time_budget = Duration::ZERO;
-            let mut a = Args {
-                regex: true,
-                ..with(Output::Count, "a+b")
-            };
-            a.limit = None;
-            let text = run_with(&tree, &a, &limits);
-            assert!(text.contains(TOO_SLOW) && !text.starts_with("f:"), "{text}");
+            limits.search_text_max_total_bytes = 1_000;
+            for output in [Output::Files, Output::Count] {
+                let text = run_with(&tree, &with(output, "x"), &limits);
+                assert!(
+                    text.contains("[stopped: read the most bytes one call reads;"),
+                    "{output:?}: {text}"
+                );
+                assert!(!text.contains("big"), "{output:?}: {text}");
+            }
+        }
+
+        #[test]
+        fn sm14_a_stop_line_makes_the_count_total_say_listed() {
+            let tree = Tree::new();
+            for i in 0..4 {
+                tree.put(&format!("f{i}"), "hit\n");
+            }
+            let mut a = with(Output::Count, "hit");
+            a.limit = Some(2);
+            let text = search(&tree, &a);
+            assert!(
+                text.ends_with("[searched 2 files; 2 matching lines in the 2 files listed]"),
+                "{text}"
+            );
+            let text = search(&tree, &with(Output::Count, "hit"));
+            assert!(
+                text.ends_with("[searched 4 files; 4 matching lines in 4 files]"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn sm15_one_file_and_one_line_read_in_the_singular() {
+            let tree = Tree::new();
+            tree.put("f", "hit\n");
+            let text = search(&tree, &with(Output::Count, "hit"));
+            assert_eq!(
+                text,
+                "f: 1 line\n[searched 1 file; 1 matching line in 1 file]"
+            );
+        }
+
+        /// S-L2: the model's `path` is printed in every mode, so a control or invisible character in it must never
+        /// reach the output. The sandbox refuses such a path before the walk, with one fixed text that does not echo it
+        /// (an `echo` of the base would also cut a long path, so the printed paths would stop being usable).
+        #[cfg(unix)]
+        #[test]
+        fn sm16_a_control_character_in_the_path_is_refused_in_every_mode() {
+            let tree = Tree::new();
+            tree.put("d\u{7}x/f", "hit\n");
+            for output in [Output::Lines, Output::Files, Output::Count] {
+                let mut a = with(output, "hit");
+                a.path = Some("d\u{7}x".into());
+                let error = run(&tree.sandbox, &limits(), &a, &never()).unwrap_err();
+                let text = format!("{error:?}");
+                assert!(text.contains("control or invisible"), "{output:?}: {text}");
+                assert!(!text.contains('\u{7}'), "{output:?}: {text}");
+            }
         }
 
         #[test]
@@ -1293,6 +1452,8 @@ mod tests {
             tree.put("src/lib.rs", "needle\n");
             tree.put("src/a/mod.rs", "needle\n");
             tree.put("src/a/x/deep.rs", "needle\n");
+            tree.put("src/b/m.rs", "needle\n");
+            tree.put("src/c/n.rs", "needle\n");
             tree.put("x/y.txt", "needle\n");
             tree.put(".hidden", "needle\n");
             tree.put("vendor/a/b.rs", "needle\n");
@@ -1345,6 +1506,58 @@ mod tests {
             }
         }
 
+        /// Every file of `tree` through an unpruned walk (a glob without `/` prunes nothing), filtered with the glob's
+        /// own matcher: an oracle that shares no walking code with `find_files` or with the pruned search.
+        fn unpruned(tree: &Tree, glob: &str) -> Vec<String> {
+            let matcher = Glob::parse(glob).unwrap();
+            searched(tree, "*")
+                .into_iter()
+                .filter(|path| matcher.is_match(path))
+                .collect()
+        }
+
+        #[test]
+        fn sp08_pruning_never_drops_a_file_the_glob_matches() {
+            let tree = tree();
+            for glob in [
+                "src/*.rs",
+                "src/**/*.rs",
+                "src/a/x/*.rs",
+                "src/a/x/y/*.rs",
+                "src/a/x/deep.rs/z",
+                "src/main.rs",
+                "src/[ab]/*.rs",
+                "src/?/m.rs",
+                "vendor/**/*.rs",
+                "x/*",
+                "nope/**",
+                "src/**/mod.rs",
+            ] {
+                assert_eq!(searched(&tree, glob), unpruned(&tree, glob), "{glob}");
+            }
+            // some of those match: the oracle is not trivially empty
+            assert_eq!(
+                unpruned(&tree, "src/[ab]/*.rs"),
+                ["src/a/mod.rs", "src/b/m.rs"]
+            );
+            assert_eq!(unpruned(&tree, "src/a/x/*.rs"), ["src/a/x/deep.rs"]);
+            assert_eq!(unpruned(&tree, "src/main.rs"), ["src/main.rs"]);
+        }
+
+        /// On a platform that folds case, a glob prefix of another case still finds the folder.
+        #[test]
+        fn sp09_a_folder_of_another_case_is_found_where_the_platform_folds() {
+            let tree = Tree::new();
+            tree.put("Src/up.rs", "needle\n");
+            tree.put("Other/z.rs", "needle\n");
+            for glob in ["src/*.rs", "SRC/*.rs", "Src/*.rs"] {
+                assert_eq!(searched(&tree, glob), unpruned(&tree, glob), "{glob}");
+            }
+            let folds = cfg!(any(target_os = "macos", windows));
+            assert_eq!(searched(&tree, "src/*.rs").len(), usize::from(folds));
+            assert_eq!(searched(&tree, "Src/*.rs"), ["Src/up.rs"]);
+        }
+
         #[test]
         fn sp02_a_literal_prefix_prunes_and_the_answer_is_unchanged() {
             let tree = tree();
@@ -1371,9 +1584,42 @@ mod tests {
                 text,
                 format!(
                     "no lines match \"needle\"\n{}\n[searched 0 files]",
-                    find::slash_hint("src")
+                    find::glob_hint("src", "src/*.rs", false).unwrap()
                 )
             );
+            assert!(
+                text.contains("write \"*.rs\" instead of \"src/*.rs\""),
+                "{text}"
+            );
+            // a path glob that does not repeat the folder gets the generic text
+            a.glob = Some("lib/*.rs".into());
+            let text = search(&tree, &a);
+            assert!(text.contains(&find::slash_hint("src")), "{text}");
+        }
+
+        #[test]
+        fn sp03b_no_hint_for_a_glob_that_starts_with_a_globstar() {
+            let tree = tree();
+            let mut a = args("needle");
+            a.glob = Some("**/nothing/*.rs".into());
+            let text = search(&tree, &a);
+            assert!(!text.contains("matched from"), "{text}");
+            assert!(text.ends_with("[searched 0 files]"), "{text}");
+        }
+
+        #[test]
+        fn sp03c_no_hint_when_the_visit_cap_ended_the_walk() {
+            let tree = Tree::new();
+            for i in 0..20 {
+                tree.put(&format!("d{i:02}/f"), "needle\n");
+            }
+            let mut limits = limits();
+            limits.find_max_visited = 5;
+            let mut a = args("needle");
+            a.glob = Some("lib/*.rs".into());
+            let text = run(&tree.sandbox, &limits, &a, &never()).unwrap();
+            assert!(text.contains("visited 5 names"), "{text}");
+            assert!(!text.contains("matched from"), "{text}");
         }
 
         #[test]
@@ -1471,7 +1717,7 @@ mod tests {
             let text = run(&tree.sandbox, &limits, &args("x"), &never()).unwrap();
             assert!(!text.contains("skipped"), "{text}");
             assert!(text.contains("[stopped: read the most bytes"), "{text}");
-            assert!(text.ends_with("[searched 1 files]"), "{text}");
+            assert!(text.ends_with("[searched 1 file]"), "{text}");
         }
 
         #[cfg(unix)]
@@ -1490,7 +1736,7 @@ mod tests {
             let text = search(&tree, &args("x"));
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
-                text.ends_with("; skipped: 1 binary; 1 folder(s) could not be read]"),
+                text.ends_with("; skipped: 1 binary; 1 folder could not be read]"),
                 "{text}"
             );
         }
@@ -1505,12 +1751,31 @@ mod tests {
                 unreadable: 3,
                 folders: 4,
                 in_parts: true,
+                cut: false,
             });
             assert_eq!(
                 text,
                 format!(
-                    "[searched 9 files; 12 matching lines in 3 files; skipped: 1 binary, 2 too large, 3 unreadable; 4 folder(s) could not be read{IN_PARTS}]"
+                    "[searched 9 files; 12 matching lines in 3 files; skipped: 1 binary, 2 too large, 3 unreadable; 4 folders could not be read{IN_PARTS}]"
                 )
+            );
+        }
+
+        #[test]
+        fn sf07_every_count_is_pluralised_by_one_rule() {
+            let one = footer(&Footer {
+                searched: 1,
+                total: Some((1, 1)),
+                binary: 0,
+                too_large: 0,
+                unreadable: 0,
+                folders: 1,
+                in_parts: false,
+                cut: true,
+            });
+            assert_eq!(
+                one,
+                "[searched 1 file; 1 matching line in the 1 file listed; 1 folder could not be read]"
             );
         }
     }

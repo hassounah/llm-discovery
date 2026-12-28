@@ -84,6 +84,7 @@ expression: specs
           "type": "integer"
         },
         "output": {
+          "description": "files or count: which files match",
           "enum": [
             "lines",
             "files",
@@ -95,7 +96,6 @@ expression: specs
           "type": "string"
         },
         "pattern": {
-          "description": "text to find inside files",
           "maxLength": 256,
           "minLength": 1,
           "type": "string"
