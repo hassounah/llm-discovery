@@ -34,8 +34,6 @@ expression: specs
       "properties": {
         "glob": {
           "description": "glob such as \"*.rs\"",
-          "maxLength": 256,
-          "minLength": 1,
           "type": "string"
         },
         "limit": {
@@ -69,7 +67,7 @@ expression: specs
   },
   {
     "name": "search_text",
-    "description": "Find lines containing a text in files under a folder, like grep. The pattern is plain text unless regex: true. To find files by name, use find_files.",
+    "description": "Find lines containing a text in files, like grep. The pattern is plain text unless regex: true. To find files by name, use find_files.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
@@ -77,15 +75,21 @@ expression: specs
           "type": "boolean"
         },
         "glob": {
-          "description": "file name glob such as \"*.rs\"; not the text to find",
-          "maxLength": 256,
-          "minLength": 1,
+          "description": "glob such as \"*.rs\" or \"src/**/*.rs\"; not the text to find",
           "type": "string"
         },
         "limit": {
           "maximum": 200,
           "minimum": 1,
           "type": "integer"
+        },
+        "output": {
+          "enum": [
+            "lines",
+            "files",
+            "count"
+          ],
+          "type": "string"
         },
         "path": {
           "type": "string"
@@ -97,7 +101,7 @@ expression: specs
           "type": "string"
         },
         "regex": {
-          "description": "pattern is a regex (default: plain text)",
+          "description": "pattern is a regex",
           "type": "boolean"
         }
       },

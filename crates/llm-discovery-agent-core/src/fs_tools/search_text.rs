@@ -57,7 +57,7 @@ pub(super) struct Args {
 pub(super) fn spec() -> ToolSpec {
     ToolSpec::new(
         "search_text",
-        "Find lines containing a text in files under a folder, like grep. The pattern is plain text unless \
+        "Find lines containing a text in files, like grep. The pattern is plain text unless \
          regex: true. To find files by name, use find_files.",
         json!({
             "type": "object",
@@ -68,14 +68,13 @@ pub(super) fn spec() -> ToolSpec {
                     "maxLength": 256,
                     "description": "text to find inside files"
                 },
-                "regex": {"type": "boolean", "description": "pattern is a regex (default: plain text)"},
+                "regex": {"type": "boolean", "description": "pattern is a regex"},
                 "path": {"type": "string"},
                 "glob": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                    "description": "file name glob such as \"*.rs\"; not the text to find"
+                    "description": "glob such as \"*.rs\" or \"src/**/*.rs\"; not the text to find"
                 },
+                "output": {"type": "string", "enum": ["lines", "files", "count"]},
                 "case_insensitive": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200}
             },

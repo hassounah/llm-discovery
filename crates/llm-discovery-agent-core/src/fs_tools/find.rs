@@ -52,8 +52,6 @@ pub(super) fn spec() -> ToolSpec {
             "properties": {
                 "glob": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
                     "description": "glob such as \"*.rs\""
                 },
                 "path": {"type": "string"},
