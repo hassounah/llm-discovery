@@ -94,8 +94,9 @@ pub(super) struct DepthFirst<'g> {
     pub(super) max_depth: usize,
     /// Names visited.
     pub(super) max_visited: usize,
-    /// A glob whose leading plain parts keep the walk out of folders that cannot hold a match (F53). Only
-    /// `find_files` passes one: `search_text` filters files, and every folder is walked.
+    /// A glob whose leading plain parts keep the walk out of folders that cannot hold a match (F53).
+    /// `find_files` and `search_text` pass one. A glob without `/` has no leading parts and prunes nothing, so
+    /// the files searched and the answer do not change; only the names visited drop (D388).
     pub(super) prune: Option<&'g Glob>,
 }
 

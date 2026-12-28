@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
+use super::find::glob_hint;
 use super::glob::Glob;
 use super::key::sandbox_with;
 use super::run::{Stop, blocking, in_range, refuse};
@@ -36,6 +37,26 @@ pub(super) const BAD_PATTERN: &str = "pattern must be between 1 and 256 bytes";
 /// The tail of a summary line for a line searched in parts.
 pub(super) const IN_PARTS: &str = "; a line over 64 KiB was searched in parts that overlap by 4 KiB: a match longer than that across a part edge may be missed (^, $ and word boundaries still see the whole line)";
 
+/// What a search prints (D380): the matching lines, the files that have one, or a count per file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Output {
+    #[default]
+    Lines,
+    Files,
+    Count,
+}
+
+impl Output {
+    /// The `limit` when the call gives none (D381).
+    fn default_limit(self) -> u32 {
+        match self {
+            Self::Lines => 50,
+            Self::Files | Self::Count => 200,
+        }
+    }
+}
+
 /// The arguments. Unknown fields are refused (D24).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +69,8 @@ pub(super) struct Args {
     #[serde(default)]
     pub(super) glob: Option<String>,
     #[serde(default)]
+    pub(super) output: Output,
+    #[serde(default)]
     pub(super) case_insensitive: bool,
     #[serde(default)]
     pub(super) limit: Option<u32>,
@@ -57,7 +80,7 @@ pub(super) struct Args {
 pub(super) fn spec() -> ToolSpec {
     ToolSpec::new(
         "search_text",
-        "Find lines containing a text in files under a folder, like grep. The pattern is plain text unless \
+        "Find lines containing a text in files, like grep. The pattern is plain text unless \
          regex: true. To find files by name, use find_files.",
         json!({
             "type": "object",
@@ -65,17 +88,15 @@ pub(super) fn spec() -> ToolSpec {
                 "pattern": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 256,
-                    "description": "text to find inside files"
+                    "maxLength": 256
                 },
-                "regex": {"type": "boolean", "description": "pattern is a regex (default: plain text)"},
+                "regex": {"type": "boolean", "description": "pattern is a regex"},
                 "path": {"type": "string"},
                 "glob": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                    "description": "file name glob such as \"*.rs\"; not the text to find"
+                    "description": "glob such as \"*.rs\" or \"src/**/*.rs\"; not the text to find"
                 },
+                "output": {"type": "string", "enum": ["lines", "files", "count"], "description": "files or count: which files match"},
                 "case_insensitive": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200}
             },
@@ -83,6 +104,60 @@ pub(super) fn spec() -> ToolSpec {
             "additionalProperties": false
         }),
     )
+}
+
+/// Test probe: the lines the matcher has been run on, per thread.
+#[cfg(test)]
+mod probe {
+    use std::cell::{Cell, RefCell};
+
+    use llm_discovery::CancelToken;
+
+    thread_local! {
+        static LINES: Cell<usize> = const { Cell::new(0) };
+        static SPEND_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        static CANCEL_AFTER: RefCell<Option<(usize, CancelToken)>> = const { RefCell::new(None) };
+    }
+
+    /// One line has been run through the matcher.
+    pub(super) fn note_line() {
+        let count = LINES.with(|count| {
+            count.set(count.get() + 1);
+            count.get()
+        });
+        CANCEL_AFTER.with(|slot| {
+            if let Some((after, token)) = slot.borrow().as_ref()
+                && count >= *after
+            {
+                token.cancel();
+            }
+        });
+    }
+
+    /// Whether the matching time is spent: it runs out after `lines` lines, however long they took, so a row can end
+    /// a file mid-way without depending on the clock.
+    pub(super) fn budget_gone() -> bool {
+        SPEND_AFTER
+            .with(Cell::get)
+            .is_some_and(|after| LINES.with(Cell::get) >= after)
+    }
+
+    /// Spends the matching time once `lines` lines have been matched.
+    pub(super) fn spend_budget_after(lines: usize) {
+        SPEND_AFTER.with(|slot| slot.set(Some(lines)));
+    }
+
+    /// Cancels `token` once `lines` lines have been matched.
+    pub(super) fn cancel_after(lines: usize, token: &CancelToken) {
+        CANCEL_AFTER.with(|slot| *slot.borrow_mut() = Some((lines, token.clone())));
+    }
+
+    /// The count so far, reset to zero with both triggers.
+    pub(super) fn take() -> usize {
+        SPEND_AFTER.with(|slot| slot.set(None));
+        CANCEL_AFTER.with(|slot| *slot.borrow_mut() = None);
+        LINES.with(|count| count.replace(0))
+    }
 }
 
 /// The tool.
@@ -151,6 +226,104 @@ enum Why {
     Cancelled,
 }
 
+/// The text after a search the limit cut (D385). `shown` is the number of results listed.
+pub(super) fn limit_text(output: Output, shown: usize) -> String {
+    match output {
+        Output::Lines => format!(
+            "[truncated: showed {shown} matching lines (the limit); narrow the search with path or glob, or set output to \"count\" to see which files match]"
+        ),
+        Output::Files => format!(
+            "[truncated: showed {shown} files (the limit), so there may be more; narrow the search with path or glob]"
+        ),
+        Output::Count => format!(
+            "[truncated: counted {shown} files (the limit), so there may be more; narrow the search with path or glob]"
+        ),
+    }
+}
+
+/// The text after a search the output cap cut (D385). `shown` is the number of results listed.
+pub(super) fn output_text(output: Output, shown: usize) -> String {
+    match output {
+        Output::Lines => format!(
+            "[truncated: the output limit was reached after {shown} matching lines; narrow the search with path or glob, or set output to \"count\" to see which files match]"
+        ),
+        Output::Files | Output::Count => format!(
+            "[truncated: the output limit was reached after {shown} files; narrow the search with path or glob]"
+        ),
+    }
+}
+
+/// What the footer of a search says (D389).
+pub(super) struct Footer {
+    /// The files that passed the glob and were tried.
+    pub(super) searched: usize,
+    /// `count` mode: the matching lines in the files listed, and how many files that is.
+    pub(super) total: Option<(usize, usize)>,
+    pub(super) binary: usize,
+    pub(super) too_large: usize,
+    pub(super) unreadable: usize,
+    /// Folders the walk could not read.
+    pub(super) folders: usize,
+    pub(super) in_parts: bool,
+    /// A `[truncated: ...]` or `[stopped: ...]` line is present, so a `count` total covers only the files listed.
+    pub(super) cut: bool,
+}
+
+/// `1 file`, `2 files`.
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+/// The last line of a search: what was searched, the skips by reason (zeros left out), the folders, the parts.
+pub(super) fn footer(info: &Footer) -> String {
+    let mut text = format!("[searched {}", plural(info.searched, "file"));
+    if let Some((lines, files)) = info.total {
+        let lines = plural(lines, "matching line");
+        let files = plural(files, "file");
+        if info.cut {
+            text.push_str(&format!("; {lines} in the {files} listed"));
+        } else {
+            text.push_str(&format!("; {lines} in {files}"));
+        }
+    }
+    let classes: Vec<String> = [
+        (info.binary, "binary"),
+        (info.too_large, "too large"),
+        (info.unreadable, "unreadable"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, name)| format!("{count} {name}"))
+    .collect();
+    if !classes.is_empty() {
+        text.push_str(&format!("; skipped: {}", classes.join(", ")));
+    }
+    if info.folders > 0 {
+        text.push_str(&format!(
+            "; {} could not be read",
+            plural(info.folders, "folder")
+        ));
+    }
+    if info.in_parts {
+        text.push_str(IN_PARTS);
+    }
+    text.push(']');
+    text
+}
+
+/// The `count` line of one file.
+fn count_line(path: &str, count: usize) -> String {
+    if count == 1 {
+        format!("{path}: 1 line")
+    } else {
+        format!("{path}: {count} lines")
+    }
+}
+
 /// What one call has found and spent so far.
 struct Search<'a> {
     matcher: &'a LineMatcher,
@@ -158,11 +331,17 @@ struct Search<'a> {
     limits: &'a FsLimits,
     stop: &'a Stop,
     base: &'a str,
+    output: Output,
     limit: usize,
     out: Capped,
+    /// The results listed: matching lines in `lines` mode, files in the others.
     matches: usize,
+    /// `count` mode: the matching lines of the files listed.
+    total_lines: usize,
     files: usize,
-    skipped: usize,
+    binary: usize,
+    too_large: usize,
+    unreadable: usize,
     bytes: u64,
     in_parts: bool,
     spent: Duration,
@@ -190,28 +369,30 @@ impl Search<'_> {
         self.files += 1;
         let max = self.limits.search_text_max_file_bytes;
         let Ok(file) = item.parent.open_file(name) else {
-            self.skipped += 1;
+            self.unreadable += 1;
             return Flow::Continue;
         };
         if file.size() > max {
-            self.skipped += 1;
+            self.too_large += 1;
             return Flow::Continue;
         }
         // a binary file is found from its first 8 KiB and is not read further
         let sniff = usize::try_from(max.min(SNIFF_BYTES as u64)).unwrap_or(SNIFF_BYTES);
         let Ok(head) = file.read_range(0, sniff) else {
-            self.skipped += 1;
+            self.unreadable += 1;
             return Flow::Continue;
         };
         self.charge(head.bytes.len());
         if looks_binary(&head.bytes) {
-            self.skipped += 1;
+            self.binary += 1;
             return Flow::Continue;
         }
         // the rest is read from where the sniff stopped, so no byte is read twice; one read never passes the file
         // cap or what is left of the call's total
         let mut bytes = head.bytes;
         let mut truncated = head.truncated;
+        // a file cut by the call's total, not by its own cap, ends the search (D389)
+        let mut cut_by_total = false;
         if truncated {
             // what was spent before this file: the sniff is part of the file's own bytes
             let before = self.bytes.saturating_sub(bytes.len() as u64);
@@ -219,11 +400,12 @@ impl Search<'_> {
                 .limits
                 .search_text_max_total_bytes
                 .saturating_sub(before);
+            cut_by_total = left < max;
             let cap = usize::try_from(max.min(left)).unwrap_or(usize::MAX);
             let want = cap.saturating_sub(bytes.len());
             if want > 0 {
                 let Ok(rest) = file.read_range(bytes.len() as u64, want) else {
-                    self.skipped += 1;
+                    self.unreadable += 1;
                     return Flow::Continue;
                 };
                 // what was read counts whether or not the file is searched
@@ -233,18 +415,29 @@ impl Search<'_> {
             }
         }
         if truncated {
-            self.skipped += 1;
+            if cut_by_total {
+                return self.end(Why::Bytes);
+            }
+            self.too_large += 1;
             return Flow::Continue;
         }
         let path = join_path(self.base, item.shown);
+        // `count` mode: the matching lines of this file so far
+        let mut hits = 0usize;
         for (index, raw) in lines(&bytes).enumerate() {
             if index % STOP_EVERY == 0 && self.stop.is_set() {
                 return self.end(Why::Cancelled);
+            }
+            #[cfg(test)]
+            if probe::budget_gone() {
+                self.spent = self.limits.regex_time_budget;
             }
             if self.spent >= self.limits.regex_time_budget {
                 return self.end(Why::Budget);
             }
             let line = decode_lossy(raw);
+            #[cfg(test)]
+            probe::note_line();
             let (spent, budget, stop) = (self.spent, self.limits.regex_time_budget, self.stop);
             let started = Instant::now();
             let scan = self.matcher.find(&line, &mut || {
@@ -263,14 +456,40 @@ impl Search<'_> {
             if !scan.matched {
                 continue;
             }
-            let shown = format!("{path}:{}: {}", index + 1, cut_line(&line));
-            if !self.out.push_line(&shown) {
-                return self.end(Why::Output);
+            match self.output {
+                Output::Lines => {
+                    let shown = format!("{path}:{}: {}", index + 1, cut_line(&line));
+                    if !self.out.push_line(&shown) {
+                        return self.end(Why::Output);
+                    }
+                    self.matches += 1;
+                    if self.matches >= self.limit {
+                        return self.end(Why::Limit);
+                    }
+                }
+                // one hit is all `files` needs from this file
+                Output::Files => {
+                    hits = 1;
+                    break;
+                }
+                Output::Count => hits += 1,
             }
-            self.matches += 1;
-            if self.matches >= self.limit {
-                return self.end(Why::Limit);
-            }
+        }
+        if hits == 0 {
+            return Flow::Continue;
+        }
+        // a file is listed only after the whole of it is counted
+        let shown = match self.output {
+            Output::Count => count_line(&path, hits),
+            _ => path,
+        };
+        if !self.out.push_line(&shown) {
+            return self.end(Why::Output);
+        }
+        self.matches += 1;
+        self.total_lines += hits;
+        if self.matches >= self.limit {
+            return self.end(Why::Limit);
         }
         Flow::Continue
     }
@@ -300,7 +519,7 @@ pub(super) fn run(
     args: &Args,
     stop: &Stop,
 ) -> Result<String, ToolError> {
-    let limit = in_range("limit", args.limit, 50, 1, 200)?;
+    let limit = in_range("limit", args.limit, args.output.default_limit(), 1, 200)?;
     if args.pattern.is_empty() || args.pattern.len() > MAX_PATTERN {
         return Err(ToolError::invalid_arguments(BAD_PATTERN));
     }
@@ -326,11 +545,15 @@ pub(super) fn run(
         limits,
         stop,
         base: &base,
+        output: args.output,
         limit,
         out: Capped::new(limits.output_bytes, TAIL_RESERVE),
         matches: 0,
+        total_lines: 0,
         files: 0,
-        skipped: 0,
+        binary: 0,
+        too_large: 0,
+        unreadable: 0,
         bytes: 0,
         in_parts: false,
         spent: Duration::ZERO,
@@ -339,7 +562,7 @@ pub(super) fn run(
     let config = DepthFirst {
         max_depth: MAX_DEPTH,
         max_visited: limits.find_max_visited,
-        prune: None,
+        prune: glob.as_ref(),
     };
     let summary = depth_first(&root, &config, &|| stop.is_set(), &mut |item| {
         search.visit(item)
@@ -350,16 +573,17 @@ pub(super) fn run(
     let mut out = search.out;
     if search.matches == 0 && search.why.is_none() {
         out.push_line(&format!("no lines match \"{}\"", echo(&args.pattern)));
+        // a path glob that let no file through is the likely cause (D387)
+        if let (0, Some(glob)) = (search.files, args.glob.as_deref()) {
+            let shown_path = if base.is_empty() { "." } else { &base };
+            if let Some(hint) = glob_hint(shown_path, glob, summary.end == End::VisitCap) {
+                out.push_tail(&hint);
+            }
+        }
     }
     match search.why {
-        Some(Why::Limit) => out.push_tail(&format!(
-            "[truncated: showed {} matching lines (the limit); narrow the search with path or glob]",
-            search.matches
-        )),
-        Some(Why::Output) => out.push_tail(&format!(
-            "[truncated: the output limit was reached after {} matching lines; narrow the search with path or glob]",
-            search.matches
-        )),
+        Some(Why::Limit) => out.push_tail(&limit_text(args.output, search.matches)),
+        Some(Why::Output) => out.push_tail(&output_text(args.output, search.matches)),
         Some(Why::Files) => out.push_tail(&format!(
             "[stopped: read the most files one call reads ({}); narrow the search with path or glob]",
             limits.search_text_max_files
@@ -376,21 +600,16 @@ pub(super) fn run(
             summary.visited
         ));
     }
-    let mut footer = format!(
-        "[searched {} files; {} skipped as binary or too large",
-        search.files, search.skipped
-    );
-    if summary.unreadable > 0 {
-        footer.push_str(&format!(
-            "; {} folder(s) could not be read",
-            summary.unreadable
-        ));
-    }
-    if search.in_parts {
-        footer.push_str(IN_PARTS);
-    }
-    footer.push(']');
-    out.push_tail(&footer);
+    out.push_tail(&footer(&Footer {
+        searched: search.files,
+        total: (args.output == Output::Count).then_some((search.total_lines, search.matches)),
+        binary: search.binary,
+        too_large: search.too_large,
+        unreadable: search.unreadable,
+        folders: summary.unreadable,
+        in_parts: search.in_parts,
+        cut: search.why.is_some() || summary.end == End::VisitCap,
+    }));
     Ok(out.finish())
 }
 
@@ -407,8 +626,16 @@ mod tests {
             regex: false,
             path: None,
             glob: None,
+            output: Output::Lines,
             case_insensitive: false,
             limit: None,
+        }
+    }
+
+    fn with(output: Output, pattern: &str) -> Args {
+        Args {
+            output,
+            ..args(pattern)
         }
     }
 
@@ -453,7 +680,7 @@ mod tests {
                  src/a/b.rs:1: pub fn run() {}\n\
                  src/lib.c:1: int run(void);\n\
                  src/main.rs:2:     run(\"x\");\n\
-                 [searched 4 files; 0 skipped as binary or too large]"
+                 [searched 4 files]"
             );
         }
 
@@ -489,7 +716,7 @@ mod tests {
                 !text.contains("lib.c") && !text.contains("README"),
                 "{text}"
             );
-            assert!(text.ends_with("[searched 2 files; 0 skipped as binary or too large]"));
+            assert!(text.ends_with("[searched 2 files]"));
             // a glob with a slash matches from the folder: only direct children of src
             a.glob = Some("src/*.rs".into());
             let text = search(&tree, &a);
@@ -542,7 +769,7 @@ mod tests {
             let text = run(&tree.sandbox, &limits, &args("needle"), &never()).unwrap();
             assert_eq!(
                 text,
-                "text:1: needle\n[searched 3 files; 2 skipped as binary or too large]"
+                "text:1: needle\n[searched 3 files; skipped: 1 binary, 1 too large]"
             );
         }
 
@@ -564,7 +791,7 @@ mod tests {
                 text.contains("[stopped: read the most bytes one call reads;"),
                 "{text}"
             );
-            assert!(text.contains("4 skipped as binary or too large"), "{text}");
+            assert!(text.contains("skipped: 4 binary]"), "{text}");
             assert!(text.contains("searched 4 files"), "{text}");
             // a text file over the total is not read past the total
             let tree = Tree::new();
@@ -572,7 +799,12 @@ mod tests {
             let mut limits = super::limits();
             limits.search_text_max_total_bytes = 1_000;
             let text = run(&tree.sandbox, &limits, &args("x"), &never()).unwrap();
-            assert!(text.contains("1 skipped as binary or too large"), "{text}");
+            // a file cut by the total is not skipped: it ends the search (D389)
+            assert!(
+                text.contains("[stopped: read the most bytes one call reads;")
+                    && !text.contains("skipped:"),
+                "{text}"
+            );
             assert!(!text.contains("big:1"), "{text}");
             // the sniffed 8 KiB are reused, not read again: three text files of 8,998 bytes cost 8,998 each, so
             // the first two fit in 20,000 and are searched whole, and the third has 2,002 left and is skipped
@@ -587,7 +819,8 @@ mod tests {
             assert!(text.starts_with("a:1: needle\nb:1: needle\n"), "{text}");
             assert!(!text.contains("c:1"), "{text}");
             assert!(
-                text.contains("3 files; 1 skipped as binary or too large"),
+                text.contains("[searched 3 files]")
+                    && text.contains("[stopped: read the most bytes one call reads;"),
                 "{text}"
             );
         }
@@ -906,6 +1139,644 @@ mod tests {
             assert!(crate::fs_sandbox::hooks::open_dir_calls() >= 200);
             // depth-first: one handle per level, never a frontier
             assert!(hooks::visits() > 0);
+        }
+    }
+
+    /// The survey modes (D380-D385).
+    mod modes {
+        use super::*;
+
+        fn survey() -> Tree {
+            let tree = Tree::new();
+            tree.put("README.md", "run once\n");
+            tree.put("src/m.rs", "run\nrun\nx\nrun\n");
+            tree.put("src/none.rs", "nothing\n");
+            tree
+        }
+
+        fn run_with(tree: &Tree, args: &Args, limits: &FsLimits) -> String {
+            run(&tree.sandbox, limits, args, &never()).unwrap()
+        }
+
+        #[test]
+        fn sm01_lines_is_the_default_and_the_explicit_form() {
+            let tree = corpus();
+            let plain = search(&tree, &args("run"));
+            assert_eq!(plain, search(&tree, &with(Output::Lines, "run")));
+            let decoded: Args =
+                serde_json::from_value(serde_json::json!({"pattern": "run"})).unwrap();
+            assert_eq!(decoded.output, Output::Lines);
+        }
+
+        #[test]
+        fn sm02_files_lists_each_file_once_in_walk_order() {
+            let tree = survey();
+            let text = search(&tree, &with(Output::Files, "run"));
+            assert_eq!(text, "README.md\nsrc/m.rs\n[searched 3 files]");
+        }
+
+        #[test]
+        fn sm03_count_prints_lines_per_file_and_the_total() {
+            let tree = survey();
+            let text = search(&tree, &with(Output::Count, "run"));
+            assert_eq!(
+                text,
+                "README.md: 1 line\nsrc/m.rs: 3 lines\n\
+                 [searched 3 files; 4 matching lines in 2 files]"
+            );
+        }
+
+        #[test]
+        fn sm04_a_limit_counts_files_and_totals_only_the_listed() {
+            let tree = Tree::new();
+            for i in 0..5 {
+                tree.put(&format!("f{i}"), "hit\nhit\n");
+            }
+            let mut a = with(Output::Files, "hit");
+            a.limit = Some(2);
+            let text = search(&tree, &a);
+            assert!(text.starts_with("f0\nf1\n"), "{text}");
+            assert!(text.contains(&limit_text(Output::Files, 2)), "{text}");
+            assert!(!text.contains("f2"), "{text}");
+            let mut a = with(Output::Count, "hit");
+            a.limit = Some(2);
+            let text = search(&tree, &a);
+            assert!(text.starts_with("f0: 2 lines\nf1: 2 lines\n"), "{text}");
+            assert!(text.contains(&limit_text(Output::Count, 2)), "{text}");
+            assert!(
+                text.contains("4 matching lines in the 2 files listed"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn sm05_the_default_limits_are_200_for_the_surveys_and_50_for_lines() {
+            let tree = Tree::new();
+            for i in 0..250 {
+                tree.put(&format!("f{i:03}"), "hit\n");
+            }
+            let text = search(&tree, &with(Output::Files, "hit"));
+            assert_eq!(text.lines().filter(|l| l.starts_with('f')).count(), 200);
+            assert!(text.contains(&limit_text(Output::Files, 200)), "{text}");
+            let text = search(&tree, &with(Output::Count, "hit"));
+            assert!(text.contains(&limit_text(Output::Count, 200)), "{text}");
+            let text = search(&tree, &args("hit"));
+            assert_eq!(text.lines().filter(|l| l.contains(":1: hit")).count(), 50);
+        }
+
+        #[test]
+        fn sm06_the_output_cap_cuts_the_surveys() {
+            let tree = Tree::new();
+            for i in 0..100 {
+                tree.put(&format!("{}{i:03}", "d".repeat(60)), "hit\n");
+            }
+            let mut limits = limits();
+            limits.output_bytes = 1_500;
+            for output in [Output::Files, Output::Count] {
+                let mut a = with(output, "hit");
+                a.limit = Some(200);
+                let text = run_with(&tree, &a, &limits);
+                assert!(text.len() <= 1_500, "{}", text.len());
+                assert!(
+                    text.contains("[truncated: the output limit was reached after ")
+                        && text.contains(" files;"),
+                    "{text}"
+                );
+            }
+        }
+
+        #[test]
+        fn sm07_files_stops_matching_a_file_at_its_first_hit() {
+            let tree = Tree::new();
+            tree.put("f", "x\nneedle\nneedle\nneedle\nneedle\n");
+            probe::take();
+            let text = search(&tree, &with(Output::Files, "needle"));
+            assert!(text.starts_with("f\n"), "{text}");
+            assert_eq!(probe::take(), 2, "lines matched = the first hit's line");
+            search(&tree, &with(Output::Count, "needle"));
+            assert_eq!(probe::take(), 5, "count reads every line");
+        }
+
+        #[test]
+        fn sm08_count_does_not_list_a_file_the_budget_cut() {
+            // the budget runs out after 5 lines: `a` (2 lines) is counted whole, `f` is cut after 3 hits
+            let tree = Tree::new();
+            tree.put("a", "hit\nhit\n");
+            tree.put("f", "hit\n".repeat(10));
+            probe::take();
+            probe::spend_budget_after(5);
+            let text = search(&tree, &with(Output::Count, "hit"));
+            probe::take();
+            assert!(text.starts_with("a: 2 lines\n"), "{text}");
+            assert!(
+                !text.contains("f:"),
+                "the partly counted file is not listed: {text}"
+            );
+            assert!(text.contains(TOO_SLOW), "{text}");
+            assert!(
+                text.contains("; 2 matching lines in the 1 file listed"),
+                "the total leaves the cut file out: {text}"
+            );
+            // `lines` keeps what it printed before the stop
+            probe::spend_budget_after(5);
+            let text = search(&tree, &args("hit"));
+            probe::take();
+            assert!(
+                text.starts_with("a:1: hit\na:2: hit\nf:1: hit\nf:2: hit\nf:3: hit\n"),
+                "{text}"
+            );
+            assert!(text.contains(TOO_SLOW), "{text}");
+        }
+
+        #[test]
+        fn sm08b_a_cancel_after_hits_ends_a_count_search_with_cancelled() {
+            let tree = Tree::new();
+            tree.put("f", "hit\n".repeat(300));
+            let token = llm_discovery::CancelToken::new();
+            let stop = Stop::from_token(&token);
+            probe::take();
+            probe::cancel_after(5, &token);
+            let result = run(&tree.sandbox, &limits(), &with(Output::Count, "hit"), &stop);
+            probe::take();
+            assert!(matches!(result, Err(ToolError::Cancelled)), "{result:?}");
+        }
+
+        #[test]
+        fn sm13_the_byte_total_ends_files_and_count_without_listing_the_cut_file() {
+            let tree = Tree::new();
+            // the first line matches: an early hit must not list a file the total cut
+            tree.put("big", "line x\n".repeat(2_000));
+            let mut limits = limits();
+            limits.search_text_max_total_bytes = 1_000;
+            for output in [Output::Files, Output::Count] {
+                let text = run_with(&tree, &with(output, "x"), &limits);
+                assert!(
+                    text.contains("[stopped: read the most bytes one call reads;"),
+                    "{output:?}: {text}"
+                );
+                assert!(!text.contains("big"), "{output:?}: {text}");
+            }
+        }
+
+        #[test]
+        fn sm14_a_stop_line_makes_the_count_total_say_listed() {
+            let tree = Tree::new();
+            for i in 0..4 {
+                tree.put(&format!("f{i}"), "hit\n");
+            }
+            let mut a = with(Output::Count, "hit");
+            a.limit = Some(2);
+            let text = search(&tree, &a);
+            assert!(
+                text.ends_with("[searched 2 files; 2 matching lines in the 2 files listed]"),
+                "{text}"
+            );
+            let text = search(&tree, &with(Output::Count, "hit"));
+            assert!(
+                text.ends_with("[searched 4 files; 4 matching lines in 4 files]"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn sm15_one_file_and_one_line_read_in_the_singular() {
+            let tree = Tree::new();
+            tree.put("f", "hit\n");
+            let text = search(&tree, &with(Output::Count, "hit"));
+            assert_eq!(
+                text,
+                "f: 1 line\n[searched 1 file; 1 matching line in 1 file]"
+            );
+        }
+
+        /// S-L2: the model's `path` is printed in every mode, so a control or invisible character in it must never
+        /// reach the output. The sandbox refuses such a path before the walk, with one fixed text that does not echo it
+        /// (an `echo` of the base would also cut a long path, so the printed paths would stop being usable).
+        #[cfg(unix)]
+        #[test]
+        fn sm16_a_control_character_in_the_path_is_refused_in_every_mode() {
+            let tree = Tree::new();
+            tree.put("d\u{7}x/f", "hit\n");
+            for output in [Output::Lines, Output::Files, Output::Count] {
+                let mut a = with(output, "hit");
+                a.path = Some("d\u{7}x".into());
+                let error = run(&tree.sandbox, &limits(), &a, &never()).unwrap_err();
+                let text = format!("{error:?}");
+                assert!(text.contains("control or invisible"), "{output:?}: {text}");
+                assert!(!text.contains('\u{7}'), "{output:?}: {text}");
+            }
+        }
+
+        #[test]
+        fn sm09_the_lines_texts_keep_their_prefix_and_name_the_survey() {
+            let limit = limit_text(Output::Lines, 50);
+            assert!(limit.starts_with("[truncated: showed 50 matching lines (the limit);"));
+            assert!(limit.contains("set output to \"count\""));
+            let cap = output_text(Output::Lines, 7);
+            assert!(
+                cap.starts_with("[truncated: the output limit was reached after 7 matching lines;")
+            );
+            assert!(cap.contains("set output to \"count\""));
+            assert!(!output_text(Output::Files, 7).contains("count"));
+        }
+
+        #[test]
+        fn sm10_the_decoder_takes_the_three_words_only() {
+            for good in ["lines", "files", "count"] {
+                let value = serde_json::json!({"pattern": "x", "output": good});
+                assert!(serde_json::from_value::<Args>(value).is_ok(), "{good}");
+            }
+            for bad in [serde_json::json!("names"), serde_json::json!(1)] {
+                let value = serde_json::json!({"pattern": "x", "output": bad});
+                assert!(serde_json::from_value::<Args>(value).is_err(), "{bad}");
+            }
+        }
+
+        #[test]
+        fn sm11_the_modes_find_the_same_files_with_case_and_regex() {
+            let tree = corpus();
+            for (regex, case) in [(false, true), (true, true), (true, false)] {
+                let mut a = Args {
+                    regex,
+                    case_insensitive: case,
+                    ..args(if regex { "ru.$" } else { "RUN" })
+                };
+                let lines = search(&tree, &a);
+                let mut from_lines: Vec<&str> = lines
+                    .lines()
+                    .filter(|l| !l.starts_with('['))
+                    .filter_map(|l| l.split(':').next())
+                    .collect();
+                from_lines.dedup();
+                a.output = Output::Files;
+                let files = search(&tree, &a);
+                let listed: Vec<&str> = files.lines().filter(|l| !l.starts_with('[')).collect();
+                assert_eq!(listed, from_lines, "{regex} {case}");
+                a.output = Output::Count;
+                let counted = search(&tree, &a);
+                let names: Vec<&str> = counted
+                    .lines()
+                    .filter(|l| !l.starts_with('['))
+                    .filter_map(|l| l.split(": ").next())
+                    .collect();
+                assert_eq!(names, from_lines, "{regex} {case}");
+            }
+        }
+
+        #[test]
+        fn sm12_a_line_searched_in_windows_counts_once() {
+            let tree = Tree::new();
+            // two matches 3 windows apart on one 70 KiB line
+            let line = format!("needle{}needle", "a".repeat(70 * 1024));
+            tree.put("f", format!("{line}\n"));
+            let text = search(
+                &tree,
+                &Args {
+                    regex: true,
+                    ..with(Output::Count, "needle")
+                },
+            );
+            assert!(text.starts_with("f: 1 line\n"), "{text}");
+            assert!(text.contains(IN_PARTS), "{text}");
+        }
+    }
+
+    /// The path glob (D386-D388).
+    mod paths {
+        use super::super::super::find;
+        use super::*;
+
+        fn tree() -> Tree {
+            let tree = Tree::new();
+            tree.put("src/main.rs", "needle\n");
+            tree.put("src/lib.rs", "needle\n");
+            tree.put("src/a/mod.rs", "needle\n");
+            tree.put("src/a/x/deep.rs", "needle\n");
+            tree.put("src/b/m.rs", "needle\n");
+            tree.put("src/c/n.rs", "needle\n");
+            tree.put("x/y.txt", "needle\n");
+            tree.put(".hidden", "needle\n");
+            tree.put("vendor/a/b.rs", "needle\n");
+            tree.put("node_modules/p/q.rs", "needle\n");
+            tree
+        }
+
+        fn searched(tree: &Tree, glob: &str) -> Vec<String> {
+            let mut a = with(Output::Files, "needle");
+            a.glob = Some(glob.to_owned());
+            search(tree, &a)
+                .lines()
+                .filter(|l| {
+                    !l.starts_with('[')
+                        && !l.starts_with("no lines match")
+                        && !l.starts_with("a glob with")
+                })
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn found(tree: &Tree, glob: &str) -> Vec<String> {
+            let a = find::Args {
+                glob: glob.to_owned(),
+                path: None,
+                kind: None,
+                max_depth: None,
+                limit: Some(1000),
+            };
+            find::run(&tree.sandbox, &limits(), &a, &never())
+                .unwrap()
+                .lines()
+                .filter(|l| !l.starts_with('['))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        #[test]
+        fn sp01_the_files_searched_equal_what_find_files_matches() {
+            let tree = tree();
+            for glob in [
+                "*.rs",
+                "src/*.rs",
+                "src/**/mod.rs",
+                "**/x/**",
+                "src/**",
+                "[!.]*",
+            ] {
+                assert_eq!(searched(&tree, glob), found(&tree, glob), "{glob}");
+            }
+        }
+
+        /// Every file of `tree` through an unpruned walk (a glob without `/` prunes nothing), filtered with the glob's
+        /// own matcher: an oracle that shares no walking code with `find_files` or with the pruned search.
+        fn unpruned(tree: &Tree, glob: &str) -> Vec<String> {
+            let matcher = Glob::parse(glob).unwrap();
+            searched(tree, "*")
+                .into_iter()
+                .filter(|path| matcher.is_match(path))
+                .collect()
+        }
+
+        #[test]
+        fn sp08_pruning_never_drops_a_file_the_glob_matches() {
+            let tree = tree();
+            for glob in [
+                "src/*.rs",
+                "src/**/*.rs",
+                "src/a/x/*.rs",
+                "src/a/x/y/*.rs",
+                "src/a/x/deep.rs/z",
+                "src/main.rs",
+                "src/[ab]/*.rs",
+                "src/?/m.rs",
+                "vendor/**/*.rs",
+                "x/*",
+                "nope/**",
+                "src/**/mod.rs",
+            ] {
+                assert_eq!(searched(&tree, glob), unpruned(&tree, glob), "{glob}");
+            }
+            // some of those match: the oracle is not trivially empty
+            assert_eq!(
+                unpruned(&tree, "src/[ab]/*.rs"),
+                ["src/a/mod.rs", "src/b/m.rs"]
+            );
+            assert_eq!(unpruned(&tree, "src/a/x/*.rs"), ["src/a/x/deep.rs"]);
+            assert_eq!(unpruned(&tree, "src/main.rs"), ["src/main.rs"]);
+        }
+
+        /// On a platform that folds case, a glob prefix of another case still finds the folder.
+        #[test]
+        fn sp09_a_folder_of_another_case_is_found_where_the_platform_folds() {
+            let tree = Tree::new();
+            tree.put("Src/up.rs", "needle\n");
+            tree.put("Other/z.rs", "needle\n");
+            for glob in ["src/*.rs", "SRC/*.rs", "Src/*.rs"] {
+                assert_eq!(searched(&tree, glob), unpruned(&tree, glob), "{glob}");
+            }
+            let folds = cfg!(any(target_os = "macos", windows));
+            assert_eq!(searched(&tree, "src/*.rs").len(), usize::from(folds));
+            assert_eq!(searched(&tree, "Src/*.rs"), ["Src/up.rs"]);
+        }
+
+        #[test]
+        fn sp02_a_literal_prefix_prunes_and_the_answer_is_unchanged() {
+            let tree = tree();
+            // each walk resets the visit count
+            let narrow = searched(&tree, "vendor/**/*.rs");
+            let narrow_visits = hooks::visits();
+            let wide: Vec<String> = searched(&tree, "**/*.rs")
+                .into_iter()
+                .filter(|p| p.starts_with("vendor/"))
+                .collect();
+            assert_eq!(narrow, wide);
+            assert_eq!(narrow, ["vendor/a/b.rs"]);
+            assert!(narrow_visits < hooks::visits(), "{narrow_visits}");
+        }
+
+        #[test]
+        fn sp03_a_path_glob_that_let_no_file_through_gets_the_hint() {
+            let tree = tree();
+            let mut a = args("needle");
+            a.path = Some("src".into());
+            a.glob = Some("src/*.rs".into());
+            let text = search(&tree, &a);
+            assert_eq!(
+                text,
+                format!(
+                    "no lines match \"needle\"\n{}\n[searched 0 files]",
+                    find::glob_hint("src", "src/*.rs", false).unwrap()
+                )
+            );
+            assert!(
+                text.contains("write \"*.rs\" instead of \"src/*.rs\""),
+                "{text}"
+            );
+            // a path glob that does not repeat the folder gets the generic text
+            a.glob = Some("lib/*.rs".into());
+            let text = search(&tree, &a);
+            assert!(text.contains(&find::slash_hint("src")), "{text}");
+        }
+
+        #[test]
+        fn sp03b_no_hint_for_a_glob_that_starts_with_a_globstar() {
+            let tree = tree();
+            let mut a = args("needle");
+            a.glob = Some("**/nothing/*.rs".into());
+            let text = search(&tree, &a);
+            assert!(!text.contains("matched from"), "{text}");
+            assert!(text.ends_with("[searched 0 files]"), "{text}");
+        }
+
+        #[test]
+        fn sp03c_no_hint_when_the_visit_cap_ended_the_walk() {
+            let tree = Tree::new();
+            for i in 0..20 {
+                tree.put(&format!("d{i:02}/f"), "needle\n");
+            }
+            let mut limits = limits();
+            limits.find_max_visited = 5;
+            let mut a = args("needle");
+            a.glob = Some("lib/*.rs".into());
+            let text = run(&tree.sandbox, &limits, &a, &never()).unwrap();
+            assert!(text.contains("visited 5 names"), "{text}");
+            assert!(!text.contains("matched from"), "{text}");
+        }
+
+        #[test]
+        fn sp04_no_hint_when_files_passed_or_the_glob_has_no_slash() {
+            let tree = tree();
+            let mut a = args("zzz");
+            a.glob = Some("src/*.rs".into());
+            let text = search(&tree, &a);
+            assert!(
+                text.starts_with("no lines match") && !text.contains("is matched from"),
+                "{text}"
+            );
+            a.glob = Some("*.nothing".into());
+            assert!(!search(&tree, &a).contains("is matched from"));
+        }
+
+        #[test]
+        fn sp05_case_folds_only_where_the_platform_does() {
+            let tree = tree();
+            let hits = searched(&tree, "SRC/*.RS");
+            if cfg!(any(target_os = "macos", windows)) {
+                assert_eq!(hits, ["src/lib.rs", "src/main.rs"]);
+            } else {
+                assert!(hits.is_empty(), "{hits:?}");
+            }
+        }
+
+        #[test]
+        fn sp06_a_backslash_is_refused() {
+            let tree = tree();
+            let mut a = args("needle");
+            a.glob = Some("src\\*.rs".into());
+            assert!(!refused(&tree, &a).is_empty());
+        }
+
+        #[test]
+        fn sp07_a_glob_without_a_slash_still_matches_at_any_depth() {
+            let tree = tree();
+            assert_eq!(searched(&tree, "*.rs"), found(&tree, "*.rs"),);
+            assert!(searched(&tree, "*.rs").contains(&"src/a/x/deep.rs".to_owned()));
+        }
+    }
+
+    /// The footer (D389).
+    mod footers {
+        use super::*;
+
+        #[test]
+        fn sf01_nothing_skipped() {
+            let tree = corpus();
+            assert!(search(&tree, &args("run")).ends_with("\n[searched 4 files]"));
+        }
+
+        #[test]
+        fn sf02_binary_and_too_large_are_told_apart() {
+            let tree = Tree::new();
+            tree.put("bin", b"x\0y");
+            tree.put("big", "x".repeat(100));
+            tree.put("ok", "x\n");
+            let mut limits = limits();
+            limits.search_text_max_file_bytes = 50;
+            let text = run(&tree.sandbox, &limits, &args("x"), &never()).unwrap();
+            assert!(
+                text.ends_with("[searched 3 files; skipped: 1 binary, 1 too large]"),
+                "{text}"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sf03_an_unreadable_file_is_counted_on_its_own() {
+            use std::os::unix::fs::PermissionsExt;
+            let tree = Tree::new();
+            tree.put("secret", "x\n");
+            tree.put("ok", "x\n");
+            let path = tree.root.join("secret");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&path).is_ok() {
+                // running as root: the mode does not bite
+                return;
+            }
+            let text = search(&tree, &args("x"));
+            assert!(
+                text.ends_with("[searched 2 files; skipped: 1 unreadable]"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn sf04_a_file_cut_by_the_total_is_not_skipped() {
+            let tree = Tree::new();
+            tree.put("big", "line x\n".repeat(2_000));
+            let mut limits = limits();
+            limits.search_text_max_total_bytes = 1_000;
+            let text = run(&tree.sandbox, &limits, &args("x"), &never()).unwrap();
+            assert!(!text.contains("skipped"), "{text}");
+            assert!(text.contains("[stopped: read the most bytes"), "{text}");
+            assert!(text.ends_with("[searched 1 file]"), "{text}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sf05_a_folder_that_cannot_be_read_comes_after_the_skips() {
+            use std::os::unix::fs::PermissionsExt;
+            let tree = Tree::new();
+            tree.put("bin", b"x\0y");
+            tree.put("locked/f", "x\n");
+            let dir = tree.root.join("locked");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_dir(&dir).is_ok() {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+            let text = search(&tree, &args("x"));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                text.ends_with("; skipped: 1 binary; 1 folder could not be read]"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn sf06_the_parts_of_the_footer_come_in_a_fixed_order() {
+            let text = footer(&Footer {
+                searched: 9,
+                total: Some((12, 3)),
+                binary: 1,
+                too_large: 2,
+                unreadable: 3,
+                folders: 4,
+                in_parts: true,
+                cut: false,
+            });
+            assert_eq!(
+                text,
+                format!(
+                    "[searched 9 files; 12 matching lines in 3 files; skipped: 1 binary, 2 too large, 3 unreadable; 4 folders could not be read{IN_PARTS}]"
+                )
+            );
+        }
+
+        #[test]
+        fn sf07_every_count_is_pluralised_by_one_rule() {
+            let one = footer(&Footer {
+                searched: 1,
+                total: Some((1, 1)),
+                binary: 0,
+                too_large: 0,
+                unreadable: 0,
+                folders: 1,
+                in_parts: false,
+                cut: true,
+            });
+            assert_eq!(
+                one,
+                "[searched 1 file; 1 matching line in the 1 file listed; 1 folder could not be read]"
+            );
         }
     }
 }

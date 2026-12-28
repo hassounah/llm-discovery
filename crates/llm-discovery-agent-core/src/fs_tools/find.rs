@@ -52,8 +52,6 @@ pub(super) fn spec() -> ToolSpec {
             "properties": {
                 "glob": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
                     "description": "glob such as \"*.rs\""
                 },
                 "path": {"type": "string"},
@@ -134,8 +132,35 @@ pub(super) fn cut_output(shown: usize) -> String {
 /// The hint after a no-match for a glob with a `/` (UX-M1, D263).
 pub(super) fn slash_hint(path: &str) -> String {
     format!(
-        "a glob with \"/\" is matched from {path}; to match a name anywhere, leave the folder out (for example \"*.md\")"
+        "a glob with \"/\" is matched from {path}, not from a folder above it; to match a name anywhere, leave the folder out (for example \"*.md\")"
     )
+}
+
+/// The hint for a no-match of `glob` under `path` (as printed), shared by `find_files` and `search_text`; `None`
+/// when it would mislead: a glob without `/`, a walk that stopped at the visit cap (the match may be further on),
+/// or a glob that starts with `**` (it is not tied to the folder). A glob that starts with the last folder of
+/// `path` is told what to write instead.
+pub(super) fn glob_hint(path: &str, glob: &str, visit_capped: bool) -> Option<String> {
+    if !glob.contains('/') || visit_capped || glob.starts_with("**") {
+        return None;
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    let rest = if last.is_empty() || last == "." {
+        None
+    } else {
+        glob.strip_prefix(last)
+            .and_then(|tail| tail.strip_prefix('/'))
+            .filter(|rest| !rest.is_empty())
+    };
+    let shown = echo(path);
+    Some(match rest {
+        Some(rest) => format!(
+            "the glob is matched from {shown}, not from its parent: write \"{}\" instead of \"{}\"",
+            echo(rest),
+            echo(glob)
+        ),
+        None => slash_hint(&shown),
+    })
 }
 
 /// What `kind` lets through. A link is reported for every `type`: its target is unknown, because links are never
@@ -219,8 +244,8 @@ pub(super) fn run(
             echo(&args.glob),
             echo(shown_path)
         ));
-        if args.glob.contains('/') {
-            out.push_tail(&slash_hint(&echo(shown_path)));
+        if let Some(hint) = glob_hint(shown_path, &args.glob, summary.end == End::VisitCap) {
+            out.push_tail(&hint);
         }
     }
     if full {
@@ -504,15 +529,51 @@ mod tests {
             let with = find(&tree, &args("lib/*.rs"));
             assert!(
                 with.contains(
-                    "a glob with \"/\" is matched from .; to match a name anywhere, leave the folder out (for example \"*.md\")"
+                    "a glob with \"/\" is matched from ., not from a folder above it; to match a name anywhere, leave the folder out (for example \"*.md\")"
                 ),
                 "{with}"
             );
             let mut a = args("lib/*.rs");
             a.path = Some("src".to_owned());
-            assert!(find(&tree, &a).contains("is matched from src;"));
+            assert!(find(&tree, &a).contains("is matched from src, not"));
             let without = find(&tree, &args("*.zzz"));
             assert!(!without.contains("a glob with"), "{without}");
+        }
+
+        /// The hint names what to write when the glob repeats the folder of `path`, and is silent where it would mislead.
+        #[test]
+        fn the_glob_hint_says_what_to_write_and_is_silent_when_misleading() {
+            assert_eq!(
+                glob_hint("src", "src/*.rs", false).unwrap(),
+                "the glob is matched from src, not from its parent: write \"*.rs\" instead of \"src/*.rs\""
+            );
+            assert_eq!(
+                glob_hint("a/src", "src/x/*.rs", false).unwrap(),
+                "the glob is matched from a/src, not from its parent: write \"x/*.rs\" instead of \"src/x/*.rs\""
+            );
+            // the folder is not the glob's first part: the generic text
+            assert_eq!(
+                glob_hint("src", "lib/*.rs", false).unwrap(),
+                slash_hint("src")
+            );
+            assert_eq!(glob_hint(".", "src/*.rs", false).unwrap(), slash_hint("."));
+            // no slash, a `**` start, or a walk cut by the visit cap
+            assert!(glob_hint("src", "*.rs", false).is_none());
+            assert!(glob_hint("src", "**/x", false).is_none());
+            assert!(glob_hint("src", "src/*.rs", true).is_none());
+        }
+
+        #[test]
+        fn f81_no_hint_when_the_visit_cap_ended_the_walk() {
+            let tree = Tree::new();
+            for i in 0..20 {
+                tree.file(&format!("d{i:02}/f"));
+            }
+            let mut limits = limits();
+            limits.find_max_visited = 5;
+            let text = run(&tree.sandbox, &limits, &args("lib/*.rs"), &never()).unwrap();
+            assert!(text.contains("visit cap reached"), "{text}");
+            assert!(!text.contains("a glob with"), "{text}");
         }
 
         /// F54/F55 (core): a link is printed once, marked, for every type, and never followed.
