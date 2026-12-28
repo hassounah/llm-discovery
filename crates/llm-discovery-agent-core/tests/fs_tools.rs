@@ -274,10 +274,7 @@ mod rows {
         let answer = world
             .call("search_text", json!({"pattern": "needle", "glob": "*.rs"}))
             .await;
-        assert_eq!(
-            answer,
-            "src/a/b.rs:1: let needle = 1;\n[searched 1 files; 0 skipped as binary or too large]"
-        );
+        assert_eq!(answer, "src/a/b.rs:1: let needle = 1;\n[searched 1 files]");
         let answer = world
             .call(
                 "search_text",
@@ -285,6 +282,25 @@ mod rows {
             )
             .await;
         assert!(answer.contains("arguments do not match"), "{answer}");
+    }
+
+    /// SM-I1: the survey mode and a path glob through the toolkit, answered as fenced untrusted output.
+    #[tokio::test]
+    async fn sm_i1_search_text_counts_files_under_a_path_glob() {
+        let world = World::new();
+        world.put("src/a.rs", "needle\nneedle\nx\n");
+        world.put("src/sub/b.rs", "needle\n");
+        world.put("docs/c.rs", "needle\n");
+        let answers = world
+            .calls(vec![(
+                "search_text",
+                json!({"pattern": "needle", "glob": "src/**/*.rs", "output": "count"}),
+            )])
+            .await;
+        assert_eq!(
+            answers[0],
+            "src/a.rs: 2 lines\nsrc/sub/b.rs: 1 line\n[searched 2 files; 3 matching lines in 2 files]"
+        );
     }
 
     // F07 -------------------------------------------------------------------------------------------------
