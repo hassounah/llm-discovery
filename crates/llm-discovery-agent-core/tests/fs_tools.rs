@@ -348,11 +348,29 @@ mod rows {
             .await;
         // calls run in order in one step; the first edit lands, the second is ambiguous
         assert!(
-            answers[0].starts_with("edited f.txt: 1 replacement(s)"),
+            answers[0].starts_with("edited f.txt: 1 replacement at line 1"),
             "{answers:?}"
         );
         assert!(answers[1].contains("appears 2 times"), "{answers:?}");
         assert_eq!(world.read("f.txt"), b"ALPHA\nbeta\nbeta\n");
+    }
+
+    /// EL-I1: `replace_all` through the toolkit names the lines.
+    #[tokio::test]
+    async fn el_i1_edit_file_replace_all_names_the_lines() {
+        let world = World::new();
+        world.put("f.txt", "alpha\nbeta\nbeta\n");
+        let answer = world
+            .call(
+                "edit_file",
+                json!({"path": "f.txt", "old": "beta", "new": "B", "replace_all": true}),
+            )
+            .await;
+        assert!(
+            answer.starts_with("edited f.txt: 2 replacements at lines 2, 3\n"),
+            "{answer}"
+        );
+        assert_eq!(world.read("f.txt"), b"alpha\nB\nB\n");
     }
 
     // H89 -------------------------------------------------------------------------------------------------
