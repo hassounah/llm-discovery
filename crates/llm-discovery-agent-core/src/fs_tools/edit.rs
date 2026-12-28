@@ -600,6 +600,16 @@ mod tests {
             assert_eq!(header_of(&text), "edited f: 1 replacement at line 2");
         }
 
+        /// B-M1: a deletion at the end of the file names the line where it started, which is past the end after.
+        #[test]
+        fn el11_an_end_of_file_deletion_names_the_line_where_it_started() {
+            let tree = Tree::new();
+            tree.put("f", "a\nb\n");
+            let text = edit(&tree, &args("f", "b\n", "", false)).unwrap();
+            assert_eq!(header_of(&text), "edited f: 1 replacement at line 2");
+            assert_eq!(tree.read("f"), b"a\n");
+        }
+
         #[test]
         fn el09_the_context_lines_carry_no_number() {
             let tree = Tree::new();

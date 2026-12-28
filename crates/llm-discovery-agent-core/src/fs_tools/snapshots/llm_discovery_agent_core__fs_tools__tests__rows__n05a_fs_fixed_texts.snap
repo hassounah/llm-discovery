@@ -34,8 +34,12 @@ search_text limit (count): [truncated: counted 200 files (the limit), so there m
 search_text cut (lines): [truncated: the output limit was reached after 37 matching lines; narrow the search with path or glob, or set output to "count" to see which files match]
 search_text cut (files): [truncated: the output limit was reached after 37 files; narrow the search with path or glob]
 search_text footer (none skipped): [searched 12 files]
-search_text footer (all classes): [searched 12 files; skipped: 2 binary, 1 too large, 1 unreadable; 3 folder(s) could not be read]
+search_text footer (one file): [searched 1 file; 1 folder could not be read]
+search_text footer (all classes): [searched 12 files; skipped: 2 binary, 1 too large, 1 unreadable; 3 folders could not be read]
 search_text count total: [searched 40 files; 312 matching lines in 12 files; skipped: 2 binary]
+search_text count total (one): [searched 1 file; 1 matching line in 1 file]
+search_text count total (cut): [searched 40 files; 312 matching lines in the 12 files listed]
+path glob hint (named folder): the glob is matched from src, not from its parent: write "*.rs" instead of "src/*.rs"
 edit_file header (1): edited <path>: 1 replacement at line 12
 edit_file header (many on one line): edited <path>: 3 replacements at line 4
 edit_file header (capped): edited <path>: 7 replacements at lines 3, 9, 14, 20, 31 and 2 more lines
@@ -44,7 +48,7 @@ read_file lossy: [note: the file is not valid UTF-8; invalid bytes are shown as 
 read_file line cut: … [line cut]
 write_file executable:  It stays executable.
 write_file unconfirmed:  It is written, but the system could not confirm it is on disk.
-find_files slash hint: a glob with "/" is matched from <path>; to match a name anywhere, leave the folder out (for example "*.md")
+find_files slash hint: a glob with "/" is matched from <path>, not from a folder above it; to match a name anywhere, leave the folder out (for example "*.md")
 find_files truncated: [truncated: showed 37 of at least 38 matches; narrow the glob or the path]
 find_files summary: [matched 37; visited 4812; complete]
 edit_file not found: the text to replace was not found; read the file again and copy the text exactly, including spaces and line ends

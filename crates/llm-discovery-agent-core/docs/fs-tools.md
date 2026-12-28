@@ -69,22 +69,24 @@ Files with no match are not listed. A wide search is best surveyed first with `c
 
 ```text
 src/a/b.rs:1: let needle = 1;
-[searched 1 files]
+[searched 1 file]
 ```
 
-In `count` mode the summary also totals the files listed: `[searched 40 files; 312 matching lines in 12 files]`.
+`limit` is at most 200 in every mode. In `count` mode the summary also totals the matches:
+`[searched 40 files; 312 matching lines in 12 files]`. When a `[truncated: ...]` or `[stopped: ...]` line is present,
+the total covers only the files listed: `312 matching lines in the 12 files listed`.
 
 **Skipped files.** The summary counts, by reason, the files it could not search, and leaves out a reason with none:
 `[searched 12 files; skipped: 2 binary, 1 too large, 1 unreadable]`. `binary` has a NUL in the first 8 KiB, `too large`
 is over `FsLimits::search_text_max_file_bytes` (`read_file` may still read such a file, up to its own limit), and
 `unreadable` could not be opened or read. A file cut by the call's total byte limit ends the search with a
-`[stopped: ...]` line instead. Binary files have no include option: their bytes are noise to a model, and
-`read_file` refuses them too.
+`[stopped: ...]` line instead. A folder the walk could not read adds `; 2 folders could not be read` (`1 folder`
+for one). Binary files have no include option: their bytes are noise to a model, and `read_file` refuses them too.
 
 **`glob`.** It works as in `find_files`, with the same rules. A glob without `/` matches names at any depth
 (`"*.rs"`); a glob with `/` matches the path from the searched folder (`"src/**/*.rs"`). The path is relative to
 `path`, so `path: "src"` with `glob: "src/*.rs"` matches nothing. When a path glob lets no file through, the answer
-says how it is matched, as `find_files` does.
+says how it is matched, as `find_files` does, and suggests the glob to write instead when it can (`"*.rs"` here).
 
 **Regular expressions** use the `regex` crate's syntax: linear time, no lookaround, no backreferences. A pattern
 that does not compile is refused with one fixed text per class, which never repeats the pattern. The compiled
@@ -144,9 +146,9 @@ fn b() {}
 ```
 
 With `replace_all` the header counts the replacements and lists up to 5 lines: `edited f.rs: 7 replacements at
-lines 3, 9, 14, 20, 31 and 2 more lines`. A line is the line in the edited file where the replaced text starts,
-counted by `\n` as `read_file` does, so each number is a valid `read_file` `offset`. If `old` starts with a newline,
-that is the line before the visible change.
+lines 3, 9, 14, 20, 31 and 2 more lines`. A number is the line in the edited file where the replacement starts,
+counted by `\n` as `read_file` does. It is where the match begins, so an `old` that starts with a newline names the
+line before the visible change, and a deletion at the end of the file names a line the file no longer has.
 
 The file and the result may be up to 2 MiB (`FsLimits::edit_max_file_bytes`). The failure texts are fixed and never
 repeat what the model sent: the text was not found (with a hint when the file uses `\r\n` line ends), or it appears

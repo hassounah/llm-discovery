@@ -220,6 +220,20 @@ mod tests {
                         unreadable: 0,
                         folders: 0,
                         in_parts: false,
+                        cut: false,
+                    }),
+                ),
+                (
+                    "search_text footer (one file)",
+                    search_text::footer(&search_text::Footer {
+                        searched: 1,
+                        total: None,
+                        binary: 0,
+                        too_large: 0,
+                        unreadable: 0,
+                        folders: 1,
+                        in_parts: false,
+                        cut: false,
                     }),
                 ),
                 (
@@ -232,6 +246,7 @@ mod tests {
                         unreadable: 1,
                         folders: 3,
                         in_parts: false,
+                        cut: false,
                     }),
                 ),
                 (
@@ -244,7 +259,38 @@ mod tests {
                         unreadable: 0,
                         folders: 0,
                         in_parts: false,
+                        cut: false,
                     }),
+                ),
+                (
+                    "search_text count total (one)",
+                    search_text::footer(&search_text::Footer {
+                        searched: 1,
+                        total: Some((1, 1)),
+                        binary: 0,
+                        too_large: 0,
+                        unreadable: 0,
+                        folders: 0,
+                        in_parts: false,
+                        cut: false,
+                    }),
+                ),
+                (
+                    "search_text count total (cut)",
+                    search_text::footer(&search_text::Footer {
+                        searched: 40,
+                        total: Some((312, 12)),
+                        binary: 0,
+                        too_large: 0,
+                        unreadable: 0,
+                        folders: 0,
+                        in_parts: false,
+                        cut: true,
+                    }),
+                ),
+                (
+                    "path glob hint (named folder)",
+                    find::glob_hint("src", "src/*.rs", false).unwrap(),
                 ),
                 ("edit_file header (1)", edit::header("<path>", 1, &[12], 0)),
                 (
