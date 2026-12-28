@@ -55,17 +55,36 @@ because it is never followed and so its target's type is unknown. A summary line
 
 ### `search_text`
 
-Lines that contain a text, like `grep`. The pattern is plain text unless `regex: true`. Each match is
-`path:line: text`, the text cut at 200 bytes on a character boundary, and a summary ends the answer.
+Lines that contain a text, like `grep`. The pattern is plain text unless `regex: true`. The `output` argument picks
+what comes back, and a summary ends the answer.
+
+| `output` | One line per | Form | `limit` counts (default) |
+|---|---|---|---|
+| `lines` (default) | matching line | `path:line: text`, the text cut at 200 bytes on a character boundary | lines (50) |
+| `files` | file with a match | `path` | files (200) |
+| `count` | file with a match | `path: N lines` | files (200) |
+
+Files with no match are not listed. A wide search is best surveyed first with `count` or `files`, then narrowed with
+`path` or `glob`. Results come in the walk's order, bytewise per folder.
 
 ```text
 src/a/b.rs:1: let needle = 1;
-[searched 1 files; 0 skipped as binary or too large]
+[searched 1 files]
 ```
 
-Files over `FsLimits::search_text_max_file_bytes`, binary files (a NUL in the first 8 KiB) and files that cannot be
-opened are skipped and counted. A `glob` without `/` matches names at any depth; a glob with `/` matches from the
-searched folder.
+In `count` mode the summary also totals the files listed: `[searched 40 files; 312 matching lines in 12 files]`.
+
+**Skipped files.** The summary counts, by reason, the files it could not search, and leaves out a reason with none:
+`[searched 12 files; skipped: 2 binary, 1 too large, 1 unreadable]`. `binary` has a NUL in the first 8 KiB, `too large`
+is over `FsLimits::search_text_max_file_bytes` (`read_file` may still read such a file, up to its own limit), and
+`unreadable` could not be opened or read. A file cut by the call's total byte limit ends the search with a
+`[stopped: ...]` line instead. Binary files have no include option: their bytes are noise to a model, and
+`read_file` refuses them too.
+
+**`glob`.** It works as in `find_files`, with the same rules. A glob without `/` matches names at any depth
+(`"*.rs"`); a glob with `/` matches the path from the searched folder (`"src/**/*.rs"`). The path is relative to
+`path`, so `path: "src"` with `glob: "src/*.rs"` matches nothing. When a path glob lets no file through, the answer
+says how it is matched, as `find_files` does.
 
 **Regular expressions** use the `regex` crate's syntax: linear time, no lookaround, no backreferences. A pattern
 that does not compile is refused with one fixed text per class, which never repeats the pattern. The compiled
@@ -113,15 +132,21 @@ replaced a/b.txt (3 -> 5 bytes).
 ### `edit_file`
 
 Replaces an exact piece of text. It must match once, unless `replace_all` is set. The file is written back only if
-it is still the file that was read; otherwise the call fails and the other change stays. The answer shows the line
-of the first change with the line before and the line after.
+it is still the file that was read; otherwise the call fails and the other change stays. The first line of the answer
+names the line where each replacement starts; the lines that follow show the first change with the line before and
+the line after, without numbers.
 
 ```text
-edited f.rs: 1 replacement(s)
+edited f.rs: 1 replacement at line 2
 fn a() {}
 let x = 2;
 fn b() {}
 ```
+
+With `replace_all` the header counts the replacements and lists up to 5 lines: `edited f.rs: 7 replacements at
+lines 3, 9, 14, 20, 31 and 2 more lines`. A line is the line in the edited file where the replaced text starts,
+counted by `\n` as `read_file` does, so each number is a valid `read_file` `offset`. If `old` starts with a newline,
+that is the line before the visible change.
 
 The file and the result may be up to 2 MiB (`FsLimits::edit_max_file_bytes`). The failure texts are fixed and never
 repeat what the model sent: the text was not found (with a hint when the file uses `\r\n` line ends), or it appears

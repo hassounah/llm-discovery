@@ -190,6 +190,71 @@ mod tests {
                 ("search_text pattern", search_text::BAD_PATTERN.to_owned()),
                 ("search_text too slow", search_text::TOO_SLOW.to_owned()),
                 ("search_text parts", search_text::IN_PARTS.to_owned()),
+                (
+                    "search_text limit (lines)",
+                    search_text::limit_text(search_text::Output::Lines, 50),
+                ),
+                (
+                    "search_text limit (files)",
+                    search_text::limit_text(search_text::Output::Files, 200),
+                ),
+                (
+                    "search_text limit (count)",
+                    search_text::limit_text(search_text::Output::Count, 200),
+                ),
+                (
+                    "search_text cut (lines)",
+                    search_text::output_text(search_text::Output::Lines, 37),
+                ),
+                (
+                    "search_text cut (files)",
+                    search_text::output_text(search_text::Output::Files, 37),
+                ),
+                (
+                    "search_text footer (none skipped)",
+                    search_text::footer(&search_text::Footer {
+                        searched: 12,
+                        total: None,
+                        binary: 0,
+                        too_large: 0,
+                        unreadable: 0,
+                        folders: 0,
+                        in_parts: false,
+                    }),
+                ),
+                (
+                    "search_text footer (all classes)",
+                    search_text::footer(&search_text::Footer {
+                        searched: 12,
+                        total: None,
+                        binary: 2,
+                        too_large: 1,
+                        unreadable: 1,
+                        folders: 3,
+                        in_parts: false,
+                    }),
+                ),
+                (
+                    "search_text count total",
+                    search_text::footer(&search_text::Footer {
+                        searched: 40,
+                        total: Some((312, 12)),
+                        binary: 2,
+                        too_large: 0,
+                        unreadable: 0,
+                        folders: 0,
+                        in_parts: false,
+                    }),
+                ),
+                ("edit_file header (1)", edit::header("<path>", 1, &[12], 0)),
+                (
+                    "edit_file header (many on one line)",
+                    edit::header("<path>", 3, &[4], 0),
+                ),
+                (
+                    "edit_file header (capped)",
+                    edit::header("<path>", 7, &[3, 9, 14, 20, 31], 2),
+                ),
                 ("read_file binary", read::BINARY.to_owned()),
                 ("read_file lossy", read::LOSSY_NOTE.to_owned()),
                 ("read_file line cut", read::LINE_CUT.to_owned()),
