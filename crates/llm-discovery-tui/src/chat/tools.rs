@@ -550,7 +550,10 @@ impl ToolsHub {
                 Err(status) => row.status = status,
             }
         }
-        let access = FsAccess::new(sandbox).with_anchor_asks(true);
+        // delete_file and move_file are on here: this one call is the revert point (TRD section 13)
+        let access = FsAccess::new(sandbox)
+            .with_anchor_asks(true)
+            .with_delete_and_move(true);
         Some(Arc::new(ToolsHub {
             access,
             anchor,
@@ -579,17 +582,6 @@ impl ToolsHub {
     #[must_use]
     pub fn access(&self) -> &FsAccess {
         &self.access
-    }
-
-    /// The same hub with delete and move offered, for rows that build agents. The production line opts in at
-    /// P4.6; until then a row builds its access like this. It needs the only handle to the hub.
-    #[cfg(test)]
-    #[must_use]
-    pub fn opted_in(mut self: Arc<Self>) -> Arc<Self> {
-        // a row that is not the hub's only holder is a bug in the row
-        let hub = Arc::get_mut(&mut self).unwrap();
-        hub.access = hub.access.clone().with_delete_and_move(true);
-        self
     }
 
     /// The anchor: the working folder, or the folder that stood in for it.

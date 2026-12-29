@@ -2057,11 +2057,10 @@ async fn td11_td12_a_window_too_small_for_fs_is_off_on_both_paths() {
 
 /// td09: a window that holds `fs` but not `fs` and `fs_manage` preloads `fs` only, `/tools` says so, and the
 /// request carries no delete or move tool.
-#[ignore = "needs P3.4 registration"]
 #[tokio::test]
 async fn td09_a_small_window_preloads_fs_and_catalogues_fs_manage() {
     let world = World::new();
-    let hub = world.hub().opted_in();
+    let hub = world.hub();
     let window = window_for(ToolSet::FsOnly, &hub);
     let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
     let mut backend = backend_over(&mock, Some(&hub));
@@ -2086,11 +2085,10 @@ async fn td09_a_small_window_preloads_fs_and_catalogues_fs_manage() {
 }
 
 /// td10 (opted in): a large window preloads both, so the request carries delete and move.
-#[ignore = "needs P3.4 registration"]
 #[tokio::test]
 async fn td10_a_large_window_preloads_both_toolkits() {
     let world = World::new();
-    let hub = world.hub().opted_in();
+    let hub = world.hub();
     let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
     let backend = backend_over(&mock, Some(&hub));
     let model = tools_record();
@@ -2112,11 +2110,10 @@ async fn td10_a_large_window_preloads_both_toolkits() {
 
 /// td12 (opted in): the revoke path picks the variant of the recorded build on each of the three windows, and
 /// records nothing.
-#[ignore = "needs P3.4 registration"]
 #[tokio::test]
 async fn td12_a_revoke_build_picks_the_same_variant_on_each_window() {
     let world = World::new();
-    let hub = world.hub().opted_in();
+    let hub = world.hub();
     let model = tools_record();
     let book = AskBook::new();
     for (want, tools_on, fs_only) in [
@@ -2138,4 +2135,73 @@ async fn td12_a_revoke_build_picks_the_same_variant_on_each_window() {
         assert_eq!((revoke_on, on), (tools_on, tools_on), "{want:?}");
         assert_eq!(backend.fs_only_of(&model), fs_only, "{want:?}");
     }
+}
+
+/// td13: with only `fs` preloaded the model still sees `fs_manage` in the catalogue, and what it sees names
+/// "delete" and "move", which is its only hint that it can load them.
+#[tokio::test]
+async fn td13_the_catalogue_of_an_fs_only_build_names_delete_and_move() {
+    let world = World::new();
+    let hub = world.hub();
+    let window = window_for(ToolSet::FsOnly, &hub);
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let mut backend = backend_over(&mock, Some(&hub));
+    backend.context_length = Some(window);
+    let mut conversation = backend.open(&tools_record(), None);
+    turn(&mut conversation, "hi", &[]).await;
+    let request = &mock.requests()[0];
+    let seen = format!("{:?} {:?}", request.messages, request.tools).to_lowercase();
+    assert!(seen.contains("fs_manage"), "{seen}");
+    assert!(seen.contains("delete") && seen.contains("move"), "{seen}");
+    assert!(
+        !request
+            .tools
+            .iter()
+            .any(|t| t.name.to_string() == "delete_file"),
+        "not preloaded"
+    );
+}
+
+/// td07: with the config dir behind a symlinked `~/.config`, the model cannot delete, move or plant
+/// `allowed-dirs.json`, even when the user answers "This call" to every ask; the file is unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn td07_the_model_cannot_delete_move_or_plant_the_allow_file_behind_a_symlinked_config() {
+    let world = World::new();
+    let real = world.p("realcfg/llm-discovery");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("allowed-dirs.json"), "ORIGINAL").unwrap();
+    std::os::unix::fs::symlink(world.p("realcfg"), world.p("home/.config")).unwrap();
+    let mut input = world.input("proj");
+    input.config_dir = Some(world.p("home/.config/llm-discovery"));
+    let hub = ToolsHub::build(input).expect("a hub");
+    let through = world.p("home/.config/llm-discovery/allowed-dirs.json");
+    let through = through.to_str().unwrap();
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(calls(vec![
+                ToolCall::new("c1", "delete_file", json!({ "path": through })),
+                ToolCall::new(
+                    "c2",
+                    "move_file",
+                    json!({ "from": through, "to": world.p("proj/stolen.json").to_str().unwrap() }),
+                ),
+                ToolCall::new(
+                    "c3",
+                    "move_file",
+                    json!({ "from": world.p("proj/Cargo.toml").to_str().unwrap(), "to": through, "overwrite": true }),
+                ),
+            ]))
+            .reply(text_reply("done")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let once = [AskAnswer::Scope(Scope::Once); 3];
+    turn(&mut conversation, "go", &once).await;
+    assert_eq!(
+        fs::read_to_string(real.join("allowed-dirs.json")).unwrap(),
+        "ORIGINAL"
+    );
+    assert!(!world.p("proj/stolen.json").exists());
+    assert!(world.p("proj/Cargo.toml").exists());
 }
