@@ -2104,6 +2104,68 @@ mod rows {
         }
     }
 
+    /// The viewer shows every notice the prompt shows (the viewer is where a too-small prompt is answered), at
+    /// 80 and 40 columns, and none that the prompt does not.
+    #[test]
+    fn the_viewer_shows_every_delete_and_move_notice_of_the_prompt() {
+        let squash = |rows: &[String]| {
+            rows.join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut turn_only = move_view();
+        turn_only.overwrite = false;
+        let mut both = move_view();
+        both.overwrite = true;
+        both.create_dirs = true;
+        let mut overwrite_only = move_view();
+        overwrite_only.scopes = vec![Scope::Once];
+        overwrite_only.overwrite = true;
+        let mut once_move = move_view();
+        once_move.scopes = vec![Scope::Once];
+        let cases = [
+            ("delete", delete_view()),
+            ("move with the turn", turn_only),
+            ("move with both flags", both),
+            ("move with overwrite only", overwrite_only),
+            ("move once", once_move),
+        ];
+        let notices = [
+            copy::NO_TRASH,
+            copy::TURN_MOVE_COVERS,
+            copy::OVERWRITE_WARN,
+            copy::CREATE_DIRS_NOTE,
+        ];
+        for (name, v) in &cases {
+            for width in [76_u16, 38] {
+                let prompt = squash(&prompt_rows(v, width));
+                let viewer = squash(
+                    &approval::viewer_rows(v, usize::from(width))
+                        .into_iter()
+                        .map(|r| r.text)
+                        .collect::<Vec<_>>(),
+                );
+                for notice in notices {
+                    let want = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert_eq!(
+                        prompt.contains(&want),
+                        viewer.contains(&want),
+                        "{name} at {width}: {notice:?}\nprompt: {prompt}\nviewer: {viewer}"
+                    );
+                }
+            }
+        }
+        // The delete and the turn line are really there, so the comparison above is not empty.
+        let viewer = squash(
+            &approval::viewer_rows(&cases[0].1, 76)
+                .into_iter()
+                .map(|r| r.text)
+                .collect::<Vec<_>>(),
+        );
+        assert!(viewer.contains(copy::NO_TRASH));
+    }
+
     /// A delete or a move never offers a session or a saved grant, even if the library listed one.
     #[test]
     fn a_delete_and_a_move_never_offer_session_or_always() {

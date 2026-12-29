@@ -288,6 +288,37 @@ fn pack(items: &[String], width: usize, kind: Kind) -> Vec<Row> {
     rows
 }
 
+/// The line under a delete: nothing goes to the trash.
+fn delete_notice(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if view.kind == AskKind::Delete {
+        hang(out, "", copy::NO_TRASH, width, Kind::Plain);
+    }
+}
+
+/// The lines of a move that sit directly above the keys (U-M5). `[t]` covers more than the one move, and the
+/// model's own arguments decide the two flags, so they may show when nothing is there (D430).
+fn move_notices(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if view.kind != AskKind::Move {
+        return;
+    }
+    if view.offers(Scope::Turn) {
+        hang(out, "", copy::TURN_MOVE_COVERS, width, Kind::Warn);
+    }
+    if view.create_dirs {
+        hang(out, "", copy::CREATE_DIRS_NOTE, width, Kind::Plain);
+    }
+    if view.overwrite {
+        hang(out, "", copy::OVERWRITE_WARN, width, Kind::Warn);
+    }
+}
+
+/// Every delete and move notice, for the viewer: it shows what the prompt shows, and it is where the answer is
+/// given when the prompt has no room (U-M5).
+fn notice_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    delete_notice(out, view, width);
+    move_notices(out, view, width);
+}
+
 /// The rows under the arguments: notes, then the key rows, or the Always confirm instead of them.
 /// Returns the rows and the index of the row the real cursor sits on.
 fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize) {
@@ -303,9 +334,7 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     if text_hidden(view) {
         hang(&mut out, "", copy::FLAG_HIDDEN_TEXT, width, Kind::Warn);
     }
-    if view.kind == AskKind::Delete {
-        hang(&mut out, "", copy::NO_TRASH, width, Kind::Plain);
-    }
+    delete_notice(&mut out, view, width);
     if let Some(why) = &view.only_once_why {
         hang(
             &mut out,
@@ -318,19 +347,7 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     if view.subjects.iter().any(|s| s.truncated) {
         hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
     }
-    if view.kind == AskKind::Move {
-        // The warnings of a move sit directly above the keys (U-M5). `[t]` covers more than the one move, and
-        // the model's own arguments decide the two flags, so they may show when nothing is there (D430).
-        if view.offers(Scope::Turn) {
-            hang(&mut out, "", copy::TURN_MOVE_COVERS, width, Kind::Warn);
-        }
-        if view.create_dirs {
-            hang(&mut out, "", copy::CREATE_DIRS_NOTE, width, Kind::Plain);
-        }
-        if view.overwrite {
-            hang(&mut out, "", copy::OVERWRITE_WARN, width, Kind::Warn);
-        }
-    }
+    move_notices(&mut out, view, width);
     let cursor = out.len();
     let mut items: Vec<String> = view
         .offered()
@@ -701,6 +718,7 @@ pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -
             Kind::Plain,
         );
     }
+    notice_rows(&mut out, view, width);
     what_rows(&mut out, view, width);
     subject_rows(&mut out, view, width);
     if view.subjects.iter().any(|s| s.truncated) {
