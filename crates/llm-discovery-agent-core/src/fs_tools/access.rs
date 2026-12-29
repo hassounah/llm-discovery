@@ -10,15 +10,19 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
+use super::delete::DeleteFile;
 use super::edit::EditFile;
 use super::find::FindFiles;
-use super::key::TOOLKIT;
+use super::key::{MANAGE_TOOLKIT, TOOLKIT};
 use super::list::ListFiles;
+use super::move_file::MoveFile;
 use super::policy::AllowListPolicy;
 use super::read::ReadFile;
 use super::search_text::SearchText;
 use super::write::WriteFile;
-use crate::fs_sandbox::{AllowedEntry, CanonicalDir, Sandbox, SandboxBuildError};
+use crate::fs_sandbox::{
+    AllowedEntry, CanonicalDir, MAX_MOVE_TREE_ENTRIES, Sandbox, SandboxBuildError,
+};
 use crate::ids::ToolkitName;
 use crate::toolkit::Toolkit;
 
@@ -29,6 +33,13 @@ pub(super) const DESCRIPTION: &str =
 pub(super) const TAGS: [&str; 8] = [
     "files", "folder", "find", "read", "write", "edit", "grep", "code",
 ];
+/// The description of the toolkit `fs_manage` (TRD 4.1): at most 200 bytes.
+pub(super) const MANAGE_DESCRIPTION: &str =
+    "Delete, move or rename files and folders in the allowed folders.";
+/// The tags of the toolkit `fs_manage`.
+pub(super) const MANAGE_TAGS: [&str; 6] = ["delete", "remove", "move", "rename", "files", "folder"];
+/// The guide of the toolkit `fs_manage`.
+pub(super) const MANAGE_GUIDE: &str = "These tools follow the same folder rules as the file tools. A folder is deleted only when it is empty. A move never replaces anything unless overwrite is true, and then only a file.";
 
 /// What the tools may spend (TRD 4.3). Every field is a limit, never a promise.
 ///
@@ -70,6 +81,10 @@ pub struct FsLimits {
     pub output_bytes: usize,
     /// The time `Sandbox::check` may take in the policy (S-M7, D251): 10 s.
     pub check_timeout: Duration,
+    /// The most entries the scan of a folder `move_file` visits below the source (D409, D444): 10,000. The tools
+    /// always pass it on, so it wins over the sandbox's own default,
+    /// [`MAX_MOVE_TREE_ENTRIES`](crate::fs_sandbox::MAX_MOVE_TREE_ENTRIES), which has the same value.
+    pub move_max_tree_entries: usize,
 }
 
 impl Default for FsLimits {
@@ -88,6 +103,7 @@ impl Default for FsLimits {
             edit_max_file_bytes: 2 << 20,
             output_bytes: 11_000,
             check_timeout: Duration::from_secs(10),
+            move_max_tree_entries: MAX_MOVE_TREE_ENTRIES,
         }
     }
 }
@@ -189,6 +205,13 @@ impl FsLimits {
         self.check_timeout = v;
         self
     }
+
+    /// Sets `move_max_tree_entries`.
+    #[must_use]
+    pub fn with_move_max_tree_entries(mut self, v: usize) -> Self {
+        self.move_max_tree_entries = v;
+        self
+    }
 }
 
 /// The text of a call refused, reads included, because the session store could not be protected (A27). It names
@@ -223,6 +246,24 @@ struct Inner {
     /// A hook for the unit rows: the policy's `Sandbox::check` blocks for this many milliseconds (A23).
     #[cfg(test)]
     stall_check_ms: std::sync::atomic::AtomicU64,
+    /// Whether the toolkit `fs_manage` (`delete_file` and `move_file`) is on (D399).
+    delete_and_move: bool,
+    /// A hook for the unit rows: what the blocking closure of `delete_file` and `move_file` runs first, on its own
+    /// worker thread (SP-H1).
+    #[cfg(test)]
+    worker_hook: Mutex<Option<WorkerHook>>,
+}
+
+/// What a test installs on the worker thread of a delete or a move: it runs on that thread when the closure
+/// starts, and what it returns (a `RaceHook` guard, for example) is held until the closure ends.
+#[cfg(test)]
+pub(crate) type WorkerHook = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
+
+/// What a worker thread holds while a test hook is installed on it; nothing outside the unit rows.
+#[must_use]
+pub(super) struct WorkerHookGuard {
+    #[cfg(test)]
+    _installed: Option<Box<dyn std::any::Any>>,
 }
 
 /// The shared state of the file tools: the sandbox, the concurrency permits and the limits. Cheap to clone; one
@@ -251,6 +292,7 @@ impl FsAccess {
         limits: FsLimits,
         ask_writes: bool,
         anchor_asks: bool,
+        delete_and_move: bool,
         locations: Locations,
         warned: bool,
     ) -> Self {
@@ -261,6 +303,7 @@ impl FsAccess {
                 limits,
                 ask_writes,
                 anchor_asks,
+                delete_and_move,
                 permits,
                 locations: Mutex::new(locations),
                 warned: AtomicBool::new(warned),
@@ -268,6 +311,8 @@ impl FsAccess {
                 fail_protect: AtomicBool::new(false),
                 #[cfg(test)]
                 stall_check_ms: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                worker_hook: Mutex::new(None),
             }),
         }
     }
@@ -278,6 +323,7 @@ impl FsAccess {
         Self::with_inner(
             sandbox.without_grants(),
             FsLimits::default(),
+            false,
             false,
             false,
             Locations::default(),
@@ -305,6 +351,7 @@ impl FsAccess {
             limits,
             self.inner.ask_writes,
             self.inner.anchor_asks,
+            self.inner.delete_and_move,
             seen,
             warned,
         )
@@ -320,6 +367,7 @@ impl FsAccess {
             self.inner.limits.clone(),
             yes,
             self.inner.anchor_asks,
+            self.inner.delete_and_move,
             seen,
             warned,
         )
@@ -335,6 +383,7 @@ impl FsAccess {
             self.inner.limits.clone(),
             self.inner.ask_writes,
             yes,
+            self.inner.delete_and_move,
             seen,
             warned,
         )
@@ -344,6 +393,46 @@ impl FsAccess {
     #[must_use]
     pub fn anchor_asks(&self) -> bool {
         self.inner.anchor_asks
+    }
+
+    /// Adds `delete_file` and `move_file` (toolkit `fs_manage`): `AgentBuilder::fs_tools` also registers
+    /// `fs_manage`, and the policy claims the two names. Default `false`, so an app that does not call this sees no
+    /// change. Both tools are writes: every call goes through the policy, which asks for a path outside the
+    /// allowed folders, and a delete is always asked once.
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
+    /// use llm_discovery_agent_core::fs_tools::FsAccess;
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite)?;
+    /// let access = FsAccess::new(sandbox);
+    /// assert!(!access.delete_and_move());
+    /// let access = access.with_delete_and_move(true);
+    /// assert!(access.delete_and_move());
+    /// // stub until P3.4: `AgentBuilder::fs_tools` does not register `fs_manage` yet.
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn with_delete_and_move(self, yes: bool) -> Self {
+        let (seen, warned) = self.carried();
+        Self::with_inner(
+            self.sandbox(),
+            self.inner.limits.clone(),
+            self.inner.ask_writes,
+            self.inner.anchor_asks,
+            yes,
+            seen,
+            warned,
+        )
+    }
+
+    /// Whether [`with_delete_and_move`](Self::with_delete_and_move) is on.
+    #[must_use]
+    pub fn delete_and_move(&self) -> bool {
+        self.inner.delete_and_move
     }
 
     /// A snapshot of the current sandbox (entries as of now, no grants).
@@ -515,6 +604,57 @@ impl FsAccess {
             .tool(ReadFile::new(self.clone()))
             .tool(WriteFile::new(self.clone()))
             .tool(EditFile::new(self.clone()))
+    }
+
+    /// The toolkit `fs_manage` with `delete_file` and `move_file` (`with_requires_policy(true)`, the same turn-start
+    /// hook as `fs`). It is built whatever [`delete_and_move`](Self::delete_and_move) says: the flag decides
+    /// whether `AgentBuilder::fs_tools` registers it and whether the policy serves it.
+    #[must_use]
+    #[allow(clippy::expect_used)] // MANAGE_TOOLKIT is a fixed, valid name; a test pins it.
+    pub fn manage_toolkit<C: Send + Sync + 'static>(&self) -> Toolkit<C> {
+        let name = ToolkitName::new(MANAGE_TOOLKIT).expect("the fs_manage toolkit name is valid");
+        Toolkit::new(name, MANAGE_DESCRIPTION)
+            .with_tags(MANAGE_TAGS.iter().map(|t| (*t).to_owned()).collect())
+            .with_guide(MANAGE_GUIDE)
+            .with_requires_policy(true)
+            .with_turn_start(self.turn_start_hook())
+            .tool(DeleteFile::new(self.clone()))
+            .tool(MoveFile::new(self.clone()))
+    }
+
+    /// Installs the test hook of the worker thread, if a test set one. The blocking closure of `delete_file` and
+    /// `move_file` calls this first and holds the guard to its end, so a race hook (a `RaceHook`, for example) lives
+    /// on the thread that does the work. Nothing outside the unit rows installs one (SP-H1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "called by P3.2"))]
+    pub(super) fn worker_hook(&self) -> WorkerHookGuard {
+        #[cfg(test)]
+        {
+            let hook = self
+                .inner
+                .worker_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            WorkerHookGuard {
+                _installed: hook.map(|hook| hook()),
+            }
+        }
+        #[cfg(not(test))]
+        WorkerHookGuard {}
+    }
+
+    /// Sets what [`worker_hook`](Self::worker_hook) runs on the worker thread of the next delete or move, for the
+    /// unit rows (dt11, dt15). It is test-only and never a feature (SP-M2).
+    #[cfg(test)]
+    pub(crate) fn set_worker_hook_for_test(
+        &self,
+        hook: impl Fn() -> Box<dyn std::any::Any> + Send + Sync + 'static,
+    ) {
+        *self
+            .inner
+            .worker_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
     /// The allow-list policy for these tools; other tools go to `AllowAll`.

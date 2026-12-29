@@ -19,6 +19,21 @@ use crate::tool::{CallAdmission, ToolError};
 /// The toolkit name.
 pub const TOOLKIT: &str = "fs";
 
+/// The name of the toolkit that holds `delete_file` and `move_file` (0012). It exists only when
+/// [`FsAccess::with_delete_and_move`] is on.
+pub const MANAGE_TOOLKIT: &str = "fs_manage";
+
+/// The name of the tool that deletes a file, a symbolic link or an empty folder (0012).
+pub const DELETE_TOOL: &str = "delete_file";
+
+/// The name of the tool that moves or renames a file, a symbolic link or a folder (0012).
+///
+/// **The subject order is a contract.** An ask for this tool carries two path subjects in this order: subject 0 is
+/// `from`, subject 1 is `to`, even when one side is inside an allowed folder. A UI can rely on it to label them.
+/// The ask `reason` is the stable human text, `move "<from>" to "<to>"` with both displays quoted, so an app that
+/// shows only the reason still shows both sides in order. For `delete_file` there is one subject, the target.
+pub const MOVE_TOOL: &str = "move_file";
+
 /// The grant-key owner of the fs policy (D221).
 pub const KEY_OWNER: &str = "fs";
 
