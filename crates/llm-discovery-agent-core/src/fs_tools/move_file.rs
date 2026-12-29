@@ -140,8 +140,22 @@ fn kind_at(sandbox: &Sandbox, path: &str) -> Option<EntryKind> {
 /// The hint after `AlreadyExists` on `to` (D435): it fits the source, the flag and what is at `to`.
 ///
 /// The policy's deny of a taken destination inside an entry uses it too, so both paths say the same.
-pub(super) fn exists_hint(sandbox: &Sandbox, from: &str, to: &str, overwrite: bool) -> String {
-    match (kind_at(sandbox, from), kind_at(sandbox, to)) {
+///
+/// `from_known` says whether the kind of the source may be read: the tool after approval always may, the policy
+/// only for a source inside an entry. Without it only the hint that depends on `to` is given.
+pub(super) fn exists_hint(
+    sandbox: &Sandbox,
+    from: &str,
+    from_known: bool,
+    to: &str,
+    overwrite: bool,
+) -> String {
+    let from_kind = if from_known {
+        kind_at(sandbox, from)
+    } else {
+        None
+    };
+    match (from_kind, kind_at(sandbox, to)) {
         (_, Some(EntryKind::Dir)) => {
             let name = from.rsplit(['/', '\\']).next().unwrap_or_default();
             format!(
@@ -176,7 +190,7 @@ pub(super) fn run(
         Err(error) if error.kind() == SandboxErrorKind::AlreadyExists => {
             return Err(ToolError::failed(format!(
                 "{error}{}",
-                exists_hint(sandbox, &args.from, &args.to, args.overwrite)
+                exists_hint(sandbox, &args.from, true, &args.to, args.overwrite)
             )));
         }
         Err(error) => return Err(refuse(error)),

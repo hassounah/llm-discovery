@@ -530,11 +530,38 @@ async fn a_path_over_300_bytes_outside_every_entry_is_pinned() {
     let file = rig.put(&deep, "f.txt");
     assert!(file.len() > 300);
     let got = delete_of(&rig.access, &file, Vec::new()).await;
-    eprintln!("{got:?}");
-    assert!(
-        matches!(got, Verdict::Deny { .. } | Verdict::Ask { .. }),
-        "{got:?}"
-    );
+    // an ask the tool can honour: its subject label is the elided display, which binds at the tool
+    let (_, detail) = ask(&got);
+    assert_eq!(detail.scopes(), [GrantScope::Once]);
+    assert!(detail.subjects()[0].label().contains('…'));
+}
+
+/// PS-H3: a move onto a taken name inside an entry, from a source outside every entry, is denied with the same
+/// text whether that source is a file, a folder or missing, for a file `to` and for a folder `to`: the kind of
+/// an outside path is never read before approval.
+#[tokio::test]
+async fn the_deny_of_a_taken_destination_does_not_reveal_an_outside_source() {
+    let rig = Rig::new();
+    std::fs::create_dir(rig.root.join("d")).unwrap();
+    rig.put(&rig.root, "taken.txt");
+    // the same last name in three folders, so the full-path hint (built from the model's own text) is equal
+    let file = rig.put(&rig.one, "x");
+    let folder = Rig::at(&rig.two, "x");
+    std::fs::create_dir(&folder).unwrap();
+    let missing = Rig::at(&rig.top.join("shared"), "x");
+    for to in ["taken.txt", "d"] {
+        let mut texts: Vec<String> = Vec::new();
+        for from in [&file, &folder, &missing] {
+            let got = move_of(&rig.access, from, to, Vec::new()).await;
+            texts.push(denied(&got).to_owned());
+        }
+        assert!(
+            texts[0] == texts[1] && texts[1] == texts[2],
+            "{to}: {texts:?}"
+        );
+        assert!(!texts[0].contains("overwrite"), "{texts:?}");
+        assert!(!texts[0].contains("cannot replace"), "{texts:?}");
+    }
 }
 
 /// dp19 (D441): the folder of a live grant, and an ancestor of it, are never deleted or moved.

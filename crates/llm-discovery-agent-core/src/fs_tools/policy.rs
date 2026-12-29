@@ -363,8 +363,13 @@ impl<P> AllowListPolicy<P> {
                         .map_err(|error| {
                             let mut text = error.to_string();
                             if error.kind() == SandboxErrorKind::AlreadyExists {
+                                // PS-H3: the kind of a source outside every entry is not read before approval,
+                                // so the hint cannot tell the model whether it exists or what it is
+                                let from_known = sandbox
+                                    .check_remove(&from)
+                                    .is_ok_and(|checked| checked.entry().is_some());
                                 text.push_str(&move_file::exists_hint(
-                                    &sandbox, &from, &to, overwrite,
+                                    &sandbox, &from, from_known, &to, overwrite,
                                 ));
                             }
                             text
