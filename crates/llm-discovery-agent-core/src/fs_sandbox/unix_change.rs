@@ -86,7 +86,7 @@ fn remove_inner(
         EntryKind::File | EntryKind::Dir | EntryKind::Symlink => {
             // D413: a name the euid does not own is `NotOwned`, a link included (its `lstat` owner is the link's);
             // a file without the owner write bit is refused (B-H1), though `unlinkat` itself would not care.
-            if stat.st_uid != rustix::process::geteuid().as_raw() {
+            if stat.st_uid != unix::owner_uid() {
                 return Err(Fail::Kind(SandboxErrorKind::NotOwned));
             }
             if kind == EntryKind::File
@@ -639,7 +639,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
     if from_kind == EntryKind::Other {
         return Err(src(Fail::Kind(SandboxErrorKind::NotRegular)));
     }
-    let euid = rustix::process::geteuid().as_raw();
+    let euid = unix::owner_uid();
     if from_stat.st_uid != euid {
         return Err(src(Fail::Kind(SandboxErrorKind::NotOwned)));
     }

@@ -675,6 +675,7 @@ thread_local! {
     static FORCE_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
     static FORCE_SPECIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_CHOWN_PERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_EUID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static FORCE_DIR_SYNC: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
     static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many folder syncs succeed before `FORCE_DIR_SYNC` starts to fail them.
@@ -1174,6 +1175,35 @@ impl ForceChownPerm {
 impl Drop for ForceChownPerm {
     fn drop(&mut self) {
         FORCE_CHOWN_PERM.with(|flag| flag.set(false));
+    }
+}
+
+/// The user that owns what a delete or a move may take: the effective user, or what a test set.
+pub(super) fn owner_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_EUID.with(std::cell::Cell::get) {
+        return forced;
+    }
+    rustix::process::geteuid().as_raw()
+}
+
+/// Makes the delete and the move on this thread see `uid` as the effective user, until it is dropped, so that a
+/// file of the test user is foreign without root (SA-L3).
+#[cfg(test)]
+pub(super) struct ForceEuid;
+
+#[cfg(test)]
+impl ForceEuid {
+    pub(super) fn on(uid: u32) -> Self {
+        FORCE_EUID.with(|slot| slot.set(Some(uid)));
+        ForceEuid
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceEuid {
+    fn drop(&mut self) {
+        FORCE_EUID.with(|slot| slot.set(None));
     }
 }
 

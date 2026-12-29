@@ -1,7 +1,7 @@
 //! Rows of the policy for `delete_file` and `move_file` (0012, P3.3: dp01-dp22 and UP-H1).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -587,7 +587,7 @@ async fn dp19_the_folders_of_live_grants_are_guarded() {
 
 /// BE-M5: a delete or a move whose check stalls (the guard of live grants is part of the same blocking task) is cut at
 /// `check_timeout` with the fixed text, and a cancel ends it as well.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn be_m5_a_stalled_manage_check_is_denied_in_time() {
     let rig = Rig::new();
     let live = grant(&rig.one, GrantScope::Session, "write_file", 7);
@@ -598,16 +598,15 @@ async fn be_m5_a_stalled_manage_check_is_denied_in_time() {
         .with_limits(FsLimits::new().with_check_timeout(Duration::from_millis(200)));
     access.stall_check_for_test(700);
     let timed_out = Verdict::deny("the path could not be checked in time");
-    let started = Instant::now();
-    assert_eq!(
-        delete_of(&access, &file, vec![live.clone()]).await,
-        timed_out
-    );
-    assert!(started.elapsed() < Duration::from_millis(600));
-    let started = Instant::now();
+    // The clock is paused and does not run while the worker is blocked: the row moves it past `check_timeout`
+    // (200 ms) while the real stall (700 ms) is still going, so no wall-clock bound is involved.
+    let past_timeout = async { tokio::time::advance(Duration::from_millis(300)).await };
+    let (got, ()) = tokio::join!(delete_of(&access, &file, vec![live.clone()]), past_timeout);
+    assert_eq!(got, timed_out);
     let to = Rig::at(&rig.root, "g.txt");
-    assert_eq!(move_of(&access, &file, &to, vec![live]).await, timed_out);
-    assert!(started.elapsed() < Duration::from_millis(600));
+    let past_timeout = async { tokio::time::advance(Duration::from_millis(300)).await };
+    let (got, ()) = tokio::join!(move_of(&access, &file, &to, vec![live]), past_timeout);
+    assert_eq!(got, timed_out);
 }
 
 /// BE-M5: the folders of live grants are resolved on the blocking task, which the timeout races, and never on the

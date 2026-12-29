@@ -11,6 +11,7 @@ use super::super::canonical::{CanonicalDir, probe};
 use super::super::change::Guards;
 use super::super::error::{DenyKind, Op, SandboxErrorKind};
 use super::super::permit::Rest;
+use super::super::unix::ForceEuid;
 use super::super::unix_change;
 use super::super::{
     Access, AllowedEntry, EntryKind, RemoveOptions, RenameOptions, Sandbox, SandboxError, Standing,
@@ -478,35 +479,34 @@ fn dm41_destination_side_commit_errors_are_about_to() {
     );
 }
 
-/// SA-L3 (root-only): a symbolic link that another user owns is not deleted or moved (`NotOwned`), as a file or
-/// a folder is not. Only root can hand a link to another user, so the row skips elsewhere.
+/// SA-L3: a symbolic link that another user owns is not deleted or moved (`NotOwned`), as a file or a folder is
+/// not. The test user is made to look like another user (`ForceEuid`), so the row runs without root; with the
+/// real user the same calls succeed.
 #[test]
 fn dm18b_another_users_link_is_not_deleted_or_moved() {
-    if !rustix::process::geteuid().is_root() {
-        crate::obs::tests::note("skip dm18b: only root can chown a link to another user");
-        return;
-    }
     let fx = Fx::new();
     let root = fx.base.join("root");
     symlink("nowhere", root.join("l")).unwrap();
-    rustix::fs::chownat(
-        rustix::fs::CWD,
-        root.join("l"),
-        Some(rustix::fs::Uid::from_raw(1)),
-        None,
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .unwrap();
+    symlink("nowhere", root.join("k")).unwrap();
     let sandbox = fx.sandbox(Access::ReadWrite);
-    assert_eq!(
-        kind(sandbox.remove("l", &RemoveOptions::new())),
-        SandboxErrorKind::NotOwned
-    );
-    assert_eq!(
-        kind(sandbox.rename("l", "m", &RenameOptions::new())),
-        SandboxErrorKind::NotOwned
-    );
-    assert!(fs::symlink_metadata(root.join("l")).is_ok());
+    let other = rustix::process::geteuid().as_raw() + 1;
+    {
+        let _other = ForceEuid::on(other);
+        assert_eq!(
+            kind(sandbox.remove("l", &RemoveOptions::new())),
+            SandboxErrorKind::NotOwned
+        );
+        assert_eq!(
+            kind(sandbox.rename("l", "m", &RenameOptions::new())),
+            SandboxErrorKind::NotOwned
+        );
+        assert!(fs::symlink_metadata(root.join("l")).is_ok());
+        assert!(fs::symlink_metadata(root.join("m")).is_err());
+    }
+    sandbox.remove("l", &RemoveOptions::new()).unwrap();
+    sandbox.rename("k", "m", &RenameOptions::new()).unwrap();
+    assert!(fs::symlink_metadata(root.join("l")).is_err());
+    assert!(fs::symlink_metadata(root.join("m")).is_ok());
 }
 
 /// UP-H1: an outside `to` that is refused shows the model's input and no canonical path.
