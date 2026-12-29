@@ -1435,7 +1435,7 @@ pub(super) fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::
 }
 
 /// The `lstat` of one listed name; a test can make it fail for a chosen name (B-M6).
-fn stat_name(dir: BorrowedFd<'_>, name: &[u8]) -> Result<rustix::fs::Stat, Errno> {
+pub(super) fn stat_name(dir: BorrowedFd<'_>, name: &[u8]) -> Result<rustix::fs::Stat, Errno> {
     #[cfg(test)]
     if let Some((victim, errno)) = FORCE_STAT_ERR.with(|slot| slot.borrow().clone())
         && victim == name

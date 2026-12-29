@@ -12,7 +12,7 @@ use super::super::{
 };
 
 /// Every kind, in the order of the snapshots. A new variant must be added here and to [`sample`].
-pub(super) const ALL: [K; 50] = [
+pub(super) const ALL: [K; 51] = [
     K::Empty,
     K::TooLong,
     K::ComponentTooLong,
@@ -54,6 +54,7 @@ pub(super) const ALL: [K; 50] = [
     K::NonUtf8,
     K::NotEmpty,
     K::NotReplaced,
+    K::ReplacedByOther,
     K::SamePath,
     K::IntoItself,
     K::CrossDevice,
@@ -69,7 +70,13 @@ pub(super) const ALL: [K; 50] = [
 pub(super) fn is_unrefused(kind: K) -> bool {
     matches!(
         kind,
-        K::NotFound | K::Changed | K::AlreadyExists | K::RootChanged | K::NotEmpty | K::Stopped
+        K::NotFound
+            | K::Changed
+            | K::AlreadyExists
+            | K::RootChanged
+            | K::NotEmpty
+            | K::Stopped
+            | K::ReplacedByOther
     )
 }
 
@@ -83,8 +90,8 @@ const MOVE_ARMS: usize = 6;
 const SIDES: usize = 2;
 
 /// The number of snapshot files: one per kind, one per `Op` of an `Io` error, one per Windows rule, one per
-/// op-aware arm and one per move side.
-const SNAPSHOTS: usize = ALL.len() + IO_OPS + 4 + DELETE_ARMS + MOVE_ARMS + SIDES;
+/// op-aware arm, one per move side and one for the swapped overwrite with both names.
+const SNAPSHOTS: usize = ALL.len() + IO_OPS + 4 + DELETE_ARMS + MOVE_ARMS + SIDES + 1;
 
 /// An error of `kind`, built the way its owner builds it, over `input`. The match has no wildcard arm, so a
 /// new kind does not compile until it is listed here (and in the message table).
@@ -138,6 +145,7 @@ pub(super) fn sample(kind: K, input: &str) -> SandboxError {
         | K::TooLarge
         | K::NotEmpty
         | K::NotReplaced
+        | K::ReplacedByOther
         | K::SamePath
         | K::IntoItself
         | K::CrossDevice
@@ -183,7 +191,7 @@ fn snapshot_name(kind: K) -> String {
 
 #[test]
 fn the_list_of_kinds_is_complete_and_has_no_repeat() {
-    assert_eq!(ALL.len(), 50);
+    assert_eq!(ALL.len(), 51);
     for (i, a) in ALL.iter().enumerate() {
         assert!(!ALL[i + 1..].contains(a), "{a:?} is listed twice");
     }
@@ -482,6 +490,21 @@ fn the_side_prefix_echoes_the_input_only() {
         .with_side(MoveSide::To)
         .to_string();
     assert!(io.starts_with("to \"a\": could not move it"), "{io}");
+}
+
+/// The swapped-overwrite kind names both sides: its own path as the prefix and the source as the model gave it.
+#[test]
+fn the_replaced_by_other_text_names_the_destination_and_the_source() {
+    let error = SandboxError::input(K::ReplacedByOther, "b.txt")
+        .with_op(Op::Move)
+        .with_side(MoveSide::To)
+        .with_from("a\u{200b}.txt");
+    assert_eq!(
+        error.to_string(),
+        "to \"b.txt\": the old file here was replaced, but by something other than the checked file from \"a\\u{200B}.txt\". The old file cannot be restored. Check both names with list_files and tell the user."
+    );
+    assert!(error.is_refusal());
+    insta::assert_snapshot!("move_replaced_by_other", error.to_string());
 }
 
 #[test]

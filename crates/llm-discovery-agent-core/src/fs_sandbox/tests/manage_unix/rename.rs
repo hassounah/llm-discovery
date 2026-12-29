@@ -9,7 +9,7 @@ use rustix::io::Errno;
 
 use super::super::super::canonical::counter;
 use super::super::super::unix::{
-    Commit, ForceCommit, ForceDirSync, ForceNoAncestorRule, Point, RaceHook,
+    Commit, ForceCommit, ForceDirSync, ForceNoAncestorRule, ForceStatErr, Point, RaceHook,
 };
 use super::super::super::{CommitKind, SandboxErrorKind as K};
 use super::*;
@@ -343,10 +343,14 @@ fn r13_a_swap_after_the_second_look_is_moved_back() {
     assert!(!root.join("b").exists());
 }
 
-/// R13 (overwrite route): the same swap after the second look is `Changed` and the swapped file is back; the
-/// old destination was replaced by the plain rename, which is the documented remainder.
+/// The text of the swapped overwrite, for a destination `b` and a source `a`.
+const REPLACED_TEXT: &str = "to \"b\": the old file here was replaced, but by something other than the checked file from \"a\". The old file cannot be restored. Check both names with list_files and tell the user.";
+
+/// R13 (overwrite route): the same swap after the second look replaced the old destination, and that cannot be
+/// undone, so nothing is moved back: the swapped file stays at the destination, the source name is empty, and
+/// the error says `ReplacedByOther` (a refusal, not retryable) with the exact text.
 #[test]
-fn r13_a_swap_under_a_plain_overwrite_is_moved_back() {
+fn r13_a_swap_under_a_plain_overwrite_is_told_and_not_undone() {
     let fx = Fx::new();
     let root = fx.base.join("root");
     fs::write(root.join("a"), b"seen").unwrap();
@@ -357,8 +361,44 @@ fn r13_a_swap_under_a_plain_overwrite_is_moved_back() {
     let error = rw(&fx)
         .rename("a", "b", &plain().with_overwrite(true))
         .unwrap_err();
+    assert_eq!(error.kind(), K::ReplacedByOther, "{error}");
+    assert!(error.is_refusal(), "{error}");
+    assert_eq!(error.to_string(), REPLACED_TEXT);
+    assert!(!root.join("a").exists());
+    assert_eq!(fs::read(root.join("b")).unwrap(), b"other");
+}
+
+/// The same on the second check failing to look (an `lstat` error of the destination): the move happened and
+/// is not undone, and the text is the same.
+#[test]
+fn r13_a_failed_look_after_a_plain_overwrite_is_told_and_not_undone() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::write(root.join("a"), b"seen").unwrap();
+    fs::write(root.join("b"), b"old").unwrap();
+    let _fail = ForceStatErr::on(b"b", Errno::ACCESS);
+    let error = rw(&fx)
+        .rename("a", "b", &plain().with_overwrite(true))
+        .unwrap_err();
+    assert_eq!(error.kind(), K::ReplacedByOther, "{error}");
+    assert_eq!(error.to_string(), REPLACED_TEXT);
+    assert!(!root.join("a").exists());
+    assert_eq!(fs::read(root.join("b")).unwrap(), b"seen");
+}
+
+/// The NoReplace route keeps its undo when the second look cannot confirm the destination: nothing was replaced,
+/// so the file is put back under its name and the error is `Changed`.
+#[test]
+fn r13_a_failed_look_after_a_no_replace_move_is_undone() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::write(root.join("a"), b"seen").unwrap();
+    let _fail = ForceStatErr::on(b"b", Errno::ACCESS);
+    let error = rw(&fx).rename("a", "b", &plain()).unwrap_err();
     assert_eq!(error.kind(), K::Changed, "{error}");
-    assert_eq!(fs::read(root.join("a")).unwrap(), b"other");
+    assert!(says(&error, "from \"a\": "), "{error}");
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"seen");
+    assert!(!root.join("b").exists());
 }
 
 /// dm10: with the ancestor rules off, a folder into its own subtree gets past the scan (the verdicts of both

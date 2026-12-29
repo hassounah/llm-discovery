@@ -263,7 +263,7 @@ fn the_page_keeps_its_limits_and_handoff_notes() {
         "A write path may not name a temp-style file or folder",
         "Windows has no fd-relative open and is best-effort",
         "`RootChanged`, `NotEmpty`, `NotReplaced` and `Stopped` (the model can act on the text)",
-        "Six kinds say what happened and have no `refused,`",
+        "Seven kinds say what happened and have no `refused,`",
         "retryable only when it depends on state that can change between calls",
         "# Setup errors",
         "never holds a path of the app, not even in `Debug`",

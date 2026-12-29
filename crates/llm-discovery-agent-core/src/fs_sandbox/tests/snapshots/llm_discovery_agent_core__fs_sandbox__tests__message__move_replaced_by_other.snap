@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+to "b.txt": the old file here was replaced, but by something other than the checked file from "a\u{200B}.txt". The old file cannot be restored. Check both names with list_files and tell the user.

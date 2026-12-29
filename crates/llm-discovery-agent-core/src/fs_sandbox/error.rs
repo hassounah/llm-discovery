@@ -97,6 +97,9 @@ pub struct SandboxError {
     /// For a move, which of its two paths the error is about: the text then reads `from "<input>": ` or
     /// `to "<input>": ` (D446). Set by `check_move` and `rename`.
     pub(super) side: Option<MoveSide>,
+    /// The source the model gave, for the one kind whose text names it next to the destination
+    /// ([`ReplacedByOther`](SandboxErrorKind::ReplacedByOther)).
+    pub(super) from: Option<Shown>,
     #[source]
     pub(super) source: Option<Arc<io::Error>>,
 }
@@ -110,6 +113,7 @@ impl SandboxError {
             io: None,
             rule: None,
             side: None,
+            from: None,
             source: None,
         }
     }
@@ -169,6 +173,13 @@ impl SandboxError {
     /// `Rest::mint`): the caller that holds the input adds it.
     pub(super) fn with_input(mut self, input: &str) -> Self {
         self.input = Some(Shown::new(input));
+        self
+    }
+
+    /// The same error, naming the source of the move as the model gave it (escaped and capped now).
+    #[cfg(any(unix, test))]
+    pub(super) fn with_from(mut self, from: &str) -> Self {
+        self.from = Some(Shown::new(from));
         self
     }
 
@@ -329,6 +340,10 @@ pub enum SandboxErrorKind {
     /// A move with `overwrite` found a folder or a symbolic link at the destination, and overwrite replaces
     /// only a file.
     NotReplaced,
+    /// A move with `overwrite` replaced the old file at the destination, and what moved was not the checked
+    /// source: a name was swapped in the last moment. The old file cannot be restored. A refusal, not
+    /// retryable: the model checks both names and tells the user.
+    ReplacedByOther,
     /// A move whose destination is the same path as its source.
     SamePath,
     /// A folder move whose destination is inside the folder itself.
@@ -417,6 +432,7 @@ mod tests {
             K::NonUtf8,
             K::NotEmpty,
             K::NotReplaced,
+            K::ReplacedByOther,
             K::SamePath,
             K::IntoItself,
             K::CrossDevice,

@@ -41,7 +41,13 @@ impl SandboxError {
         // An operational error says what happened and what to do, and is not a refusal (UX-M6).
         if matches!(
             self.kind,
-            K::NotFound | K::Changed | K::AlreadyExists | K::RootChanged | K::NotEmpty | K::Stopped
+            K::NotFound
+                | K::Changed
+                | K::AlreadyExists
+                | K::RootChanged
+                | K::NotEmpty
+                | K::Stopped
+                | K::ReplacedByOther
         ) {
             return format!("{head}: {}", self.reason());
         }
@@ -121,6 +127,10 @@ impl SandboxError {
             K::NotEmpty => "the folder is not empty, and only empty folders are deleted. List it with list_files, delete the files in it one by one, then delete the folder; if it holds many files, tell the user instead.".into(),
             K::Stopped => "stopped before anything changed, because the call was cancelled or timed out.".into(),
             K::NotReplaced => "it is a folder or a symbolic link, and overwrite replaces only a file. Choose another destination.".into(),
+            K::ReplacedByOther => format!(
+                "the old file here was replaced, but by something other than the checked file from \"{}\". The old file cannot be restored. Check both names with list_files and tell the user.",
+                self.from.as_ref().map_or("the source", |shown| shown.as_str())
+            ),
             K::SamePath => "it is the same as the source. Give a different destination.".into(),
             K::IntoItself => "a folder cannot be moved into itself. Choose a destination outside it.".into(),
             K::CrossDevice => "the source and the destination are on different file systems, and a move cannot cross them. For a small text file, read it, write it under the new name, check it, then delete the old one. Otherwise tell the user.".into(),

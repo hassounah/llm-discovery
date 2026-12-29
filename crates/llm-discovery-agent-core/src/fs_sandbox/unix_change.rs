@@ -428,9 +428,15 @@ pub(super) fn rename(
                 MoveSide::From => job.from_input,
                 MoveSide::To => job.to_input,
             };
-            fail.error(Op::Move, input)
+            let error = fail
+                .error(Op::Move, input)
                 .with_op(Op::Move)
-                .with_side(side)
+                .with_side(side);
+            if error.kind() == SandboxErrorKind::ReplacedByOther {
+                error.with_from(job.from_input)
+            } else {
+                error
+            }
         }
     })
 }
@@ -496,13 +502,16 @@ fn plain_rename(
 }
 
 /// A plain rename with the source checked before it and the destination after it, for a confirmed overwrite and a
-/// case-only change (the other routes do the same inside `commit_chain`).
+/// case-only change (the other routes do the same inside `commit_chain`). A destination that is not the source
+/// after a case-only change is put back; after an overwrite (`replaces`) the old file is already gone and
+/// nothing can restore it, so the miss is told as it is and nothing is moved again.
 fn plain_checked(
     from_parent: &OwnedFd,
     from: &str,
     to_parent: &OwnedFd,
     to: &str,
     ctx: &MoveCtx,
+    replaces: bool,
 ) -> Result<(), Failed> {
     let changed = || Failed::On(MoveSide::From, Fail::Kind(SandboxErrorKind::Changed));
     if !is_source(from_parent.as_fd(), from, ctx) {
@@ -514,16 +523,22 @@ fn plain_checked(
         .map_err(|fail| Failed::On(MoveSide::To, fail))?;
     if is_source(to_parent.as_fd(), to, ctx) {
         Ok(())
+    } else if replaces {
+        Err(Failed::On(
+            MoveSide::To,
+            Fail::Kind(SandboxErrorKind::ReplacedByOther),
+        ))
     } else {
         undo_move(from_parent.as_fd(), from, to_parent.as_fd(), to);
         Err(changed())
     }
 }
 
-/// Whether `name` in `dir` is still the object that was seen (identity and kind, not following a link).
+/// Whether `name` in `dir` is still the object that was seen (identity and kind, not following a link). A
+/// `statat` error is "no" (fail closed).
 fn is_source(dir: BorrowedFd<'_>, name: &str, ctx: &MoveCtx) -> bool {
     matches!(
-        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
+        unix::stat_name(dir, name.as_bytes()),
         Ok(stat) if identity(&stat) == ctx.source_id && kind_of(stat.st_mode) == ctx.source_kind
     )
 }
@@ -709,7 +724,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
         link_allowed: from_kind == EntryKind::File,
     };
     let (commit, both_names_left) = if case_only {
-        plain_checked(&from_parent, from_name, &to_parent, to_name, &ctx)?;
+        plain_checked(&from_parent, from_name, &to_parent, to_name, &ctx, false)?;
         (CommitKind::CaseOnly, false)
     } else if let Some(want) = restamp {
         // A confirmed overwrite of a regular file: the name must still be the file that was checked (D403).
@@ -718,7 +733,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
             Ok(_) | Err(Errno::NOENT) => return Err(dst(Fail::Kind(SandboxErrorKind::Changed))),
             Err(errno) => return Err(dst(errno.into())),
         }
-        plain_checked(&from_parent, from_name, &to_parent, to_name, &ctx)?;
+        plain_checked(&from_parent, from_name, &to_parent, to_name, &ctx, true)?;
         (CommitKind::Replace, false)
     } else {
         let done = commit_chain(
