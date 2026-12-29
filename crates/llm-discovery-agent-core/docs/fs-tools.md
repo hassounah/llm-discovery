@@ -100,8 +100,9 @@ renamed a.txt to A.txt.
 
 An existing `to` without `overwrite` is refused with a hint that fits the call (to replace a file, to choose
 another name, or to give the full path when `to` is a folder). When the old name of a file cannot be removed on
-Windows (an editor holds it), the text says that the file now has both names. A call that times out says that it
-may still have been deleted or moved, and to check with `list_files`.
+Windows (an editor holds it), the text says that the file now has both names. A call that times out before its
+worker started says that nothing was changed; one that timed out after it started says that it may still have been
+deleted or moved, and to check with `list_files` (a move names both paths).
 
 **Outputs echo the input.** Every text uses the paths the model typed, never a canonical path, so an app can show
 a result without leaking a location. For a move the error text names the side: `from "<input>": ...` or
