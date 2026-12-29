@@ -2154,10 +2154,7 @@ async fn td13_the_catalogue_of_an_fs_only_build_names_delete_and_move() {
     assert!(seen.contains("fs_manage"), "{seen}");
     assert!(seen.contains("delete") && seen.contains("move"), "{seen}");
     assert!(
-        !request
-            .tools
-            .iter()
-            .any(|t| t.name.to_string() == "delete_file"),
+        !request.tools.iter().any(|t| t.name == "delete_file"),
         "not preloaded"
     );
 }
