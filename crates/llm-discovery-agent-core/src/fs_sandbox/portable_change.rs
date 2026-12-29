@@ -217,6 +217,32 @@ pub(super) fn rename(
     })
 }
 
+/// Looks at the source once more before the commit: it must be the kind and the entry that `rename` checked, or
+/// `Changed` (D422: a path walk, so a window stays; this narrows it).
+fn recheck_source(path: &Path, seen: &Metadata, kind: EntryKind) -> Result<(), Fail> {
+    let changed = Fail::Kind(SandboxErrorKind::Changed);
+    match fs::symlink_metadata(path) {
+        Ok(now) if kind_of(&now).ok() == Some(kind) && identity_of(&now) == identity_of(seen) => {
+            Ok(())
+        }
+        Ok(_) => Err(changed),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(changed),
+        Err(source) => Err(Fail::Io(source)),
+    }
+}
+
+/// After a rename: the new name must be the entry that was seen at the old one. If another entry was moved (the
+/// source was swapped in the window), it is moved back where that is possible, and the call is `Changed`.
+fn confirm_moved(from: &Path, to: &Path, seen: u64) -> Result<(), Fail> {
+    if fs::symlink_metadata(to).is_ok_and(|now| identity_of(&now) == seen) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(from).is_err() {
+        let _ = fs::rename(to, from);
+    }
+    Err(Fail::Kind(SandboxErrorKind::Changed))
+}
+
 /// The identity of a name that a move compares: its creation time (the platform has no file index that this
 /// crate may read, S-L3).
 fn identity_of(meta: &Metadata) -> u64 {
@@ -361,6 +387,13 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
     // (D431). After the commit call the flag is ignored.
     portable::recheck_dir(&from_handle).map_err(src)?;
     portable::recheck_dir(&to_handle).map_err(dst)?;
+    // The source is looked at once more: it must still be the entry that was checked (best effort, D422).
+    #[cfg(test)]
+    portable::hooks::scan_point(
+        portable::hooks::ScanPoint::SourceRecheck,
+        &from_path.to_string_lossy(),
+    );
+    recheck_source(&from_path, &from_meta, from_kind).map_err(src)?;
     if options
         .stop
         .as_ref()
@@ -368,9 +401,15 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
     {
         return Err(src(Fail::Kind(SandboxErrorKind::Stopped)));
     }
+    #[cfg(test)]
+    portable::hooks::scan_point(
+        portable::hooks::ScanPoint::Commit,
+        &from_path.to_string_lossy(),
+    );
     // 7. The commit (D402, D442, D445).
     let (commit, both_names_left) = if case_only {
         fs::rename(&from_path, &to_path).map_err(|e| dst(commit_failed(e)))?;
+        confirm_moved(&from_path, &to_path, identity_of(&from_meta)).map_err(src)?;
         (CommitKind::CaseOnly, false)
     } else if let Some(want) = restamp {
         // A confirmed overwrite of a regular file: the name must still be the file that was checked (D403).
@@ -382,6 +421,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
             Err(fail) => return Err(dst(fail)),
         }
         fs::rename(&from_path, &to_path).map_err(|e| dst(commit_failed(e)))?;
+        confirm_moved(&from_path, &to_path, identity_of(&from_meta)).map_err(src)?;
         (CommitKind::Replace, false)
     } else {
         commit_new_name(&from_path, &to_path, from_kind, identity_of(&from_meta))?
@@ -422,6 +462,7 @@ fn commit_new_name(
             Err(source) => return Err(dst(Fail::Io(source))),
         }
         fs::rename(from, to).map_err(|e| dst(commit_failed(e)))?;
+        confirm_moved(from, to, seen).map_err(src)?;
         Ok((CommitKind::StatRename, false))
     };
     if kind != EntryKind::File {
@@ -555,11 +596,30 @@ impl Walk<'_> {
     fn entry(&mut self, child: &Path, meta: &Metadata) -> Result<(), Fail> {
         let parts: Vec<&str> = self.rel.iter().map(String::as_str).collect();
         let step = visit(&self.ctx, &parts, parts.len()).map_err(Fail::Kind)?;
-        if step == Visit::Descend && is_plain_dir(meta) {
-            return self.dir(child, identity_of(meta));
+        if step != Visit::Descend || !meta.is_dir() && !meta.file_type().is_symlink() {
+            return Ok(());
         }
-        Ok(())
+        // A link or a junction is judged by name and left; any other reparse point (a placeholder, a dedup
+        // folder) hides children that cannot be judged, so the move is refused (it must not fail open).
+        let name = self.rel.last().map_or("", String::as_str);
+        match portable::classify(entry_attributes(meta, name), meta.file_type().is_symlink()) {
+            None if meta.is_dir() => self.dir(child, identity_of(meta)),
+            None | Some(SandboxErrorKind::Symlink) => Ok(()),
+            Some(kind) => Err(Fail::Kind(kind)),
+        }
     }
+}
+
+/// The attributes of the entry called `name` that the walk reads: `attributes_of`, except that a test can force
+/// them for one name.
+fn entry_attributes(meta: &Metadata, name: &str) -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = portable::hooks::attributes_of_name(std::ffi::OsStr::new(name)) {
+        return forced;
+    }
+    #[cfg(not(test))]
+    let _ = name;
+    attributes_of(meta)
 }
 
 /// Whether `meta` is a real folder: not a link, a junction or another reparse point (so a volume mount point is a

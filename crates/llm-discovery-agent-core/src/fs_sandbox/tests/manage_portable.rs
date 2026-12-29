@@ -13,7 +13,7 @@ use super::super::error::{DenyKind, Op, SandboxError, SandboxErrorKind};
 use super::super::permit::Rest;
 #[cfg(unix)]
 use super::super::portable::hooks::BeforeCommit;
-use super::super::portable::hooks::{Attributes, NoHardLinks, ScanHook, ScanPoint};
+use super::super::portable::hooks::{Attributes, AttributesOf, NoHardLinks, ScanHook, ScanPoint};
 #[cfg(unix)]
 use super::super::unix::ForceNoAncestorRule;
 use super::super::{
@@ -869,4 +869,134 @@ fn p2_a_link_is_not_followed_and_a_name_that_is_not_text_is_refused() {
     let error = fx.rename("odd", "odd2", &scan_plain()).unwrap_err();
     assert_eq!(error.kind(), SandboxErrorKind::NonUtf8, "{error}");
     assert!(fx.root.join("odd").is_dir());
+}
+
+/// A reparse point that is not a link (a placeholder, a dedup folder) inside the tree hides children that cannot
+/// be judged, so the move is refused and nothing moves. A real tree with no such entry still moves.
+#[test]
+fn p2_a_reparse_folder_in_the_tree_is_refused_and_a_plain_one_is_walked() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["d", "res"]);
+    fs::write(fx.root.join("d/res/child"), b"x").unwrap();
+    {
+        let _forced = AttributesOf::set("res", PLACEHOLDER);
+        let error = fx.rename("d", "e", &scan_plain()).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::ReparsePoint, "{error}");
+        assert!(error.to_string().starts_with("from \"d\": "), "{error}");
+        assert!(fx.root.join("d/res/child").exists() && !fx.root.join("e").exists());
+    }
+    let (seen, _hook) = visited();
+    fx.rename("d", "e", &scan_plain()).unwrap();
+    assert!(
+        seen.borrow().iter().any(|n| n == "child"),
+        "{:?}",
+        seen.borrow()
+    );
+}
+
+/// A reparse folder below depth `D` is not judged: the walk never reaches it, as for any other entry.
+#[test]
+fn p2_a_reparse_folder_below_depth_d_is_not_reached() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["d", "l1", "l2", "l3", "l4", "l5", "l6", "res"]);
+    let _forced = AttributesOf::set("res", PLACEHOLDER);
+    fx.rename("d", "e", &scan_plain()).unwrap();
+    assert!(fx.root.join("e/l1/l2/l3/l4/l5/l6/res").is_dir());
+}
+
+/// D422: a source swapped for another file between the check and the commit is `Changed`, and the other file
+/// keeps its name.
+#[cfg(unix)]
+#[test]
+fn p2_a_source_swapped_at_the_recheck_is_changed() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"seen").unwrap();
+    let at = dir.clone();
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::SourceRecheck {
+            fs::write(at.join("other.txt"), b"swapped").unwrap();
+            fs::rename(at.join("other.txt"), at.join("a.txt")).unwrap();
+        }
+    });
+    let error = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Changed, "{error}");
+    assert!(!dir.join("b.txt").exists());
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"swapped");
+}
+
+/// The recheck also compares the kind: a file replaced by a folder is `Changed`.
+#[cfg(unix)]
+#[test]
+fn p2_a_source_that_became_a_folder_at_the_recheck_is_changed() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a"), b"seen").unwrap();
+    let at = dir.clone();
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::SourceRecheck {
+            fs::remove_file(at.join("a")).unwrap();
+            fs::create_dir(at.join("a")).unwrap();
+        }
+    });
+    let error = rename(&dir, "a", "b", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Changed, "{error}");
+    assert!(dir.join("a").is_dir() && !dir.join("b").exists());
+}
+
+/// D422: when the source is swapped after the recheck, the stat-and-rename route moves the other entry; the new
+/// name is not the file that was seen, so it is moved back and the result is `Changed`.
+#[cfg(unix)]
+#[test]
+fn p2_a_swap_after_the_recheck_is_moved_back_and_changed() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"seen").unwrap();
+    let at = dir.clone();
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::Commit {
+            fs::write(at.join("other.txt"), b"swapped").unwrap();
+            fs::rename(at.join("other.txt"), at.join("a.txt")).unwrap();
+        }
+    });
+    let _no_links = NoHardLinks::on();
+    let error = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Changed, "{error}");
+    assert!(!dir.join("b.txt").exists(), "the other entry went back");
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"swapped");
+}
+
+/// A junction in the tree is a leaf: it is judged by name, never followed, and it moves as the junction it is.
+#[cfg(windows)]
+#[test]
+fn p2_a_junction_in_the_tree_is_a_leaf() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["d"]);
+    fx.chain(&["outside", ".ssh"]);
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(fx.root.join("d/to_outside"))
+        .arg(fx.root.join("outside"))
+        .output()
+        .unwrap()
+        .status;
+    assert!(status.success());
+    let (seen, hook) = visited();
+    fx.rename("d", "d2", &scan_plain()).unwrap();
+    drop(hook);
+    assert_eq!(*seen.borrow(), ["to_outside"]);
+    assert!(fx.root.join("outside/.ssh").is_dir());
+}
+
+/// dm30 (W): a real `CanonicalDir` from the verbatim and the plain spelling of one folder has the same
+/// component list, so the production strip of `\\?\` is what D408 compares.
+#[cfg(windows)]
+#[test]
+fn p2_dm30_a_real_canonical_dir_strips_the_verbatim_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir(base.join("p")).unwrap();
+    let verbatim = CanonicalDir::new(base.join("p")).unwrap();
+    let plain_text = verbatim.display().to_owned();
+    assert!(!plain_text.starts_with(r"\\?\"), "{plain_text}");
+    let plain = CanonicalDir::new(&plain_text).unwrap();
+    assert_eq!(verbatim.components(), plain.components());
+    assert!(verbatim.components().iter().all(|c| !c.contains('?')));
 }

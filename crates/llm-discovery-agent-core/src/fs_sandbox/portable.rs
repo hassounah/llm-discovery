@@ -1071,6 +1071,37 @@ pub(super) mod hooks {
         ATTRIBUTES.with(Cell::get)
     }
 
+    thread_local! {
+        static ATTRIBUTES_OF: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    }
+
+    /// Makes the walk of a folder move read `attributes` for the entries called `name`, until it is dropped: one
+    /// entry that is a reparse point that is not a link, with the rest of the tree as it is.
+    pub(in super::super) struct AttributesOf;
+
+    impl AttributesOf {
+        pub(in super::super) fn set(name: &str, attributes: u32) -> Self {
+            ATTRIBUTES_OF.with(|slot| *slot.borrow_mut() = Some((name.to_owned(), attributes)));
+            AttributesOf
+        }
+    }
+
+    impl Drop for AttributesOf {
+        fn drop(&mut self) {
+            ATTRIBUTES_OF.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// The forced attributes of the entry called `name`, if one is set.
+    pub(in super::super) fn attributes_of_name(name: &std::ffi::OsStr) -> Option<u32> {
+        ATTRIBUTES_OF.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(wanted, _)| std::ffi::OsStr::new(wanted) == name)
+                .map(|(_, attributes)| *attributes)
+        })
+    }
+
     /// Where in the scan of a folder move a test hook runs.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(in super::super) enum ScanPoint {
@@ -1078,6 +1109,11 @@ pub(super) mod hooks {
         Entry,
         /// After the walk, before the identity recheck. The hook gets the source's path.
         After,
+        /// In `rename`, before the source is looked at once more for the commit. The hook gets its path.
+        SourceRecheck,
+        /// In `rename`, after that look and the stop check, right before the commit. The hook gets the
+        /// source's path.
+        Commit,
     }
 
     type ScanHookFn = Rc<dyn Fn(ScanPoint, &str)>;
