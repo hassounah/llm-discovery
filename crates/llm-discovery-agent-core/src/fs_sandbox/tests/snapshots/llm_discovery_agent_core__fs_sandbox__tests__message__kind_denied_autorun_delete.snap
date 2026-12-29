@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+src/notes.txt: refused, deleting or moving build, hook or start-up files is not allowed (reading is fine). Tell the user; they can do it.

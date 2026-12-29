@@ -85,7 +85,7 @@ The model reads *folder*; the API says *dir*.
 | covering dir | [`Checked::dir`]: the canonical nearest existing directory of the target |
 | canonical form | the real path, with links resolved, as UTF-8, with its identity taken from an open fd |
 | denied | hit by the fixed hard-deny set ([`SandboxErrorKind::Denied`]); never askable |
-| refused | the verb of a refusal in model-facing messages; an operational error (`NotFound`, `Changed`, `AlreadyExists`, `RootChanged`, `Io`) says what happened instead |
+| refused | the verb of a refusal in model-facing messages; an operational error (`NotFound`, `Changed`, `AlreadyExists`, `RootChanged`, `NotEmpty`, `Stopped`, `Io`) says what happened instead |
 | outside | in no entry ([`Standing::Outside`]); askable |
 
 Every link on this page is resolved when the docs are built, so a link that points nowhere fails the build.
@@ -133,8 +133,10 @@ hold.
 
 Every refusal reads `<input>: refused, <reason>. <next step>.` where `<input>` is the model's own text, escaped
 and capped, or `the path` when the input is not safe to echo. The table gives the reason and next step, the text
-after `<input>: refused, `. Four kinds are not refusals and have no `refused,`: `NotFound`, `Changed`,
-`AlreadyExists` and `RootChanged` read `<input>: <text>`, because they say what happened on disk. Show every text to the model
+after `<input>: refused, `. Six kinds say what happened and have no `refused,`: `NotFound`, `Changed`,
+`AlreadyExists`, `RootChanged`, `NotEmpty` and `Stopped` read `<input>: <text>`. For a move, the echoed input has
+its side in front of it: `from "<input>": ` for the source and `to "<input>": ` for the destination, built from
+the model's own text only. Show every text to the model
 unchanged: it never holds an allowed folder, the home dir, a protected dir or a canonical path.
 Match on [`SandboxErrorKind`] to decide, never on the text.
 
@@ -176,16 +178,37 @@ Match on [`SandboxErrorKind`] to decide, never on the text.
 | `Changed` | `it changed since you read it. Read it again, then redo the edit.` |
 | `TooLarge` | `the content is over the write limit. Write a smaller file, or tell the user.` |
 | `NonUtf8` | `a folder name is not valid UTF-8 and cannot be used. Tell the user the path; it cannot be opened by this tool.` |
+| `NotEmpty` | `the folder is not empty, and only empty folders are deleted. List it with list_files, delete the files in it one by one, then delete the folder; if it holds many files, tell the user instead.` |
+| `Stopped` | `stopped before anything changed, because the call was cancelled or timed out.` |
+| `NotReplaced` | `it is a folder or a symbolic link, and overwrite replaces only a file. Choose another destination.` |
+| `SamePath` | `it is the same as the source. Give a different destination.` |
+| `IntoItself` | `a folder cannot be moved into itself. Choose a destination outside it.` |
+| `CrossDevice` | `the source and the destination are on different file systems, and a move cannot cross them. For a small text file, read it, write it under the new name, check it, then delete the old one. Otherwise tell the user.` |
+| `ContainsProtected` | `it is or holds an allowed folder, the working folder, your home folder or this app's own settings, which are never moved or deleted. Tell the user what you need.` |
+| `HoldsDenied(_)` | `the folder holds secret, build, start-up or app settings files whose protection the move would change. Tell the user; they can move it.` |
+| `TreeTooLarge` | `the folder holds more than 10000 entries in its top levels to check before a move. Move smaller folders, or tell the user.` |
 | `Internal` | `the sandbox was not built correctly (an internal check failed). Tell the user.` |
 | `Io` | `could not <op> it (<kind>). Tell the user if it keeps happening.` |
 
-`<op>` is `read`, `open`, `list`, `write` or `create folder`, and `<kind>` is the `std::io::ErrorKind` text, for
-example `permission denied`. The operating system's own message is dropped from `Display`.
+A delete or a move words some kinds differently. Their texts are:
+
+| Kind, for a delete or a move | Text |
+|---|---|
+| `Denied(AutoRun)` | `deleting or moving build, hook or start-up files is not allowed (reading is fine). Tell the user; they can do it.` |
+| `NotOwned` | `it belongs to another user and is not deleted or moved. Tell the user.` |
+| `NotRegular` | `it is a pipe, socket or device, which is not deleted or moved. Tell the user.` |
+| `ReservedName`, a temporary name | `a temporary file name (".<name>.<16 hex digits>.tmp") belongs to this app and is not deleted or moved. Use another name.` |
+| `ReservedName`, a resource fork | `"..namedfork" names a macOS resource fork, which is not deleted or moved. Use the file's own path.` |
+| `Changed`, for a move only | `it changed while it was being moved. Check it and try again.` |
+
+`<op>` is `read`, `open`, `list`, `write`, `create folder`, `delete` or `move`, and `<kind>` is the
+`std::io::ErrorKind` text, for example `permission denied`. The operating system's own message is dropped from
+`Display`.
 [`SandboxError::class`] says what to do with an error: [`ErrorClass::Retryable`] for the kinds `NotFound`, `Io`,
-`Changed`, `AlreadyExists` and `RootChanged` (the model can act on the text), and [`ErrorClass::Bug`] for
-`Internal`. Every other kind, including kinds added later, is an [`ErrorClass::Refusal`], so a caller that treats
-a refusal as final stays safe. [`SandboxError::is_refusal`] is true exactly for those, and is false for the six
-kinds above.
+`Changed`, `AlreadyExists`, `RootChanged`, `NotEmpty`, `NotReplaced` and `Stopped` (the model can act on the text),
+and [`ErrorClass::Bug`] for `Internal`. Every other kind, including kinds added later, is an
+[`ErrorClass::Refusal`], so a caller that treats a refusal as final stays safe. [`SandboxError::is_refusal`] is
+true exactly for those, and is false for the nine kinds above.
 
 The rule is that an error is retryable only when it depends on state that can change between calls. When the same
 call can never succeed unchanged, even if a different request would, it is a refusal and its text keeps
@@ -582,6 +605,8 @@ match kind {
     | K::NotADirectory | K::NotFound | K::NotRegular | K::SpecialFilesystem | K::RootChanged
     | K::MountBoundary | K::NotOwned | K::MultipleLinks | K::TooManyNewDirs | K::AlreadyExists
     | K::Changed | K::TooLarge | K::NonUtf8
+    | K::NotEmpty | K::NotReplaced | K::SamePath | K::IntoItself | K::CrossDevice | K::ContainsProtected
+    | K::HoldsDenied(_) | K::TreeTooLarge | K::Stopped
     | K::Internal | K::Io => {}
 }
 # }

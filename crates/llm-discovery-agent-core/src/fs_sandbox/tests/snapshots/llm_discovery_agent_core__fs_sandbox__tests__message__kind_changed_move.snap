@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+src/notes.txt: it changed while it was being moved. Check it and try again.

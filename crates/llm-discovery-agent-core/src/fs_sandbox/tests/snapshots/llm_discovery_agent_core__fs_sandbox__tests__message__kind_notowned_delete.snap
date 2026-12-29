@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+src/notes.txt: refused, it belongs to another user and is not deleted or moved. Tell the user.

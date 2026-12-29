@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+src/notes.txt: the folder is not empty, and only empty folders are deleted. List it with list_files, delete the files in it one by one, then delete the folder; if it holds many files, tell the user instead.

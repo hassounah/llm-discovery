@@ -18,12 +18,37 @@ pub(super) enum Op {
     List,
     Write,
     CreateFolder,
+    /// Removing a file, a link or an empty folder.
+    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.1"))]
+    Delete,
+    /// Renaming a file, a link or a folder to another path.
+    Move,
+}
+
+/// Which path of a move an error is about. It is shown as a prefix of the echoed input (D446).
+#[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MoveSide {
+    /// The source of the move.
+    From,
+    /// The destination of the move.
+    To,
+}
+
+impl MoveSide {
+    /// The word of the prefix.
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            MoveSide::From => "from",
+            MoveSide::To => "to",
+        }
+    }
 }
 
 impl Op {
     /// Whether the operation changes the file system, so that the write-only deny rules apply.
     pub(super) fn is_write(self) -> bool {
-        matches!(self, Op::Write | Op::CreateFolder)
+        matches!(self, Op::Write | Op::CreateFolder | Op::Delete | Op::Move)
     }
 
     /// The verb of the model-facing message.
@@ -34,6 +59,8 @@ impl Op {
             Op::List => "list",
             Op::Write => "write",
             Op::CreateFolder => "create folder",
+            Op::Delete => "delete",
+            Op::Move => "move",
         }
     }
 }
@@ -69,6 +96,9 @@ pub struct SandboxError {
     /// The Windows file-name rule token, for the `Colon`, `InvalidCharacter`, `ReservedName` and
     /// `TrailingDotOrSpace` messages.
     pub(super) rule: Option<&'static str>,
+    /// For a move, which of its two paths the error is about: the text then reads `from "<input>": ` or
+    /// `to "<input>": ` (D446). Set by `check_move` and `rename`.
+    pub(super) side: Option<MoveSide>,
     #[source]
     pub(super) source: Option<Arc<io::Error>>,
 }
@@ -81,6 +111,7 @@ impl SandboxError {
             op: None,
             io: None,
             rule: None,
+            side: None,
             source: None,
         }
     }
@@ -143,6 +174,22 @@ impl SandboxError {
         self
     }
 
+    /// The same error, for `op`: the op picks the wording of the kinds that read differently for a delete or a
+    /// move (`Denied(AutoRun)`, `NotOwned`, `NotRegular`, `ReservedName`, `Changed`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.1"))]
+    pub(super) fn with_op(mut self, op: Op) -> Self {
+        self.op = Some(op);
+        self
+    }
+
+    /// The same error, marked as about `side` of a move, so the text reads `from "<input>": ` or `to "<input>": `.
+    /// It has no effect on an error with no input.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.2"))]
+    pub(super) fn with_side(mut self, side: MoveSide) -> Self {
+        self.side = Some(side);
+        self
+    }
+
     /// Why the path was refused, or what failed.
     pub fn kind(&self) -> SandboxErrorKind {
         self.kind
@@ -157,15 +204,18 @@ impl SandboxError {
             | SandboxErrorKind::Io
             | SandboxErrorKind::Changed
             | SandboxErrorKind::AlreadyExists
-            | SandboxErrorKind::RootChanged => ErrorClass::Retryable,
+            | SandboxErrorKind::RootChanged
+            | SandboxErrorKind::NotEmpty
+            | SandboxErrorKind::NotReplaced
+            | SandboxErrorKind::Stopped => ErrorClass::Retryable,
             SandboxErrorKind::Internal => ErrorClass::Bug,
             _ => ErrorClass::Refusal,
         }
     }
 
     /// Whether [`class`](Self::class) is [`ErrorClass::Refusal`]. False for the kinds `NotFound`, `Io`, `Changed`,
-    /// `AlreadyExists` and `RootChanged`, and for `Internal`; true for every other kind, including kinds added
-    /// later.
+    /// `AlreadyExists`, `RootChanged`, `NotEmpty`, `NotReplaced` and `Stopped`, and for `Internal`; true for every
+    /// other kind, including kinds added later.
     pub fn is_refusal(&self) -> bool {
         self.class() == ErrorClass::Refusal
     }
@@ -187,8 +237,9 @@ pub enum ErrorClass {
     /// A verdict on the path or the call: do not retry it as it is (`TooManyNewDirs` and `TooLarge` are
     /// refusals too: a smaller request is another call). Tell the model the text, or the user.
     Refusal,
-    /// An error that depends on the state of the disk (`NotFound`, `Changed`, `AlreadyExists`, `RootChanged`,
-    /// `Io`). Its text does not say "refused". The model can act on it: read again, pick another name, or tell
+    /// An error that depends on the state of the disk or on the call (`NotFound`, `Changed`, `AlreadyExists`,
+    /// `RootChanged`, `NotEmpty`, `NotReplaced`, `Stopped`, `Io`). Its text does not say "refused", except for
+    /// `NotReplaced`, which tells the model to choose another destination. The model can act on it: read again, pick another name, or tell
     /// the user.
     Retryable,
     /// A bug in this crate or in the way it was called (`Internal`). Log it and tell the user; the model cannot
@@ -277,6 +328,27 @@ pub enum SandboxErrorKind {
     TooLarge,
     /// A canonical path that is not valid UTF-8.
     NonUtf8,
+    /// A folder to delete is not empty. Only empty folders are deleted.
+    NotEmpty,
+    /// A move with `overwrite` found a folder or a symbolic link at the destination, and overwrite replaces
+    /// only a file.
+    NotReplaced,
+    /// A move whose destination is the same path as its source.
+    SamePath,
+    /// A folder move whose destination is inside the folder itself.
+    IntoItself,
+    /// A move whose source and destination are on different file systems.
+    CrossDevice,
+    /// The path is, or holds, an allowed folder, the working folder, the home folder or the app's own
+    /// settings, which are never moved or deleted.
+    ContainsProtected,
+    /// A folder move that would change the deny verdict of something inside it: the strongest kind of the
+    /// difference. The text is the same for every kind.
+    HoldsDenied(DenyKind),
+    /// A folder move over more entries than the cap in its top levels (`MAX_MOVE_TREE_ENTRIES`).
+    TreeTooLarge,
+    /// The call was cancelled or timed out before anything changed.
+    Stopped,
     /// An internal check failed: a bug in this crate, not a refusal of the model's path. It never depends on the
     /// input, and it stays after step 9.
     Internal,
@@ -347,6 +419,15 @@ mod tests {
             K::Changed,
             K::TooLarge,
             K::NonUtf8,
+            K::NotEmpty,
+            K::NotReplaced,
+            K::SamePath,
+            K::IntoItself,
+            K::CrossDevice,
+            K::ContainsProtected,
+            K::HoldsDenied(DenyKind::Secret),
+            K::TreeTooLarge,
+            K::Stopped,
             K::Internal,
             K::Io,
         ]
@@ -366,6 +447,9 @@ mod tests {
                 SandboxErrorKind::RootChanged,
                 SandboxErrorKind::AlreadyExists,
                 SandboxErrorKind::Changed,
+                SandboxErrorKind::NotEmpty,
+                SandboxErrorKind::NotReplaced,
+                SandboxErrorKind::Stopped,
                 SandboxErrorKind::Internal,
                 SandboxErrorKind::Io,
             ]
@@ -392,7 +476,10 @@ mod tests {
                 | SandboxErrorKind::Io
                 | SandboxErrorKind::Changed
                 | SandboxErrorKind::AlreadyExists
-                | SandboxErrorKind::RootChanged => ErrorClass::Retryable,
+                | SandboxErrorKind::RootChanged
+                | SandboxErrorKind::NotEmpty
+                | SandboxErrorKind::NotReplaced
+                | SandboxErrorKind::Stopped => ErrorClass::Retryable,
                 SandboxErrorKind::Internal => ErrorClass::Bug,
                 _ => ErrorClass::Refusal,
             };
@@ -468,12 +555,32 @@ mod tests {
 
     #[test]
     fn the_op_verbs_are_the_message_vocabulary() {
-        let verbs: Vec<_> = [Op::Read, Op::Open, Op::List, Op::Write, Op::CreateFolder]
-            .into_iter()
-            .map(Op::verb)
-            .collect();
-        assert_eq!(verbs, ["read", "open", "list", "write", "create folder"]);
+        let verbs: Vec<_> = [
+            Op::Read,
+            Op::Open,
+            Op::List,
+            Op::Write,
+            Op::CreateFolder,
+            Op::Delete,
+            Op::Move,
+        ]
+        .into_iter()
+        .map(Op::verb)
+        .collect();
+        assert_eq!(
+            verbs,
+            [
+                "read",
+                "open",
+                "list",
+                "write",
+                "create folder",
+                "delete",
+                "move"
+            ]
+        );
         assert!(Op::Write.is_write() && Op::CreateFolder.is_write());
+        assert!(Op::Delete.is_write() && Op::Move.is_write());
         assert!(!Op::Read.is_write() && !Op::Open.is_write() && !Op::List.is_write());
     }
 

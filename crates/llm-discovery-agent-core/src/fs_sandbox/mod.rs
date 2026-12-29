@@ -126,6 +126,9 @@ pub const MAX_GRANTS: usize = 256;
 pub const MAX_DIR_NAMES: usize = 100_000;
 /// Display strings are capped at this many bytes, middle-elided (D153).
 pub const MAX_DISPLAY_BYTES: usize = 256;
+/// The most entries a folder move checks below the source before it refuses with `TreeTooLarge` (D444). The
+/// full rustdoc of the cap's three names lands with the move API.
+pub const MAX_MOVE_TREE_ENTRIES: usize = 10_000;
 
 /// What a caller may do in a folder.
 #[non_exhaustive]
