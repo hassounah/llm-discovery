@@ -171,6 +171,82 @@ pub const CONFIRM_NEEDS_VIEWER: &str =
 /// starts with `[`, which would read like a key.
 pub const ONLY_ONCE_PREFIX: &str = "Only \"This call\": ";
 
+// Delete and move prompts (0012, TRD 7.3). Frozen at P4.1 (UP-L2): a later change needs the lead's OK and a
+// reason in the commit message. Each const loses its `expect` in the step named in its reason.
+
+/// The headline of a delete whose case is unknown.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_DELETE: &str = "The model wants to delete a file or folder";
+/// The headline of a delete of a file.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_DELETE_FILE: &str = "The model wants to delete a file";
+/// The headline of a delete of a folder.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_DELETE_FOLDER: &str = "The model wants to delete a folder";
+/// The headline of a delete of a symbolic link.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_DELETE_LINK: &str = "The model wants to delete a symbolic link";
+/// The headline of a move whose case is unknown.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_MOVE: &str = "The model wants to move a file or folder";
+/// The headline of a move of a file.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_MOVE_FILE: &str = "The model wants to move a file";
+/// The headline of a move of a folder.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_MOVE_FOLDER: &str = "The model wants to move a folder";
+/// The headline of a move of a symbolic link.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_MOVE_LINK: &str = "The model wants to move a symbolic link";
+/// The headline of a rename that only changes the letter case.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const HEAD_RENAME_CASE: &str = "The model wants to change the letter case of a name";
+/// The label of the `what:` row.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const WHAT_LABEL: &str = "what:   ";
+/// The label of a move's source row.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const FROM_LABEL: &str = "from:   ";
+/// The label of a move's destination row.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const TO_LABEL: &str = "to:     ";
+/// The tag of a `covers:` row that belongs to the source.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const COVERS_SIDE_FROM: &str = " (from)";
+/// The tag of a `covers:` row that belongs to the destination.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const COVERS_SIDE_TO: &str = " (to)";
+/// The warning under a delete.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const NO_TRASH: &str = "Deleted items do not go to the trash.";
+/// The warning above the keys of a move that offers "Rest of this turn".
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const TURN_MOVE_COVERS: &str =
+    "Rest of this turn also lets it change and replace files in the covered folders.";
+/// The warning of a move with `overwrite: true` in its arguments.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const OVERWRITE_WARN: &str =
+    "! overwrite is on: if a file is already at \"to\", it is replaced";
+/// The note of a move with `create_dirs: true` in its arguments.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
+pub const CREATE_DIRS_NOTE: &str = "Missing folders in \"to\" are created.";
+/// The reason a delete is only offered once (shown after [`ONLY_ONCE_PREFIX`]).
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.2"))]
+pub const ONLY_ONCE_DELETE: &str = "a delete cannot be undone, so each one is asked.";
+/// The reason a move of a folder or a link is only offered once.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.2"))]
+pub const ONLY_ONCE_MOVE_FOLDER_OR_LINK: &str = "folders and links are asked one move at a time.";
+/// The reason a move that replaces a file is only offered once.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.2"))]
+pub const ONLY_ONCE_MOVE_REPLACING: &str = "a move that replaces a file is asked one at a time.";
+/// What `/tools` says when only the file tools are preloaded (D433).
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.4"))]
+pub const TOOLS_ON_FS_ONLY: &str = "on, with file read, write and search. Delete and move load when the model asks, because this model's window is small.";
+/// What read+write means in the legend of the folder list (D437).
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.5"))]
+pub const MODE_WRITE_MEANS: &str =
+    "read+write: the model can change, move and delete files here without asking.";
+
 /// The arguments, the reason or a file's text hold characters that draw as nothing (bidi controls, zero-width
 /// or tag characters): they are left out of the drawing, so this is the only sign of them (ID33).
 pub const FLAG_HIDDEN_TEXT: &str = "! the text has hidden characters that are not drawn";
@@ -994,6 +1070,56 @@ mod rows {
             }
             let found = long_literals(source);
             assert!(found.is_empty(), "{name} has text for copy.rs: {found:#?}");
+        }
+    }
+
+    /// td16 (the wrap half, UP-L3): each long const of the delete and move prompts wraps at 40 columns on word
+    /// boundaries, with nothing cut and no word split. The render half is in P4.3.
+    #[test]
+    fn the_long_delete_and_move_texts_wrap_at_40_columns_with_nothing_cut() {
+        let only_once = [
+            ONLY_ONCE_DELETE,
+            ONLY_ONCE_MOVE_FOLDER_OR_LINK,
+            ONLY_ONCE_MOVE_REPLACING,
+        ]
+        .map(|reason| format!("{ONLY_ONCE_PREFIX}{reason}"));
+        let long = [
+            TURN_MOVE_COVERS,
+            OVERWRITE_WARN,
+            CREATE_DIRS_NOTE,
+            NO_TRASH,
+            TOOLS_ON_FS_ONLY,
+            MODE_WRITE_MEANS,
+            HEAD_RENAME_CASE,
+            HEAD_DELETE,
+            HEAD_DELETE_FILE,
+            HEAD_DELETE_FOLDER,
+            HEAD_DELETE_LINK,
+            HEAD_MOVE,
+            HEAD_MOVE_FILE,
+            HEAD_MOVE_FOLDER,
+            HEAD_MOVE_LINK,
+            WHAT_LABEL,
+            FROM_LABEL,
+            TO_LABEL,
+            COVERS_SIDE_FROM,
+            COVERS_SIDE_TO,
+        ];
+        for text in long
+            .iter()
+            .copied()
+            .chain(only_once.iter().map(String::as_str))
+        {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            assert!(words.iter().all(|w| w.chars().count() <= 40), "{text}");
+            let rows: Vec<String> =
+                crate::ui::modals::wrap_rows(text, 40, ratatui::style::Style::default())
+                    .into_iter()
+                    .map(|line| line.to_string())
+                    .collect();
+            assert!(rows.iter().all(|r| r.chars().count() <= 40), "{rows:?}");
+            let back: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+            assert_eq!(back, words, "{text}");
         }
     }
 
