@@ -612,7 +612,7 @@ impl ProtectedSet {
 /// vfat and SMB mounts under Linux and macOS, drop them, so `.env.` and `.ssh ` can reach the real `.env` and
 /// `.ssh`. They are legal names on unix, so this is only on the deny side; the syntax step does not refuse them
 /// there (S-M1).
-fn deny_fold(name: &str) -> String {
+pub(super) fn deny_fold(name: &str) -> String {
     let folded = fold(name);
     folded.trim_end_matches(['.', ' ']).to_owned()
 }
