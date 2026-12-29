@@ -138,8 +138,8 @@ hold.
 
 Every refusal reads `<input>: refused, <reason>. <next step>.` where `<input>` is the model's own text, escaped
 and capped, or `the path` when the input is not safe to echo. The table gives the reason and next step, the text
-after `<input>: refused, `. Six kinds say what happened and have no `refused,`: `NotFound`, `Changed`,
-`AlreadyExists`, `RootChanged`, `NotEmpty` and `Stopped` read `<input>: <text>`. For a move, the echoed input has
+after `<input>: refused, `. Seven kinds say what happened and have no `refused,`: `NotFound`, `Changed`,
+`AlreadyExists`, `RootChanged`, `NotEmpty`, `ReplacedByOther` and `Stopped` read `<input>: <text>`. For a move, the echoed input has
 its side in front of it: `from "<input>": ` for the source and `to "<input>": ` for the destination, built from
 the model's own text only. Show every text to the model
 unchanged: it never holds an allowed folder, the home dir, a protected dir or a canonical path.
@@ -186,6 +186,7 @@ Match on [`SandboxErrorKind`] to decide, never on the text.
 | `NotEmpty` | `the folder is not empty, and only empty folders are deleted. List it with list_files, delete the files in it one by one, then delete the folder; if it holds many files, tell the user instead.` |
 | `Stopped` | `stopped before anything changed, because the call was cancelled or timed out.` |
 | `NotReplaced` | `it is a folder or a symbolic link, and overwrite replaces only a file. Choose another destination.` |
+| `ReplacedByOther` | `the old file here was replaced, but by something other than the checked file from "the source". The old file cannot be restored. Check both names with list_files and tell the user.` |
 | `SamePath` | `it is the same as the source. Give a different destination.` |
 | `IntoItself` | `a folder cannot be moved into itself. Choose a destination outside it.` |
 | `CrossDevice` | `the source and the destination are on different file systems, and a move cannot cross them. For a small text file, read it, write it under the new name, check it, then delete the old one. Otherwise tell the user.` |
@@ -346,6 +347,10 @@ flag is read once more right before the commit, and a call without one cannot be
   [`RenameOptions::with_max_tree_entries`] sets (`TreeTooLarge`), refuses another mount or a
   name that is not UTF-8 inside the depth, and never follows a link. Below the depth, mounts and names are not
   looked at, because they cannot change a verdict.
+- **When a rename can change the inode.** On file systems where a rename can change the inode (overlayfs without
+  xino, some FUSE file systems, FAT), a move can fail with `Changed` and is put back. Nothing is lost.
+- **A swap after the commit.** On the unix route that replaces a file, a swap or an identity miss found after the
+  commit is reported truthfully, and the old file is not restored.
 - **Case-only renames** (`a.txt` to `A.txt`) use a plain rename on a case-insensitive volume.
 - **Granted folders are guarded.** [`Sandbox::with_guarded`] adds folders that a standing grant covers: moving or
   deleting one, or a folder above it, is `ContainsProtected`, so two moves cannot re-point a grant at new content.
@@ -371,7 +376,7 @@ write through either name changes both. Three windows remain, and each needs a s
 - The scan and the rename are not atomic. The model cannot add a file in between, because its calls do not run
   together, and a call that timed out or was cancelled stops at its next check and never commits after it. A caller
   without a stop flag does not get this.
-- Volumes without a no-replace rename (folders and links) can replace a destination created in the gap.
+- Volumes without a no-replace rename (folders and links) can replace a destination created in the gap. A folder move there can also replace an empty destination folder.
 - Deleting one name of a hard-linked file leaves the content under the other names.
 - There is no trash: a delete is final, and version control is the user's recovery.
 - A broad write grant covers deletes and moves in its folder, and inside a read+write entry they are never asked.
@@ -687,7 +692,7 @@ match kind {
     | K::NotADirectory | K::NotFound | K::NotRegular | K::SpecialFilesystem | K::RootChanged
     | K::MountBoundary | K::NotOwned | K::MultipleLinks | K::TooManyNewDirs | K::AlreadyExists
     | K::Changed | K::TooLarge | K::NonUtf8
-    | K::NotEmpty | K::NotReplaced | K::SamePath | K::IntoItself | K::CrossDevice | K::ContainsProtected
+    | K::NotEmpty | K::NotReplaced | K::ReplacedByOther | K::SamePath | K::IntoItself | K::CrossDevice | K::ContainsProtected
     | K::HoldsDenied(_) | K::TreeTooLarge | K::Stopped
     | K::Internal | K::Io => {}
 }

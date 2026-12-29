@@ -174,7 +174,7 @@ an app's policy lists them. A delete is final, so each one is asked.
 
 **What an earlier grant covers** (no prompt):
 
-| Later call in a folder covered by | a move's "this turn" | a `write_file` or `edit_file` grant |
+| Later call | covered by a move's "this turn" | covered by a write or edit grant |
 |---|---|---|
 | `write_file`, `edit_file` | granted | granted |
 | move of a file, nothing replaced | granted | granted |

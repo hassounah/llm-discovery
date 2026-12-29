@@ -398,7 +398,10 @@ impl FsAccess {
     /// Adds `delete_file` and `move_file` (toolkit `fs_manage`): `AgentBuilder::fs_tools` also registers
     /// `fs_manage`, and the policy claims the two names. Default `false`, so an app that does not call this sees no
     /// change. Both tools are writes: every call goes through the policy, which asks for a path outside the
-    /// allowed folders, and a delete is always asked once.
+    /// allowed folders. A delete or move is asked outside a read+write folder, unless an earlier "this turn", "this
+    /// session" or "always" answer to a write or edit covers the folder; it is never asked inside a read+write
+    /// folder unless [`with_ask_writes(true)`](Self::with_ask_writes) is on. A move's "this turn" never covers a
+    /// delete.
     ///
     /// ```
     /// # #[cfg(unix)] {

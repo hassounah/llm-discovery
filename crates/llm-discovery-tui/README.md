@@ -178,10 +178,12 @@ Then press Enter on a model.
   |---|---|---|
   | read, list, search | no ask | asks outside the folders; a read-only folder allows reads |
   | write, edit | no ask | asks; this call, this turn, this session or always |
-  | delete | no ask, no trash | asks every time; this call only |
+  | delete | no ask, no trash | asks, unless a "this turn", "this session" or "always" answer to a write or edit covers the folder; this call only |
   | move or rename | no ask | asks for each side that is not in a read+write folder; this call, or this turn for a file that replaces nothing |
 
-  A move that replaces a file, a move of a folder and every delete are asked one at a time. A "this turn" answer
+  A delete or move is asked outside a read+write folder, unless an earlier "this turn", "this session" or "always"
+  answer to a write or edit covers the folder; it is never asked inside a read+write folder unless ask-writes is
+  on. A move that replaces a file and a move of a folder are asked one at a time. A "this turn" answer
   to a move lets the model change and replace files in the covered folders for the rest of the turn, but never
   delete them. Neither a delete nor a move is offered "this session" or "always".
 - **Always.** An "always" answer is saved as a folder in `allowed-dirs.json`, in the `llm-discovery` folder of

@@ -61,8 +61,13 @@ What the model can do to your files, with each tool and what asks:
 |---|---|---|
 | `read_file`, `list_files`, `find_files`, `search_text` | allowed (also in a read-only folder) | asked outside every folder |
 | `write_file`, `edit_file` | allowed | asked; "this turn", "this session" and "always" may be offered |
-| `delete_file` | allowed, nothing asked, and **there is no trash** | asked every time, "this call" only |
+| `delete_file` | allowed, nothing asked, and **there is no trash** | asked, unless a "this turn", "this session" or "always" answer to a write or edit covers the folder; "this call" only |
 | `move_file` | allowed, nothing asked | asked on each side that is not in a read+write folder; "this call", or "this turn" for a file move that replaces nothing |
+
+A delete or move is asked outside a read+write folder, unless an earlier "this turn", "this session" or "always"
+answer to a write or edit covers the folder; it is never asked inside a read+write folder unless
+`FsAccess::with_ask_writes(true)` is on. A move's "this turn" never covers a delete. An approval summary is text
+for the person only: an app must not echo it to the model.
 
 A delete is final. A read+write folder therefore lets the model change, move and delete files in it without
 asking; give that mode only to folders you could restore. Neither tool is ever offered "this session" or "always".
