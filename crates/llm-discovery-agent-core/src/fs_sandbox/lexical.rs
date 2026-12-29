@@ -306,6 +306,8 @@ impl Sandbox {
             lexical: raw.iter().map(|c| fold::fold(c)).collect(),
             canonical_rest: rest[existing_dirs..].to_vec(),
             owner: self.inner.id,
+            // Always `None` until P1a.2.
+            target_kind: None,
         })
     }
 
@@ -421,6 +423,7 @@ impl Sandbox {
             lexical: raw.iter().map(|c| fold::fold(c)).collect(),
             canonical_rest,
             owner: self.inner.id,
+            target_kind: None,
         })
     }
 
