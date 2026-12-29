@@ -981,7 +981,40 @@ pub(super) fn live_guard_paths(live: &GrantsView) -> Option<Vec<PathBuf>> {
 /// so a folder that was removed or cannot be read still guards its ancestors and itself. It reads the file
 /// system: call it on a blocking task. `None` when a path is not text (the caller refuses the call).
 pub(super) fn guard_live(sandbox: Sandbox, paths: &[PathBuf]) -> Option<Sandbox> {
+    #[cfg(test)]
+    guard_threads::record(paths);
     sandbox.with_guarded_paths(paths)
+}
+
+/// The thread that each guarded folder was resolved on, for the row that proves the policy resolves them on the
+/// blocking task and not on the async side (BE-M5). Keyed by path, so rows that run side by side do not meet.
+#[cfg(test)]
+pub(super) mod guard_threads {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::thread::{self, ThreadId};
+
+    fn seen() -> &'static Mutex<HashMap<PathBuf, ThreadId>> {
+        static SEEN: OnceLock<Mutex<HashMap<PathBuf, ThreadId>>> = OnceLock::new();
+        SEEN.get_or_init(Mutex::default)
+    }
+
+    pub(super) fn record(paths: &[PathBuf]) {
+        let mut seen = seen().lock().unwrap_or_else(PoisonError::into_inner);
+        for path in paths {
+            seen.insert(path.clone(), thread::current().id());
+        }
+    }
+
+    /// The thread that `guard_live` last resolved `path` on.
+    pub(in crate::fs_tools) fn thread_of(path: &Path) -> Option<ThreadId> {
+        seen()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .copied()
+    }
 }
 
 /// [`sandbox_with`] for a delete or a move: the sandbox that one call runs on, with a grant for each of its paths

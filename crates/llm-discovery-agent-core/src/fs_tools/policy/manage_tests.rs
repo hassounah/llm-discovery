@@ -1,11 +1,12 @@
 //! Rows of the policy for `delete_file` and `move_file` (0012, P3.3: dp01-dp22 and UP-H1).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::super::access::STORE_UNPROTECTED;
+use super::super::access::{FsLimits, STORE_UNPROTECTED};
 use super::super::delete::{self, DeleteFile};
 use super::super::fixture::{canonical, eligible_tmp};
 use super::super::key::{DELETE_TOOL, MANAGE_TOOLKIT, MOVE_TOOL, dir_key};
@@ -581,6 +582,47 @@ async fn dp19_the_folders_of_live_grants_are_guarded() {
     )
     .await;
     assert!(denied(&got).contains("never moved or deleted"), "{got:?}");
+}
+
+/// BE-M5: a delete or a move whose check stalls (the guard of live grants is part of the same blocking task) is cut at
+/// `check_timeout` with the fixed text, and a cancel ends it as well.
+#[tokio::test]
+async fn be_m5_a_stalled_manage_check_is_denied_in_time() {
+    let rig = Rig::new();
+    let live = grant(&rig.one, GrantScope::Session, "write_file", 7);
+    let file = rig.put(&rig.root, "f.txt");
+    let access = rig
+        .access
+        .clone()
+        .with_limits(FsLimits::new().with_check_timeout(Duration::from_millis(200)));
+    access.stall_check_for_test(700);
+    let timed_out = Verdict::deny("the path could not be checked in time");
+    let started = Instant::now();
+    assert_eq!(
+        delete_of(&access, &file, vec![live.clone()]).await,
+        timed_out
+    );
+    assert!(started.elapsed() < Duration::from_millis(600));
+    let started = Instant::now();
+    let to = Rig::at(&rig.root, "g.txt");
+    assert_eq!(move_of(&access, &file, &to, vec![live]).await, timed_out);
+    assert!(started.elapsed() < Duration::from_millis(600));
+}
+
+/// BE-M5: the folders of live grants are resolved on the blocking task, which the timeout races, and never on the
+/// async side (a stall there would hold the whole runtime). It fails if the guard moves above the `spawn_blocking`.
+#[tokio::test]
+async fn be_m5_the_guard_of_live_grants_runs_on_the_blocking_task() {
+    let rig = Rig::new();
+    std::fs::create_dir(rig.one.join("g")).unwrap();
+    let folder = rig.one.join("g");
+    let live = grant(&folder, GrantScope::Session, "write_file", 8);
+    let file = rig.put(&rig.root, "f.txt");
+    let async_side = std::thread::current().id();
+    let _ = delete_of(&rig.access, &file, vec![live]).await;
+    let seen = super::super::key::guard_threads::thread_of(&folder);
+    assert!(seen.is_some(), "the guard was resolved");
+    assert_ne!(seen, Some(async_side), "not on the async side");
 }
 
 /// UP-H1: a move denied in the policy names its side.
