@@ -1,6 +1,7 @@
 //! The unix `rename` (P1c.2): files, folders (fail closed until the P1d scan), overwrite, case, links, races.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -145,13 +146,61 @@ fn dm16_a_case_variant_is_a_different_file_here() {
     fs::write(root.join("a"), b"x").unwrap();
     fs::write(root.join("A"), b"y").unwrap();
     let error = rw(&fx).rename("a", "A", &plain()).unwrap_err();
-    assert!(
-        matches!(error.kind(), K::AlreadyExists | K::SamePath),
-        "{error}"
-    );
+    assert_eq!(error.kind(), K::AlreadyExists, "{error}");
     assert_eq!(fs::read(root.join("A")).unwrap(), b"y");
     let report = rw(&fx).rename("a", "B", &plain()).unwrap();
     assert!(!report.case_only);
+}
+
+/// The sandbox with a once grant for each side of `from` to `to`, both outside every entry.
+fn granted_pair(fx: &Fx, from: &str, to: &str) -> Sandbox {
+    let sandbox = rw(fx);
+    let moved = sandbox.check_move(from, to, &plain()).unwrap();
+    sandbox
+        .with_grant(&moved.source().grant_once())
+        .unwrap()
+        .with_grant(&moved.destination().grant_once())
+        .unwrap()
+}
+
+/// dm16 (tool time, D406, D412): the decision of a fold-equal pair is made on the objects at tool time, inside an
+/// entry and outside every entry alike. Two hard links of one file under fold-equal names are `SamePath` (not a
+/// case-only rename: there is nothing to rename), and both names stay.
+#[test]
+fn dm16_two_hard_links_under_fold_equal_names_are_same_path() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::write(root.join("a"), b"x").unwrap();
+    fs::hard_link(root.join("a"), root.join("A")).unwrap();
+    let error = rw(&fx).rename("a", "A", &plain()).unwrap_err();
+    assert_eq!(error.kind(), K::SamePath, "{error}");
+    assert!(says(&error, "to \"A\": "), "{error}");
+    let outside = fx.base.join("outside");
+    fs::write(outside.join("a"), b"x").unwrap();
+    fs::hard_link(outside.join("a"), outside.join("A")).unwrap();
+    let (from, to) = (fx.out("a"), fx.out("A"));
+    let error = granted_pair(&fx, &from, &to)
+        .rename(&from, &to, &plain())
+        .unwrap_err();
+    assert_eq!(error.kind(), K::SamePath, "{error}");
+    assert!(outside.join("a").exists() && outside.join("A").exists());
+    assert!(root.join("a").exists() && root.join("A").exists());
+}
+
+/// dm16 (tool time): fold-equal names that are different files, with the destination missing, are an ordinary
+/// move outside every entry: the pair is not looked up before the approval, and at tool time it is no pair.
+#[test]
+fn dm16_fold_equal_names_with_a_missing_destination_move_outside_every_entry() {
+    let fx = Fx::new();
+    let outside = fx.base.join("outside");
+    fs::write(outside.join("a"), b"x").unwrap();
+    let (from, to) = (fx.out("a"), fx.out("A"));
+    let report = granted_pair(&fx, &from, &to)
+        .rename(&from, &to, &plain())
+        .unwrap();
+    assert!(!report.case_only);
+    assert_eq!(fs::read(outside.join("A")).unwrap(), b"x");
+    assert!(!outside.join("a").exists());
 }
 
 /// dm09 (SP-M6): a link in a parent of either side is `Symlink` naming that side, and nothing moves.
@@ -220,6 +269,98 @@ fn dm45_a_source_swapped_to_a_link_is_changed() {
     assert!(!root.join("b").exists());
 }
 
+/// Swaps `victim` (a name in the root) for `with` at `at`: the new object is staged under another name first, so
+/// that it cannot take the freed inode number of the old one, then renamed over the name.
+fn swap_at(at: Point, victim: PathBuf, with: impl Fn(&Path) + 'static) -> RaceHook {
+    RaceHook::on(move |point, _| {
+        if point == at {
+            let staged = victim.with_extension("swap");
+            with(&staged);
+            fs::rename(&staged, &victim).unwrap();
+        }
+    })
+}
+
+/// R13: a file swapped for a folder after the checks is `Changed` under the default chain: nothing moves, and
+/// the folder (which the scan never saw) stays where it is.
+#[test]
+fn r13_a_file_swapped_for_a_folder_is_changed() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::write(root.join("a"), b"x").unwrap();
+    // A folder cannot be renamed over a file, so the file goes first (a different kind needs no inode care).
+    let victim = root.join("a");
+    let _hook = RaceHook::on(move |point, _| {
+        if point == Point::BeforeRename {
+            fs::remove_file(&victim).unwrap();
+            fs::create_dir(&victim).unwrap();
+        }
+    });
+    let error = rw(&fx).rename("a", "b", &plain()).unwrap_err();
+    assert_eq!(error.kind(), K::Changed, "{error}");
+    assert!(says(&error, "from \"a\": "), "{error}");
+    assert!(root.join("a").is_dir() && !root.join("b").exists());
+}
+
+/// R13: a file swapped for another file is `Changed` as well, before and under the overwrite route.
+#[test]
+fn r13_a_file_swapped_for_another_file_is_changed() {
+    for overwrite in [false, true] {
+        let fx = Fx::new();
+        let root = fx.base.join("root");
+        fs::write(root.join("a"), b"seen").unwrap();
+        if overwrite {
+            fs::write(root.join("b"), b"old").unwrap();
+        }
+        let _hook = swap_at(Point::BeforeRename, root.join("a"), |staged| {
+            fs::write(staged, b"other").unwrap();
+        });
+        let error = rw(&fx)
+            .rename("a", "b", &plain().with_overwrite(overwrite))
+            .unwrap_err();
+        assert_eq!(error.kind(), K::Changed, "{overwrite}: {error}");
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"other");
+        if overwrite {
+            assert_eq!(fs::read(root.join("b")).unwrap(), b"old");
+        } else {
+            assert!(!root.join("b").exists());
+        }
+    }
+}
+
+/// R13: a swap in the window after the second look moves the swapped file, and it is put back under its name.
+#[test]
+fn r13_a_swap_after_the_second_look_is_moved_back() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::write(root.join("a"), b"seen").unwrap();
+    let _hook = swap_at(Point::BeforeCommit, root.join("a"), |staged| {
+        fs::write(staged, b"other").unwrap();
+    });
+    let error = rw(&fx).rename("a", "b", &plain()).unwrap_err();
+    assert_eq!(error.kind(), K::Changed, "{error}");
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"other");
+    assert!(!root.join("b").exists());
+}
+
+/// R13 (overwrite route): the same swap after the second look is `Changed` and the swapped file is back; the
+/// old destination was replaced by the plain rename, which is the documented remainder.
+#[test]
+fn r13_a_swap_under_a_plain_overwrite_is_moved_back() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::write(root.join("a"), b"seen").unwrap();
+    fs::write(root.join("b"), b"old").unwrap();
+    let _hook = swap_at(Point::BeforeCommit, root.join("a"), |staged| {
+        fs::write(staged, b"other").unwrap();
+    });
+    let error = rw(&fx)
+        .rename("a", "b", &plain().with_overwrite(true))
+        .unwrap_err();
+    assert_eq!(error.kind(), K::Changed, "{error}");
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"other");
+}
+
 /// dm10: with the ancestor rules off, a folder into its own subtree gets past the scan (the verdicts of both
 /// paths are equal) and fails at the commit, where the kernel's `EINVAL` is `IntoItself` (D434); nothing moves.
 #[test]
@@ -280,6 +421,75 @@ fn dm38_a_failed_sync_is_not_durable() {
     let report = rw(&fx).rename("a", "b", &plain()).unwrap();
     assert!(!report.durable);
     assert!(root.join("b").exists());
+}
+
+/// dm36: the sync of the second parent failing alone (the first succeeds) is not durable either; the move is
+/// done, and a sync failure is no error (D421).
+#[test]
+fn dm36_the_second_parent_sync_failing_alone_is_not_durable() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::create_dir(root.join("d")).unwrap();
+    fs::write(root.join("a"), b"x").unwrap();
+    let _sync = ForceDirSync::after(1, Errno::IO);
+    let report = rw(&fx).rename("a", "d/b", &plain()).unwrap();
+    assert!(!report.durable && !report.both_names_left);
+    assert!(root.join("d/b").exists() && !root.join("a").exists());
+}
+
+/// The old name cannot be removed after a successful link (a source folder that is not writable): the file has
+/// both names, `both_names_left` is set and the report is not durable (D402, D421). Skipped as root, which
+/// ignores the mode.
+#[test]
+fn both_names_left_when_the_old_name_cannot_be_removed() {
+    if rustix::process::geteuid().is_root() {
+        println!("skip: root ignores the folder mode");
+        return;
+    }
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir(root.join("dst")).unwrap();
+    fs::write(root.join("src/a"), b"x").unwrap();
+    fs::set_permissions(root.join("src"), fs::Permissions::from_mode(0o500)).unwrap();
+    let _force = ForceCommit::on(Commit::LinkUnlink);
+    let result = rw(&fx).rename("src/a", "dst/b", &plain());
+    fs::set_permissions(root.join("src"), fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert!(report.both_names_left && !report.durable, "{report:?}");
+    assert_eq!(report.commit, CommitKind::LinkUnlink);
+    assert!(root.join("src/a").exists() && root.join("dst/b").exists());
+}
+
+/// dm18 (root-only cells): another user's file is not overwritten and another user's source is not moved
+/// (`NotOwned`, S-L4). Only root can hand a file to another user, so the row skips elsewhere. dm21's kernel
+/// `EINVAL` cell is `dm10` and the `einval_is_into_itself_before_any_fallback` row.
+#[test]
+fn dm18_another_users_file_is_not_overwritten_or_moved() {
+    if !rustix::process::geteuid().is_root() {
+        println!("skip dm18: only root can chown to another user");
+        return;
+    }
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::write(root.join("mine"), b"x").unwrap();
+    fs::write(root.join("theirs"), b"y").unwrap();
+    rustix::fs::chown(
+        root.join("theirs"),
+        Some(rustix::fs::Uid::from_raw(1)),
+        None,
+    )
+    .unwrap();
+    let error = rw(&fx)
+        .rename("mine", "theirs", &plain().with_overwrite(true))
+        .unwrap_err();
+    assert_eq!(error.kind(), K::NotOwned, "{error}");
+    assert_eq!(fs::read(root.join("theirs")).unwrap(), b"y");
+    // Root owns everything it makes, so the source of the second half is the one given away.
+    rustix::fs::chown(root.join("mine"), Some(rustix::fs::Uid::from_raw(1)), None).unwrap();
+    let error = rw(&fx).rename("mine", "elsewhere", &plain()).unwrap_err();
+    assert_eq!(error.kind(), K::NotOwned, "{error}");
+    assert!(root.join("mine").exists());
 }
 
 /// D431: a stop flag set before the commit is `Stopped` and nothing moves.

@@ -677,6 +677,8 @@ thread_local! {
     static FORCE_CHOWN_PERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_DIR_SYNC: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
     static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many folder syncs succeed before `FORCE_DIR_SYNC` starts to fail them.
+    static DIR_SYNCS_OK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FORCE_STAT_ERR: std::cell::RefCell<Option<(Vec<u8>, Errno)>> =
         const { std::cell::RefCell::new(None) };
     static LAST_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
@@ -1297,7 +1299,14 @@ pub(super) fn sync_dir(dir: impl AsFd) -> Result<(), Errno> {
     {
         DIR_SYNCS.with(|count| count.set(count.get() + 1));
         if let Some(errno) = FORCE_DIR_SYNC.with(std::cell::Cell::get) {
-            return Err(errno);
+            let spared = DIR_SYNCS_OK.with(|ok| {
+                let left = ok.get();
+                ok.set(left.saturating_sub(1));
+                left > 0
+            });
+            if !spared {
+                return Err(errno);
+            }
         }
     }
     rustix::fs::fsync(dir)
@@ -1329,6 +1338,12 @@ pub(super) struct ForceDirSync;
 #[cfg(test)]
 impl ForceDirSync {
     pub(super) fn on(errno: Errno) -> Self {
+        Self::after(0, errno)
+    }
+
+    /// The first `ok` folder syncs succeed and every later one fails with `errno` (dm36: the second alone).
+    pub(super) fn after(ok: usize, errno: Errno) -> Self {
+        DIR_SYNCS_OK.with(|slot| slot.set(ok));
         FORCE_DIR_SYNC.with(|slot| slot.set(Some(errno)));
         ForceDirSync
     }

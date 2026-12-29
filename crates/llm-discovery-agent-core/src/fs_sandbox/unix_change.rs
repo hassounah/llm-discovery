@@ -11,6 +11,13 @@
 //! that became a link is removed as a link (a link is never followed), a folder that became a file is `Changed`
 //! (D443), and a file that became a non-empty folder is `Changed` too. The window cannot remove anything outside
 //! the parent that was checked.
+//!
+//! **R13 (the window of a move).** The source is `statat`'ed once for its kind and the checks (D409 scan, D413),
+//! and again immediately before the commit; any other identity or kind is `Changed` and nothing moves. After
+//! the commit the destination is looked at: if it is not the object that was seen, it is renamed back with
+//! `NOREPLACE` (best effort) and the call is `Changed`. What stays is the few syscalls between the second look
+//! and the rename: a swap there moves the swapped object, which is put back at once; a plain overwrite has already
+//! replaced the old destination file by then.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -154,9 +161,13 @@ pub(super) struct MoveCtx {
     /// The real path of `to`'s parent is the source's real path or below it (D434: `EINVAL` then means
     /// `IntoItself`).
     pub(super) into_itself: bool,
-    /// `(dev, ino)` of the source when `statat(NOFOLLOW)` showed a regular file, else `None`. Only a regular file
-    /// may take the `LinkUnlink` route, and the new name must have this identity afterwards (D402, SP-L1).
-    pub(super) source_id: Option<(i128, i128)>,
+    /// `(dev, ino)` of the source, whatever its kind, from `statat(NOFOLLOW)`. The name is looked at again right
+    /// before the commit and the destination right after it: a different identity or kind is `Changed` (R13).
+    pub(super) source_id: (i128, i128),
+    /// The kind of the source at that stat.
+    pub(super) source_kind: EntryKind,
+    /// Whether the `LinkUnlink` route may be used: only for a regular file (D402, SP-L1).
+    pub(super) link_allowed: bool,
 }
 
 /// Who commits: a write of a new file, or a move (D402).
@@ -237,6 +248,31 @@ fn commit_move(
     to: &str,
     ctx: &MoveCtx,
 ) -> Result<Committed, CommitFail> {
+    // R13: the name is the object that was seen, right before the commit...
+    if !is_source(from_dir, from, ctx) {
+        return Err(CommitFail::Kind(SandboxErrorKind::Changed));
+    }
+    #[cfg(test)]
+    unix::fire(unix::Point::BeforeCommit, from);
+    let committed = commit_move_chain(from_dir, from, to_dir, to, ctx)?;
+    // ...and the destination is that object right after it. The LinkUnlink route has its own check, which runs
+    // before the old name is unlinked. A swap in the few syscalls between the look and the rename moves the
+    // swapped object; it is put back where it was (best effort) and the call is `Changed`.
+    if committed.strategy != Commit::LinkUnlink && !is_source(to_dir, to, ctx) {
+        undo_move(from_dir, from, to_dir, to);
+        return Err(CommitFail::Kind(SandboxErrorKind::Changed));
+    }
+    Ok(committed)
+}
+
+/// The strategies of the move, in order (the body of [`commit_move`] after the look at the source).
+fn commit_move_chain(
+    from_dir: BorrowedFd<'_>,
+    from: &str,
+    to_dir: BorrowedFd<'_>,
+    to: &str,
+    ctx: &MoveCtx,
+) -> Result<Committed, CommitFail> {
     let forced = unix::forced_commit();
     let mut strategy = forced.unwrap_or(Commit::NoReplace);
     let rename_ctx = |file_link_route| RenameCtx {
@@ -259,7 +295,7 @@ fn commit_move(
                 Err(errno) => match step(errno, rename_ctx(false)) {
                     Step::Fallback if may_fall => {
                         // A link needs a regular file: a folder or a link goes straight to the look and rename.
-                        strategy = if ctx.source_id.is_some() {
+                        strategy = if ctx.link_allowed {
                             Commit::LinkUnlink
                         } else {
                             Commit::StatRename
@@ -270,9 +306,10 @@ fn commit_move(
                 },
             },
             Commit::LinkUnlink => {
-                let Some(source) = ctx.source_id else {
+                if !ctx.link_allowed {
                     return Err(CommitFail::Kind(SandboxErrorKind::Internal));
-                };
+                }
+                let source = ctx.source_id;
                 match rustix::fs::linkat(from_dir, from, to_dir, to, AtFlags::empty()) {
                     Ok(()) => {
                         // The new name must be the file that was seen (SP-L1): a source swapped for a link
@@ -458,6 +495,45 @@ fn plain_rename(
     })
 }
 
+/// A plain rename with the source checked before it and the destination after it, for a confirmed overwrite and a
+/// case-only change (the other routes do the same inside `commit_chain`).
+fn plain_checked(
+    from_parent: &OwnedFd,
+    from: &str,
+    to_parent: &OwnedFd,
+    to: &str,
+    ctx: &MoveCtx,
+) -> Result<(), Failed> {
+    let changed = || Failed::On(MoveSide::From, Fail::Kind(SandboxErrorKind::Changed));
+    if !is_source(from_parent.as_fd(), from, ctx) {
+        return Err(changed());
+    }
+    #[cfg(test)]
+    unix::fire(unix::Point::BeforeCommit, from);
+    plain_rename(from_parent, from, to_parent, to, ctx.into_itself)
+        .map_err(|fail| Failed::On(MoveSide::To, fail))?;
+    if is_source(to_parent.as_fd(), to, ctx) {
+        Ok(())
+    } else {
+        undo_move(from_parent.as_fd(), from, to_parent.as_fd(), to);
+        Err(changed())
+    }
+}
+
+/// Whether `name` in `dir` is still the object that was seen (identity and kind, not following a link).
+fn is_source(dir: BorrowedFd<'_>, name: &str, ctx: &MoveCtx) -> bool {
+    matches!(
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
+        Ok(stat) if identity(&stat) == ctx.source_id && kind_of(stat.st_mode) == ctx.source_kind
+    )
+}
+
+/// Best effort after a commit that moved something other than what was seen: put it back under its old name,
+/// without replacing anything. What a plain rename replaced at the destination is gone (R13).
+fn undo_move(from_dir: BorrowedFd<'_>, from: &str, to_dir: BorrowedFd<'_>, to: &str) {
+    let _ = unix::rename_noreplace_at(to_dir, to, from_dir, from);
+}
+
 /// The side that a commit failure is about: the destination for what is there or what it is under, the source
 /// for what changed under the call.
 fn commit_failed(failed: CommitFail) -> Failed {
@@ -623,10 +699,17 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
     {
         return Err(src(Fail::Kind(SandboxErrorKind::Stopped)));
     }
-    // 8. The commit (D402, D442, D445).
-    let into_itself = from_kind == EntryKind::Dir && is_below(&to_parent, &from_parent, from_name);
+    // 8. The commit (D402, D442, D445). What was seen of the source is checked again right before it and the
+    // destination is checked right after it (R13), so a name swapped in between is `Changed`, never moved
+    // unscanned.
+    let ctx = MoveCtx {
+        into_itself: from_kind == EntryKind::Dir && is_below(&to_parent, &from_parent, from_name),
+        source_id: identity(&from_stat),
+        source_kind: from_kind,
+        link_allowed: from_kind == EntryKind::File,
+    };
     let (commit, both_names_left) = if case_only {
-        plain_rename(&from_parent, from_name, &to_parent, to_name, into_itself).map_err(dst)?;
+        plain_checked(&from_parent, from_name, &to_parent, to_name, &ctx)?;
         (CommitKind::CaseOnly, false)
     } else if let Some(want) = restamp {
         // A confirmed overwrite of a regular file: the name must still be the file that was checked (D403).
@@ -635,13 +718,9 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
             Ok(_) | Err(Errno::NOENT) => return Err(dst(Fail::Kind(SandboxErrorKind::Changed))),
             Err(errno) => return Err(dst(errno.into())),
         }
-        plain_rename(&from_parent, from_name, &to_parent, to_name, into_itself).map_err(dst)?;
+        plain_checked(&from_parent, from_name, &to_parent, to_name, &ctx)?;
         (CommitKind::Replace, false)
     } else {
-        let ctx = MoveCtx {
-            into_itself,
-            source_id: (from_kind == EntryKind::File).then(|| identity(&from_stat)),
-        };
         let done = commit_chain(
             from_parent.as_fd(),
             from_name,

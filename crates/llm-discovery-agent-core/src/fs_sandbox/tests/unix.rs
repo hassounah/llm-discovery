@@ -1907,11 +1907,25 @@ mod move_route {
         (i128::from(meta.dev()), i128::from(meta.ino()))
     }
 
-    fn file_ctx(path: &Path) -> MoveCtx {
+    /// What the move knows of `path` after its `lstat`.
+    fn ctx_of(path: &Path, into_itself: bool) -> MoveCtx {
+        let meta = fs::symlink_metadata(path).unwrap();
         MoveCtx {
-            into_itself: false,
-            source_id: Some(id_of(path)),
+            into_itself,
+            source_id: id_of(path),
+            source_kind: if meta.is_dir() {
+                EntryKind::Dir
+            } else if meta.file_type().is_symlink() {
+                EntryKind::Symlink
+            } else {
+                EntryKind::File
+            },
+            link_allowed: meta.is_file(),
         }
+    }
+
+    fn file_ctx(path: &Path) -> MoveCtx {
+        ctx_of(path, false)
     }
 
     fn go(a: &fs::File, b: &fs::File, ctx: &MoveCtx) -> Result<Commit, CommitFail> {
@@ -1975,7 +1989,9 @@ mod move_route {
         let _force = ForceCommit::on(Commit::LinkUnlink);
         let ctx = MoveCtx {
             into_itself: false,
-            source_id: Some(seen),
+            source_id: seen,
+            source_kind: EntryKind::File,
+            link_allowed: true,
         };
         match go(&a, &b, &ctx) {
             Err(CommitFail::Kind(kind)) => assert_eq!(kind, K::Changed),
@@ -1995,20 +2011,14 @@ mod move_route {
         fs::create_dir_all(fx.root.join("d/sub")).unwrap();
         let top = fs::File::open(&fx.root).unwrap();
         let sub = fs::File::open(fx.root.join("d/sub")).unwrap();
-        let into = MoveCtx {
-            into_itself: true,
-            source_id: None,
-        };
+        let into = ctx_of(&fx.root.join("d"), true);
         let moved = commit_chain(top.as_fd(), "d", sub.as_fd(), "x", Route::Move(&into));
         match moved {
             Err(CommitFail::Kind(kind)) => assert_eq!(kind, K::IntoItself),
             other => panic!("{other:?}"),
         }
         assert_eq!(unix::last_commit(), Some(Commit::NoReplace));
-        let blind = MoveCtx {
-            into_itself: false,
-            source_id: None,
-        };
+        let blind = ctx_of(&fx.root.join("d"), false);
         let moved = commit_chain(top.as_fd(), "d", sub.as_fd(), "x", Route::Move(&blind));
         assert!(
             matches!(moved, Err(CommitFail::Errno(Errno::INVAL))),
@@ -2024,10 +2034,7 @@ mod move_route {
         let fx = Fx::new();
         let (a, b) = dirs(&fx);
         fs::create_dir(fx.root.join("a/f")).unwrap();
-        let ctx = MoveCtx {
-            into_itself: false,
-            source_id: None,
-        };
+        let ctx = ctx_of(&fx.root.join("a/f"), false);
         {
             let _force = ForceCommit::on(Commit::LinkUnlink);
             assert!(matches!(

@@ -1222,7 +1222,9 @@ impl RenameOptions {
         self
     }
 
-    /// Whether missing folders above the destination are made, as in [`WriteOptions::with_create_dirs`].
+    /// Whether missing folders above the destination are made, as in [`WriteOptions::with_create_dirs`]. The new
+    /// levels are made before the source is looked at, so a later failure (a missing source, a refused scan, a
+    /// stop) leaves them behind; they are empty and the report of a failed move does not list them.
     #[must_use]
     pub fn with_create_dirs(mut self, on: bool) -> Self {
         self.create_dirs = on;
