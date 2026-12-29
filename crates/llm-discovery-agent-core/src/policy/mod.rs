@@ -12,10 +12,10 @@ pub use approval::{
     ApprovalConfig, ApprovalDecision, ApprovalRequest, Approver, ApproverFn, Decision, DenyReason,
     RepeatDenied,
 };
-#[cfg(feature = "fs-tools")]
 #[cfg(all(test, feature = "fs-tools"))]
 pub(crate) use detail::normalize_scopes;
 pub use detail::{AskDetail, DetailError, Severity, Subject, SubjectAction, SubjectKind};
+#[cfg(feature = "fs-tools")]
 pub(crate) use detail::{MAX_LABEL_BYTES, tidy};
 pub(crate) use grant::{Added, GrantLimits, GrantState, SinkBudget, ToolTrust};
 pub use grant::{

@@ -405,9 +405,10 @@ impl<P> AllowListPolicy<P> {
         if needing.is_empty() && !(self.access.ask_writes()) {
             return Verdict::Allow;
         }
-        // D440: the sides that need approval are the ones outside a read+write entry; with none, every side is
-        // asked about (ask_writes) and every side is looked at for a live grant
-        let covered: Vec<&Side> = if needing.is_empty() {
+        // D440: the sides that need approval are the ones outside a read+write entry. Under ask_writes every side
+        // is asked about, as `write_file` asks inside an entry, so every side is looked at for a live grant and
+        // may carry `covers`; a live grant for the outside side alone never answers the entry side.
+        let covered: Vec<&Side> = if needing.is_empty() || self.access.ask_writes() {
             sides.list.iter().collect()
         } else {
             needing.clone()
@@ -483,8 +484,7 @@ impl<P> AllowListPolicy<P> {
                     dir_key(checked.dir()),
                 );
                 let asked = covered.iter().any(|c| std::ptr::eq(*c, side));
-                let inside = checked.standing() == Standing::Allowed;
-                if turn && asked && !inside && checked.dir().display() != checked.display() {
+                if turn && asked && checked.dir().display() != checked.display() {
                     subject.with_covers(checked.dir().display())
                 } else {
                     subject

@@ -462,6 +462,30 @@ async fn dp18_a_covered_side_still_needs_approval_and_carries_covers() {
     }
 }
 
+/// Fix #67 (ask_writes): a live grant on the outside side never answers the side inside a read+write entry, which
+/// `write_file` would ask about, so a mixed move asks; and with both sides inside entries, a file move offers Turn
+/// and both subjects disclose what it covers.
+#[tokio::test]
+async fn dp23_ask_writes_asks_about_every_side_of_a_mixed_move() {
+    let rig = Rig::new();
+    let asking = rig.access.clone().with_ask_writes(true);
+    let from = rig.put(&rig.root, "f.txt");
+    let to = Rig::at(&rig.one, "g.txt");
+    let live = grant(&rig.one, GrantScope::Session, "write_file", 7);
+    let got = move_of(&asking, &from, &to, vec![live.clone()]).await;
+    assert!(matches!(got, Verdict::Ask { .. }), "{got:?}");
+    // without ask_writes the entry side needs nothing and the live grant answers
+    let got = move_of(&rig.access, &from, &to, vec![live]).await;
+    assert!(is_granted(&got, 7), "{got:?}");
+    // both sides inside the entry
+    let got = move_of(&asking, &from, &Rig::at(&rig.root, "h.txt"), Vec::new()).await;
+    let (_, detail) = ask(&got);
+    assert_eq!(detail.scopes(), ONCE_TURN);
+    for subject in detail.subjects() {
+        assert!(subject.covers().is_some(), "{subject:?}");
+    }
+}
+
 /// dp19 (D441): the folder of a live grant, and an ancestor of it, are never deleted or moved.
 #[tokio::test]
 async fn dp19_the_folders_of_live_grants_are_guarded() {
