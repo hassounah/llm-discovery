@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::os::fd::AsFd;
+#[cfg(not(target_vendor = "apple"))]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -201,6 +202,8 @@ fn dm23_entries_below_depth_d_do_not_count() {
 }
 
 /// dm25: a name that is not text, inside `D`, is `NonUtf8`; below `D` it is not looked at.
+// APFS refuses a non-UTF-8 name at create (`EILSEQ`), so there is no such name to scan there.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn dm25_a_name_that_is_not_text_is_refused_inside_d_only() {
     let tmp = tempfile::tempdir().unwrap();

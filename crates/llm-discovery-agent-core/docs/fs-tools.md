@@ -83,7 +83,8 @@ deleted the empty folder a/old.
 deleted the link a/latest (not what it pointed to).
 ```
 
-A name with other hard links adds ` It had other names, which keep its content.`
+A name with other hard links adds ` It had other names, which keep its content.` Windows does not report the
+link count, so the note is not added there.
 
 ### `move_file`
 

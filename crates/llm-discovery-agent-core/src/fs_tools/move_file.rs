@@ -280,6 +280,8 @@ mod tests {
     }
 
     /// dt01: a file with other names says so.
+    // Windows reports no link count (`None`), so the note is never added there.
+    #[cfg(unix)]
     #[test]
     fn dt01_a_file_with_other_names_adds_the_note() {
         let tree = Tree::new();

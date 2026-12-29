@@ -139,6 +139,8 @@ fn dm19_each_strategy_is_reported() {
 }
 
 /// dm16: on a case-sensitive volume a name that differs only in case is a different file, so it exists.
+// The default APFS volume is case-insensitive, so `a` and `A` are one name there.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn dm16_a_case_variant_is_a_different_file_here() {
     let fx = Fx::new();
@@ -153,6 +155,7 @@ fn dm16_a_case_variant_is_a_different_file_here() {
 }
 
 /// The sandbox with a once grant for each side of `from` to `to`, both outside every entry.
+#[cfg(not(target_vendor = "apple"))]
 fn granted_pair(fx: &Fx, from: &str, to: &str) -> Sandbox {
     let sandbox = rw(fx);
     let moved = sandbox.check_move(from, to, &plain()).unwrap();
@@ -166,6 +169,8 @@ fn granted_pair(fx: &Fx, from: &str, to: &str) -> Sandbox {
 /// dm16 (tool time, D406, D412): the decision of a fold-equal pair is made on the objects at tool time, inside an
 /// entry and outside every entry alike. Two hard links of one file under fold-equal names are `SamePath` (not a
 /// case-only rename: there is nothing to rename), and both names stay.
+// The default APFS volume is case-insensitive, so `A` cannot be a second name beside `a` there.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn dm16_two_hard_links_under_fold_equal_names_are_same_path() {
     let fx = Fx::new();
@@ -189,6 +194,8 @@ fn dm16_two_hard_links_under_fold_equal_names_are_same_path() {
 
 /// dm16 (tool time): fold-equal names that are different files, with the destination missing, are an ordinary
 /// move outside every entry: the pair is not looked up before the approval, and at tool time it is no pair.
+// The default APFS volume is case-insensitive, so there `a` to `A` is a case-only rename.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn dm16_fold_equal_names_with_a_missing_destination_move_outside_every_entry() {
     let fx = Fx::new();

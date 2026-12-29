@@ -865,12 +865,15 @@ fn p2_a_link_is_not_followed_and_a_name_that_is_not_text_is_refused() {
     drop(hook);
     assert_eq!(*seen.borrow(), ["to_outside"]);
 
-    fx.chain(&["odd"]);
-    let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
-    fs::write(fx.root.join("odd").join(bad), b"x").unwrap();
-    let error = fx.rename("odd", "odd2", &scan_plain()).unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::NonUtf8, "{error}");
-    assert!(fx.root.join("odd").is_dir());
+    // APFS refuses a non-UTF-8 name at create (`EILSEQ`), so there is no such name to walk there.
+    if !cfg!(target_vendor = "apple") {
+        fx.chain(&["odd"]);
+        let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+        fs::write(fx.root.join("odd").join(bad), b"x").unwrap();
+        let error = fx.rename("odd", "odd2", &scan_plain()).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NonUtf8, "{error}");
+        assert!(fx.root.join("odd").is_dir());
+    }
 }
 
 /// A reparse point that is not a link (a placeholder, a dedup folder) inside the tree hides children that cannot

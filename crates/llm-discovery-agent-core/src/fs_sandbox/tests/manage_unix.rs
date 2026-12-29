@@ -222,6 +222,8 @@ fn dm21_the_pair_rules_name_the_destination() {
 
 /// PS-H3 (fix of P1a.2): case variants outside every entry give the same answer in every state of the disk, and
 /// the pair is never looked up (no `LstatFacts` probe): the identity decision waits for tool time.
+// The default APFS volume is case-insensitive, so `A.txt` cannot be a second name beside `a.txt` there.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn ps_h3_case_variants_outside_an_entry_leak_no_state() {
     let fx = Fx::new();
@@ -348,6 +350,8 @@ fn a_target_grant_is_bound_to_the_op_that_minted_it() {
 /// dm16 (the check half): names that differ in case only. Where the volume is case-sensitive they are two
 /// files, so the move is an ordinary one (`AlreadyExists` when `to` exists); two hard links of one file are
 /// one object with two names, which is not a case-only rename.
+// The default APFS volume is case-insensitive, so there `a.txt` to `A.txt` is a case-only rename.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn dm16_case_variants_are_decided_by_identity() {
     let fx = Fx::new();

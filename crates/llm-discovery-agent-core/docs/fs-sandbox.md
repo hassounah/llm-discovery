@@ -336,7 +336,7 @@ flag is read once more right before the commit, and a call without one cannot be
   volume without a no-replace rename, a look and then a plain rename is used, and a name created in that gap is
   replaced.
 - **Hard links.** One name of a file with several is deleted or moved; the other names keep the content, and the
-  report carries the link count.
+  report carries the link count (`None` on Windows, where it is not read).
 - **Folders.** A folder move is refused when it would hold itself (`IntoItself`), cross a device (`CrossDevice`),
   or contain an entry, the working folder, home or a guarded folder (`ContainsProtected`). Its subtree is walked
   to a depth that is worked out per move (at least the longest multi-component deny rule, and deeper where a

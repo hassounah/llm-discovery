@@ -1191,7 +1191,9 @@ mod rows {
         }
     }
 
-    /// td15 (D437): every place that explains read+write says what it lets the model do.
+    /// td15 (D437): every place that explains read+write says what it lets the model do. The first-run note is
+    /// part of the chat pane, so the row runs with `chat` only.
+    #[cfg(feature = "chat")]
     #[test]
     fn every_read_write_explanation_says_change_move_and_delete() {
         use crate::keymap::Mode;

@@ -57,12 +57,16 @@ fn dm23_dm25_dm39_the_scan_refuses_through_the_public_api() {
     for i in 0..4 {
         fs::write(root.join("big").join(format!("f{i}")), b"x").unwrap();
     }
+    // APFS refuses a non-UTF-8 name at create (`EILSEQ`), so the `odd` row cannot arise there.
+    let odd = !cfg!(target_vendor = "apple");
     fs::create_dir_all(root.join("odd")).unwrap();
-    fs::write(
-        root.join("odd").join(std::ffi::OsStr::from_bytes(b"x\xff")),
-        b"x",
-    )
-    .unwrap();
+    if odd {
+        fs::write(
+            root.join("odd").join(std::ffi::OsStr::from_bytes(b"x\xff")),
+            b"x",
+        )
+        .unwrap();
+    }
     fs::create_dir_all(root.join("calm")).unwrap();
     fs::write(root.join("calm/f"), b"x").unwrap();
     let sandbox = Sandbox::for_dir(&root, Access::ReadWrite).unwrap();
@@ -78,11 +82,13 @@ fn dm23_dm25_dm39_the_scan_refuses_through_the_public_api() {
     assert!(error.to_string().starts_with("from \"big\": "), "{error}");
     assert!(root.join("big/f0").exists() && !root.join("big2").exists());
 
-    let error = sandbox
-        .rename("odd", "odd2", &RenameOptions::new())
-        .unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::NonUtf8, "{error}");
-    assert!(root.join("odd").is_dir() && !root.join("odd2").exists());
+    if odd {
+        let error = sandbox
+            .rename("odd", "odd2", &RenameOptions::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::NonUtf8, "{error}");
+        assert!(root.join("odd").is_dir() && !root.join("odd2").exists());
+    }
 
     let stop = Arc::new(AtomicBool::new(true));
     let error = sandbox
