@@ -462,7 +462,10 @@ const KIND_ORDER: [DenyKind; 4] = [
 
 impl KindSet {
     /// The set with no kind.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.4 commit 2 and P0.3"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by P0.4 commit 2 and P0.3")
+    )]
     pub(super) const fn empty() -> Self {
         Self(0)
     }
@@ -512,7 +515,10 @@ impl KindSet {
 /// stay true for everything below the path. `last` holds the kinds from `Matcher::Final` rules, which are about
 /// the last component only and so do not carry to a child.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.4 commit 2 and P0.3"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired by P0.4 commit 2 and P0.3")
+)]
 pub(super) struct DenyHits {
     /// Kinds hit by a prefix-form rule.
     pub(super) path: KindSet,
@@ -691,6 +697,90 @@ fn hit_in(
         return Some(DenyKind::AutoRun);
     }
     None
+}
+
+/// Every deny kind that `full` hits for `op`, not only the strongest (D438). `Matcher::Final` kinds go in
+/// `last`. Everything else goes in `path`: `Root`, `Any`, `Seq`, the [`ProtectedSet`] and `auto_run` prefix forms,
+/// and `/System/Volumes`. `evaluate` is unchanged: its kind is the strongest of the union of the two sets.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired by P0.4 commit 3 (scan_core::visit)")
+)]
+pub(super) fn hits(full: &[&str], op: Op, protected: &ProtectedSet) -> DenyHits {
+    let folded = folded(full);
+    let write = op.is_write();
+    let mut out = DenyHits::default();
+    for rule in RULES {
+        let applies = match rule.scope {
+            Scope::ReadAndWrite => true,
+            Scope::WriteOnly => write,
+        };
+        if !applies || !rule.matcher.matches(&folded) {
+            continue;
+        }
+        if rule.matcher.is_dir_rule() {
+            out.path.insert(rule.kind);
+        } else {
+            out.last.insert(rule.kind);
+        }
+    }
+    if is_apple_volume_path(&folded) {
+        out.path.insert(DenyKind::SystemDir);
+    }
+    if protected.hit(&folded) {
+        out.path.insert(DenyKind::Protected);
+    }
+    if write && protected.auto_run_hit(&folded) {
+        out.path.insert(DenyKind::AutoRun);
+    }
+    out
+}
+
+/// The longest `Matcher::Seq` in [`RULES`]: the widest window of components that one rule reads.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired by P0.4 commit 3 (scan_core::visit)")
+)]
+pub(super) fn longest_seq() -> usize {
+    RULES
+        .iter()
+        .filter_map(|r| match r.matcher {
+            Matcher::Seq(parts) => Some(parts.len()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+/// The depth `D` that a folder move's tree scan must reach (D409, D438): `max(1, S - 1, F_old, F_new)`. `S` is
+/// [`longest_seq`]. `F_old` is the largest `len(f) - len(old_prefix)` over every prefix form `f` that `old_prefix`
+/// is a proper prefix of: the set's forms, its `auto_run` forms and `System/Volumes` (length 2, taken on every
+/// platform, which only makes `D` larger and so is safe). `F_new` is the same for `new_prefix`. A direct child of
+/// the moved folder is depth 1. Components are folded here.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired by P0.4 commit 3 (scan_core::visit)")
+)]
+pub(super) fn scan_depth(
+    old_prefix: &[&str],
+    new_prefix: &[&str],
+    protected: &ProtectedSet,
+) -> usize {
+    let volumes = vec!["system".to_owned(), "volumes".to_owned()];
+    let reach = |prefix: &[String]| {
+        protected
+            .forms
+            .iter()
+            .chain(protected.auto_run.iter())
+            .chain(std::iter::once(&volumes))
+            .filter(|f| f.len() > prefix.len() && f.starts_with(prefix))
+            .map(|f| f.len() - prefix.len())
+            .max()
+            .unwrap_or(0)
+    };
+    let old = folded(old_prefix);
+    let new = folded(new_prefix);
+    1.max(longest_seq() - 1).max(reach(&old)).max(reach(&new))
 }
 
 /// Whether no dir at `full` may ever be offered as "always" (S-H5): the dir is in or under a system, secret or

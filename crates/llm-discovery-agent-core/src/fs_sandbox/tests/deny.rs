@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::super::deny::{
-    DenyHits, KindSet, Matcher, Pat, ProtectedSet, RULES, Scope, evaluate, evaluate_dir, is_dir_never_eligible,
-    under_system_volumes,
+    DenyHits, KindSet, Matcher, Pat, ProtectedSet, RULES, Scope, evaluate, evaluate_dir, hits,
+    is_dir_never_eligible, longest_seq, scan_depth, under_system_volumes,
 };
 use super::super::error::{DenyKind, Op, SandboxErrorKind};
 use super::super::fold::fold;
@@ -918,4 +918,132 @@ fn a_test_permit_has_no_protected_dirs() {
     let rest = Rest::for_test(vec!["a".to_owned(), "b".to_owned()], Op::Read);
     assert_eq!(rest.components(), ["a", "b"]);
     assert!(rest.protected().is_empty());
+}
+
+fn owned(path: &str) -> Vec<String> {
+    path.split('/').map(str::to_owned).collect()
+}
+
+fn hits_of(path: &[String], op: Op, set: &ProtectedSet) -> DenyHits {
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    hits(&refs, op, set)
+}
+
+fn kinds(set: KindSet) -> Vec<DenyKind> {
+    [
+        DenyKind::SystemDir,
+        DenyKind::Protected,
+        DenyKind::Secret,
+        DenyKind::AutoRun,
+    ]
+    .into_iter()
+    .filter(|k| set.contains(*k))
+    .collect()
+}
+
+fn longest_seq_in_rules() -> usize {
+    RULES
+        .iter()
+        .filter_map(|r| match r.matcher {
+            Matcher::Seq(parts) => Some(parts.len()),
+            _ => None,
+        })
+        .max()
+        .unwrap()
+}
+
+#[test]
+fn hits_strongest_is_evaluates_kind_for_every_rule_sample() {
+    let set = ProtectedSet::new([vec!["a", "prot"]]).with_auto_run([vec!["a", "bin"]]);
+    let mut paths: Vec<Vec<String>> = RULES.iter().map(|r| sample(&r.matcher)).collect();
+    for extra in [
+        "a/prot/x",
+        "a/bin/x",
+        "a/prot/.git/config",
+        "a/.ssh/id_rsa",
+        "a/b/c",
+        "system/volumes/data/x",
+        "a/.git/credentials",
+    ] {
+        paths.push(owned(extra));
+    }
+    for path in &paths {
+        for op in [
+            Op::Read,
+            Op::Open,
+            Op::List,
+            Op::Write,
+            Op::CreateFolder,
+            Op::Delete,
+            Op::Move,
+        ] {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            assert_eq!(
+                hits_of(path, op, &set).strongest(),
+                evaluate(&refs, op, &set),
+                "{path:?} {op:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hits_splits_final_kinds_from_prefix_kinds() {
+    let set = ProtectedSet::default();
+    let h = hits_of(&owned("a/.git/credentials"), Op::Move, &set);
+    assert_eq!(kinds(h.path), [DenyKind::AutoRun]);
+    assert_eq!(kinds(h.last), [DenyKind::Secret]);
+    let h = hits_of(&owned("a/.local/share/keyrings/x"), Op::Move, &set);
+    assert_eq!(kinds(h.path), [DenyKind::Secret]);
+    assert!(h.last.is_empty());
+    // A read does not see a write-only rule.
+    assert!(hits_of(&owned("a/.git/x"), Op::Read, &set).is_empty());
+}
+
+#[test]
+fn hits_reports_every_kind_and_the_protected_forms() {
+    let set = ProtectedSet::new([vec!["a", "prot"]]).with_auto_run([vec!["a", "bin"]]);
+    let h = hits_of(&owned("a/prot/.ssh/.bashrc"), Op::Move, &set);
+    assert_eq!(kinds(h.path), [DenyKind::Protected, DenyKind::Secret]);
+    assert_eq!(kinds(h.last), [DenyKind::AutoRun]);
+    let h = hits_of(&owned("a/bin/x"), Op::Move, &set);
+    assert_eq!(kinds(h.path), [DenyKind::AutoRun]);
+    assert!(hits_of(&owned("a/bin/x"), Op::Read, &set).is_empty());
+}
+
+#[test]
+fn scan_depth_with_empty_sets_is_the_longest_seq_minus_one() {
+    let longest = longest_seq_in_rules();
+    let none = ProtectedSet::default();
+    assert_eq!(longest_seq(), longest);
+    assert_eq!(scan_depth(&["h", "x"], &["h", "y"], &none), longest - 1);
+    assert_eq!(scan_depth(&[], &[], &none), longest - 1);
+}
+
+#[test]
+fn scan_depth_grows_for_a_deep_protected_form() {
+    let base = longest_seq_in_rules() - 1;
+    let deep = ["h", "x", "1", "2", "3", "4", "5", "6", "7"];
+    let set = ProtectedSet::new([deep.to_vec()]);
+    assert_eq!(scan_depth(&["h", "x"], &["h", "y"], &set), 7.max(base));
+    assert_eq!(scan_depth(&["h", "y"], &["h", "x"], &set), 7.max(base));
+    // A prefix that is not a prefix of the form, or is the form itself, does not count.
+    assert_eq!(scan_depth(&["h", "y"], &["h", "z"], &set), base);
+    assert_eq!(scan_depth(&deep, &["h", "z"], &set), base);
+    // Case and trailing dots fold.
+    assert_eq!(scan_depth(&["H", "X."], &["h", "z"], &set), 7.max(base));
+    // The auto-run forms count too.
+    let auto = ProtectedSet::default().with_auto_run([deep.to_vec()]);
+    assert_eq!(scan_depth(&["h", "x"], &["h", "y"], &auto), 7.max(base));
+}
+
+#[test]
+fn scan_depth_covers_system_volumes_on_every_platform() {
+    let none = ProtectedSet::default();
+    assert!(scan_depth(&["System"], &["x"], &none) >= 1);
+    let h = hits_of(&owned("System/Volumes/Data"), Op::Move, &none);
+    assert_eq!(
+        h.path.contains(DenyKind::SystemDir),
+        cfg!(target_vendor = "apple")
+    );
 }
