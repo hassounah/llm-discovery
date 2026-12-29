@@ -21,6 +21,7 @@ mod grant;
 mod lexical;
 mod message;
 mod permit;
+mod scan_core;
 mod shape;
 mod syntax;
 
