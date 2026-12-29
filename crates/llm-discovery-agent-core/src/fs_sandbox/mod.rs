@@ -1140,7 +1140,6 @@ pub struct CheckedMove {
 
 impl CheckedMove {
     /// Built by `check_move`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
     pub(crate) fn new(from: Checked, to: Checked, case_only: bool) -> Self {
         Self {
             from,
@@ -1312,9 +1311,7 @@ impl Sandbox {
     ///
     /// A [`SandboxError`] when the path is refused.
     pub fn check_remove(&self, path: &str) -> Result<Checked, SandboxError> {
-        let _ = path;
-        // Fails closed until P1a.2.
-        Err(SandboxError::path(SandboxErrorKind::Internal))
+        self.check_remove_impl(path)
     }
 
     /// Policy side, blocking. Both halves as [`check_remove`](Self::check_remove) (the destination may be
@@ -1328,11 +1325,13 @@ impl Sandbox {
     /// let tmp = tempfile::tempdir()?;
     /// std::fs::write(tmp.path().join("a.txt"), b"x")?;
     /// let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite)?;
+    /// let checked = sandbox.check_move("a.txt", "b.txt", &RenameOptions::new())?;
+    /// assert!(!checked.case_only());
+    /// assert!(!checked.destination().target_exists());
     /// let error = sandbox
-    ///     .check_move("a.txt", "b.txt", &RenameOptions::new())
+    ///     .check_move("a.txt", "a.txt", &RenameOptions::new())
     ///     .unwrap_err();
-    /// // stub until P1a.2: the call fails closed.
-    /// assert_eq!(error.kind(), SandboxErrorKind::Internal);
+    /// assert_eq!(error.kind(), SandboxErrorKind::SamePath);
     /// # }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -1347,9 +1346,7 @@ impl Sandbox {
         to: &str,
         options: &RenameOptions,
     ) -> Result<CheckedMove, SandboxError> {
-        let _ = (from, to, options);
-        // Fails closed until P1a.2.
-        Err(SandboxError::path(SandboxErrorKind::Internal))
+        self.check_move_impl(from, to, options)
     }
 
     /// Tool side. Deletes a file, a symbolic link (the link only) or an empty folder, below a pinned parent fd

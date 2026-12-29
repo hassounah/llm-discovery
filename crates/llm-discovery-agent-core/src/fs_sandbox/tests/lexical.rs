@@ -2270,9 +2270,8 @@ fn dm44_the_old_wants_keep_their_empty_rest_rule() {
 
 /// SP-L4: a `Target` grant's `dir` is the parent, so the grant guards the parent and its ancestors and never
 /// the target. An empty outside folder deleted under its own once grant is `Ok`, and its parent cannot be
-/// deleted through that grant. It needs `check_remove`, which lands in P1a.2.
+/// deleted through that grant.
 #[test]
-#[ignore = "needs check_remove (P1a.2)"]
 fn sp_l4_a_once_grant_guards_the_parent_and_not_the_target() {
     let fx = Fx::new();
     fs::create_dir(fx.base.join("outside").join("empty")).unwrap();

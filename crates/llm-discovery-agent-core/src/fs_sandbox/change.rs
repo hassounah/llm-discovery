@@ -56,7 +56,6 @@ pub(super) fn contains_protected(path: &[&str], guards: &Guards) -> bool {
 ///
 /// The caller decides the case-only rename (D406, [`case_only`]) **first**: a case-only change that the deny fold
 /// also equates is not `SamePath`. This function never reads the file system, so it does not know.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.2"))]
 pub(super) fn pair_rule(from: &[&str], to: &[&str]) -> Option<SandboxErrorKind> {
     let from: Vec<String> = from.iter().map(|c| deny::deny_fold(c)).collect();
     let to: Vec<String> = to.iter().map(|c| deny::deny_fold(c)).collect();
@@ -74,7 +73,6 @@ pub(super) fn pair_rule(from: &[&str], to: &[&str]) -> Option<SandboxErrorKind> 
 /// one name. Then the volume is case-insensitive, the two names are one directory entry, and a plain rename
 /// cannot replace anything else. An unknown link count (`None`, Windows) counts as "several", so two hard links
 /// are never taken for one entry.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.2"))]
 pub(super) fn case_only<I: PartialEq>(
     from_id: I,
     to_id: I,

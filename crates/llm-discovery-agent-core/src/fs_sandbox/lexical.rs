@@ -33,13 +33,10 @@ pub(super) enum Want {
     /// A regular file, for an atomic write (`write_file`).
     Write,
     /// The name to delete: a file, a link or an empty folder, whose parent is opened (`remove`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
     Remove,
     /// The source of a move (`rename`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
     MoveFrom,
     /// The destination of a move (`rename`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
     MoveTo,
 }
 
@@ -197,6 +194,29 @@ fn refs(components: &[String]) -> Vec<&str> {
     components.iter().map(String::as_str).collect()
 }
 
+/// The reserved names of a write, a delete and a move (CR-5 N2, F4, D411): a temp name (`.<name>.<16 hex>.tmp`,
+/// also without trailing dots and spaces), and for a delete or a move also a `..namedfork` component.
+fn reserved_names(rest: &[String], path: &str, manage: bool) -> Result<(), SandboxError> {
+    if rest
+        .iter()
+        .any(|c| super::is_temp_name(c) || super::is_temp_name(c.trim_end_matches(['.', ' '])))
+    {
+        return Err(SandboxError::rule(
+            SandboxErrorKind::ReservedName,
+            path,
+            super::message::TEMP_NAME_RULE,
+        ));
+    }
+    if manage && rest.iter().any(|c| deny::deny_fold(c) == "..namedfork") {
+        return Err(SandboxError::rule(
+            SandboxErrorKind::ReservedName,
+            path,
+            super::message::NAMEDFORK_RULE,
+        ));
+    }
+    Ok(())
+}
+
 fn denied(path: &str, kind: DenyKind) -> SandboxError {
     SandboxError::input(SandboxErrorKind::Denied(kind), path)
 }
@@ -262,17 +282,27 @@ impl Sandbox {
         let mut current = entry.dir().path().to_path_buf();
         let mut existing_dirs = 0;
         let mut target_exists = false;
+        // What the final lstat of this walk saw: no syscall is added for it (B-M7, dm35).
+        let mut target_kind = None;
         for (index, name) in rest.iter().enumerate() {
             current.push(name);
             match probe::lstat_kind(&current) {
                 Ok(EntryKind::Symlink) => {
                     return Err(SandboxError::input(SandboxErrorKind::Symlink, path));
                 }
-                Ok(EntryKind::Dir) => existing_dirs = index + 1,
+                Ok(EntryKind::Dir) => {
+                    existing_dirs = index + 1;
+                    if index + 1 == rest.len() {
+                        target_kind = Some(EntryKind::Dir);
+                    }
+                }
                 Ok(_) if index + 1 < rest.len() => {
                     return Err(SandboxError::input(SandboxErrorKind::NotADirectory, path));
                 }
-                Ok(_) => target_exists = true,
+                Ok(kind) => {
+                    target_exists = true;
+                    target_kind = Some(kind);
+                }
                 Err(_) => break,
             }
         }
@@ -332,8 +362,7 @@ impl Sandbox {
             lexical: raw.iter().map(|c| fold::fold(c)).collect(),
             canonical_rest: rest[existing_dirs..].to_vec(),
             owner: self.inner.id,
-            // Always `None` until P1a.2.
-            target_kind: None,
+            target_kind,
         })
     }
 
@@ -568,23 +597,8 @@ impl Sandbox {
         // through here. The name is also tried without trailing dots and spaces, which vfat and SMB strip, so
         // `.x.<16 hex>.tmp.` would land on a hidden name too (F4). A delete or a move refuses the same names
         // (D411), and also a `..namedfork` component, on every platform.
-        if (want == Want::Write || want.manages())
-            && rest.iter().any(|c| {
-                super::is_temp_name(c) || super::is_temp_name(c.trim_end_matches(['.', ' ']))
-            })
-        {
-            return Err(SandboxError::rule(
-                SandboxErrorKind::ReservedName,
-                path,
-                super::message::TEMP_NAME_RULE,
-            ));
-        }
-        if want.manages() && rest.iter().any(|c| deny::deny_fold(c) == "..namedfork") {
-            return Err(SandboxError::rule(
-                SandboxErrorKind::ReservedName,
-                path,
-                super::message::NAMEDFORK_RULE,
-            ));
+        if want == Want::Write || want.manages() {
+            reserved_names(&rest, path, want.manages())?;
         }
         let rest = mint(&refs(&full), rest, op, protected, path)?;
         Ok(Front {
@@ -638,6 +652,284 @@ impl Sandbox {
         } else {
             Target::NotAllowed
         }
+    }
+}
+
+/// How the two names of a move relate when they are one path under the deny fold (D406, D407).
+enum Pair {
+    /// The same path: `SamePath`.
+    Same,
+    /// A case-only rename: one directory entry on a case-insensitive volume.
+    CaseOnly,
+    /// Two names that differ only in case on a case-sensitive volume: an ordinary move.
+    Ordinary,
+}
+
+impl Sandbox {
+    /// The policy side of `remove` (D414): the parent is resolved as `check` resolves a dir, and the name is
+    /// lstat'ed and never followed. A missing source below an entry is `NotFound`.
+    pub(super) fn check_remove_impl(&self, path: &str) -> Result<Checked, SandboxError> {
+        let fail = |error: SandboxError| error.with_op(Op::Delete);
+        let checked = self.check_name(path, Want::Remove, false).map_err(fail)?;
+        if checked.entry.is_some() && checked.target_kind.is_none() {
+            return Err(fail(SandboxError::input(SandboxErrorKind::NotFound, path)));
+        }
+        Ok(checked)
+    }
+
+    /// The policy side of `rename`: both halves as [`Self::check_remove_impl`] (the destination may be missing),
+    /// the lexical pair rules (D407), D406 and the state refusals below an entry (PS-H3).
+    pub(super) fn check_move_impl(
+        &self,
+        from: &str,
+        to: &str,
+        options: &super::RenameOptions,
+    ) -> Result<super::CheckedMove, SandboxError> {
+        let on =
+            |side: MoveSide| move |error: SandboxError| error.with_op(Op::Move).with_side(side);
+        let source = self
+            .check_name(from, Want::MoveFrom, false)
+            .map_err(on(MoveSide::From))?;
+        let mut dest = self
+            .check_name(to, Want::MoveTo, options.create_dirs)
+            .map_err(on(MoveSide::To))?;
+        let raw_from = anchored(self, from).map_err(on(MoveSide::From))?;
+        let raw_to = anchored(self, to).map_err(on(MoveSide::To))?;
+        let mut case_only = false;
+        if let Some(kind) = change::pair_rule(&refs(&raw_from), &refs(&raw_to)) {
+            let pair = if kind == SandboxErrorKind::SamePath {
+                Self::pair_of(&raw_from, &raw_to, &source, &dest)
+            } else {
+                Pair::Same
+            };
+            match pair {
+                Pair::Same => return Err(on(MoveSide::To)(SandboxError::input(kind, to))),
+                Pair::CaseOnly => case_only = true,
+                Pair::Ordinary => {}
+            }
+        }
+        if source.entry.is_some() && source.target_kind.is_none() {
+            return Err(on(MoveSide::From)(SandboxError::input(
+                SandboxErrorKind::NotFound,
+                from,
+            )));
+        }
+        if case_only {
+            // One directory entry: the destination is not "existing" (D406).
+            dest.target_exists = false;
+            dest.target_kind = None;
+        } else if dest.entry.is_some()
+            && let Some(kind) = dest.target_kind
+        {
+            let refusal = if !options.overwrite {
+                Some(SandboxErrorKind::AlreadyExists)
+            } else if matches!(kind, EntryKind::Dir | EntryKind::Symlink) {
+                Some(SandboxErrorKind::NotReplaced)
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return Err(on(MoveSide::To)(SandboxError::input(refusal, to)));
+            }
+        }
+        Ok(super::CheckedMove::new(source, dest, case_only))
+    }
+
+    /// D406: decides a pair that is `SamePath` under the deny fold. It is a case-only rename when the names
+    /// differ in case only, sit in one parent, and are one file-system object that is a folder or has one name.
+    fn pair_of(raw_from: &[String], raw_to: &[String], source: &Checked, dest: &Checked) -> Pair {
+        let (Some(from_name), Some(to_name)) = (raw_from.last(), raw_to.last()) else {
+            return Pair::Same;
+        };
+        let one_parent = source.dir.same_identity(&dest.dir)
+            && source.canonical_rest.len() == 1
+            && dest.canonical_rest.len() == 1;
+        let fold_equal = fold::fold(from_name) == fold::fold(to_name);
+        if from_name == to_name || !fold_equal || !one_parent {
+            return Pair::Same;
+        }
+        let from_facts = probe::lstat_facts(&source.dir.path().join(from_name));
+        let to_facts = probe::lstat_facts(&dest.dir.path().join(to_name));
+        match (from_facts, to_facts) {
+            (Ok(a), Ok(b)) if a.id == b.id => {
+                if change::case_only(a.id, b.id, a.kind, a.nlink, fold_equal) {
+                    Pair::CaseOnly
+                } else {
+                    Pair::Same
+                }
+            }
+            _ => Pair::Ordinary,
+        }
+    }
+
+    /// One half of `check_remove` and `check_move` (D414): shape, syntax, the deny set and D408 with no I/O; then
+    /// the parent is resolved (the lstat walk below an entry, a canonicalize outside), the final name is lstat'ed
+    /// without being followed, and the deny set and D408 run again on the canonical form. It reads the state
+    /// but refuses none of it: that is the caller's, and only below an entry (PS-H3).
+    fn check_name(
+        &self,
+        path: &str,
+        want: Want,
+        create_dirs: bool,
+    ) -> Result<Checked, SandboxError> {
+        let op = want.op();
+        let need = Access::ReadWrite;
+        let raw = anchored(self, path)?;
+        let protected = self.protected_set();
+        if let Some(kind) = deny::evaluate(&refs(&raw), op, &protected) {
+            return Err(denied(path, kind));
+        }
+        let guards = self.guards();
+        let contains = || SandboxError::input(SandboxErrorKind::ContainsProtected, path);
+        let Some((name, parent_raw)) = raw.split_last() else {
+            return Err(contains());
+        };
+        if change::contains_protected(&refs(&raw), &guards) {
+            return Err(contains());
+        }
+        let lexical: Vec<String> = raw.iter().map(|c| fold::fold(c)).collect();
+        let found = find_entry(&self.inner.entries, &raw);
+        let (dir, missing, facts, standing, entry, suggestion, shown) = match found {
+            Some((_, len)) if len >= raw.len() => return Err(contains()),
+            Some((entry, len)) => {
+                reserved_names(&raw[len..], path, true)?;
+                let parent_rest = &raw[len..raw.len() - 1];
+                let (dir, existing) = self.walk_parents(entry, parent_rest, path)?;
+                let missing: Vec<String> = parent_rest[existing..].to_vec();
+                let mut canonical: Vec<&str> = dir.components();
+                canonical.extend(missing.iter().map(String::as_str));
+                canonical.push(name);
+                if let Some(kind) = deny::evaluate(&canonical, op, &protected) {
+                    return Err(denied(path, kind));
+                }
+                if change::contains_protected(&canonical, &guards) {
+                    return Err(contains());
+                }
+                let facts = if missing.is_empty() {
+                    probe::lstat_facts(&dir.path().join(name)).ok()
+                } else {
+                    None
+                };
+                let standing = if entry.access().covers(need) {
+                    Standing::Allowed
+                } else {
+                    Standing::NeedsWrite
+                };
+                let shown = raw[len..].join("/");
+                (
+                    dir,
+                    missing,
+                    facts,
+                    standing,
+                    Some(entry.clone()),
+                    None,
+                    shown,
+                )
+            }
+            None => {
+                reserved_names(&raw, path, true)?;
+                let parent = self
+                    .outside(parent_raw, need, op, &protected)
+                    .map_err(|refusal| refusal.into_error(path))?;
+                let mut canon: Vec<String> = parent
+                    .dir
+                    .components()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                canon.extend(parent.canonical_rest.iter().cloned());
+                canon.push(name.clone());
+                let canonical = refs(&canon);
+                if let Some(kind) = deny::evaluate(&canonical, op, &protected) {
+                    return Err(denied(path, kind));
+                }
+                if change::contains_protected(&canonical, &guards) {
+                    return Err(contains());
+                }
+                let facts = if parent.canonical_rest.is_empty() {
+                    probe::lstat_facts(&parent.dir.path().join(name)).ok()
+                } else {
+                    None
+                };
+                let suggestion = find_entry(&self.inner.entries, &canon)
+                    .map(|(_, len)| display::escape_capped(&canon[len..].join("/")));
+                let shown = join_text(&canon);
+                (
+                    parent.dir.clone(),
+                    parent.canonical_rest.clone(),
+                    facts,
+                    Standing::Outside,
+                    None,
+                    suggestion,
+                    shown,
+                )
+            }
+        };
+        let kind = facts.map(|f| f.kind);
+        let created_dirs = if want == Want::MoveTo && create_dirs {
+            missing.len()
+        } else {
+            0
+        };
+        // D414: a source that is not a regular file is never offered an "always" or a dir grant. A destination
+        // is not a source, so it keeps the rule of `check`.
+        let file_ok = want == Want::MoveTo || kind == Some(EntryKind::File);
+        let always_eligible = file_ok
+            && missing.is_empty()
+            && !display::is_elided(&shown)
+            && self.always_eligible(&dir);
+        let mut canonical_rest = missing;
+        canonical_rest.push(name.clone());
+        Ok(Checked {
+            standing,
+            need,
+            entry,
+            always_eligible,
+            dir,
+            display: display::escape_capped(&shown),
+            created_dirs,
+            target_exists: kind.is_some(),
+            suggestion,
+            lexical,
+            canonical_rest,
+            owner: self.inner.id,
+            target_kind: kind,
+        })
+    }
+
+    /// The lstat walk over the parents only, below `entry`: a link is `Symlink` and a file is `NotADirectory`.
+    /// Returns the deepest existing parent, opened and checked to be still inside the entry (L3), and how many
+    /// of `parent_rest` exist.
+    fn walk_parents(
+        &self,
+        entry: &AllowedEntry,
+        parent_rest: &[String],
+        path: &str,
+    ) -> Result<(CanonicalDir, usize), SandboxError> {
+        let mut current = entry.dir().path().to_path_buf();
+        let mut existing = 0;
+        for (index, component) in parent_rest.iter().enumerate() {
+            current.push(component);
+            match probe::lstat_kind(&current) {
+                Ok(EntryKind::Symlink) => {
+                    return Err(SandboxError::input(SandboxErrorKind::Symlink, path));
+                }
+                Ok(EntryKind::Dir) => existing = index + 1,
+                Ok(_) => return Err(SandboxError::input(SandboxErrorKind::NotADirectory, path)),
+                Err(_) => break,
+            }
+        }
+        if existing == 0 {
+            return Ok((entry.dir().clone(), 0));
+        }
+        let mut dir_path = entry.dir().path().to_path_buf();
+        dir_path.extend(&parent_rest[..existing]);
+        let dir = CanonicalDir::open(&dir_path).map_err(|error| error.with_input(path))?;
+        let comps: Vec<String> = dir.components().into_iter().map(str::to_owned).collect();
+        if !is_prefix(&entry.dir().components(), &comps) {
+            return Err(SandboxError::input(SandboxErrorKind::Symlink, path));
+        }
+        Ok((dir, existing))
     }
 }
 
