@@ -321,6 +321,15 @@ fn show_write_note(view: &AskView, inner_width: u16, budget: u16) -> bool {
         && subjects_total(view, usize::from(inner_width).max(1), true) <= usize::from(budget)
 }
 
+/// Whether the write note applies to `view` but was dropped for lack of room, while Turn or Session (which
+/// cover deletes) is offered. The footer then carries a short form of the disclosure.
+#[must_use]
+pub fn write_note_dropped(view: &AskView, inner_width: u16, budget: u16) -> bool {
+    write_notice_applies(view)
+        && !show_write_note(view, inner_width, budget)
+        && (view.offers(Scope::Turn) || view.offers(Scope::Session))
+}
+
 /// The lines of a move that sit directly above the keys (U-M5). `[t]` covers more than the one move, and the
 /// model's own arguments decide the two flags, so they may show when nothing is there (D430).
 fn move_notices(out: &mut Vec<Row>, view: &AskView, width: usize) {

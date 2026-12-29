@@ -13,7 +13,9 @@ use super::keys::{self, Line};
 use super::task::{ChatEnvelope, ChatMsg, SafeText, Stop, Usage};
 use crate::input::TextInput;
 use crate::keymap::Action;
-use crate::ui::approval::{MIN_ROWS, args_fit, budget, confirm_fits, subjects_fit};
+use crate::ui::approval::{
+    MIN_ROWS, args_fit, budget, confirm_fits, subjects_fit, write_note_dropped,
+};
 
 /// The transcript is capped at this many bytes of rendered text.
 pub const TRANSCRIPT_CAP: usize = 1024 * 1024;
@@ -580,6 +582,14 @@ impl ChatState {
     #[must_use]
     pub fn ask_gated(&self) -> bool {
         self.ask.as_ref().is_some_and(|p| self.gated(p))
+    }
+
+    /// Whether the open prompt dropped its write note for lack of room, so the footer says it in short.
+    #[must_use]
+    pub fn ask_note_dropped(&self) -> bool {
+        self.ask
+            .as_ref()
+            .is_some_and(|p| write_note_dropped(&p.view, self.pane.get().0, self.budget()))
     }
 
     /// A key while a prompt is open. `None` means the key is not the prompt's and goes on as usual (chords

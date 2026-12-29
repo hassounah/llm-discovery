@@ -2065,6 +2065,13 @@ mod rows {
         let t0 = small.now;
         let shown = screen(&small, 80, 24);
         assert!(!shown.contains("also let it delete"), "{shown}");
+        // the disclosure moves to the footer, ahead of the keys
+        let footer = shown.lines().last().expect("footer");
+        assert!(footer.starts_with("t/s/a"), "{footer}");
+        snap("approval_write_note_dropped_80x24", &small, 80, 24);
+        // with the note in the box, the footer is unchanged
+        let footer = big.lines().last().expect("footer");
+        assert!(footer.starts_with("o approve"), "{footer}");
         at(&mut small, t0, 2000);
         assert_eq!(press(&mut small, 'o'), Effect::AnswerAsk, "{shown}");
         // only "This call" offered: no note at any size
@@ -2238,7 +2245,10 @@ mod rows {
             snap(&format!("approval_prompt_{w}x{h}_plain"), &app, w, h);
             snap_color(&format!("approval_prompt_{w}x{h}_color"), &app, w, h);
             let last = plain_screen.lines().last().expect("a footer row");
-            assert_eq!(last.trim(), copy::FOOTER_ASK, "{plain_screen}");
+            // at 80x24 the write note is dropped, and the footer carries the disclosure instead
+            let want = copy::footer_ask(usize::from(w), w == 80);
+            assert_eq!(last.trim(), want, "{plain_screen}");
+            assert_eq!(w == 80, want != copy::FOOTER_ASK);
             assert!(!plain_screen.contains("Alt-S reasoning"), "{plain_screen}");
             assert!(!plain_screen.contains(copy::ARMING_TITLE), "{plain_screen}");
         }

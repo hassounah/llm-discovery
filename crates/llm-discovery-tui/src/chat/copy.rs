@@ -39,6 +39,34 @@ pub const FLASH_TOO_TALL: &str =
 pub const FLASH_DENIED_STOP: &str = "denied · x stops the reply";
 /// The footer while a prompt is open.
 pub const FOOTER_ASK: &str = "o approve · n deny · x deny and stop · v details · Alt-H help";
+/// The lead of the footer when the write note was dropped for lack of room: the disclosure stays on screen.
+pub const FOOTER_DELETE_LEAD: &str = "t/s/a also allow deletes here";
+/// The same lead at a narrow width.
+pub const FOOTER_DELETE_LEAD_SHORT: &str = "t/s/a: deletes too";
+
+/// The footer while a prompt is open. When `lead` (the write note was dropped and Turn or Session is offered), it
+/// opens with a short disclosure that deletes are covered too; the lead is first so a narrow row cuts the keys,
+/// never the disclosure.
+#[must_use]
+pub fn footer_ask(width: usize, lead: bool) -> String {
+    if !lead {
+        return FOOTER_ASK.to_owned();
+    }
+    let short = FOOTER_DELETE_LEAD_SHORT;
+    let forms = [
+        format!("{FOOTER_DELETE_LEAD} · {FOOTER_ASK}"),
+        format!("{short} · {FOOTER_ASK}"),
+        format!("{short} · o approve · n deny · x deny and stop · v details"),
+        format!("{short} · o approve · n deny"),
+        format!("{short} · o approve"),
+        short.to_owned(),
+    ];
+    forms
+        .iter()
+        .find(|f| f.chars().count() <= width)
+        .unwrap_or(&forms[5])
+        .clone()
+}
 /// The footer while the cut-arguments gate holds the approve keys, or the prompt is the fallback (G3, UX H1).
 pub const FOOTER_ASK_GATED: &str = "v read details first · n deny · x deny and stop · Alt-H help";
 /// The flash when an approve key is refused because the gate is closed (G3, UX H1).
@@ -127,8 +155,7 @@ pub const KEYS_TAIL: &str = "[n/Esc] Deny  [x] Deny and stop  [v] Details";
 pub const ALWAYS_THIS_SESSION_ONLY: &str =
     "this session only (saved folders cannot be changed this run)";
 /// The Always confirm's last line (D357).
-pub const ALWAYS_ENTRY_LINE: &str =
-    "Like --allow-dir, this lets the model change, move and delete files here without asking, and also covers sub-folders that a session approval would ask about again.";
+pub const ALWAYS_ENTRY_LINE: &str = "Like --allow-dir, this lets the model change, move and delete files here without asking, and also covers sub-folders that a session approval would ask about again.";
 /// The Always confirm's footer.
 pub const ALWAYS_CONFIRM_KEYS: &str = "Press y to confirm, any other key to go back.";
 /// The Always confirm's first line.
@@ -205,10 +232,10 @@ pub const COVERS_SIDE_TO: &str = " (to)";
 /// The warning under a delete.
 pub const NO_TRASH: &str = "Deleted items do not go to the trash.";
 /// The warning above the keys of a move that offers "Rest of this turn".
-pub const TURN_MOVE_COVERS: &str =
-    "Rest of this turn also lets it change and replace files in the covered folders, but not delete them.";
+pub const TURN_MOVE_COVERS: &str = "Rest of this turn also lets it change and replace files in the covered folders, but not delete them.";
 /// The warning above the keys of a write or edit prompt that offers Turn, Session or Always.
-pub const WRITE_SCOPES_DELETE_NOTE: &str = "Turn, session and always also let it delete files here.";
+pub const WRITE_SCOPES_DELETE_NOTE: &str =
+    "Turn, session and always also let it delete files here.";
 /// The warning of a move with `overwrite: true` in its arguments.
 pub const OVERWRITE_WARN: &str =
     "! overwrite is on: if a file is already at \"to\", it is replaced";
@@ -223,8 +250,7 @@ pub const ONLY_ONCE_MOVE_REPLACING: &str = "a move that replaces a file is asked
 /// What the status line says when only the file tools are preloaded (D433).
 pub const TOOLS_ON_FS_ONLY: &str = "on, with file read, write and search. Delete and move load when the model asks, because this model's window is small.";
 /// What read+write means in the legend of the folder list (D437).
-pub const MODE_WRITE_MEANS: &str =
-    "read+write: the model can change, move and delete files here without asking. Deletes skip the trash.";
+pub const MODE_WRITE_MEANS: &str = "read+write: the model can change, move and delete files here without asking. Deletes skip the trash.";
 
 /// The arguments, the reason or a file's text hold characters that draw as nothing (bidi controls, zero-width
 /// or tag characters): they are left out of the drawing, so this is the only sign of them (ID33).
@@ -885,6 +911,22 @@ mod rows {
             line.contains("on by you") && line.contains("on request"),
             "{line}"
         );
+    }
+
+    /// The footer of a prompt whose write note was dropped leads with the disclosure at every width, and is
+    /// unchanged when the note fits.
+    #[test]
+    fn the_ask_footer_leads_with_the_delete_disclosure_when_the_note_dropped() {
+        assert_eq!(footer_ask(100, false), FOOTER_ASK);
+        assert_eq!(footer_ask(38, false), FOOTER_ASK);
+        for width in [18, 30, 38, 60, 80, 100, 160] {
+            let line = footer_ask(width, true);
+            assert!(line.starts_with("t/s/a"), "{width}: {line}");
+            assert!(line.chars().count() <= width, "{width}: {line}");
+        }
+        assert!(footer_ask(160, true).starts_with(FOOTER_DELETE_LEAD));
+        assert!(footer_ask(38, true).starts_with(FOOTER_DELETE_LEAD_SHORT));
+        assert!(footer_ask(80, true).contains("v details"));
     }
 
     /// G3: a pointer to /dirs survives every width that has room for any of its forms (80x24 is the common size).
