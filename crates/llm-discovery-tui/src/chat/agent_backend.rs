@@ -7,17 +7,17 @@
 //! `ApiKey` here and registered with `.redact()`; it is never logged, and this module installs no
 //! tracing subscriber (D31).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use llm_discovery::{DiscoveredModel, Identification, ModelFeature, ProviderId, TlsStatus};
-use llm_discovery_agent::fs_tools::{TOOLKIT, entry_of};
+use llm_discovery_agent::fs_tools::{MANAGE_TOOLKIT, TOOLKIT, entry_of};
 use llm_discovery_agent::{
     Agent, AgentConfig, AgentError, ApiKey, CancelReason, ClientOptions, Grant, GrantScope,
     Message, ModelPool, Notices, Record, RunContext, Seq, Session as AgentSession, SlotOptions,
-    StopHandle, ToolkitConfig, ToolkitName, TurnInput,
+    StopHandle, ToolkitConfig, ToolkitCost, ToolkitName, TurnInput,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -49,6 +49,52 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// The agent type of this pane. Phase B changes it in this one place.
 type ChatAgent = Agent<()>;
 
+/// Which file toolkits a chat preloads (D429, D433).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolSet {
+    /// `fs` and, where the hub offers it, `fs_manage`.
+    Both,
+    /// `fs` alone. `fs_manage` stays catalogued, so the model can load it.
+    FsOnly,
+    /// No file tools: the window cannot hold even `fs` (D292).
+    Off,
+}
+
+/// Picks the [`ToolSet`] from the costs of a probe build that preloaded everything the hub offers (D433).
+///
+/// **What `room` is (BP-M4).** `toolkit_costs` (`agent.rs`, `toolkit/budget.rs`) computes one figure, the window's
+/// effective schema budget less the base tools, the two meta tools and the skill loader, and puts the same
+/// number in every `ToolkitCost`. It is not reduced by the toolkits before it. So the preloaded set fits when the
+/// sum of its `tokens` is at most that one `room`: `Both` when `fs + fs_manage <= room`, `FsOnly` when only
+/// `fs <= room`, `Off` otherwise. An unknown window (`room` is `None`) never turns a toolkit off, as before.
+fn pick_tool_set(costs: &[ToolkitCost]) -> ToolSet {
+    let tokens_of = |name: &str| {
+        costs
+            .iter()
+            .find(|cost| cost.name.as_str() == name)
+            .map_or(0, |cost| cost.tokens)
+    };
+    let room = costs
+        .iter()
+        .find(|cost| cost.name.as_str() == TOOLKIT)
+        .and_then(|cost| cost.room);
+    pick_by_tokens(tokens_of(TOOLKIT), tokens_of(MANAGE_TOOLKIT), room)
+}
+
+/// The rule of [`pick_tool_set`] on its numbers: `manage` is 0 where the hub offers no `fs_manage`.
+fn pick_by_tokens(fs: u64, manage: u64, room: Option<u64>) -> ToolSet {
+    let Some(room) = room else {
+        return ToolSet::Both;
+    };
+    if fs.saturating_add(manage) <= room {
+        ToolSet::Both
+    } else if fs <= room {
+        ToolSet::FsOnly
+    } else {
+        ToolSet::Off
+    }
+}
+
 /// Builds the model for a record. Only tests replace it, to script the server.
 #[cfg(test)]
 type ModelFactory =
@@ -66,6 +112,8 @@ pub struct AgentBackend {
     no_tools_flag: bool,
     /// The models whose window was too small for the file tools' schemas, with that window (D292, U-M9).
     window_off: Arc<Mutex<HashMap<String, u64>>>,
+    /// The models whose window held the `fs` toolkit but not `fs_manage` too, so only `fs` is preloaded (D433).
+    fs_only: Arc<Mutex<HashSet<String>>>,
     /// What `/tools` chose per model, for this process only and never written anywhere (D368). A model is
     /// absent while it follows its card; an entry always differs from what the card reports.
     choices: Arc<Mutex<HashMap<String, Choice>>>,
@@ -135,6 +183,7 @@ impl AgentBackend {
             tools,
             no_tools_flag: false,
             window_off: Arc::default(),
+            fs_only: Arc::default(),
             choices: Arc::default(),
             #[cfg(test)]
             models: None,
@@ -253,8 +302,13 @@ impl AgentBackend {
     }
 
     /// The agent for `model`, with `key` registered so that no text the library writes holds it. With file
-    /// tools, `book` is where its approvals wait. If the model's window cannot hold the tools' schemas, the
-    /// agent is built again without them and the window is kept for the status line (D292).
+    /// tools, `book` is where its approvals wait.
+    ///
+    /// The first build preloads every toolkit the hub offers and is the probe (D433): its costs choose a
+    /// [`ToolSet`]. `Both` keeps it. `FsOnly` builds once more with `fs` alone preloaded, and `Off` builds once
+    /// more without tools and keeps the window for the status line (D292). So a model change costs at most two
+    /// builds. The revoke path (`record == false`) picks by the same rule and records nothing (L4), so a revoke
+    /// never changes the model's tools mid-session.
     fn build_agent(
         &self,
         model: &DiscoveredModel,
@@ -265,55 +319,70 @@ impl AgentBackend {
         let Some(hub) = self.tools_hub_for(model) else {
             return Ok((self.assemble(model, key, None)?, false));
         };
-        let agent = self.assemble(model, key, Some((hub, book)))?;
-        let too_small = agent.toolkit_costs().iter().any(|cost| {
-            cost.name.as_str() == TOOLKIT && cost.room.is_some_and(|r| cost.tokens > r)
-        });
-        if !record {
-            // a throw-away agent (a revoke) does not touch what the status line shows (L4)
-            return Ok((
-                if too_small {
-                    self.assemble(model, key, None)?
-                } else {
-                    agent
-                },
-                !too_small,
-            ));
+        let probe = self.assemble(model, key, Some((hub, book, ToolSet::Both)))?;
+        let set = pick_tool_set(&probe.toolkit_costs());
+        let (agent, on) = match set {
+            ToolSet::Both => (probe, true),
+            ToolSet::FsOnly => (
+                self.assemble(model, key, Some((hub, book, ToolSet::FsOnly)))?,
+                true,
+            ),
+            ToolSet::Off => (self.assemble(model, key, None)?, false),
+        };
+        if record {
+            self.record_tool_set(model, set);
         }
+        Ok((agent, on))
+    }
+
+    /// Keeps what the status line and `/tools` read about `model`'s build: the window it was too small with, or
+    /// that only `fs` was preloaded.
+    fn record_tool_set(&self, model: &DiscoveredModel, set: ToolSet) {
+        let key = Self::window_key(model);
         let mut off = self
             .window_off
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if too_small {
+        let mut fs_only = self.fs_only.lock().unwrap_or_else(PoisonError::into_inner);
+        if set == ToolSet::Off {
             let window = self
                 .context_length
                 .or(model.card.served_context_length)
                 .or(model.card.trained_context_length)
                 .unwrap_or(0);
-            off.insert(Self::window_key(model), window);
-            drop(off);
-            return Ok((self.assemble(model, key, None)?, false));
+            off.insert(key.clone(), window);
+        } else {
+            off.remove(&key);
         }
-        off.remove(&Self::window_key(model));
-        Ok((agent, true))
+        if set == ToolSet::FsOnly {
+            fs_only.insert(key);
+        } else {
+            fs_only.remove(&key);
+        }
     }
 
-    /// One agent: with the file tools when `tools` is given.
+    /// One agent: with the file tools when `tools` is given, preloading what its [`ToolSet`] says.
     fn assemble(
         &self,
         model: &DiscoveredModel,
         key: Option<&str>,
-        tools: Option<(&Arc<ToolsHub>, &Arc<AskBook>)>,
+        tools: Option<(&Arc<ToolsHub>, &Arc<AskBook>, ToolSet)>,
     ) -> Result<ChatAgent, AgentError> {
         let mut builder = Agent::builder(self.pool(model, key)?);
         if let Some(key) = key {
             builder = builder.redact(key);
         }
-        if let Some((hub, book)) = tools {
+        if let Some((hub, book, set)) = tools {
             let mut config = AgentConfig::default();
-            if let Ok(name) = ToolkitName::new(TOOLKIT) {
-                config.toolkits = ToolkitConfig::default().with_preload(vec![name]);
-            }
+            // `fs_manage` is only registered when the hub's access opted in, and a preload of a toolkit that is
+            // not there is a build error, so it is named only then. With `FsOnly` it stays catalogued.
+            let manage = set == ToolSet::Both && hub.access().delete_and_move();
+            let preload: Vec<ToolkitName> = [Some(TOOLKIT), manage.then_some(MANAGE_TOOLKIT)]
+                .into_iter()
+                .flatten()
+                .filter_map(|name| ToolkitName::new(name).ok())
+                .collect();
+            config.toolkits = ToolkitConfig::default().with_preload(preload);
             config.notices = Notices::default()
                 .with_denied_repeat(copy::MODEL_REPEAT)
                 .with_denied_approval_limit(copy::MODEL_LIMIT);
@@ -426,8 +495,7 @@ impl ChatBackend for AgentBackend {
             });
         }
         let folders = hub.live_folders();
-        // delete and move are preloaded wherever they are offered; P4.4 (build_agent) records the small window
-        let manage = true;
+        let manage = !self.fs_only_of(model);
         if Self::reported(model) {
             ToolsState::On { folders, manage }
         } else {
@@ -476,6 +544,14 @@ impl ChatBackend for AgentBackend {
 }
 
 impl AgentBackend {
+    /// Whether the last build for `model` preloaded `fs` alone because its window could not hold `fs_manage` too.
+    fn fs_only_of(&self, model: &DiscoveredModel) -> bool {
+        self.fs_only
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&Self::window_key(model))
+    }
+
     /// The window `model` was found too small with, if it was.
     fn window_of(&self, model: &DiscoveredModel) -> Option<u64> {
         self.window_off
