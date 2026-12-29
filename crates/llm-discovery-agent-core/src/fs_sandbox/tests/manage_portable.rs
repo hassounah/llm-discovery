@@ -2,7 +2,6 @@
 //! portable rows; the rows that need real Windows are in `tests/fs_sandbox/manage_windows.rs`.
 
 use std::fs;
-#[cfg(unix)]
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -10,8 +9,13 @@ use std::sync::atomic::AtomicBool;
 use super::super::canonical::CanonicalDir;
 use super::super::error::{Op, SandboxError, SandboxErrorKind};
 use super::super::permit::Rest;
-use super::super::portable::hooks::Attributes;
-use super::super::{EntryKind, RemoveOptions, RemoveReport, RenameOptions, portable_change};
+#[cfg(unix)]
+use super::super::portable::hooks::BeforeCommit;
+use super::super::portable::hooks::{Attributes, NoHardLinks};
+use super::super::{
+    Access, CommitKind, EntryKind, RemoveOptions, RemoveReport, RenameOptions, RenameReport,
+    Sandbox, portable_change,
+};
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`, what a cloud placeholder has.
 const PLACEHOLDER: u32 = 0x400;
@@ -37,14 +41,238 @@ fn tmp() -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, dir)
 }
 
-/// The portable rename and scan fail closed until P2.2 and P2.3 write their bodies.
+/// The portable scan fails closed until P2.3 writes its body.
 #[test]
-fn p0_the_portable_rename_and_scan_seams_fail_closed() {
-    let rename = portable_change::rename("a", "b", &RenameOptions::new()).unwrap_err();
+fn p0_the_portable_scan_seam_fails_closed() {
     let scan = portable_change::scan_tree(&RenameOptions::new()).unwrap_err();
-    for error in [rename, scan] {
-        assert_eq!(error.kind(), SandboxErrorKind::Internal);
+    assert_eq!(scan.kind(), SandboxErrorKind::Internal);
+}
+
+/// Moves `from` to `to` (`/`-separated names below `dir`) through the front half and the portable body.
+fn rename(
+    dir: &std::path::Path,
+    from: &str,
+    to: &str,
+    options: &RenameOptions,
+) -> Result<RenameReport, SandboxError> {
+    let sandbox = Sandbox::for_dir(dir, Access::ReadWrite).unwrap();
+    let job = sandbox.front_move(from, to)?;
+    portable_change::rename(&job, options)
+}
+
+#[test]
+fn p2_a_file_moves_by_link_and_unlink() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"hello").unwrap();
+    let report = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap();
+    assert_eq!(report.kind, EntryKind::File);
+    assert_eq!(report.commit, CommitKind::LinkUnlink);
+    assert!(!report.both_names_left && report.durable);
+    assert_eq!(
+        (report.replaced, report.case_only, report.link_count),
+        (None, false, None)
+    );
+    assert_eq!(
+        (report.from_display.as_str(), report.to_display.as_str()),
+        ("a.txt", "b.txt")
+    );
+    assert!(!dir.join("a.txt").exists());
+    assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"hello");
+}
+
+/// dm46 (W, and on Linux under `portable`): a volume with no hard links takes "must be missing, then rename".
+#[test]
+fn p2_dm46_a_volume_without_hard_links_takes_the_stat_and_rename_route() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"hello").unwrap();
+    let _no_links = NoHardLinks::on();
+    let report = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap();
+    assert_eq!(report.commit, CommitKind::StatRename);
+    assert!(!dir.join("a.txt").exists());
+    assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"hello");
+
+    // The route still refuses a name that is there.
+    fs::write(dir.join("c.txt"), b"c").unwrap();
+    let error = rename(&dir, "b.txt", "c.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::AlreadyExists);
+    assert_eq!(fs::read(dir.join("c.txt")).unwrap(), b"c");
+}
+
+/// A `hard_link` error that is not "no hard links here" is an error, not a fallback.
+#[test]
+fn p2_another_link_error_is_an_error_and_moves_nothing() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"hello").unwrap();
+    let _failing = NoHardLinks::failing(io::ErrorKind::PermissionDenied);
+    let error = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Io);
+    assert_eq!(error.io_kind(), Some(io::ErrorKind::PermissionDenied));
+    assert!(dir.join("a.txt").exists() && !dir.join("b.txt").exists());
+}
+
+#[test]
+fn p2_an_existing_destination_is_refused_without_overwrite() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"new").unwrap();
+    fs::write(dir.join("b.txt"), b"old").unwrap();
+    let error = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::AlreadyExists);
+    assert!(error.to_string().starts_with("to \"b.txt\": "), "{error}");
+    assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"old");
+    assert!(dir.join("a.txt").exists());
+}
+
+/// dm18 (portable cells): `overwrite` onto a file replaces it; onto a folder, a read-only file or a link it does
+/// not.
+#[test]
+fn p2_overwrite_replaces_a_file_and_refuses_the_rest() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"new").unwrap();
+    fs::write(dir.join("b.txt"), b"old!").unwrap();
+    let on = RenameOptions::new().with_overwrite(true);
+    let report = rename(&dir, "a.txt", "b.txt", &on).unwrap();
+    assert_eq!(
+        (report.replaced, report.commit),
+        (Some(4), CommitKind::Replace)
+    );
+    assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"new");
+    assert!(!dir.join("a.txt").exists());
+
+    // onto a folder
+    fs::write(dir.join("a.txt"), b"x").unwrap();
+    fs::create_dir(dir.join("d")).unwrap();
+    let error = rename(&dir, "a.txt", "d", &on).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::NotReplaced);
+    assert!(dir.join("a.txt").exists() && dir.join("d").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn p2_overwrite_refuses_a_read_only_file_and_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_guard, dir) = tmp();
+    let on = RenameOptions::new().with_overwrite(true);
+    fs::write(dir.join("a.txt"), b"new").unwrap();
+    fs::write(dir.join("ro.txt"), b"old").unwrap();
+    fs::set_permissions(dir.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+    let error = rename(&dir, "a.txt", "ro.txt", &on).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Io);
+    assert_eq!(error.io_kind(), Some(io::ErrorKind::PermissionDenied));
+    assert_eq!(fs::read(dir.join("ro.txt")).unwrap(), b"old");
+    assert!(dir.join("a.txt").exists());
+
+    std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("ln")).unwrap();
+    let error = rename(&dir, "a.txt", "ln", &on).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::NotReplaced);
+    assert!(fs::symlink_metadata(dir.join("ln")).is_ok() && dir.join("a.txt").exists());
+}
+
+/// A link is moved as a link (never followed), by must-be-missing and rename.
+#[cfg(unix)]
+#[test]
+fn p2_a_link_moves_as_a_link() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("t.txt"), b"x").unwrap();
+    std::os::unix::fs::symlink("t.txt", dir.join("ln")).unwrap();
+    let report = rename(&dir, "ln", "ln2", &RenameOptions::new()).unwrap();
+    assert_eq!(
+        (report.kind, report.commit),
+        (EntryKind::Symlink, CommitKind::StatRename)
+    );
+    assert!(fs::symlink_metadata(dir.join("ln")).is_err());
+    assert_eq!(
+        fs::read_link(dir.join("ln2")).unwrap(),
+        std::path::Path::new("t.txt")
+    );
+}
+
+/// SP-H3: a folder source is guarded. Until P2.3 writes the scan it fails closed with `Internal` before any
+/// commit, and nothing moves. P2.3 deletes this row.
+#[test]
+fn p2_folder_move_fails_closed_until_scan() {
+    let (_guard, dir) = tmp();
+    fs::create_dir(dir.join("d")).unwrap();
+    fs::write(dir.join("d/f.txt"), b"x").unwrap();
+    let error = rename(&dir, "d", "e", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Internal);
+    assert!(dir.join("d/f.txt").exists() && !dir.join("e").exists());
+}
+
+#[test]
+fn p2_a_set_stop_flag_stops_before_the_commit() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"x").unwrap();
+    let stop = Arc::new(AtomicBool::new(true));
+    let options = RenameOptions::new().with_stop(Arc::clone(&stop));
+    let error = rename(&dir, "a.txt", "b.txt", &options).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Stopped);
+    assert!(dir.join("a.txt").exists() && !dir.join("b.txt").exists());
+}
+
+#[test]
+fn p2_create_dirs_makes_the_missing_levels_only_when_asked() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"x").unwrap();
+    let error = rename(&dir, "a.txt", "new/deep/a.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::NotFound);
+    assert!(!dir.join("new").exists());
+    let on = RenameOptions::new().with_create_dirs(true);
+    let report = rename(&dir, "a.txt", "new/deep/a.txt", &on).unwrap();
+    assert_eq!(report.created_dirs, 2);
+    assert!(dir.join("new/deep/a.txt").exists());
+}
+
+/// S-L1: a source swapped for another file after the check is not moved as the file that was approved: the new
+/// name is removed again and the result is `Changed`.
+#[cfg(unix)]
+#[test]
+fn p2_a_source_swapped_before_the_link_is_changed() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"seen").unwrap();
+    let swap_dir = dir.clone();
+    let _hook = BeforeCommit::set(move |_| {
+        // Another file takes the name: it exists while the first does, so it has its own identity.
+        fs::write(swap_dir.join("other.txt"), b"swapped").unwrap();
+        fs::rename(swap_dir.join("other.txt"), swap_dir.join("a.txt")).unwrap();
+    });
+    let error = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Changed);
+    assert!(!dir.join("b.txt").exists(), "the new name is removed again");
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"swapped");
+}
+
+/// S-L8: when the old name cannot be removed after the link, both names are left and the move says so.
+#[cfg(unix)]
+#[test]
+fn p2_both_names_are_left_when_the_old_name_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return; // root removes names in a read-only folder
     }
+    let (_guard, dir) = tmp();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::create_dir(dir.join("dst")).unwrap();
+    fs::write(dir.join("src/a.txt"), b"x").unwrap();
+    let sandbox = Sandbox::for_dir(&dir, Access::ReadWrite).unwrap();
+    let job = sandbox.front_move("src/a.txt", "dst/a.txt").unwrap();
+    fs::set_permissions(dir.join("src"), fs::Permissions::from_mode(0o555)).unwrap();
+    let result = portable_change::rename(&job, &RenameOptions::new());
+    fs::set_permissions(dir.join("src"), fs::Permissions::from_mode(0o755)).unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.commit, CommitKind::LinkUnlink);
+    assert!(report.both_names_left && !report.durable);
+    assert!(dir.join("src/a.txt").exists() && dir.join("dst/a.txt").exists());
+}
+
+#[test]
+fn p2_a_missing_source_is_not_found_on_the_from_side() {
+    let (_guard, dir) = tmp();
+    let error = rename(&dir, "nope.txt", "b.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::NotFound);
+    assert!(
+        error.to_string().starts_with("from \"nope.txt\": "),
+        "{error}"
+    );
 }
 
 #[test]

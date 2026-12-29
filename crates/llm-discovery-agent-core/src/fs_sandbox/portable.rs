@@ -169,13 +169,13 @@ pub(super) fn attributes(_meta: &Metadata) -> u32 {
 
 /// The creation time of `meta` (on unix, which only the tests use, the inode number stands in).
 #[cfg(windows)]
-fn creation(meta: &Metadata) -> u64 {
+pub(super) fn creation(meta: &Metadata) -> u64 {
     std::os::windows::fs::MetadataExt::creation_time(meta)
 }
 
 /// The creation time of `meta` (on unix, which only the tests use, the inode number stands in).
 #[cfg(not(windows))]
-fn creation(meta: &Metadata) -> u64 {
+pub(super) fn creation(meta: &Metadata) -> u64 {
     std::os::unix::fs::MetadataExt::ino(meta)
 }
 
@@ -195,7 +195,7 @@ fn last_write(meta: &Metadata) -> i128 {
 }
 
 /// What a file looked like: `(creation, last-write, size)`.
-fn stamp(meta: &Metadata) -> FileStamp {
+pub(super) fn stamp(meta: &Metadata) -> FileStamp {
     FileStamp::from_parts([
         i128::from(creation(meta)),
         last_write(meta),
@@ -607,7 +607,7 @@ fn commit_new(tmp: &Path, target: &Path, expect: Expect) -> Result<(), Fail> {
 }
 
 /// `fs::hard_link`, or a test's refusal of it.
-fn link(tmp: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn link(tmp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(test)]
     if let Some(kind) = hooks::NO_HARD_LINKS.with(std::cell::Cell::get) {
         return Err(io::Error::from(kind));
@@ -1072,7 +1072,7 @@ pub(super) mod hooks {
     }
 
     /// Calls the hook, if one is set.
-    pub(super) fn before_commit(target: &Path) {
+    pub(in super::super) fn before_commit(target: &Path) {
         let hook = BEFORE_COMMIT.with(|slot| slot.borrow().clone());
         if let Some(hook) = hook {
             hook(target);

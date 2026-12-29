@@ -10,15 +10,19 @@
 
 use std::fs::{self, Metadata};
 use std::io;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use super::canonical::{CanonicalDir, counter};
-use super::change;
+use super::canonical::{self, CanonicalDir, counter};
+use super::change::{self, Guards};
 use super::display;
-use super::error::{SandboxError, SandboxErrorKind};
+use super::error::{MoveSide, Op, SandboxError, SandboxErrorKind};
+use super::lexical::MoveJob;
 use super::permit::Rest;
 use super::portable::{self, Fail};
-use super::{EntryKind, Expect, RemoveOptions, RemoveReport, RenameOptions, RenameReport};
+use super::{
+    CommitKind, EntryKind, Expect, RemoveOptions, RemoveReport, RenameOptions, RenameReport,
+};
 
 /// `FILE_ATTRIBUTE_DIRECTORY`: set on a real folder, and on a folder symlink or junction.
 const DIRECTORY: u32 = 0x10;
@@ -143,18 +147,306 @@ fn remove_inner(
     })
 }
 
-/// Renames `from` to `to`. A stub until P2.2.
+/// A failure of the move: the side it is about and what failed, or an error that is already complete.
+enum Failed {
+    On(MoveSide, Fail),
+    Error(SandboxError),
+}
+
+/// The real components of `path`, read back, or `None` when it cannot be read.
+fn real_parts(path: &Path) -> Option<Vec<String>> {
+    let real = fs::canonicalize(path).ok()?;
+    Some(
+        canonical::split_components(real.to_str()?)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// D408 on the real path of a parent plus the name: a move never takes a guarded dir or an ancestor of one,
+/// whatever the spelling that got here. A real path that cannot be read passes, as in `check_real`.
+fn check_guarded(parent: &Path, name: &str, guards: &Guards) -> Result<(), Fail> {
+    #[cfg(all(test, unix))]
+    if super::unix::ancestor_rule_off() {
+        return Ok(());
+    }
+    let Some(parts) = real_parts(parent) else {
+        return Ok(());
+    };
+    let mut full: Vec<&str> = parts.iter().map(String::as_str).collect();
+    full.push(name);
+    if change::contains_protected(&full, guards) {
+        Err(Fail::Kind(SandboxErrorKind::ContainsProtected))
+    } else {
+        Ok(())
+    }
+}
+
+/// What a failed `fs::rename` or `hard_link` is: the kinds of `change::io_kind_map` are refusals of their own,
+/// everything else is an `Io` error.
+fn commit_failed(source: io::Error) -> Fail {
+    match change::io_kind_map(source.kind()) {
+        Some(kind) => Fail::Kind(kind),
+        None => Fail::Io(source),
+    }
+}
+
+/// Renames the source to the destination of `job` (D402 to D409, D422, D439, D442 to D446). The caller has run
+/// the front half of both sides. Everything after the two pins resolves a path again, so this is best effort
+/// (TRD 5.3).
 pub(super) fn rename(
-    from: &str,
-    to: &str,
+    job: &MoveJob<'_>,
     options: &RenameOptions,
 ) -> Result<RenameReport, SandboxError> {
-    let _ = (from, to, options);
-    Err(SandboxError::path(SandboxErrorKind::Internal))
+    counter::bump("rename");
+    rename_inner(job, options).map_err(|failed| match failed {
+        Failed::Error(error) => error,
+        Failed::On(side, fail) => {
+            let input = match side {
+                MoveSide::From => job.from_input,
+                MoveSide::To => job.to_input,
+            };
+            fail.error(Op::Move, input)
+                .with_op(Op::Move)
+                .with_side(side)
+        }
+    })
+}
+
+/// The identity of a name that a move compares: its creation time (the platform has no file index that this
+/// crate may read, S-L3).
+fn identity_of(meta: &Metadata) -> u64 {
+    portable::creation(meta)
+}
+
+#[allow(clippy::too_many_lines)]
+fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameReport, Failed> {
+    let src = |fail: Fail| Failed::On(MoveSide::From, fail);
+    let dst = |fail: Fail| Failed::On(MoveSide::To, fail);
+    let (from_rest, to_rest) = (job.from.rest.components(), job.to.rest.components());
+    // 1. Pin both bases.
+    portable::pin(&job.from.base).map_err(src)?;
+    portable::pin(&job.to.base).map_err(dst)?;
+    // 2. Walk both parents; the destination's missing levels are made only when asked.
+    let (from_parent, from_name, _) =
+        portable::open_parent(job.from.base.path(), from_rest, false, None, Expect::Any)
+            .map_err(src)?;
+    let (to_parent, to_name, created_dirs) = portable::open_parent(
+        job.to.base.path(),
+        to_rest,
+        options.create_dirs,
+        job.to.grant_new_dirs,
+        Expect::Any,
+    )
+    .map_err(dst)?;
+    // 3. Pin each parent by its creation time, read the real path back (deny, `Alias`), then D408 again.
+    let below = |rest: &[String]| rest[..rest.len() - 1].to_vec();
+    let from_handle = portable::dir_handle(
+        from_parent.clone(),
+        below(from_rest),
+        job.from.rest.protected_arc(),
+    )
+    .map_err(src)?;
+    let to_handle = portable::dir_handle(
+        to_parent.clone(),
+        below(to_rest),
+        job.to.rest.protected_arc(),
+    )
+    .map_err(dst)?;
+    portable::check_real(
+        &from_parent,
+        &portable::expected(&job.from.base, &below(from_rest)),
+        Some(from_name),
+        job.from.rest.op(),
+        job.from.rest.protected(),
+    )
+    .map_err(src)?;
+    portable::check_real(
+        &to_parent,
+        &portable::expected(&job.to.base, &below(to_rest)),
+        Some(to_name),
+        job.to.rest.op(),
+        job.to.rest.protected(),
+    )
+    .map_err(dst)?;
+    check_guarded(&from_parent, from_name, &job.guards).map_err(src)?;
+    check_guarded(&to_parent, to_name, &job.guards).map_err(dst)?;
+    // 4. What the two names are: the kind, the case-only decision (D406) and the overwrite checks (D403, D404).
+    let from_path = from_parent.join(from_name);
+    let to_path = to_parent.join(to_name);
+    let from_meta = portable::lstat(&from_path).map_err(src)?;
+    let from_kind = kind_of(&from_meta).map_err(src)?;
+    if from_kind == EntryKind::Other {
+        return Err(src(Fail::Kind(SandboxErrorKind::NotRegular)));
+    }
+    let to_meta = match fs::symlink_metadata(&to_path) {
+        Ok(meta) => Some(meta),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => return Err(dst(Fail::Io(source))),
+    };
+    let mut case_only = false;
+    let mut replaced = None;
+    let mut restamp = None;
+    if let Some(to_meta) = &to_meta {
+        let same = identity_of(&from_meta) == identity_of(to_meta);
+        let one_parent = real_parts(&from_parent).is_some_and(|from| {
+            real_parts(&to_parent).is_some_and(|to| {
+                portable::real_matches(
+                    &from.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &to.iter().map(String::as_str).collect::<Vec<_>>(),
+                    true,
+                )
+            })
+        });
+        if job.fold_equal && same {
+            // Two names of one object under one parent: a case-only rename when the object is a folder (a
+            // file's link count is unknown here, so it counts as several, D406); otherwise `SamePath`.
+            if one_parent
+                && change::case_only(
+                    identity_of(&from_meta),
+                    identity_of(to_meta),
+                    from_kind,
+                    None,
+                    true,
+                )
+            {
+                case_only = true;
+            } else {
+                return Err(dst(Fail::Kind(SandboxErrorKind::SamePath)));
+            }
+        }
+        if !case_only {
+            let to_kind = kind_of(to_meta).map_err(dst)?;
+            if !options.overwrite {
+                return Err(dst(Fail::Kind(SandboxErrorKind::AlreadyExists)));
+            }
+            // A folder or a link at the destination is never replaced, and a folder source never replaces
+            // anything, whatever `overwrite` says.
+            if to_kind != EntryKind::File {
+                return Err(dst(Fail::Kind(SandboxErrorKind::NotReplaced)));
+            }
+            if from_kind == EntryKind::Dir {
+                return Err(dst(Fail::Kind(SandboxErrorKind::AlreadyExists)));
+            }
+            // D439: a read-only file is not replaced.
+            refuse_read_only(to_meta).map_err(dst)?;
+            replaced = Some(to_meta.len());
+            restamp = Some(portable::stamp(to_meta));
+        }
+    }
+    // 5. A folder source: the depth-bounded deny-diff scan (D409). It fails closed until P2.3 (SP-H3).
+    if from_kind == EntryKind::Dir {
+        scan_tree(options).map_err(|mut error| {
+            if error.input.is_none() {
+                error = error
+                    .with_input(job.from_input)
+                    .with_op(Op::Move)
+                    .with_side(MoveSide::From);
+            }
+            Failed::Error(error)
+        })?;
+    }
+    // 6. Both parents are still the folders that were checked, then the stop check right before the commit
+    // (D431). After the commit call the flag is ignored.
+    portable::recheck_dir(&from_handle).map_err(src)?;
+    portable::recheck_dir(&to_handle).map_err(dst)?;
+    if options
+        .stop
+        .as_ref()
+        .is_some_and(|stop| stop.load(Ordering::SeqCst))
+    {
+        return Err(src(Fail::Kind(SandboxErrorKind::Stopped)));
+    }
+    // 7. The commit (D402, D442, D445).
+    let (commit, both_names_left) = if case_only {
+        fs::rename(&from_path, &to_path).map_err(|e| dst(commit_failed(e)))?;
+        (CommitKind::CaseOnly, false)
+    } else if let Some(want) = restamp {
+        // A confirmed overwrite of a regular file: the name must still be the file that was checked (D403).
+        match portable::lstat(&to_path) {
+            Ok(now) if portable::stamp(&now) == want => {}
+            Ok(_) | Err(Fail::Kind(SandboxErrorKind::NotFound)) => {
+                return Err(dst(Fail::Kind(SandboxErrorKind::Changed)));
+            }
+            Err(fail) => return Err(dst(fail)),
+        }
+        fs::rename(&from_path, &to_path).map_err(|e| dst(commit_failed(e)))?;
+        (CommitKind::Replace, false)
+    } else {
+        commit_new_name(&from_path, &to_path, from_kind, identity_of(&from_meta))?
+    };
+    // 8. Windows has no parent sync to confirm; two names left is not durable (D421).
+    let shown = |rest: &[String]| display::escape_capped(&rest.join("/"));
+    Ok(RenameReport {
+        kind: from_kind,
+        replaced,
+        case_only,
+        created_dirs,
+        link_count: None,
+        from_base: job.from.base.clone(),
+        from_display: shown(from_rest),
+        to_base: job.to.base.clone(),
+        to_display: shown(to_rest),
+        commit,
+        both_names_left,
+        durable: portable::WINDOWS_DURABLE && !both_names_left,
+    })
+}
+
+/// The commit of a name that is not there (D402, S-L1, D442): a file is hard-linked and the old name removed, with
+/// a check that the new name is the file that was seen; a folder or a link, and a volume with no hard links, take
+/// "must be missing, then rename". Returns the strategy and whether both names are left.
+fn commit_new_name(
+    from: &Path,
+    to: &Path,
+    kind: EntryKind,
+    seen: u64,
+) -> Result<(CommitKind, bool), Failed> {
+    let src = |fail: Fail| Failed::On(MoveSide::From, fail);
+    let dst = |fail: Fail| Failed::On(MoveSide::To, fail);
+    let stat_rename = || -> Result<(CommitKind, bool), Failed> {
+        match fs::symlink_metadata(to) {
+            Ok(_) => return Err(dst(Fail::Kind(SandboxErrorKind::AlreadyExists))),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(dst(Fail::Io(source))),
+        }
+        fs::rename(from, to).map_err(|e| dst(commit_failed(e)))?;
+        Ok((CommitKind::StatRename, false))
+    };
+    if kind != EntryKind::File {
+        return stat_rename();
+    }
+    #[cfg(test)]
+    portable::hooks::before_commit(from);
+    match portable::link(from, to) {
+        Ok(()) => {
+            // The new name must be the file that was seen (S-L1): a source swapped for a link would be linked
+            // as something else, and its name here is not what was approved.
+            let same = fs::symlink_metadata(to).is_ok_and(|meta| {
+                portable::classify(portable::attributes(&meta), meta.file_type().is_symlink())
+                    .is_none()
+                    && meta.is_file()
+                    && identity_of(&meta) == seen
+            });
+            if !same {
+                let _ = fs::remove_file(to);
+                return Err(src(Fail::Kind(SandboxErrorKind::Changed)));
+            }
+            // The data is committed. Remove the old name, once more if that fails (a sharing violation is
+            // common with a file open in an editor): then the file has both names (S-L8).
+            let left = fs::remove_file(from).is_err() && fs::remove_file(from).is_err();
+            Ok((CommitKind::LinkUnlink, left))
+        }
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            Err(dst(Fail::Kind(SandboxErrorKind::AlreadyExists)))
+        }
+        Err(source) if portable::link_unsupported(&source) => stat_rename(),
+        Err(source) => Err(dst(commit_failed(source))),
+    }
 }
 
 /// The portable deny-diff scan of a folder move. A stub until P2.3.
-#[cfg_attr(not(test), expect(dead_code, reason = "called by P2.2"))]
 pub(super) fn scan_tree(options: &RenameOptions) -> Result<(), SandboxError> {
     let _ = options;
     Err(SandboxError::path(SandboxErrorKind::Internal))
