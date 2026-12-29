@@ -136,7 +136,6 @@ pub(super) fn rename_errno(errno: rustix::io::Errno, ctx: RenameCtx) -> RenameFa
 /// What a delete does after an `unlinkat` errno (D443).
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1b"))]
 pub(super) enum UnlinkFail {
     /// The delete fails with this kind.
     Kind(SandboxErrorKind),
@@ -150,7 +149,6 @@ pub(super) enum UnlinkFail {
 /// `Changed`; when the kind is the same it is `Io(PermissionDenied)`. Anything else is an `Io` error of its own
 /// kind.
 #[cfg(unix)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1b"))]
 pub(super) fn unlink_errno(
     errno: rustix::io::Errno,
     kind_before: EntryKind,

@@ -71,7 +71,7 @@ pub(super) enum Fail {
 
 impl Fail {
     /// The error for the model, echoing `input`.
-    fn error(self, op: Op, input: &str) -> SandboxError {
+    pub(super) fn error(self, op: Op, input: &str) -> SandboxError {
         match self {
             Fail::Kind(kind) => SandboxError::input(kind, input),
             Fail::Io(source) => SandboxError::io(op, input, source),
@@ -652,8 +652,8 @@ pub(super) enum Point {
     BeforeCommit,
     /// In a listing, after the names are read and before the first is stat'ed. The hook gets an empty name.
     AfterNames,
-    /// In `remove`, after the stat and the stop check, right before `unlinkat`. The hook gets the name.
-    #[expect(dead_code, reason = "fired by P1b")]
+    /// In `remove`, after the stat and before the stop check and `unlinkat`, so a hook can swap the name or set
+    /// the stop flag. The hook gets the name.
     BeforeUnlink,
     /// In `rename`, after the scan and the stop check, right before the commit. The hook gets the source's name.
     #[expect(dead_code, reason = "fired by P1c.2")]
@@ -731,7 +731,7 @@ impl Drop for RaceHook {
 
 /// Runs the test hook, if there is one.
 #[cfg(test)]
-fn fire(point: Point, name: &str) {
+pub(super) fn fire(point: Point, name: &str) {
     HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {
             hook(point, name);

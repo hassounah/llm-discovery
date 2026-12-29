@@ -1,12 +1,19 @@
 //! The portable (Windows best-effort) delete and move (0012), written on `std::fs` so that it also runs in the unit
 //! tests on unix. The bodies land in P2; until then every call fails closed with `Internal` (P0.2).
 
+use super::canonical::CanonicalDir;
 use super::error::{SandboxError, SandboxErrorKind};
+use super::permit::Rest;
 use super::{RemoveOptions, RemoveReport, RenameOptions, RenameReport};
 
-/// Deletes a file, a link or an empty folder. A stub until P2.1.
-pub(super) fn remove(path: &str, options: &RemoveOptions) -> Result<RemoveReport, SandboxError> {
-    let _ = (path, options);
+/// Deletes a file, a link or an empty folder: `rest` is the permit below `base`, after the front half. A stub
+/// until P2.1.
+pub(super) fn remove(
+    base: &CanonicalDir,
+    rest: &Rest,
+    options: &RemoveOptions,
+) -> Result<RemoveReport, SandboxError> {
+    let _ = (base, rest, options);
     Err(SandboxError::path(SandboxErrorKind::Internal))
 }
 

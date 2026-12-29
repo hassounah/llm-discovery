@@ -1362,9 +1362,12 @@ impl Sandbox {
     /// let tmp = tempfile::tempdir()?;
     /// std::fs::write(tmp.path().join("old.txt"), b"x")?;
     /// let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite)?;
+    /// let report = sandbox.remove("old.txt", &RemoveOptions::new())?;
+    /// assert_eq!(report.size, 1);
+    /// assert!(!tmp.path().join("old.txt").exists());
+    /// // A name that is not there is `NotFound`.
     /// let error = sandbox.remove("old.txt", &RemoveOptions::new()).unwrap_err();
-    /// // stub until P1b: the call fails closed.
-    /// assert_eq!(error.kind(), SandboxErrorKind::Internal);
+    /// assert_eq!(error.kind(), SandboxErrorKind::NotFound);
     /// # }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -1378,8 +1381,9 @@ impl Sandbox {
         path: &str,
         options: &RemoveOptions,
     ) -> Result<RemoveReport, SandboxError> {
-        // Fails closed until P1b.
-        platform_change::remove(path, options)
+        let front = self.front(path, Want::Remove)?;
+        platform_change::remove(&front.base, &front.rest, options)
+            .map_err(|error| error.with_input(path).with_op(Op::Delete))
     }
 
     /// Tool side. Renames `from` to `to` on two pinned parent fds (D402 to D409). Needs `ReadWrite` on both.
