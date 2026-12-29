@@ -1,20 +1,24 @@
 //! Tests of the portable delete and move (`portable_change.rs`, 0012, P2). They run on every OS, like the other
 //! portable rows; the rows that need real Windows are in `tests/fs_sandbox/manage_windows.rs`.
 
+use std::cell::RefCell;
 use std::fs;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::super::canonical::CanonicalDir;
-use super::super::error::{Op, SandboxError, SandboxErrorKind};
+use super::super::error::{DenyKind, Op, SandboxError, SandboxErrorKind};
 use super::super::permit::Rest;
 #[cfg(unix)]
 use super::super::portable::hooks::BeforeCommit;
-use super::super::portable::hooks::{Attributes, NoHardLinks};
+use super::super::portable::hooks::{Attributes, NoHardLinks, ScanHook, ScanPoint};
+#[cfg(unix)]
+use super::super::unix::ForceNoAncestorRule;
 use super::super::{
-    Access, CommitKind, EntryKind, RemoveOptions, RemoveReport, RenameOptions, RenameReport,
-    Sandbox, portable_change,
+    Access, AllowedEntry, CommitKind, EntryKind, RemoveOptions, RemoveReport, RenameOptions,
+    RenameReport, Sandbox, portable_change,
 };
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`, what a cloud placeholder has.
@@ -39,13 +43,6 @@ fn tmp() -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
     (tmp, dir)
-}
-
-/// The portable scan fails closed until P2.3 writes its body.
-#[test]
-fn p0_the_portable_scan_seam_fails_closed() {
-    let scan = portable_change::scan_tree(&RenameOptions::new()).unwrap_err();
-    assert_eq!(scan.kind(), SandboxErrorKind::Internal);
 }
 
 /// Moves `from` to `to` (`/`-separated names below `dir`) through the front half and the portable body.
@@ -184,18 +181,6 @@ fn p2_a_link_moves_as_a_link() {
         fs::read_link(dir.join("ln2")).unwrap(),
         std::path::Path::new("t.txt")
     );
-}
-
-/// SP-H3: a folder source is guarded. Until P2.3 writes the scan it fails closed with `Internal` before any
-/// commit, and nothing moves. P2.3 deletes this row.
-#[test]
-fn p2_folder_move_fails_closed_until_scan() {
-    let (_guard, dir) = tmp();
-    fs::create_dir(dir.join("d")).unwrap();
-    fs::write(dir.join("d/f.txt"), b"x").unwrap();
-    let error = rename(&dir, "d", "e", &RenameOptions::new()).unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::Internal);
-    assert!(dir.join("d/f.txt").exists() && !dir.join("e").exists());
 }
 
 #[test]
@@ -515,4 +500,373 @@ fn p2_a_base_that_changed_is_root_changed() {
     assert_eq!(error.kind(), SandboxErrorKind::RootChanged);
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&moved, &dir).unwrap();
+}
+
+// The scan of a folder move (P2.3). The rows use the real portable walker on temp dirs, with the ancestor rule
+// off where the move would reach a protected dir from above. Rows that read a name that is not text, or that
+// need the ancestor hook, are unix-only; the others run on Windows too.
+
+/// A base with a `root` (anchor and read+write entry) and a `home`, and a sandbox that protects `dirs`.
+struct Scan {
+    _tmp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    sandbox: Sandbox,
+}
+
+impl Scan {
+    fn new(protect: &[&str]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir(base.join("root")).unwrap();
+        fs::create_dir(base.join("home")).unwrap();
+        let root = base.join("root");
+        let canonical = CanonicalDir::new(&root).unwrap();
+        let mut builder = Sandbox::builder(canonical.clone())
+            .entry(AllowedEntry::new(canonical, Access::ReadWrite))
+            .home(base.join("home"));
+        if protect.is_empty() {
+            builder = builder.no_protected_dirs();
+        }
+        for dir in protect {
+            builder = builder.protect(root.join(dir));
+        }
+        Self {
+            _tmp: tmp,
+            root,
+            sandbox: builder.build().unwrap(),
+        }
+    }
+
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        options: &RenameOptions,
+    ) -> Result<RenameReport, SandboxError> {
+        let job = self.sandbox.front_move(from, to)?;
+        portable_change::rename(&job, options)
+    }
+
+    /// Makes the chain of folders `parts` below the root and returns its path.
+    fn chain(&self, parts: &[&str]) -> std::path::PathBuf {
+        let at = parts.iter().fold(self.root.clone(), |p, n| p.join(n));
+        fs::create_dir_all(&at).unwrap();
+        at
+    }
+}
+
+fn scan_plain() -> RenameOptions {
+    RenameOptions::new()
+}
+
+/// The names that the scan visits, recorded by the scan hook.
+fn visited() -> (Rc<RefCell<Vec<String>>>, ScanHook) {
+    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = Rc::clone(&seen);
+    let hook = ScanHook::set(move |point, name| {
+        if point == ScanPoint::Entry {
+            log.borrow_mut().push(name.to_owned());
+        }
+    });
+    (seen, hook)
+}
+
+#[test]
+fn p2_a_clean_folder_moves_and_the_walk_stops_at_depth_d() {
+    let fx = Scan::new(&[]);
+    let l6 = fx.chain(&["d", "l1", "l2", "l3", "l4", "l5", "l6"]);
+    fs::write(l6.join("deep"), b"x").unwrap();
+    fs::write(fx.root.join("d/top.txt"), b"x").unwrap();
+    let (seen, _hook) = visited();
+    let report = fx.rename("d", "e", &scan_plain()).unwrap();
+    assert_eq!(report.kind, EntryKind::Dir);
+    assert!(
+        seen.borrow().iter().any(|n| n == "l6"),
+        "{:?}",
+        seen.borrow()
+    );
+    assert!(
+        !seen.borrow().iter().any(|n| n == "deep"),
+        "{:?}",
+        seen.borrow()
+    );
+    assert!(fx.root.join("e/l1/l2/l3/l4/l5/l6/deep").exists() && !fx.root.join("d").exists());
+}
+
+/// dm23 (D444): the cap trips on entry `cap + 1`, and entries below depth `D` do not count.
+#[test]
+fn p2_dm23_the_cap_trips_on_entry_cap_plus_one() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["d", "sub"]);
+    fs::write(fx.root.join("d/sub/inner"), b"x").unwrap();
+    fs::write(fx.root.join("d/file"), b"x").unwrap();
+    // A dir, a file in it, and a file: 3 entries, and a fourth below.
+    fs::write(fx.root.join("d/more"), b"x").unwrap();
+    let error = fx
+        .rename("d", "e", &scan_plain().with_max_tree_entries(3))
+        .unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::TreeTooLarge, "{error}");
+    assert!(error.to_string().starts_with("from \"d\": "), "{error}");
+    assert!(fx.root.join("d/file").exists() && !fx.root.join("e").exists());
+    fx.rename("d", "e", &scan_plain().with_max_tree_entries(4))
+        .unwrap();
+
+    // Below depth D (= 6) nothing counts: 6 folders and 2 files above, 3000 files below.
+    let l6 = fx.chain(&["big", "l1", "l2", "l3", "l4", "l5", "l6"]);
+    fs::write(fx.root.join("big/a"), b"x").unwrap();
+    fs::write(fx.root.join("big/b"), b"x").unwrap();
+    for i in 0..3000 {
+        fs::write(l6.join(format!("n{i}")), b"").unwrap();
+    }
+    fx.rename("big", "big2", &scan_plain().with_max_tree_entries(8))
+        .unwrap();
+}
+
+/// dm26: the source swapped for another folder after the walk is `Changed`.
+#[test]
+fn p2_dm26_the_source_swapped_after_the_scan_is_changed() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["d"]);
+    fs::write(fx.root.join("d/f"), b"x").unwrap();
+    let at = fx.root.clone();
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::After {
+            fs::rename(at.join("d"), at.join("gone")).unwrap();
+            fs::create_dir(at.join("d")).unwrap();
+        }
+    });
+    let error = fx.rename("d", "e", &scan_plain()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Changed, "{error}");
+    assert!(error.to_string().starts_with("from \"d\": "), "{error}");
+    assert!(fx.root.join("gone/f").exists() && !fx.root.join("e").exists());
+}
+
+/// dm39: a flag set during the scan is seen at the next folder, and one inside a flat folder every 256 entries.
+#[test]
+fn p2_dm39_the_flag_stops_the_scan() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["d", "a", "inner"]);
+    fs::write(fx.root.join("d/a/file"), b"x").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::Entry {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let options = scan_plain().with_stop(Arc::clone(&stop));
+    let error = fx.rename("d", "e", &options).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Stopped, "{error}");
+    assert!(fx.root.join("d/a/file").exists() && !fx.root.join("e").exists());
+    drop(hook);
+
+    // A flat folder: the poll is at the 256th entry, before it is visited.
+    fx.chain(&["flat"]);
+    for i in 0..600 {
+        fs::write(fx.root.join("flat").join(format!("f{i:03}")), b"").unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (flag, count) = (Arc::clone(&stop), Rc::new(RefCell::new(0usize)));
+    let counter = Rc::clone(&count);
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::Entry {
+            *counter.borrow_mut() += 1;
+            if *counter.borrow() == 10 {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+    let error = fx
+        .rename("flat", "flat2", &scan_plain().with_stop(Arc::clone(&stop)))
+        .unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Stopped);
+    assert_eq!(*count.borrow(), 255);
+}
+
+/// dm39: the flag set at the end of the scan stops the move before the commit.
+#[test]
+fn p2_dm39_the_flag_set_after_the_scan_stops_the_move() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["d"]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::After {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let error = fx
+        .rename("d", "e", &scan_plain().with_stop(Arc::clone(&stop)))
+        .unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Stopped, "{error}");
+    assert!(fx.root.join("d").is_dir() && !fx.root.join("e").exists());
+}
+
+/// dm11: a folder that exposes a secret by leaving its place.
+#[test]
+fn p2_dm11_a_move_that_exposes_a_secret_is_held() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["h", ".config", "gh"]);
+    fs::write(fx.root.join("h/.config/gh/hosts.yml"), b"x").unwrap();
+    let error = fx.rename("h/.config", "h/cfg", &scan_plain()).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        SandboxErrorKind::HoldsDenied(DenyKind::Secret),
+        "{error}"
+    );
+    assert!(fx.root.join("h/.config/gh/hosts.yml").exists());
+}
+
+/// dm12: a folder that becomes auto-run by where it lands is held; a whole repository moves.
+#[test]
+fn p2_dm12_auto_run_is_held_and_a_whole_repository_moves() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["s", "git"]);
+    fs::write(fx.root.join("s/git/config"), b"x").unwrap();
+    fx.chain(&["h"]);
+    let error = fx.rename("s", "h/.config", &scan_plain()).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        SandboxErrorKind::HoldsDenied(DenyKind::AutoRun),
+        "{error}"
+    );
+    assert!(fx.root.join("s/git/config").exists());
+    // A real `.git/hooks` hits `AutoRun` on both sides, so the whole repository moves.
+    fx.chain(&["repo", ".git", "hooks"]);
+    fs::write(fx.root.join("repo/.git/hooks/pre-commit"), b"x").unwrap();
+    fx.chain(&["t"]);
+    fx.rename("repo", "t/repo", &scan_plain()).unwrap();
+    assert!(fx.root.join("t/repo/.git/hooks/pre-commit").exists());
+}
+
+/// dm41: the masked kind is found: `Secret` on both sides hides nothing of the `AutoRun` that only the new side
+/// has.
+#[test]
+fn p2_dm41_the_masked_kind_is_found() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["x", "bin"]);
+    fs::write(fx.root.join("x/bin/credentials"), b"x").unwrap();
+    fx.chain(&["h"]);
+    let error = fx.rename("x", "h/.local", &scan_plain()).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        SandboxErrorKind::HoldsDenied(DenyKind::AutoRun),
+        "{error}"
+    );
+    assert!(fx.root.join("x/bin/credentials").exists() && !fx.root.join("h/.local").exists());
+}
+
+/// A `Final` hit on both sides does not mask a path difference of the same entry.
+#[test]
+fn p2_a_final_hit_on_both_sides_does_not_mask_the_path_difference() {
+    let fx = Scan::new(&[]);
+    fx.chain(&["s", "roaming", "microsoft"]);
+    fs::write(fx.root.join("s/roaming/microsoft/credentials"), b"x").unwrap();
+    let error = fx.rename("s", "appdata", &scan_plain()).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        SandboxErrorKind::HoldsDenied(DenyKind::Secret),
+        "{error}"
+    );
+}
+
+/// SP-H2: a `Seq` window whose last component is at depth `S - 1 = 6` is refused.
+#[test]
+fn p2_boundary_a_seq_match_ending_at_depth_s_minus_1_is_held() {
+    let fx = Scan::new(&[]);
+    let tail = fx.chain(&[
+        "s",
+        "roaming",
+        "microsoft",
+        "windows",
+        "start menu",
+        "programs",
+        "startup",
+    ]);
+    fs::write(tail.join("run.cmd"), b"x").unwrap();
+    let error = fx.rename("s", "appdata", &scan_plain()).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        SandboxErrorKind::HoldsDenied(DenyKind::AutoRun),
+        "{error}"
+    );
+    assert!(tail.join("run.cmd").exists() && !fx.root.join("appdata").exists());
+}
+
+/// SP-L3 (a portable dm10, the plant caught by D409 alone): a protected file planted in the moved folder, moved
+/// onto the protected path with the ancestor rule off, is `Protected`.
+#[cfg(unix)]
+#[test]
+fn p2_dm10_a_move_onto_a_protected_path_is_held_by_the_scan_alone() {
+    let fx = Scan::new(&["cfg/llm-discovery"]);
+    fx.chain(&["x", "llm-discovery"]);
+    fs::write(fx.root.join("x/llm-discovery/allowed-dirs.json"), b"{}").unwrap();
+    // With the ancestor rule on, the front half refuses the move first.
+    let front = fx.sandbox.front_move("x", "cfg").unwrap_err();
+    assert_eq!(front.kind(), SandboxErrorKind::ContainsProtected, "{front}");
+    let _off = ForceNoAncestorRule::on();
+    let error = fx.rename("x", "cfg", &scan_plain()).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        SandboxErrorKind::HoldsDenied(DenyKind::Protected),
+        "{error}"
+    );
+    assert!(fx.root.join("x/llm-discovery/allowed-dirs.json").exists());
+    assert!(!fx.root.join("cfg").exists());
+}
+
+/// SP-H2: a protected dir 7 below the new prefix makes `D = 7`; an entry at exactly depth 7 is held, and the
+/// same shape at depth 8 under an unprotected chain is Ok and never visited.
+#[cfg(unix)]
+#[test]
+fn p2_boundary_depth_exactly_7_is_held_and_depth_8_is_not_visited() {
+    let fx = Scan::new(&["new/c1/c2/c3/c4/c5/c6/c7"]);
+    let c6 = fx.chain(&["s", "c1", "c2", "c3", "c4", "c5", "c6"]);
+    fs::write(c6.join("c7"), b"x").unwrap();
+    let off = ForceNoAncestorRule::on();
+    let error = fx.rename("s", "new", &scan_plain()).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        SandboxErrorKind::HoldsDenied(DenyKind::Protected),
+        "{error}"
+    );
+    assert!(c6.join("c7").exists() && !fx.root.join("new").exists());
+
+    let d7 = fx.chain(&["u", "d1", "d2", "d3", "d4", "d5", "d6", "d7"]);
+    fs::write(d7.join("f"), b"x").unwrap();
+    let (seen, _hook) = visited();
+    fx.rename("u", "new", &scan_plain()).unwrap();
+    drop(off);
+    assert!(
+        seen.borrow().iter().any(|n| n == "d7"),
+        "{:?}",
+        seen.borrow()
+    );
+    assert!(
+        !seen.borrow().iter().any(|n| n == "f"),
+        "{:?}",
+        seen.borrow()
+    );
+}
+
+/// A link is judged by its name and never followed, and a name that is not text, inside `D`, is `NonUtf8`.
+#[cfg(unix)]
+#[test]
+fn p2_a_link_is_not_followed_and_a_name_that_is_not_text_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Scan::new(&[]);
+    fx.chain(&["d"]);
+    fx.chain(&["outside", ".ssh"]);
+    std::os::unix::fs::symlink(fx.root.join("outside"), fx.root.join("d/to_outside")).unwrap();
+    let (seen, hook) = visited();
+    fx.rename("d", "d2", &scan_plain()).unwrap();
+    drop(hook);
+    assert_eq!(*seen.borrow(), ["to_outside"]);
+
+    fx.chain(&["odd"]);
+    let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+    fs::write(fx.root.join("odd").join(bad), b"x").unwrap();
+    let error = fx.rename("odd", "odd2", &scan_plain()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::NonUtf8, "{error}");
+    assert!(fx.root.join("odd").is_dir());
 }

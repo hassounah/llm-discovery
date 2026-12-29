@@ -13,10 +13,6 @@ use super::error::{Op, SandboxErrorKind};
 
 /// What a walker does with an entry after [`visit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) enum Visit {
     /// The entry is within `D` and above it: judge it, then walk into it when it is a folder.
     Descend,
@@ -29,10 +25,6 @@ pub(super) enum Visit {
 /// The fixed inputs of one scan: the old and the new path of the moved folder (the real base plus rest, as
 /// components), the protected set and the depth `D`.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) struct ScanCtx<'a> {
     old_full: &'a [&'a str],
     new_full: &'a [&'a str],
@@ -42,16 +34,8 @@ pub(super) struct ScanCtx<'a> {
 
 /// The operation every scan compares under: a move writes at both ends, so the write-only (`AutoRun`) rules apply
 /// (SP-L7).
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) const SCAN_OP: Op = Op::Move;
 
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 impl<'a> ScanCtx<'a> {
     /// A scan context for moving the folder at `old_full` to `new_full`. `D` is computed here from the two
     /// prefixes (`deny::scan_depth`), at run time, per move.
@@ -82,10 +66,6 @@ impl<'a> ScanCtx<'a> {
 /// the old and the new full path are compared, `path` and `last` apart (`change::deny_diff`): any difference is
 /// `HoldsDenied(kind)` with the strongest kind of the difference. No difference gives `Leaf` at depth `D` and
 /// `Descend` above it.
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) fn visit(
     ctx: &ScanCtx<'_>,
     rel: &[&str],

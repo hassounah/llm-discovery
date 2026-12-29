@@ -462,10 +462,6 @@ const KIND_ORDER: [DenyKind; 4] = [
 
 impl KindSet {
     /// The set with no kind.
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-    )]
     pub(super) const fn empty() -> Self {
         Self(0)
     }
@@ -480,46 +476,26 @@ impl KindSet {
     }
 
     /// Adds `kind`.
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-    )]
     pub(super) fn insert(&mut self, kind: DenyKind) {
         self.0 |= Self::bit(kind);
     }
 
     /// Whether `kind` is in the set.
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-    )]
     pub(super) const fn contains(self, kind: DenyKind) -> bool {
         self.0 & Self::bit(kind) != 0
     }
 
     /// Whether the set holds no kind.
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-    )]
     pub(super) const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
     /// The kinds that are in exactly one of the two sets.
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-    )]
     pub(super) const fn symmetric_difference(self, other: Self) -> Self {
         Self(self.0 ^ other.0)
     }
 
     /// The strongest kind in the set, in `evaluate`'s order: `SystemDir`, `Protected`, `Secret`, `AutoRun`.
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-    )]
     pub(super) fn strongest(self) -> Option<DenyKind> {
         KIND_ORDER.into_iter().find(|k| self.contains(*k))
     }
@@ -530,10 +506,6 @@ impl KindSet {
 /// stay true for everything below the path. `last` holds the kinds from `Matcher::Final` rules, which are about
 /// the last component only and so do not carry to a child.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) struct DenyHits {
     /// Kinds hit by a prefix-form rule.
     pub(super) path: KindSet,
@@ -717,10 +689,6 @@ fn hit_in(
 /// Every deny kind that `full` hits for `op`, not only the strongest (D438). `Matcher::Final` kinds go in
 /// `last`. Everything else goes in `path`: `Root`, `Any`, `Seq`, the [`ProtectedSet`] and `auto_run` prefix forms,
 /// and `/System/Volumes`. `evaluate` is unchanged: its kind is the strongest of the union of the two sets.
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) fn hits(full: &[&str], op: Op, protected: &ProtectedSet) -> DenyHits {
     let folded = folded(full);
     let write = op.is_write();
@@ -752,10 +720,6 @@ pub(super) fn hits(full: &[&str], op: Op, protected: &ProtectedSet) -> DenyHits 
 }
 
 /// The longest `Matcher::Seq` in [`RULES`]: the widest window of components that one rule reads.
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) fn longest_seq() -> usize {
     RULES
         .iter()
@@ -772,10 +736,6 @@ pub(super) fn longest_seq() -> usize {
 /// is a proper prefix of: the set's forms, its `auto_run` forms and `System/Volumes` (length 2, taken on every
 /// platform, which only makes `D` larger and so is safe). `F_new` is the same for `new_prefix`. A direct child of
 /// the moved folder is depth 1. Components are folded here.
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
-)]
 pub(super) fn scan_depth(
     old_prefix: &[&str],
     new_prefix: &[&str],

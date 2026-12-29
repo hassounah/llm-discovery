@@ -1071,6 +1071,45 @@ pub(super) mod hooks {
         ATTRIBUTES.with(Cell::get)
     }
 
+    /// Where in the scan of a folder move a test hook runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) enum ScanPoint {
+        /// Once for every entry the scan visits. The hook gets the entry's name.
+        Entry,
+        /// After the walk, before the identity recheck. The hook gets the source's path.
+        After,
+    }
+
+    type ScanHookFn = Rc<dyn Fn(ScanPoint, &str)>;
+
+    thread_local! {
+        static SCAN_HOOK: RefCell<Option<ScanHookFn>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` at every [`ScanPoint`] of a portable scan on this thread, until it is dropped.
+    pub(in super::super) struct ScanHook;
+
+    impl ScanHook {
+        pub(in super::super) fn set(hook: impl Fn(ScanPoint, &str) + 'static) -> Self {
+            SCAN_HOOK.with(|slot| *slot.borrow_mut() = Some(Rc::new(hook)));
+            ScanHook
+        }
+    }
+
+    impl Drop for ScanHook {
+        fn drop(&mut self) {
+            SCAN_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Calls the scan hook, if one is set.
+    pub(in super::super) fn scan_point(point: ScanPoint, name: &str) {
+        let hook = SCAN_HOOK.with(|slot| slot.borrow().clone());
+        if let Some(hook) = hook {
+            hook(point, name);
+        }
+    }
+
     /// Calls the hook, if one is set.
     pub(in super::super) fn before_commit(target: &Path) {
         let hook = BEFORE_COMMIT.with(|slot| slot.borrow().clone());

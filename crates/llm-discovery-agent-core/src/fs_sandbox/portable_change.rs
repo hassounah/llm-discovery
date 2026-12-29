@@ -15,13 +15,16 @@ use std::sync::atomic::Ordering;
 
 use super::canonical::{self, CanonicalDir, counter};
 use super::change::{self, Guards};
+use super::deny::ProtectedSet;
 use super::display;
 use super::error::{MoveSide, Op, SandboxError, SandboxErrorKind};
 use super::lexical::MoveJob;
 use super::permit::Rest;
 use super::portable::{self, Fail};
+use super::scan_core::{ScanCtx, Visit, visit};
 use super::{
-    CommitKind, EntryKind, Expect, RemoveOptions, RemoveReport, RenameOptions, RenameReport,
+    CommitKind, EntryKind, Expect, MAX_MOVE_TREE_ENTRIES, RemoveOptions, RemoveReport,
+    RenameOptions, RenameReport,
 };
 
 /// `FILE_ATTRIBUTE_DIRECTORY`: set on a real folder, and on a folder symlink or junction.
@@ -335,17 +338,24 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
             restamp = Some(portable::stamp(to_meta));
         }
     }
-    // 5. A folder source: the depth-bounded deny-diff scan (D409). It fails closed until P2.3 (SP-H3).
+    // 5. A folder source: the depth-bounded deny-diff scan (D409).
     if from_kind == EntryKind::Dir {
-        scan_tree(options).map_err(|mut error| {
-            if error.input.is_none() {
-                error = error
-                    .with_input(job.from_input)
-                    .with_op(Op::Move)
-                    .with_side(MoveSide::From);
-            }
-            Failed::Error(error)
-        })?;
+        let prefix = |base: &CanonicalDir, rest: &[String]| -> Vec<String> {
+            base.components()
+                .into_iter()
+                .map(str::to_owned)
+                .chain(rest.iter().cloned())
+                .collect()
+        };
+        let scan = ScanJob {
+            path: &from_path,
+            seen: identity_of(&from_meta),
+            input: job.from_input,
+            old_prefix: prefix(&job.from.base, from_rest),
+            new_prefix: prefix(&job.to.base, to_rest),
+            protected: job.from.rest.protected(),
+        };
+        scan_tree(&scan, options).map_err(Failed::Error)?;
     }
     // 6. Both parents are still the folders that were checked, then the stop check right before the commit
     // (D431). After the commit call the flag is ignored.
@@ -446,8 +456,157 @@ fn commit_new_name(
     }
 }
 
-/// The portable deny-diff scan of a folder move. A stub until P2.3.
-pub(super) fn scan_tree(options: &RenameOptions) -> Result<(), SandboxError> {
-    let _ = options;
-    Err(SandboxError::path(SandboxErrorKind::Internal))
+/// The stop flag is polled every this many entries, besides once per directory (D431).
+const POLL_EVERY: usize = 256;
+
+/// What the portable scan needs of a folder move.
+#[derive(Debug)]
+pub(super) struct ScanJob<'a> {
+    /// The source folder, below its checked parent.
+    pub(super) path: &'a Path,
+    /// The identity (creation time) the source had when `rename` looked at it.
+    pub(super) seen: u64,
+    /// The model's text of the source, for the errors.
+    pub(super) input: &'a str,
+    /// The components of the folder's real path: the base plus the source's rest.
+    pub(super) old_prefix: Vec<String>,
+    /// The components of the folder's new path: the destination's base plus its rest.
+    pub(super) new_prefix: Vec<String>,
+    /// The protected dirs of the sandbox.
+    pub(super) protected: &'a ProtectedSet,
+}
+
+/// The state of one walk.
+struct Walk<'a> {
+    ctx: ScanCtx<'a>,
+    options: &'a RenameOptions,
+    cap: usize,
+    visited: usize,
+    rel: Vec<String>,
+}
+
+impl Walk<'_> {
+    /// `Stopped` when the flag is set.
+    fn poll(&self) -> Result<(), Fail> {
+        if self
+            .options
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::SeqCst))
+        {
+            Err(Fail::Kind(SandboxErrorKind::Stopped))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Judges and walks the entries of the folder `path`, whose identity must still be `created`. Its own depth
+    /// is `self.rel.len()`.
+    fn dir(&mut self, path: &Path, created: u64) -> Result<(), Fail> {
+        self.poll()?;
+        let meta = portable::lstat(path).map_err(|_| Fail::Kind(SandboxErrorKind::Changed))?;
+        if !is_plain_dir(&meta) || identity_of(&meta) != created {
+            return Err(Fail::Kind(SandboxErrorKind::Changed));
+        }
+        // At most as many names as the cap still allows, and one more to trip it.
+        let room = self.cap.saturating_sub(self.visited).saturating_add(1);
+        let mut names = Vec::new();
+        for item in fs::read_dir(path)? {
+            if names.len() >= room {
+                break;
+            }
+            names.push(item?.file_name());
+        }
+        names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
+        for os_name in names {
+            self.visited += 1;
+            if self.visited > self.cap {
+                return Err(Fail::Kind(SandboxErrorKind::TreeTooLarge));
+            }
+            if self.visited.is_multiple_of(POLL_EVERY) {
+                self.poll()?;
+            }
+            #[cfg(test)]
+            portable::hooks::scan_point(
+                portable::hooks::ScanPoint::Entry,
+                &os_name.to_string_lossy(),
+            );
+            // Inside `D` a name must be text: a deny rule cannot be applied to anything else (D409 step 3).
+            let Some(name) = os_name.to_str().map(str::to_owned) else {
+                return Err(Fail::Kind(SandboxErrorKind::NonUtf8));
+            };
+            let child = path.join(&os_name);
+            let meta = match fs::symlink_metadata(&child) {
+                Ok(meta) => meta,
+                // Gone since it was listed: nothing there to move.
+                Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(Fail::Io(source)),
+            };
+            self.rel.push(name);
+            let result = self.entry(&child, &meta);
+            self.rel.pop();
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Judges the entry `self.rel` and walks into it when it is a folder above `D`. A link, a junction, a mount
+    /// point and any other reparse point are judged by name and never followed.
+    fn entry(&mut self, child: &Path, meta: &Metadata) -> Result<(), Fail> {
+        let parts: Vec<&str> = self.rel.iter().map(String::as_str).collect();
+        let step = visit(&self.ctx, &parts, parts.len()).map_err(Fail::Kind)?;
+        if step == Visit::Descend && is_plain_dir(meta) {
+            return self.dir(child, identity_of(meta));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `meta` is a real folder: not a link, a junction or another reparse point (so a volume mount point is a
+/// leaf: it is never followed, and it moves as the reparse point it is).
+fn is_plain_dir(meta: &Metadata) -> bool {
+    meta.is_dir()
+        && portable::classify(attributes_of(meta), meta.file_type().is_symlink()).is_none()
+}
+
+/// Walks the source folder to the bounded depth and compares the deny verdicts of the old and the new path of
+/// every entry (D409), through the same `scan_core::visit` as the unix walker. An error names the source side of
+/// the move.
+///
+/// **Mounts (D145, R14).** A volume mounted in a folder is a reparse point, which this walk never follows, so
+/// `MountBoundary` does not apply here: a rename of the folder moves the mount point as the reparse point it is,
+/// and the volume stays where it was.
+pub(super) fn scan_tree(job: &ScanJob<'_>, options: &RenameOptions) -> Result<(), SandboxError> {
+    walk(job, options).map_err(|fail| {
+        fail.error(Op::Move, job.input)
+            .with_op(Op::Move)
+            .with_side(MoveSide::From)
+    })
+}
+
+fn walk(job: &ScanJob<'_>, options: &RenameOptions) -> Result<(), Fail> {
+    let old: Vec<&str> = job.old_prefix.iter().map(String::as_str).collect();
+    let new: Vec<&str> = job.new_prefix.iter().map(String::as_str).collect();
+    let mut state = Walk {
+        ctx: ScanCtx::new(&old, &new, job.protected),
+        options,
+        cap: options.max_tree_entries.unwrap_or(MAX_MOVE_TREE_ENTRIES),
+        visited: 0,
+        rel: Vec::new(),
+    };
+    state.dir(job.path, job.seen)?;
+    #[cfg(test)]
+    portable::hooks::scan_point(
+        portable::hooks::ScanPoint::After,
+        &job.path.to_string_lossy(),
+    );
+    // The name must still be the folder that was walked.
+    match fs::symlink_metadata(job.path) {
+        Ok(now) if is_plain_dir(&now) && identity_of(&now) == job.seen => Ok(()),
+        Ok(_) => Err(Fail::Kind(SandboxErrorKind::Changed)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            Err(Fail::Kind(SandboxErrorKind::Changed))
+        }
+        Err(source) => Err(Fail::Io(source)),
+    }
 }
