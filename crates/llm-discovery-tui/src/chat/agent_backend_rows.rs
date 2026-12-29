@@ -2194,7 +2194,23 @@ async fn td07_the_model_cannot_delete_move_or_plant_the_allow_file_behind_a_syml
     let backend = backend_over(&mock, Some(&hub));
     let mut conversation = backend.open(&tools_record(), None);
     let once = [AskAnswer::Scope(Scope::Once); 3];
-    turn(&mut conversation, "go", &once).await;
+    let events = turn(&mut conversation, "go", &once).await;
+    // each call is refused by the sandbox's own-settings rule with no ask: not a success, and not an unknown tool
+    assert!(asks(&events).is_empty(), "{events:?}");
+    let shown = outcomes(&events);
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    for (outcome, side) in shown.iter().zip(["", "from \"", "to \""]) {
+        match outcome {
+            RawToolOutcome::Blocked(text) => {
+                assert!(
+                    text.contains(side)
+                        && text.contains("this app's own settings are never accessible"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected a refusal by the sandbox, got {other:?}"),
+        }
+    }
     assert_eq!(
         fs::read_to_string(real.join("allowed-dirs.json")).unwrap(),
         "ORIGINAL"
