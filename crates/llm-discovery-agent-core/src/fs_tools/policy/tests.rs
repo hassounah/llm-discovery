@@ -172,10 +172,11 @@ mod rows {
             "write_file",
             "edit_file",
         ] {
-            assert!(FsTool::of(name).is_some(), "{name}");
+            assert!(FsTool::of(name, false).is_some(), "{name}");
+            assert!(FsTool::of(name, true).is_some(), "{name}");
         }
-        assert!(FsTool::of("grep_files").is_none());
-        assert!(FsTool::of("load_toolkit").is_none());
+        assert!(FsTool::of("grep_files", true).is_none());
+        assert!(FsTool::of("load_toolkit", true).is_none());
     }
 
     #[test]

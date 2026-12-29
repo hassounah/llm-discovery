@@ -22,15 +22,11 @@ pub(super) const NOT_READY: &str = "refused: move_file is not available yet";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Args {
-    #[expect(dead_code, reason = "read by P3.2")]
     pub(super) from: String,
-    #[expect(dead_code, reason = "read by P3.2")]
     pub(super) to: String,
     #[serde(default)]
-    #[expect(dead_code, reason = "read by P3.2")]
     pub(super) overwrite: bool,
     #[serde(default)]
-    #[expect(dead_code, reason = "read by P3.2")]
     pub(super) create_dirs: bool,
 }
 

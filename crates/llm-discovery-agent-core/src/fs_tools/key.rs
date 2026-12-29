@@ -955,7 +955,7 @@ pub(super) enum Side {
 }
 
 /// The folders of the `fs/dir` grants that are live now, for D441.
-fn live_guarded(live: &GrantsView) -> Vec<CanonicalDir> {
+pub(super) fn live_guarded(live: &GrantsView) -> Vec<CanonicalDir> {
     live.iter()
         .filter_map(grant_dir_path)
         .filter_map(|path| CanonicalDir::new(&path).ok())

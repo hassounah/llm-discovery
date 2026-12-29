@@ -21,7 +21,6 @@ pub(super) const NOT_READY: &str = "refused: delete_file is not available yet";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Args {
-    #[expect(dead_code, reason = "read by P3.2")]
     pub(super) path: String,
 }
 
