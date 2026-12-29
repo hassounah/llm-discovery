@@ -660,11 +660,9 @@ pub(super) enum Point {
     BeforeRename,
     /// In `rename` of a folder, after the scan walked the subtree, before the identity recheck. The hook gets
     /// the source's name.
-    #[expect(dead_code, reason = "fired by P1d")]
     AfterScan,
     /// In the scan, once for every entry it visits (for the rows that act after N entries). The hook gets the
     /// entry's name.
-    #[expect(dead_code, reason = "fired by P1d")]
     ScanEntry,
 }
 

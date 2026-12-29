@@ -378,8 +378,7 @@ enum Failed {
 }
 
 /// Renames the source to the destination of `job` on two pinned parent fds (D401 to D409, D442 to D446). The
-/// caller has run the front half of both sides. A folder source is scanned first (D409); the scan is a stub that
-/// fails closed until P1d.
+/// caller has run the front half of both sides. A folder source is scanned first (D409, `unix_scan`).
 pub(super) fn rename(
     job: &MoveJob<'_>,
     options: &RenameOptions,
@@ -587,7 +586,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
             restamp = Some(unix::stamp(to_stat));
         }
     }
-    // 6. A folder source: the depth-bounded deny-diff scan (D409). It fails closed until P1d.
+    // 6. A folder source: the depth-bounded deny-diff scan (D409).
     if from_kind == EntryKind::Dir {
         let prefix = |base: &CanonicalDir, rest: &[String]| -> Vec<String> {
             base.components()
@@ -599,6 +598,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
         let scan = ScanJob {
             parent: from_parent.as_fd(),
             name: from_name,
+            input: job.from_input,
             old_prefix: prefix(&job.from.base, from_rest),
             new_prefix: prefix(&job.to.base, to_rest),
             protected: job.from.rest.protected(),

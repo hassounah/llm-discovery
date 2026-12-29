@@ -45,17 +45,6 @@ fn dm01_a_file_moves_and_reports_both_sides() {
     assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"x");
 }
 
-/// p1c_folder_move_fails_closed_until_scan: a folder source is `Internal` and nothing moves (P1d removes it).
-#[test]
-fn p1c_folder_move_fails_closed_until_scan() {
-    let fx = Fx::new();
-    let root = fx.base.join("root");
-    fs::create_dir(root.join("d")).unwrap();
-    let error = rw(&fx).rename("d", "e", &plain()).unwrap_err();
-    assert_eq!(error.kind(), K::Internal, "{error}");
-    assert!(root.join("d").is_dir() && !root.join("e").exists());
-}
-
 /// D403: an existing destination is `AlreadyExists` naming `to`, unless `overwrite`, which replaces a file.
 #[test]
 fn d403_overwrite_replaces_a_file_and_reports_the_old_size() {
@@ -231,15 +220,17 @@ fn dm45_a_source_swapped_to_a_link_is_changed() {
     assert!(!root.join("b").exists());
 }
 
-/// dm10: with the ancestor rules off, a folder into its own subtree gets as far as the scan, which fails closed.
+/// dm10: with the ancestor rules off, a folder into its own subtree gets past the scan (the verdicts of both
+/// paths are equal) and fails at the commit, where the kernel's `EINVAL` is `IntoItself` (D434); nothing moves.
 #[test]
-fn dm10_the_ancestor_rule_off_reaches_the_scan() {
+fn dm10_the_ancestor_rule_off_reaches_the_commit() {
     let fx = Fx::new();
     let root = fx.base.join("root");
     fs::create_dir_all(root.join("d/sub")).unwrap();
     let off = ForceNoAncestorRule::on();
     let error = rw(&fx).rename("d", "d/sub/e", &plain()).unwrap_err();
-    assert_eq!(error.kind(), K::Internal, "{error}");
+    assert_eq!(error.kind(), K::IntoItself, "{error}");
+    assert!(root.join("d/sub").is_dir() && !root.join("d/sub/e").exists());
     drop(off);
     let error = rw(&fx).rename("d", "d/sub/e", &plain()).unwrap_err();
     assert_eq!(error.kind(), K::IntoItself, "{error}");

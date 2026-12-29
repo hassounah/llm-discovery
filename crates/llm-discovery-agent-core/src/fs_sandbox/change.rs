@@ -191,7 +191,10 @@ pub(super) fn io_kind_map(kind: io::ErrorKind) -> Option<SandboxErrorKind> {
 /// The comparator of the folder-move scan (D409, D438): the strongest kind among those that the old and the new
 /// path do not both hit, in `evaluate`'s order, or `None` when the verdicts are equal. `path` and `last` are
 /// compared apart, so a `Final` hit that is on both sides cannot hide a prefix-form difference.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.4 commit 3"))]
+#[cfg_attr(
+    not(any(test, unix)),
+    expect(dead_code, reason = "wired by P2.3 (the portable scan)")
+)]
 pub(super) fn deny_diff(old: DenyHits, new: DenyHits) -> Option<DenyKind> {
     let mut diff = KindSet::empty();
     for set in [
