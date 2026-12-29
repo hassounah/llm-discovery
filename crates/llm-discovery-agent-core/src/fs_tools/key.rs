@@ -842,6 +842,17 @@ fn unbound_once(access: &FsAccess, base: &Sandbox, grant: &Grant, checked: &Chec
         && !label_bound(grant, checked)
 }
 
+/// Whether `grant` is a Once answer of `move_file` that does not belong to this side of the move. A Once grant
+/// is keyed by a folder only, so after the approval a parent link retargeted into the other side's folder would
+/// let that side's grant cover this one. The ask's subject label is the side's own path, so it must be exactly the
+/// path this side resolves to now, failing closed on a cut label as [`label_bound`] does (D419).
+fn side_unbound(side: Side, grant: &Grant, checked: &Checked) -> bool {
+    side != Side::Remove
+        && grant.scope() == GrantScope::Once
+        && grant.tool() == MOVE_TOOL
+        && !label_bound(grant, checked)
+}
+
 /// The subject action of an access need.
 pub(super) fn action_of(need: Access) -> SubjectAction {
     match need {
@@ -953,12 +964,24 @@ pub(super) enum Side {
     MoveTo,
 }
 
-/// The folders of the `fs/dir` grants that are live now, for D441.
-pub(super) fn live_guarded(live: &GrantsView) -> Vec<CanonicalDir> {
-    live.iter()
-        .filter_map(grant_dir_path)
-        .filter_map(|path| CanonicalDir::new(&path).ok())
-        .collect()
+/// The folders of the `fs/dir` grants that are live now, for D441. It reads no file system, so it may run on an
+/// async task; [`guard_live`] resolves them. `None` when a live `fs/dir` grant has a value that does not decode:
+/// the folder it stands for is unknown, so nothing is guarded for certain and the call must be refused.
+pub(super) fn live_guard_paths(live: &GrantsView) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for grant in live.iter() {
+        if grant.key().owner() == KEY_OWNER && grant.key().kind() == KEY_DIR {
+            paths.push(decode_value(grant.key().value())?);
+        }
+    }
+    Some(paths)
+}
+
+/// `sandbox` also guarding (D441, D408) the folders of `paths`, each by its lexical form and its resolved form,
+/// so a folder that was removed or cannot be read still guards its ancestors and itself. It reads the file
+/// system: call it on a blocking task. `None` when a path is not text (the caller refuses the call).
+pub(super) fn guard_live(sandbox: Sandbox, paths: &[PathBuf]) -> Option<Sandbox> {
+    sandbox.with_guarded_paths(paths)
 }
 
 /// [`sandbox_with`] for a delete or a move: the sandbox that one call runs on, with a grant for each of its paths
@@ -995,7 +1018,8 @@ pub(super) fn sandbox_with_paths(
     }
     let mut base = access.sandbox();
     if let Some(view) = live {
-        base = base.with_guarded(live_guarded(view));
+        let paths = live_guard_paths(view).ok_or_else(|| ToolError::failed(REFUSED))?;
+        base = guard_live(base, &paths).ok_or_else(|| ToolError::failed(REFUSED))?;
     }
     let own: Vec<&Grant> = admission
         .grants
@@ -1053,6 +1077,7 @@ pub(super) fn sandbox_with_paths(
                 .iter()
                 .copied()
                 .filter(|grant| !unbound_once(access, &base, grant, &checked))
+                .filter(|grant| !side_unbound(side, grant, &checked))
         };
         let Some(found) = find_cover(&base, usable(), &dir, SubjectAction::Write, wide_ok) else {
             let wide_exists =

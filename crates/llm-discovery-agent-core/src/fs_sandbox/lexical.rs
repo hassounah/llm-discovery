@@ -564,6 +564,7 @@ impl Sandbox {
             .chain(std::iter::once(&self.inner.anchor))
             .map(|dir| dir.components().into_iter().map(str::to_owned).collect())
             .collect();
+        forms.extend(self.inner.guarded_forms.iter().cloned());
         for protected in self.inner.protected.iter() {
             forms.push(protected.lexical.clone());
             forms.push(protected.canonical.clone());

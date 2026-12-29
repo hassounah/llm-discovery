@@ -198,6 +198,7 @@ fn skeleton() -> (tempfile::TempDir, Sandbox) {
         protected_set: Arc::default(),
         home: None,
         guarded: Arc::from(Vec::new()),
+        guarded_forms: Arc::from(Vec::new()),
     };
     (
         dir,

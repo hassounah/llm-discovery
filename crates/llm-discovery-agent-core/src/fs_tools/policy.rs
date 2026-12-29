@@ -7,7 +7,7 @@ use llm_discovery_client::{ToolCall, ToolSpec};
 use super::access::{FsAccess, STORE_UNPROTECTED};
 use super::key::{
     MANAGE_TOOLKIT, MOVE_TOOL, TOOLKIT, acceptable, action_of, anchor_ask_applies, dir_components,
-    dir_key, find_cover, is_invisible, live_guarded, wide_cover_ok,
+    dir_key, find_cover, guard_live, is_invisible, live_guard_paths, wide_cover_ok,
 };
 use super::manage::{AskLocation, ManageAskCase, summary};
 use super::{delete, edit, find, list, move_file, read, search_text, write};
@@ -23,6 +23,8 @@ use crate::toolkit::ToolkitInfo;
 
 /// The verdict of a check that did not finish in time (S-M7, D251). A fixed, model-safe text.
 const TIMED_OUT: &str = "the path could not be checked in time";
+/// The verdict of a delete or a move when a folder that an approval stands for cannot be told (D441).
+const REFUSED_GUARD: &str = "refused: the approved folders could not be checked";
 /// The longest part of the model's own path that a refusal repeats.
 const ECHO_CHARS: usize = 200;
 
@@ -312,10 +314,15 @@ impl<P> AllowListPolicy<P> {
         cx: &TurnContext<C>,
     ) -> Result<Result<Sides, SandboxError>, Verdict> {
         let access = self.access.clone();
-        let sandbox = access.sandbox().with_guarded(live_guarded(&cx.grants()));
+        // An undecodable live folder means nothing is guarded for certain: refuse. The paths are only decoded
+        // here; the file system is read on the blocking task, inside the race with the timeout.
+        let Some(guarded) = live_guard_paths(&cx.grants()) else {
+            return Err(Verdict::deny(REFUSED_GUARD));
+        };
         let work = tokio::task::spawn_blocking(move || {
             access.stall_check_hook();
-            match manage {
+            let sandbox = guard_live(access.sandbox(), &guarded)?;
+            Some(match manage {
                 Manage::Delete { path } => sandbox.check_remove(&path).map(|checked| Sides {
                     list: vec![Side {
                         named: named(None, &path),
@@ -346,9 +353,12 @@ impl<P> AllowListPolicy<P> {
                         ],
                     })
                 }
-            }
+            })
         });
-        self.raced(work, cx).await
+        match self.raced(work, cx).await? {
+            Some(checked) => Ok(checked),
+            None => Err(Verdict::deny(REFUSED_GUARD)),
+        }
     }
 
     /// The verdict for a `delete_file` or `move_file` call (§6.1, D415-D418, D430, D440).

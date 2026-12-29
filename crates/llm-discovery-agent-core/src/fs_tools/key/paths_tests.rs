@@ -51,6 +51,18 @@ fn grant(dir: &Path, scope: GrantScope, tool: &str, id: u64) -> Grant {
     Grant::recorded(GrantId::new(id), &subject, scope, tool, 1)
 }
 
+/// A Once grant of `move_file` as the ask leaves it: keyed by the folder of `path`, labelled with the path itself
+/// (the subject of that side of the move).
+fn once_for(rig: &Rig, path: &str, id: u64) -> Grant {
+    let checked = rig.access.sandbox().check_remove(path).unwrap();
+    let subject = Subject::path(
+        checked.display(),
+        SubjectAction::Write,
+        dir_key(checked.dir()),
+    );
+    Grant::recorded(GrantId::new(id), &subject, GrantScope::Once, MOVE_TOOL, 1)
+}
+
 fn admitted(grants: Vec<Grant>) -> CallAdmission {
     CallAdmission::new(Decision::Allowed, grants)
 }
@@ -248,10 +260,10 @@ fn dp20_a_folder_under_a_turn_grant_needs_its_own_approval() {
 fn d419_each_side_mints_its_own_grant() {
     let rig = Rig::new();
     std::fs::write(rig.one.join("f.txt"), b"x").unwrap();
-    let once_one = grant(&rig.one, GrantScope::Once, MOVE_TOOL, 1);
-    let once_two = grant(&rig.two, GrantScope::Once, MOVE_TOOL, 2);
     let from = Rig::at(&rig.one, "f.txt");
     let to = Rig::at(&rig.two, "f.txt");
+    let once_one = once_for(&rig, &from, 1);
+    let once_two = once_for(&rig, &to, 2);
     let sides = move_pair(&from, &to);
     let options = crate::fs_sandbox::RenameOptions::new();
 
@@ -297,4 +309,124 @@ fn a_move_with_one_side_is_refused() {
     let turn = grant(&rig.one, GrantScope::Once, MOVE_TOOL, 1);
     let sides = [("a", Side::MoveFrom)];
     assert!(sandbox_with_paths(&rig.access, &admitted(vec![turn]), None, &sides, None).is_err());
+}
+
+/// D441 fails closed: a live grant folder that was removed still guards its ancestors, by its lexical form, so
+/// the delete of the folder that held it is `ContainsProtected` and nothing goes.
+#[test]
+fn dm44_a_removed_grant_folder_still_guards_its_ancestors() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.root.join("held/inner")).unwrap();
+    let live = grant(
+        &rig.root.join("held/inner"),
+        GrantScope::Session,
+        WRITE_TOOL,
+        1,
+    );
+    std::fs::remove_dir(rig.root.join("held/inner")).unwrap();
+    let view = view(&[live]);
+    let sides = remove_one("held");
+    let sandbox = sandbox_with_paths(
+        &rig.access,
+        &CallAdmission::default(),
+        Some(&view),
+        &sides,
+        None,
+    )
+    .unwrap();
+    let error = sandbox.remove("held", &RemoveOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::ContainsProtected);
+    assert!(rig.root.join("held").is_dir());
+}
+
+/// D441 fails closed: a live `fs/dir` grant whose value does not decode makes the folder unknown, so the call is
+/// refused, before and after the early return, and the paths are not even listed.
+#[test]
+fn dm44_an_undecodable_grant_path_refuses_the_call() {
+    let rig = Rig::new();
+    std::fs::write(rig.root.join("f.txt"), b"x").unwrap();
+    let key = GrantKey::new(KEY_OWNER, KEY_DIR, "%zz").unwrap();
+    let subject = Subject::path("odd", SubjectAction::Write, key);
+    let odd = Grant::recorded(
+        GrantId::new(9),
+        &subject,
+        GrantScope::Session,
+        WRITE_TOOL,
+        1,
+    );
+    let view = view(&[odd]);
+    assert!(live_guard_paths(&view).is_none());
+    let sides = remove_one("f.txt");
+    let message = text(sandbox_with_paths(
+        &rig.access,
+        &CallAdmission::default(),
+        Some(&view),
+        &sides,
+        None,
+    ));
+    assert_eq!(message, "refused");
+    assert!(rig.root.join("f.txt").exists());
+}
+
+/// D419, Fix #66: a Once grant belongs to its side of a move. After an approval, a parent link retargeted into
+/// the other side's folder must not let that side's grant cover this one: the grants of both sides are keyed by
+/// the folder of their own path, and the destination below resolves into the source's folder here, so only the
+/// source's grant fits it by key. Both directions give `CHANGED`, and nothing moves.
+#[test]
+fn d419_a_once_grant_does_not_cover_the_other_side_of_a_move() {
+    let rig = Rig::new();
+    std::fs::write(rig.one.join("f.txt"), b"x").unwrap();
+    let from = Rig::at(&rig.one, "f.txt");
+    let to = Rig::at(&rig.one, "g.txt");
+    let options = crate::fs_sandbox::RenameOptions::new();
+    let sides = move_pair(&from, &to);
+    let for_from = once_for(&rig, &from, 1);
+    let for_to = once_for(&rig, &to, 2);
+    // The grant that was given for the destination's path, now keyed on the folder this destination sits in: a
+    // destination that was approved at another path (`two`), then retargeted to `one`.
+    let elsewhere = Rig::at(&rig.two, "g.txt");
+    let stale_to = once_for(&rig, &elsewhere, 3);
+    let relabelled = |grant: &Grant, label: &str| {
+        let subject = Subject::path(label, SubjectAction::Write, grant.key().clone());
+        Grant::recorded(grant.id(), &subject, GrantScope::Once, MOVE_TOOL, 1)
+    };
+    // the destination's grant is the source's (same folder, the source's label): the destination is unbound
+    let message = text(sandbox_with_paths(
+        &rig.access,
+        &admitted(vec![for_from.clone(), relabelled(&for_to, &from)]),
+        None,
+        &sides,
+        Some(&options),
+    ));
+    assert_eq!(message, CHANGED);
+    // and the other way: the source's grant carries the destination's label
+    let message = text(sandbox_with_paths(
+        &rig.access,
+        &admitted(vec![relabelled(&for_from, &to), for_to.clone()]),
+        None,
+        &sides,
+        Some(&options),
+    ));
+    assert_eq!(message, CHANGED);
+    // a destination grant approved at another path never fits, though its key may be this folder's
+    let message = text(sandbox_with_paths(
+        &rig.access,
+        &admitted(vec![for_from.clone(), relabelled(&stale_to, &elsewhere)]),
+        None,
+        &sides,
+        Some(&options),
+    ));
+    assert_eq!(message, CHANGED);
+    assert!(rig.one.join("f.txt").exists() && !rig.one.join("g.txt").exists());
+    // each side with its own grant is the normal case
+    let sandbox = sandbox_with_paths(
+        &rig.access,
+        &admitted(vec![for_from, for_to]),
+        None,
+        &sides,
+        Some(&options),
+    )
+    .unwrap();
+    sandbox.rename(&from, &to, &options).unwrap();
+    assert!(rig.one.join("g.txt").exists());
 }

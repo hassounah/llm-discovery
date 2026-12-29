@@ -429,6 +429,10 @@ struct Inner {
     /// Dirs that a move or a delete never touches, nor their ancestors (D408, D441). Set by
     /// [`Sandbox::with_guarded`]; it grants nothing.
     guarded: Arc<[CanonicalDir]>,
+    /// The component lists of dirs guarded by path ([`Sandbox::with_guarded_paths`]): the lexical form and, when
+    /// some prefix of it resolves, the form with that prefix resolved. A dir that no longer exists still guards
+    /// its ancestors and itself.
+    guarded_forms: Arc<[Vec<String>]>,
 }
 
 /// The next sandbox id.
@@ -682,6 +686,30 @@ impl Sandbox {
         self.derived(|inner| inner.guarded = Arc::from(guarded))
     }
 
+    /// [`with_guarded`](Self::with_guarded) for dirs known by path only, failing closed (D441, D408): each path
+    /// guards its lexical form and, where a prefix of it resolves now, the resolved form too, so a dir that was
+    /// removed or cannot be read still guards its ancestors and itself. It reads the file system (one resolution
+    /// per path), so a caller on an async task runs it on a blocking one. `None` when a path is not text.
+    #[cfg(feature = "fs-tools")]
+    pub(crate) fn with_guarded_paths(self, paths: &[std::path::PathBuf]) -> Option<Sandbox> {
+        let mut forms = self.inner.guarded_forms.to_vec();
+        for path in paths {
+            let lexical: Vec<String> = canonical::split_components(path.to_str()?)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if let Some((resolved, _)) = canonical_form(&lexical)
+                && !forms.contains(&resolved)
+            {
+                forms.push(resolved);
+            }
+            if !forms.contains(&lexical) {
+                forms.push(lexical);
+            }
+        }
+        Some(self.derived(|inner| inner.guarded_forms = Arc::from(forms)))
+    }
+
     /// The canonical home dir the eligibility rules use, if one is known (for the fs policy's never-always list).
     #[cfg(feature = "fs-tools")]
     pub(crate) fn home_path(&self) -> Option<std::path::PathBuf> {
@@ -912,6 +940,7 @@ impl SandboxBuilder {
                 protected_set,
                 home,
                 guarded: Arc::from(Vec::new()),
+                guarded_forms: Arc::from(Vec::new()),
             }),
         };
         for entry in self.entries {
