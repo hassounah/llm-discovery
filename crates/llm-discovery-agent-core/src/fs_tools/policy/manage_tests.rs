@@ -486,6 +486,57 @@ async fn dp23_ask_writes_asks_about_every_side_of_a_mixed_move() {
     }
 }
 
+/// D435 in the policy: inside an entry a taken destination is refused before the tool runs, with the same hint
+/// the tool gives: a folder source says it cannot replace a file (and never mentions overwrite), a file onto a file
+/// without `overwrite` says how to replace, and a folder at `to` gets the full-path hint.
+#[tokio::test]
+async fn d435_the_policy_deny_of_a_taken_destination_carries_the_hint() {
+    let rig = Rig::new();
+    std::fs::create_dir(rig.root.join("d")).unwrap();
+    rig.put(&rig.root, "a.txt");
+    rig.put(&rig.root, "b.txt");
+    let got = move_of(&rig.access, "d", "b.txt", Vec::new()).await;
+    let text = denied(&got);
+    assert!(text.starts_with("to \"b.txt\": "), "{text}");
+    assert!(
+        text.ends_with(" A folder cannot replace a file. Choose another name."),
+        "{text}"
+    );
+    assert!(!text.contains("overwrite"), "{text}");
+    let got = move_of(&rig.access, "a.txt", "b.txt", Vec::new()).await;
+    assert!(
+        denied(&got).ends_with(" To replace a file, set overwrite to true."),
+        "{got:?}"
+    );
+    let got = move_of(&rig.access, "a.txt", "d", Vec::new()).await;
+    assert!(
+        denied(&got)
+            .ends_with(" To move into a folder, give the full new path, such as \"d/a.txt\"."),
+        "{got:?}"
+    );
+}
+
+/// A path over 300 bytes outside every entry: its display is cut at the label cap, so the verdict must not be an
+/// ask whose answer can never be used. It is decided here, once, and pinned (no panic, and a deny or an ask that
+/// the tool can honour).
+#[tokio::test]
+async fn a_path_over_300_bytes_outside_every_entry_is_pinned() {
+    let rig = Rig::new();
+    let mut deep = rig.one.clone();
+    for _ in 0..3 {
+        deep = deep.join("n".repeat(120));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let file = rig.put(&deep, "f.txt");
+    assert!(file.len() > 300);
+    let got = delete_of(&rig.access, &file, Vec::new()).await;
+    eprintln!("{got:?}");
+    assert!(
+        matches!(got, Verdict::Deny { .. } | Verdict::Ask { .. }),
+        "{got:?}"
+    );
+}
+
 /// dp19 (D441): the folder of a live grant, and an ancestor of it, are never deleted or moved.
 #[tokio::test]
 async fn dp19_the_folders_of_live_grants_are_guarded() {

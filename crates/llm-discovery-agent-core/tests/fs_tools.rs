@@ -1850,6 +1850,11 @@ mod rows {
     }
 
     /// dt13 (d): a file onto a file gets the overwrite hint; the call with `overwrite` asks once and then works.
+    ///
+    /// Also dt10 (the integration flow: load `fs_manage`, approve Once, move) and dt14 (on-demand load: `fs`
+    /// preloaded only, `fs_manage` loaded through the meta tool, the scopes `[Once]` and `[Once, Turn]` capped by
+    /// the policy: asserted in dt16). dt09 (final): the facade `tests/paths.rs` of the `llm-discovery-agent`
+    /// crate holds every new public path.
     #[tokio::test]
     async fn dt13_a_file_onto_a_file_needs_overwrite_and_one_approval() {
         let real = managed();

@@ -311,6 +311,29 @@ fn a_move_with_one_side_is_refused() {
     assert!(sandbox_with_paths(&rig.access, &admitted(vec![turn]), None, &sides, None).is_err());
 }
 
+/// A path over 300 bytes: the display is already elided to the label cap, so the Once grants of the ask bind to
+/// it, and the approved move runs (a cut label would be an ask whose answer can never be used).
+#[test]
+fn d419_a_path_over_300_bytes_still_binds_its_once_grants() {
+    let rig = Rig::new();
+    let mut deep = rig.one.clone();
+    for _ in 0..3 {
+        deep = deep.join("n".repeat(120));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("f.txt"), b"x").unwrap();
+    let from = Rig::at(&deep, "f.txt");
+    let to = Rig::at(&deep, "g.txt");
+    assert!(from.len() > 300);
+    let options = crate::fs_sandbox::RenameOptions::new();
+    let sides = move_pair(&from, &to);
+    let grants = vec![once_for(&rig, &from, 1), once_for(&rig, &to, 2)];
+    let sandbox =
+        sandbox_with_paths(&rig.access, &admitted(grants), None, &sides, Some(&options)).unwrap();
+    sandbox.rename(&from, &to, &options).unwrap();
+    assert!(deep.join("g.txt").exists());
+}
+
 /// D441 fails closed: a live grant folder that was removed still guards its ancestors, by its lexical form, so
 /// the delete of the folder that held it is `ContainsProtected` and nothing goes.
 #[test]

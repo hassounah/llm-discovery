@@ -12,7 +12,9 @@ use super::key::{
 use super::manage::{AskLocation, ManageAskCase, summary};
 use super::{delete, edit, find, list, move_file, read, search_text, write};
 use crate::agent::TurnContext;
-use crate::fs_sandbox::{Access, Checked, EntryKind, RenameOptions, SandboxError, Standing};
+use crate::fs_sandbox::{
+    Access, Checked, EntryKind, RenameOptions, SandboxError, SandboxErrorKind, Standing,
+};
 use crate::ids::{BoxFuture, ToolkitName};
 use crate::policy::{
     AllowAll, AskDetail, Grant, GrantScope, Severity, Subject, SubjectAction, ToolPolicy, Verdict,
@@ -312,7 +314,7 @@ impl<P> AllowListPolicy<P> {
         &self,
         manage: Manage,
         cx: &TurnContext<C>,
-    ) -> Result<Result<Sides, SandboxError>, Verdict> {
+    ) -> Result<Result<Sides, String>, Verdict> {
         let access = self.access.clone();
         // An undecodable live folder means nothing is guarded for certain: refuse. The paths are only decoded
         // here; the file system is read on the blocking task, inside the race with the timeout.
@@ -323,13 +325,16 @@ impl<P> AllowListPolicy<P> {
             access.stall_check_hook();
             let sandbox = guard_live(access.sandbox(), &guarded)?;
             Some(match manage {
-                Manage::Delete { path } => sandbox.check_remove(&path).map(|checked| Sides {
-                    list: vec![Side {
-                        named: named(None, &path),
-                        checked,
-                    }],
-                    case_only: false,
-                }),
+                Manage::Delete { path } => sandbox
+                    .check_remove(&path)
+                    .map(|checked| Sides {
+                        list: vec![Side {
+                            named: named(None, &path),
+                            checked,
+                        }],
+                        case_only: false,
+                    })
+                    .map_err(|error| error.to_string()),
                 Manage::Move {
                     from,
                     to,
@@ -339,19 +344,31 @@ impl<P> AllowListPolicy<P> {
                     let options = RenameOptions::new()
                         .with_overwrite(overwrite)
                         .with_create_dirs(create_dirs);
-                    sandbox.check_move(&from, &to, &options).map(|moved| Sides {
-                        case_only: moved.case_only(),
-                        list: vec![
-                            Side {
-                                named: named(Some("from"), &from),
-                                checked: moved.source().clone(),
-                            },
-                            Side {
-                                named: named(Some("to"), &to),
-                                checked: moved.destination().clone(),
-                            },
-                        ],
-                    })
+                    let checked = sandbox.check_move(&from, &to, &options);
+                    // D435: a taken destination carries the same hint here as at the tool
+                    checked
+                        .map(|moved| Sides {
+                            case_only: moved.case_only(),
+                            list: vec![
+                                Side {
+                                    named: named(Some("from"), &from),
+                                    checked: moved.source().clone(),
+                                },
+                                Side {
+                                    named: named(Some("to"), &to),
+                                    checked: moved.destination().clone(),
+                                },
+                            ],
+                        })
+                        .map_err(|error| {
+                            let mut text = error.to_string();
+                            if error.kind() == SandboxErrorKind::AlreadyExists {
+                                text.push_str(&move_file::exists_hint(
+                                    &sandbox, &from, &to, overwrite,
+                                ));
+                            }
+                            text
+                        })
                 }
             })
         });
@@ -383,7 +400,7 @@ impl<P> AllowListPolicy<P> {
         );
         let sides = match self.checked_manage(manage, cx).await {
             Ok(Ok(sides)) => sides,
-            Ok(Err(error)) => return Verdict::deny(error.to_string()),
+            Ok(Err(text)) => return Verdict::deny(text),
             Err(verdict) => return verdict,
         };
         // a path reached through a link is refused with the path to use instead, as for every other tool

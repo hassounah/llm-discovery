@@ -138,20 +138,22 @@ fn kind_at(sandbox: &Sandbox, path: &str) -> Option<EntryKind> {
 }
 
 /// The hint after `AlreadyExists` on `to` (D435): it fits the source, the flag and what is at `to`.
-fn exists_hint(sandbox: &Sandbox, args: &Args) -> String {
-    match (kind_at(sandbox, &args.from), kind_at(sandbox, &args.to)) {
+///
+/// The policy's deny of a taken destination inside an entry uses it too, so both paths say the same.
+pub(super) fn exists_hint(sandbox: &Sandbox, from: &str, to: &str, overwrite: bool) -> String {
+    match (kind_at(sandbox, from), kind_at(sandbox, to)) {
         (_, Some(EntryKind::Dir)) => {
-            let name = args.from.rsplit(['/', '\\']).next().unwrap_or_default();
+            let name = from.rsplit(['/', '\\']).next().unwrap_or_default();
             format!(
                 " To move into a folder, give the full new path, such as \"{}/{}\".",
-                echo(args.to.trim_end_matches(['/', '\\'])),
+                echo(to.trim_end_matches(['/', '\\'])),
                 echo(name)
             )
         }
         (Some(EntryKind::Dir), Some(EntryKind::File)) => {
             " A folder cannot replace a file. Choose another name.".to_owned()
         }
-        (Some(EntryKind::File), Some(EntryKind::File)) if !args.overwrite => {
+        (Some(EntryKind::File), Some(EntryKind::File)) if !overwrite => {
             " To replace a file, set overwrite to true.".to_owned()
         }
         _ => String::new(),
@@ -174,7 +176,7 @@ pub(super) fn run(
         Err(error) if error.kind() == SandboxErrorKind::AlreadyExists => {
             return Err(ToolError::failed(format!(
                 "{error}{}",
-                exists_hint(sandbox, args)
+                exists_hint(sandbox, &args.from, &args.to, args.overwrite)
             )));
         }
         Err(error) => return Err(refuse(error)),
