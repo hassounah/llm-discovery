@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::access::FsAccess;
+use super::access::{FsAccess, FsLimits};
 use super::delete::DeleteFile;
 use super::key::{DELETE_TOOL, MOVE_TOOL};
 use super::move_file::MoveFile;
@@ -179,12 +179,43 @@ async fn dt11_a_folder_move_that_times_out_is_stopped_afterwards() {
     gate.arrived().await;
     tokio::time::advance(Duration::from_secs(30)).await;
     let text = message(running.await.unwrap());
-    assert!(
-        text.contains("timed out; it may still have been moved"),
-        "{text}"
+    assert_eq!(
+        text,
+        "from \"d\" to \"e\": timed out; it may still have been moved; check both names with list_files."
     );
     gate.release_and_wait();
     assert!(tmp.path().join("d/x.txt").exists() && !tmp.path().join("e").exists());
+}
+
+/// F2: a call that times out while every permit is held never started: it says so and nothing changed. A move
+/// names both paths; a delete names its one.
+#[tokio::test(start_paused = true)]
+async fn f2_a_timeout_with_every_permit_held_says_nothing_started() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "x").unwrap();
+    std::fs::write(tmp.path().join("m.txt"), "x").unwrap();
+    let access = access_for(&tmp).with_limits(FsLimits::new().with_max_concurrent(1));
+    let _held = Arc::clone(access.permits()).acquire_owned().await.unwrap();
+    let delete = DeleteFile::new(access.clone());
+    let delete_call = ToolCall::new("c1", DELETE_TOOL, json!({"path": "a.txt"}));
+    let delete_cx = tool_context((), "c1");
+    let deleting =
+        tokio::spawn(async move { Tool::<()>::call(&delete, delete_call, delete_cx).await });
+    let moving_tool = MoveFile::new(access);
+    let move_call = ToolCall::new("c2", MOVE_TOOL, json!({"from": "m.txt", "to": "n.txt"}));
+    let move_cx = tool_context((), "c2");
+    let moving =
+        tokio::spawn(async move { Tool::<()>::call(&moving_tool, move_call, move_cx).await });
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_eq!(
+        message(deleting.await.unwrap()),
+        "a.txt: timed out before it started; nothing was changed."
+    );
+    assert_eq!(
+        message(moving.await.unwrap()),
+        "from \"m.txt\" to \"n.txt\": timed out before it started; nothing was changed."
+    );
+    assert!(tmp.path().join("a.txt").exists() && tmp.path().join("m.txt").exists());
 }
 
 /// A cancel that is not delivered until after the commit reports the true result: the worker is let go with no

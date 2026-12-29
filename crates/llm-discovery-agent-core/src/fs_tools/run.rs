@@ -105,9 +105,13 @@ where
 /// # Errors
 ///
 /// What `work` returns, and `Failed` when the work was lost.
+///
+/// `started` is set at the top of the blocking closure, once the permit is held and the worker thread runs. The
+/// caller reads it on a timeout to tell a call that never started from one that may have changed something.
 pub(super) async fn blocking_with_flag<T, F>(
     access: &FsAccess,
     cancel: &CancelToken,
+    started: Arc<AtomicBool>,
     work: F,
 ) -> Result<T, ToolError>
 where
@@ -124,6 +128,7 @@ where
     let worker_flag = Arc::clone(&flag);
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        started.store(true, Ordering::SeqCst);
         work(worker_flag)
     });
     let joined = tokio::select! {

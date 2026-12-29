@@ -1,7 +1,7 @@
 //! `delete_file` (0012, TRD 4.1): delete a file, a symbolic link or an empty folder.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::access::FsAccess;
 use super::key::{DELETE_TOOL, Side, sandbox_with_paths};
-use super::manage::{OTHER_NAMES, TIMEOUT_SLACK, timed_out_maybe};
+use super::manage::{OTHER_NAMES, TIMEOUT_SLACK, timed_out_delete};
 use super::run::{blocking_with_flag, refuse};
 use super::text::echo;
 use super::write::NOT_CONFIRMED;
@@ -81,19 +81,28 @@ impl<C: Send + Sync + 'static> Tool<C> for DeleteFile {
             let admission = cx.decision().clone();
             let live = cx.clone();
             let input = args.path.clone();
-            let work = blocking_with_flag(&self.access, cx.cancel(), move |stop| {
-                let _hook = access.worker_hook();
-                let grants = live.live_grants();
-                let sides = [(args.path.as_str(), Side::Remove)];
-                let sandbox =
-                    sandbox_with_paths(&access, &admission, grants.as_ref(), &sides, None)?;
-                run(&sandbox, &args, stop)
-            });
+            let started = Arc::new(AtomicBool::new(false));
+            let work = blocking_with_flag(
+                &self.access,
+                cx.cancel(),
+                Arc::clone(&started),
+                move |stop| {
+                    let _hook = access.worker_hook();
+                    let grants = live.live_grants();
+                    let sides = [(args.path.as_str(), Side::Remove)];
+                    let sandbox =
+                        sandbox_with_paths(&access, &admission, grants.as_ref(), &sides, None)?;
+                    run(&sandbox, &args, stop)
+                },
+            );
             // The tool's own timer fires just before the dispatcher's, so the model gets `TIMED_OUT_MAYBE`;
             // dropping `work` sets the stop flag (D431).
             match tokio::time::timeout(TIMEOUT - TIMEOUT_SLACK, work).await {
                 Ok(done) => Ok(ToolOutput::text(done?)),
-                Err(_) => Err(ToolError::failed(timed_out_maybe(&input, "deleted"))),
+                Err(_) => Err(ToolError::failed(timed_out_delete(
+                    &input,
+                    started.load(Ordering::SeqCst),
+                ))),
             }
         })
     }

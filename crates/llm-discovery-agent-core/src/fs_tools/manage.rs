@@ -69,13 +69,27 @@ pub(super) const OTHER_NAMES: &str = " It had other names, which keep its conten
 /// (`timed_out_maybe`), so its timer must fire first.
 pub(super) const TIMEOUT_SLACK: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The text of a call that timed out: the commit may have been issued just before the flag was set (D431).
-/// `done` is `deleted` or `moved`.
-pub(super) fn timed_out_maybe(input: &str, done: &str) -> String {
-    format!(
-        "{}: timed out; it may still have been {done}; check with list_files.",
-        super::text::echo(input)
-    )
+/// The text of a delete that timed out. A worker that never started changed nothing; one that started may have
+/// issued the commit just before the flag was set (D431).
+pub(super) fn timed_out_delete(input: &str, started: bool) -> String {
+    let path = super::text::echo(input);
+    if started {
+        format!("{path}: timed out; it may still have been deleted; check with list_files.")
+    } else {
+        format!("{path}: timed out before it started; nothing was changed.")
+    }
+}
+
+/// The text of a move that timed out, naming both paths as the model gave them.
+pub(super) fn timed_out_move(from: &str, to: &str, started: bool) -> String {
+    let (from, to) = (super::text::echo(from), super::text::echo(to));
+    if started {
+        format!(
+            "from \"{from}\" to \"{to}\": timed out; it may still have been moved; check both names with list_files."
+        )
+    } else {
+        format!("from \"{from}\" to \"{to}\": timed out before it started; nothing was changed.")
+    }
 }
 
 /// The note after a move that left both names (D402, S-L8).

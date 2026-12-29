@@ -1,7 +1,7 @@
 //! `move_file` (0012, TRD 4.1): move or rename a file, a symbolic link or a folder.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::access::{FsAccess, FsLimits};
 use super::key::{MOVE_TOOL, Side, sandbox_with_paths};
-use super::manage::{OTHER_NAMES, TIMEOUT_SLACK, both_names, timed_out_maybe};
+use super::manage::{OTHER_NAMES, TIMEOUT_SLACK, both_names, timed_out_move};
 use super::run::{blocking_with_flag, refuse};
 use super::text::echo;
 use super::write::NOT_CONFIRMED;
@@ -92,29 +92,39 @@ impl<C: Send + Sync + 'static> Tool<C> for MoveFile {
             let admission = cx.decision().clone();
             let live = cx.clone();
             let limits = self.access.limits().clone();
-            let input = args.from.clone();
-            let work = blocking_with_flag(&self.access, cx.cancel(), move |stop| {
-                let _hook = access.worker_hook();
-                let grants = live.live_grants();
-                let sides = [
-                    (args.from.as_str(), Side::MoveFrom),
-                    (args.to.as_str(), Side::MoveTo),
-                ];
-                let options = options_of(&args, &limits, Arc::clone(&stop));
-                let sandbox = sandbox_with_paths(
-                    &access,
-                    &admission,
-                    grants.as_ref(),
-                    &sides,
-                    Some(&options),
-                )?;
-                run(&sandbox, &args, &options)
-            });
+            let (from_input, to_input) = (args.from.clone(), args.to.clone());
+            let started = Arc::new(AtomicBool::new(false));
+            let work = blocking_with_flag(
+                &self.access,
+                cx.cancel(),
+                Arc::clone(&started),
+                move |stop| {
+                    let _hook = access.worker_hook();
+                    let grants = live.live_grants();
+                    let sides = [
+                        (args.from.as_str(), Side::MoveFrom),
+                        (args.to.as_str(), Side::MoveTo),
+                    ];
+                    let options = options_of(&args, &limits, Arc::clone(&stop));
+                    let sandbox = sandbox_with_paths(
+                        &access,
+                        &admission,
+                        grants.as_ref(),
+                        &sides,
+                        Some(&options),
+                    )?;
+                    run(&sandbox, &args, &options)
+                },
+            );
             // The tool's own timer fires just before the dispatcher's, so the model gets `TIMED_OUT_MAYBE`;
             // dropping `work` sets the stop flag (D431).
             match tokio::time::timeout(TIMEOUT - TIMEOUT_SLACK, work).await {
                 Ok(done) => Ok(ToolOutput::text(done?)),
-                Err(_) => Err(ToolError::failed(timed_out_maybe(&input, "moved"))),
+                Err(_) => Err(ToolError::failed(timed_out_move(
+                    &from_input,
+                    &to_input,
+                    started.load(Ordering::SeqCst),
+                ))),
             }
         })
     }

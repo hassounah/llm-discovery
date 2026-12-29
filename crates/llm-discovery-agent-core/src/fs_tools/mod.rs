@@ -540,11 +540,19 @@ mod tests {
                 ),
                 (
                     "delete_file timed out",
-                    manage::timed_out_maybe("<path>", "deleted"),
+                    manage::timed_out_delete("<path>", true),
+                ),
+                (
+                    "delete_file timed out before it started",
+                    manage::timed_out_delete("<path>", false),
                 ),
                 (
                     "move_file timed out",
-                    manage::timed_out_maybe("<from>", "moved"),
+                    manage::timed_out_move("<from>", "<to>", true),
+                ),
+                (
+                    "move_file timed out before it started",
+                    manage::timed_out_move("<from>", "<to>", false),
                 ),
                 ("move_file both names", manage::both_names("<from>")),
             ];
