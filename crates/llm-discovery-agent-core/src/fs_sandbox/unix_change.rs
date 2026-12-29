@@ -13,7 +13,7 @@
 //! the parent that was checked.
 
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::Ordering;
 
 use rustix::fs::{AtFlags, FileType, Mode};
@@ -24,7 +24,7 @@ use super::change::{self, UnlinkFail};
 use super::display;
 use super::error::{SandboxError, SandboxErrorKind};
 use super::permit::Rest;
-use super::unix::{self, Fail};
+use super::unix::{self, Commit, Fail};
 use super::{EntryKind, RemoveOptions, RemoveReport, RenameOptions, RenameReport};
 
 /// Deletes the file, link or empty folder `rest` below `base` (D400). The caller has run the front half.
@@ -129,6 +129,78 @@ fn remove_inner(
         relative_display: display::escape_capped(input),
         durable,
     })
+}
+
+/// Why a commit could not be made.
+#[derive(Debug)]
+pub(super) enum CommitFail {
+    /// The target appeared while the commit was prepared.
+    Exists,
+    /// An operating-system error.
+    Errno(Errno),
+}
+
+/// Who commits: the write of a new file (a temp name in the target's own dir), P1c.1 commit 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    /// `write_file`: the source is its own temp file, and one dir holds both names.
+    Write,
+}
+
+/// Commits `from` (in `from_dir`) as the new name `to` (in `to_dir`), never replacing anything (S-M1, D158,
+/// D402): `NOREPLACE`, then link and unlink, then a look and a rename. A strategy that is not usable here falls
+/// to the next; a test can force one. The write passes one dir for both names.
+pub(super) fn commit_chain(
+    from_dir: BorrowedFd<'_>,
+    from: &str,
+    to_dir: BorrowedFd<'_>,
+    to: &str,
+    route: Route,
+) -> Result<(), CommitFail> {
+    let Route::Write = route;
+    let forced = unix::forced_commit();
+    let mut strategy = forced.unwrap_or(Commit::NoReplace);
+    loop {
+        let may_fall = forced.is_none();
+        #[cfg(test)]
+        unix::record_commit(strategy);
+        match strategy {
+            Commit::NoReplace => match unix::rename_noreplace_at(from_dir, from, to_dir, to) {
+                Ok(()) => return Ok(()),
+                Err(Errno::EXIST) => return Err(CommitFail::Exists),
+                Err(errno) if may_fall && unix::noreplace_unsupported(errno) => {
+                    strategy = Commit::LinkUnlink;
+                }
+                Err(errno) => return Err(CommitFail::Errno(errno)),
+            },
+            Commit::LinkUnlink => {
+                match rustix::fs::linkat(from_dir, from, to_dir, to, AtFlags::empty()) {
+                    Ok(()) => {
+                        // The data is committed. Unlink the old name, once more if that fails; a name that
+                        // stays is hidden by `is_temp_name` and leaves the target with two links, which a
+                        // later write refuses (documented).
+                        if rustix::fs::unlinkat(from_dir, from, AtFlags::empty()).is_err() {
+                            let _ = rustix::fs::unlinkat(from_dir, from, AtFlags::empty());
+                        }
+                        return Ok(());
+                    }
+                    Err(Errno::EXIST) => return Err(CommitFail::Exists),
+                    Err(errno) if may_fall && unix::link_unsupported(errno) => {
+                        strategy = Commit::StatRename;
+                    }
+                    Err(errno) => return Err(CommitFail::Errno(errno)),
+                }
+            }
+            Commit::StatRename => {
+                match rustix::fs::statat(to_dir, to, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => return Err(CommitFail::Exists),
+                    Err(Errno::NOENT) => {}
+                    Err(errno) => return Err(CommitFail::Errno(errno)),
+                }
+                return rustix::fs::renameat(from_dir, from, to_dir, to).map_err(CommitFail::Errno);
+            }
+        }
+    }
 }
 
 /// Renames `from` to `to`. A stub until P1c.2.

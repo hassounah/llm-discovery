@@ -32,6 +32,7 @@ use super::error::{Op, SandboxError, SandboxErrorKind};
 use super::fold;
 use super::lexical;
 use super::permit::Rest;
+use super::unix_change::{self, CommitFail};
 use super::{
     DirEntry, EntryKind, Expect, FileStamp, How, Listing, MAX_COMPONENT_BYTES, MAX_DIR_NAMES,
     MAX_NEW_DIRS, Resolved, SandboxDir, SandboxFile, WriteOptions, WriteOutcome, WriteReport,
@@ -771,22 +772,29 @@ impl Drop for ForceCommit {
 }
 
 #[cfg(test)]
-fn forced_commit() -> Option<Commit> {
+pub(super) fn forced_commit() -> Option<Commit> {
     FORCE_COMMIT.with(std::cell::Cell::get)
 }
 
 #[cfg(not(test))]
-fn forced_commit() -> Option<Commit> {
+pub(super) fn forced_commit() -> Option<Commit> {
     None
 }
 
-/// Why a new target could not be committed.
-#[derive(Debug)]
-enum CommitFail {
-    /// The target appeared while the temp file was written.
-    Exists,
-    /// An operating-system error.
-    Errno(Errno),
+/// Records the strategy that a commit is about to try (tests only: `last_commit`).
+#[cfg(test)]
+pub(super) fn record_commit(strategy: Commit) {
+    LAST_COMMIT.with(|slot| slot.set(Some(strategy)));
+}
+
+/// `renameat` with `NOREPLACE` between two dirs (one dir for a write): the platform call, behind one name.
+pub(super) fn rename_noreplace_at(
+    from_dir: BorrowedFd<'_>,
+    from: &str,
+    to_dir: BorrowedFd<'_>,
+    to: &str,
+) -> Result<(), Errno> {
+    sys::rename_noreplace_at(from_dir, from, to_dir, to)
 }
 
 /// Which bound a count of new folders breaks: `MAX_NEW_DIRS` is `TooManyNewDirs`, a grant's `new_dirs` is
@@ -1086,54 +1094,6 @@ pub(super) fn recheck_unchanged(
     }
 }
 
-/// Commits the temp file `temp` as the new target `name` (S-M1, D158): `NOREPLACE`, then link and unlink, then
-/// a look and a rename. A strategy that is not usable here falls to the next; a test can force one.
-fn commit_new(parent: &OwnedFd, temp: &str, name: &str) -> Result<(), CommitFail> {
-    let forced = forced_commit();
-    let mut strategy = forced.unwrap_or(Commit::NoReplace);
-    loop {
-        let may_fall = forced.is_none();
-        #[cfg(test)]
-        LAST_COMMIT.with(|slot| slot.set(Some(strategy)));
-        match strategy {
-            Commit::NoReplace => match sys::rename_noreplace(parent.as_fd(), temp, name) {
-                Ok(()) => return Ok(()),
-                Err(Errno::EXIST) => return Err(CommitFail::Exists),
-                Err(errno) if may_fall && noreplace_unsupported(errno) => {
-                    strategy = Commit::LinkUnlink;
-                }
-                Err(errno) => return Err(CommitFail::Errno(errno)),
-            },
-            Commit::LinkUnlink => {
-                match rustix::fs::linkat(parent, temp, parent, name, AtFlags::empty()) {
-                    Ok(()) => {
-                        // The data is committed. Unlink the temp name, once more if that fails; a name that
-                        // stays is hidden by `is_temp_name` and leaves the target with two links, which a
-                        // later write refuses (documented).
-                        if rustix::fs::unlinkat(parent, temp, AtFlags::empty()).is_err() {
-                            let _ = rustix::fs::unlinkat(parent, temp, AtFlags::empty());
-                        }
-                        return Ok(());
-                    }
-                    Err(Errno::EXIST) => return Err(CommitFail::Exists),
-                    Err(errno) if may_fall && link_unsupported(errno) => {
-                        strategy = Commit::StatRename;
-                    }
-                    Err(errno) => return Err(CommitFail::Errno(errno)),
-                }
-            }
-            Commit::StatRename => {
-                match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => return Err(CommitFail::Exists),
-                    Err(Errno::NOENT) => {}
-                    Err(errno) => return Err(CommitFail::Errno(errno)),
-                }
-                return rustix::fs::renameat(parent, temp, parent, name).map_err(CommitFail::Errno);
-            }
-        }
-    }
-}
-
 /// Whether an `fsync` of the parent after a committed write is ignored: the volume cannot sync a directory.
 pub(super) fn fsync_is_best_effort(errno: Errno) -> bool {
     [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::ROFS].contains(&errno)
@@ -1252,7 +1212,14 @@ fn fill_and_commit(
     if held.is_some() {
         return rustix::fs::renameat(parent, temp, parent, name).map_err(Fail::from);
     }
-    commit_new(parent, temp, name).map_err(|failed| match failed {
+    unix_change::commit_chain(
+        parent.as_fd(),
+        temp,
+        parent.as_fd(),
+        name,
+        unix_change::Route::Write,
+    )
+    .map_err(|failed| match failed {
         // No `Created` is ever reported for a file that was replaced (S-M1).
         CommitFail::Exists if matches!(expect, Expect::Absent) => {
             Fail::Kind(SandboxErrorKind::AlreadyExists)
@@ -1616,9 +1583,10 @@ mod other {
         Ok(false)
     }
 
-    pub(super) fn rename_noreplace(
-        _dir: BorrowedFd<'_>,
+    pub(super) fn rename_noreplace_at(
+        _from_dir: BorrowedFd<'_>,
         _from: &str,
+        _to_dir: BorrowedFd<'_>,
         _to: &str,
     ) -> Result<(), Errno> {
         Err(Errno::NOSYS)

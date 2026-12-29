@@ -1827,6 +1827,65 @@ fn h61b_a_target_created_during_the_write_is_kept_and_never_reported_as_created(
     });
 }
 
+/// P1c.1 (BP-M2): the commit sequence of a write is pinned before `commit_new` moves to `commit_chain`. For each
+/// forced strategy, and for the unforced chain, it records the strategy that ran, the outcome of a create, of a
+/// replace, and of a create that races a file into the name (`Absent` and `Any`). The table is the behaviour
+/// before the move, and must not change with it.
+#[test]
+fn commit_sequence_is_unchanged() {
+    let race = |strategy: Option<Commit>, expect: Expect| {
+        let fx = Fx::new();
+        let (root, name) = (fx.root.clone(), "race.txt");
+        let _force = strategy.map(ForceCommit::on);
+        let _hook = RaceHook::on(move |point, _| {
+            if point == Point::BeforeCommit {
+                fs::write(root.join(name), b"other").unwrap();
+            }
+        });
+        let error = put(
+            &fx,
+            &[name],
+            b"mine",
+            &WriteOptions::new().with_expect(expect),
+        );
+        (
+            error.unwrap_err().kind(),
+            fs::read(fx.root.join(name)).unwrap(),
+        )
+    };
+    for (strategy, want) in [
+        (Some(Commit::NoReplace), Commit::NoReplace),
+        (Some(Commit::LinkUnlink), Commit::LinkUnlink),
+        (Some(Commit::StatRename), Commit::StatRename),
+        // Unforced, on a volume that supports the first strategy, the chain stops at it.
+        (None, Commit::NoReplace),
+    ] {
+        let fx = Fx::new();
+        let _force = strategy.map(ForceCommit::on);
+        let created = put(&fx, &["new.txt"], b"data", &WriteOptions::new()).unwrap();
+        assert_eq!(created.outcome, WriteOutcome::Created, "{strategy:?}");
+        assert_eq!(unix::last_commit(), Some(want), "{strategy:?}");
+        let replaced = put(&fx, &["new.txt"], b"more", &WriteOptions::new()).unwrap();
+        assert_eq!(
+            replaced.outcome,
+            WriteOutcome::Overwrote { old_size: 4 },
+            "{strategy:?}"
+        );
+        assert!(temps(&fx.root).is_empty(), "{strategy:?}");
+        drop(_force);
+        assert_eq!(
+            race(strategy, Expect::Absent),
+            (K::AlreadyExists, b"other".to_vec()),
+            "{strategy:?}"
+        );
+        assert_eq!(
+            race(strategy, Expect::Any),
+            (K::Changed, b"other".to_vec()),
+            "{strategy:?}"
+        );
+    }
+}
+
 #[test]
 fn the_temp_name_is_recognised_and_fits_a_file_name() {
     let short = temp_name("f.txt");
