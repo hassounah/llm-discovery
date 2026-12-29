@@ -423,6 +423,8 @@ async fn t26_the_first_run_note_shows_once() {
         Some(&RawEvent::ToolkitNote(copy::first_run_note(None))),
         "{events:?}"
     );
+    // D437: the note says what a read+write folder lets the model do.
+    assert!(copy::first_run_note(None).contains("move and delete"));
     let mut second = backend.open(&tools_record(), None);
     let events = turn(&mut second, "hi", &[]).await;
     assert!(

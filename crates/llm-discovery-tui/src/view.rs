@@ -59,7 +59,7 @@ pub const CHAT_HELP_TYPED: &str = "If Alt does not reach the TUI, type /reasonin
 pub const CHAT_HELP_TOOLS: &str =
     "Type /tools alone to turn file tools on or off for this model until you quit.";
 /// The chat help's line about input and tools (D58, D59).
-pub const CHAT_HELP_ONE_LINE: &str = "Input is one line. The model's file tools work only in the folders you allow, and a prompt asks before it reads or writes anywhere new. /dirs lists and changes them.";
+pub const CHAT_HELP_ONE_LINE: &str = "Input is one line. The model's file tools work only in the folders you allow, and a prompt asks before it reads or writes anywhere new. /dirs lists and changes them. In a read+write folder the model can change, move and delete files without asking.";
 /// The chat help's line about the approval prompt's keys, and the case rule.
 pub const CHAT_HELP_PROMPT: &str = "At an approval prompt: o or Enter this call only, t this turn, s this session, a always (asks again), v details, n or Esc deny, x deny and stop. A key counts after one second without typing; capitals work the same.";
 /// The chat help's line about context (D59).

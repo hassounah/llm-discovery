@@ -240,7 +240,6 @@ pub const ONLY_ONCE_MOVE_REPLACING: &str = "a move that replaces a file is asked
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.4"))]
 pub const TOOLS_ON_FS_ONLY: &str = "on, with file read, write and search. Delete and move load when the model asks, because this model's window is small.";
 /// What read+write means in the legend of the folder list (D437).
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.5"))]
 pub const MODE_WRITE_MEANS: &str =
     "read+write: the model can change, move and delete files here without asking.";
 
@@ -736,7 +735,7 @@ pub fn merge_note_for(folder: &str) -> String {
 pub const HEADLESS_ALLOW_DIR: &str = "--allow-dir and --allow-dir-read-only do nothing without the chat (this run is headless or this build has no chat)";
 
 /// The empty `/dirs` list (UX M6).
-pub const DIRS_NO_FOLDERS: &str = "No folders are allowed yet. Restart with --allow-dir <PATH>, or choose [a] Always in an approval to save one.";
+pub const DIRS_NO_FOLDERS: &str = "No folders are allowed yet. Restart with --allow-dir <PATH> (the model can then change, move and delete files there without asking), or choose [a] Always in an approval to save one.";
 
 /// The `/dirs` key footer, keys only, pinned to the border (UX M4).
 pub const DIRS_KEYS_FOOTER: &str = "↑/↓ select · d remove · m mode · s apply · Esc close";
@@ -781,7 +780,7 @@ fn refusal_clause(why: &WideRefusal) -> String {
 #[must_use]
 pub fn first_run_note(refusal: Option<&WideRefusal>) -> String {
     match refusal {
-        None => "No folder is allowed yet. The model will ask first. The first ask covers the current folder and everything below it. To skip the asks next time, start with --allow-dir . (Each turn allows 10 asks.)".to_owned(),
+        None => "No folder is allowed yet. The model will ask first. The first ask covers the current folder and everything below it. To skip the asks next time, start with --allow-dir . (the model can then change, move and delete files there without asking). Each turn allows 10 asks.".to_owned(),
         Some(why) => format!(
             "This folder cannot be approved as a whole: {}. Each ask names the folder of the file instead, and a folder that cannot be approved as a whole is allowed one call at a time. Start the TUI in a project folder under your home, or use --allow-dir <project folder>.",
             refusal_clause(why)
@@ -1067,6 +1066,30 @@ mod rows {
             }
             let found = long_literals(source);
             assert!(found.is_empty(), "{name} has text for copy.rs: {found:#?}");
+        }
+    }
+
+    /// td15 (D437): every place that explains read+write says what it lets the model do.
+    #[test]
+    fn every_read_write_explanation_says_change_move_and_delete() {
+        use crate::keymap::Mode;
+        use crate::ui::modals::help_lines;
+        let texts = [
+            ("DIRS_NO_FOLDERS", DIRS_NO_FOLDERS.to_owned()),
+            ("the first-run note", first_run_note(None)),
+            ("the /dirs legend", MODE_WRITE_MEANS.to_owned()),
+            ("the /dirs help", help_lines(Mode::Dirs).join("\n")),
+            ("the chat /help", help_lines(Mode::Chat).join("\n")),
+        ];
+        for (name, text) in texts {
+            assert!(text.contains("move and delete"), "{name}: {text}");
+        }
+        // The old wording of what read+write allows is gone.
+        for (name, text) in [
+            ("note", first_run_note(None)),
+            ("legend", MODE_WRITE_MEANS.to_owned()),
+        ] {
+            assert!(!text.contains("change and replace"), "{name}: {text}");
         }
     }
 

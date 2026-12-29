@@ -226,7 +226,7 @@ send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwi
 |---|---|
 | ↑/↓ k/j | Select a folder |
 | d | Remove the selected folder (staged until s) |
-| m | Switch the selected folder between read and read+write (staged until s) |
+| m | Switch the selected folder between read and read+write, where the model can change, move and delete files without asking (staged until s) |
 | s | Apply the staged changes (a second s confirms what else would be removed) |
 | y, n | Answer the question that is open |
 | Esc | Close (asks first when changes are staged) |
