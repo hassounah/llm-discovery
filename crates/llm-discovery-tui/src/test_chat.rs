@@ -2172,6 +2172,8 @@ mod rows {
         for mut v in [delete_view(), move_view()] {
             v.scopes = vec![Scope::Once, Scope::Turn, Scope::Session, Scope::Always];
             assert!(!v.offers(Scope::Session) && !v.offers(Scope::Always));
+            // a delete is asked each time (D416)
+            assert_eq!(v.offers(Scope::Turn), v.kind != AskKind::Delete);
             let joined = prompt_rows(&v, 76).join("\n");
             assert!(
                 !joined.contains("[s]") && !joined.contains("[a]"),

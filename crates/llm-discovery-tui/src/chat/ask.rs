@@ -167,7 +167,8 @@ impl AskView {
     /// cut leaves only "This call" (H15).
     #[must_use]
     pub fn offered(&self) -> Vec<Scope> {
-        if self.subjects.iter().any(|s| s.truncated) {
+        if self.kind == AskKind::Delete || self.subjects.iter().any(|s| s.truncated) {
+            // a delete is final, so it is asked each time (D416); a cut name leaves only "This call" too
             self.scopes
                 .iter()
                 .copied()
