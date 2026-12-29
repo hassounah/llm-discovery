@@ -54,6 +54,8 @@ implementation can serve `Agent<()>` and `Agent<YourApp>`.
   `write_file` and `edit_file` inside allowed folders, the allow-list policy that asks about the rest, and the
   session store the app must keep out of the model's reach. Opt-ins: `FsAccess::with_anchor_asks` names the
   working folder in an ask below it, and `wide_grant_refusal` says why a folder cannot carry a wide grant.
+  `FsAccess::with_delete_and_move(true)` adds the `fs_manage` toolkit with `delete_file` and `move_file`; apps
+  that do not opt in see no change.
   `Notices::denied_repeat` and `denied_approval_limit` give two denials a text of their own.
 
 See the facade crate's README for the quick start, the configuration table and the security notes.

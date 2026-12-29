@@ -114,6 +114,11 @@ What each call says about a path, and what a caller usually does with it.
 | `write_file` | `ReadWrite` | write tools |
 | `open_file`, then `write_file` | `ReadWrite` | an edit: it needs the strongest access of its two halves |
 | `with_grant` | | in the tool, before any of the above, when the app holds a grant for this call |
+| [`Sandbox::check_remove`] | `ReadWrite` | in the policy, for a delete: decides, asks no one, never follows the final name |
+| [`Sandbox::check_move`] | `ReadWrite` on both sides | in the policy, for a move: two paths, and the error text names the side |
+| [`Sandbox::remove`] | `ReadWrite` | in the tool, to delete a file, a link (the link only) or an empty folder |
+| [`Sandbox::rename`] | `ReadWrite` on both sides | in the tool, to move or rename a file, a link or a folder; never replaces a name it did not see |
+| [`Sandbox::with_guarded`] | | in the policy, before `check_move` and `check_remove`: folders that a live grant covers, which a move or delete may not take apart |
 
 The `check with` column is the `need` to pass to [`Sandbox::check`]. Check with the access the whole call needs, so
 the person is asked once and the answer covers both halves of an edit. `read_capped` moves the position of the
@@ -296,6 +301,10 @@ A new file is committed with a rename that cannot replace a file it did not see.
   opened, then its real path is compared with what was asked. A window remains between the check and the open,
   and the final rename resolves its paths again: a junction swapped in after the check can send the committed
   file outside the entry. That needs a second, hostile local process; the model has no tool that makes links.
+  For a delete and a move the same holds (see Delete and move): `remove_file`, `remove_dir`, `hard_link` and
+  `rename` resolve their paths again, so a junction swapped into a parent after the check can redirect the
+  operation outside the entry; a file that appears at the destination between the look and `rename` is replaced;
+  and the scan of a folder move and the rename are not atomic. Each needs a hostile local process.
 - **Windows has no system-folder rule.** The fixed `SystemDir` deny covers the kernel and device folders of Linux
   and macOS (`/proc`, `/sys`, `/dev`, `/net` and the like). On Windows only the device names are refused (by
   shape), so `C:\Windows` is as open as any other folder that an entry covers. Do not make it an entry, and
@@ -307,6 +316,74 @@ A new file is committed with a rename that cannot replace a file it did not see.
   NTFS mount on Linux or macOS can answer to them.
 - **The deny set is a second line, not a guarantee.** The `build.rs` and `Makefile` rules cannot stop
   `Cargo.toml` pointing `build = "x.rs"` at any file. Do not run what the model wrote without a person looking.
+
+# Delete and move
+
+[`Sandbox::remove`] and [`Sandbox::rename`] change the names in a folder, not the content of a file. Both take
+the options struct that carries the stop flag ([`RemoveOptions::with_stop`], [`RenameOptions::with_stop`]); the
+flag is read once more right before the commit, and a call without one cannot be cancelled.
+
+- **What goes.** A delete takes a file, a link (the link only, never what it points to) or an empty folder; a
+  folder with anything in it is `NotEmpty`, decided by the kernel when the call runs. There is no trash.
+- **Names, not paths.** Both resolve the parent of each name the way [`Sandbox::check`] does and act on that parent,
+  so the final name is never followed. On unix the work uses `unlinkat` and `renameat` on pinned parents. A
+  swapped link is deleted or moved as the link it is, and the target is untouched.
+- **A move never replaces what it did not see.** The destination must be missing, committed with a rename that
+  cannot replace (`renameat2` with `RENAME_NOREPLACE`, `renamex_np` with `RENAME_EXCL`). With
+  [`RenameOptions::with_overwrite`] a **file** may replace a file that was checked just before (a link, a folder or
+  a file with several hard links is never replaced). A folder or a link is always moved without replacing. On a
+  volume without a no-replace rename, a look and then a plain rename is used, and a name created in that gap is
+  replaced.
+- **Hard links.** One name of a file with several is deleted or moved; the other names keep the content, and the
+  report carries the link count.
+- **Folders.** A folder move is refused when it would hold itself (`IntoItself`), cross a device (`CrossDevice`),
+  or contain an entry, the working folder, home or a guarded folder (`ContainsProtected`). Its subtree is walked
+  to a depth that is worked out per move (at least the longest multi-component deny rule, and deeper where a
+  protected folder is deeper) and the deny verdicts of every path are compared before and after the move. A move
+  that would remove a secret's protecting parent (`~/.config` to `~/cfg`) or plant an auto-run or protected path
+  (`x` to `~/.config`) is `HoldsDenied`. A whole repository still moves, because its hooks are denied under both
+  names. The walk reads at most [`MAX_MOVE_TREE_ENTRIES`] (10,000) entries, or what
+  [`RenameOptions::with_max_tree_entries`] sets (`TreeTooLarge`), refuses another mount or a
+  name that is not UTF-8 inside the depth, and never follows a link. Below the depth, mounts and names are not
+  looked at, because they cannot change a verdict.
+- **Case-only renames** (`a.txt` to `A.txt`) use a plain rename on a case-insensitive volume.
+- **Without a guard.** [`Sandbox::with_guarded`] adds folders that a standing grant covers: moving or deleting one,
+  or a folder above it, is `ContainsProtected`, so two moves cannot re-point a grant at new content.
+
+**Windows is best-effort.** A file is moved by hard link and then remove, with a check that the new name is the
+file that was seen; where the volume has no hard links, by a look and a rename. Any reparse point that is not a link
+or a junction (a cloud placeholder, a deduplicated file) is refused as `ReparsePoint`, also when it sits inside a
+folder that is moved. A file with the READONLY attribute is neither deleted nor replaced. When the old name of a
+moved file cannot be removed (a file open in an editor), the file has both names, the report says so, and a later
+write through either name changes both. Three windows remain, and each needs a second, hostile local process:
+
+- `remove_file`, `remove_dir`, `hard_link` and `rename` resolve their paths again, so a junction swapped into a
+  parent after the check can redirect the operation outside the entry;
+- a file that appears at the destination between the look and the rename is replaced;
+- the scan of a folder and the rename are not atomic.
+
+**What the sandbox does not close** for these two calls:
+
+- A local process can replace the final name between the look and the commit. The object is still a name in the
+  same pinned parent inside the entry, and the overwrite check narrows that case to a few system calls. The kind
+  that a person approved is not checked again for a "once" answer, so after such a swap a deleted link may have
+  become a deleted file.
+- The scan and the rename are not atomic. The model cannot add a file in between, because its calls do not run
+  together, and a call that timed out or was cancelled stops at its next check and never commits after it. A caller
+  without a stop flag does not get this.
+- Volumes without a no-replace rename (folders and links) can replace a destination created in the gap.
+- Deleting one name of a hard-linked file leaves the content under the other names.
+- There is no trash: a delete is final, and version control is the user's recovery.
+- A broad write grant covers deletes and moves in its folder, and inside a read+write entry they are never asked.
+  A move's "this turn" answer never covers a delete.
+- A grant for a folder that has moved dangles by path until it expires; it never covers the new place.
+- Folders made by `create_dirs` stay after a later failure, `CrossDevice` included.
+- A relative link that is moved resolves differently for other programs. The sandbox never follows it, and the
+  model cannot make one.
+- On a case-insensitive Linux volume an entry still matches by exact name. The deny rules and the folder checks
+  fold case, so the gap fails closed for guarded paths.
+- The check of the real path after the open is skipped where `/proc` is not mounted (and on other unix). The walk
+  still holds the path inside the entry, and the checks by name have run.
 
 # Threat model
 
@@ -323,6 +400,11 @@ sandbox is not a boundary against a hostile local process.
 | a changed file between read and write | `Expect::Unchanged` with the stamp of the read |
 | a fifo, socket, device or special file system | `NotRegular`, `SpecialFilesystem` |
 | an automount reached through `/net`, `/misc`, `/afs`, `/Network` | the fixed roots are denied by name |
+| a delete or move of a protected folder or of a folder above one, or of an entry, the working folder or home | `ContainsProtected`, with case folded; an empty rest is the same |
+| a move that strips a secret's protecting parent, or plants an auto-run or protected path | the deny verdicts of the moved tree are compared before and after: `HoldsDenied` |
+| a final name swapped for a link before the delete or move | the final name is never followed: the link itself goes, and the target is untouched |
+| a move that replaces what it did not see | the destination must be missing (a rename that cannot replace); an overwrite is restamped and only replaces a file |
+| a call that commits after its timeout or cancel | the stop flag is read in the scan and right before the commit |
 
 What the sandbox does not close:
 

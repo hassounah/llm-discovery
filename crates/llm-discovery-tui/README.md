@@ -169,6 +169,20 @@ Then press Enter on a model.
   Esc row of the key table below is for when no prompt is open); `x` denies and stops.
   A turn asks at most 10 times; more are denied and the model is told. The chat needs a window of at least
   80x24; on a smaller screen an open prompt can only be denied.
+- **What the model can do to your files.** In a folder allowed with read+write the model can change, move and
+  delete files without asking. There is no trash: a delete is final, so allow read+write only for folders you
+  could restore (version control helps).
+
+  | Action | In a read+write folder | Outside the folders, or in a read-only folder |
+  |---|---|---|
+  | read, list, search | no ask (outside every folder: asks) | asks; a read-only folder allows reads |
+  | write, edit | no ask | asks; this call, this turn, this session or always |
+  | delete | no ask, no trash | asks every time; this call only |
+  | move or rename | no ask | asks for each side that is not in a read+write folder; this call, or this turn for a file that replaces nothing |
+
+  A move that replaces a file, a move of a folder and every delete are asked one at a time. A "this turn" answer
+  to a move lets the model change and replace files in the covered folders for the rest of the turn, but never
+  delete them. Neither a delete nor a move is offered "this session" or "always".
 - **Always.** An "always" answer is saved as a folder in `allowed-dirs.json`, in the `llm-discovery` folder of
   your config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS,
   `%APPDATA%` on Windows). A saved folder covers the whole folder and what is under it, which is more than the
