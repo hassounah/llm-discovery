@@ -231,13 +231,10 @@ pub const OVERWRITE_WARN: &str =
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const CREATE_DIRS_NOTE: &str = "Missing folders in \"to\" are created.";
 /// The reason a delete is only offered once (shown after [`ONLY_ONCE_PREFIX`]).
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.2"))]
 pub const ONLY_ONCE_DELETE: &str = "a delete cannot be undone, so each one is asked.";
 /// The reason a move of a folder or a link is only offered once.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.2"))]
 pub const ONLY_ONCE_MOVE_FOLDER_OR_LINK: &str = "folders and links are asked one move at a time.";
 /// The reason a move that replaces a file is only offered once.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.2"))]
 pub const ONLY_ONCE_MOVE_REPLACING: &str = "a move that replaces a file is asked one at a time.";
 /// What `/tools` says when only the file tools are preloaded (D433).
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.4"))]

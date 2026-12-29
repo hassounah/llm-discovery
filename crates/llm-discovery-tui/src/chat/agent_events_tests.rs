@@ -909,6 +909,155 @@ mod tools {
         assert!(!ask.over_cap);
     }
 
+    fn manage_ask(
+        tool: &str,
+        arguments: serde_json::Value,
+        summary: &str,
+        paths: &[&str],
+        scopes: &[GrantScope],
+    ) -> crate::chat::task::RawAskView {
+        let tmp = crate::test_support::eligible_tmp();
+        let dir = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let canonical = llm_discovery_agent::fs_sandbox::CanonicalDir::new(&dir).expect("a folder");
+        let subjects = paths
+            .iter()
+            .map(|p| Subject::path(*p, SubjectAction::Write, dir_key(&canonical)))
+            .collect();
+        let detail = AskDetail::many(summary, subjects).with_scopes(scopes);
+        let spec = ToolSpec::new(tool, "x", json!({}));
+        let request = ApprovalRequest::new(
+            TurnId::generate(),
+            ToolCall::new("c1", tool, arguments),
+            spec,
+            summary,
+        )
+        .with_detail(detail);
+        let c = ctx(false);
+        let Some(RawEvent::Ask(ask)) = raw_event(AgentEvent::ApprovalRequested(request), &c) else {
+            panic!("an ask");
+        };
+        ask
+    }
+
+    /// td08/td14 (the mapping halves): a delete is its own kind, with the summary as `what`, its case, and
+    /// the reason it is asked once.
+    #[test]
+    fn a_delete_ask_has_its_kind_what_case_and_reason() {
+        let ask = manage_ask(
+            "delete_file",
+            json!({"path": "/srv/out/build"}),
+            "delete a folder (only if it is empty) outside the allowed folders",
+            &["/srv/out/build"],
+            &[GrantScope::Once],
+        );
+        assert_eq!(ask.kind, AskKind::Delete);
+        assert_eq!(
+            ask.what.as_deref(),
+            Some("delete a folder (only if it is empty) outside the allowed folders")
+        );
+        assert_eq!(ask.case, Some(ManageCase::DeleteFolder));
+        assert_eq!(ask.subjects[0].role, SubjectRole::Path);
+        assert_eq!(ask.only_once_why.as_deref(), Some(copy::ONLY_ONCE_DELETE));
+        assert!(!ask.overwrite && !ask.create_dirs);
+    }
+
+    #[test]
+    fn a_move_ask_labels_from_and_to_and_decodes_its_flags_safely() {
+        let summary = "move a file outside the allowed folders";
+        let both = [GrantScope::Once, GrantScope::Turn];
+        let ask = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b"}),
+            summary,
+            &["/a", "/b", "/c"],
+            &both,
+        );
+        assert_eq!(ask.kind, AskKind::Move);
+        assert_eq!(ask.what.as_deref(), Some(summary));
+        assert_eq!(ask.case, Some(ManageCase::MoveFile));
+        let roles: Vec<SubjectRole> = ask.subjects.iter().map(|s| s.role).collect();
+        assert_eq!(
+            roles,
+            [SubjectRole::From, SubjectRole::To, SubjectRole::Path]
+        );
+        assert!(!ask.overwrite && !ask.create_dirs);
+        // Turn is offered, so no reason is given for the file move.
+        assert_eq!(ask.only_once_why, None);
+
+        let on = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b", "overwrite": true, "create_dirs": true}),
+            summary,
+            &["/a", "/b"],
+            &both,
+        );
+        assert!(on.overwrite && on.create_dirs);
+        let off = manage_ask(
+            "move_file",
+            json!({"overwrite": false, "create_dirs": false}),
+            summary,
+            &["/a", "/b"],
+            &both,
+        );
+        assert!(!off.overwrite && !off.create_dirs);
+        // A value that does not decode as a boolean counts as on.
+        let bad = manage_ask(
+            "move_file",
+            json!({"overwrite": null, "create_dirs": "yes"}),
+            summary,
+            &["/a", "/b"],
+            &both,
+        );
+        assert!(bad.overwrite && bad.create_dirs);
+        let not_object = manage_ask("move_file", json!([1]), summary, &["/a", "/b"], &both);
+        assert!(not_object.overwrite && not_object.create_dirs);
+    }
+
+    #[test]
+    fn a_move_of_a_folder_or_a_replacing_move_says_why_it_is_asked_once() {
+        let folder = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b"}),
+            "move a folder and everything in it outside the allowed folders",
+            &["/a", "/b"],
+            &[GrantScope::Once],
+        );
+        assert_eq!(folder.case, Some(ManageCase::MoveFolder));
+        assert_eq!(
+            folder.only_once_why.as_deref(),
+            Some(copy::ONLY_ONCE_MOVE_FOLDER_OR_LINK)
+        );
+        let replacing = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b", "overwrite": true}),
+            "move a file and replace the file at the destination outside the allowed folders",
+            &["/a", "/b"],
+            &[GrantScope::Once],
+        );
+        assert_eq!(replacing.case, Some(ManageCase::MoveFileReplacing));
+        assert_eq!(
+            replacing.only_once_why.as_deref(),
+            Some(copy::ONLY_ONCE_MOVE_REPLACING)
+        );
+    }
+
+    #[test]
+    fn another_tool_keeps_todays_view() {
+        let tmp = crate::test_support::eligible_tmp();
+        let dir = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let detail = AskDetail::single("read a.txt", dir_subject(&dir));
+        let c = ctx(false);
+        let Some(RawEvent::Ask(ask)) =
+            raw_event(AgentEvent::ApprovalRequested(request(Some(detail))), &c)
+        else {
+            panic!("an ask");
+        };
+        assert_eq!(ask.kind, AskKind::Files);
+        assert_eq!((ask.what, ask.case), (None, None));
+        assert_eq!(ask.subjects[0].role, SubjectRole::Path);
+        assert!(!ask.overwrite && !ask.create_dirs);
+    }
+
     #[test]
     fn an_ask_with_no_detail_offers_this_call_only() {
         let c = ctx(false);

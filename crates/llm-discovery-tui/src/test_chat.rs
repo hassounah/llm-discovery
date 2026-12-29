@@ -525,8 +525,9 @@ mod rows {
     use crate::app::Modal;
     use crate::chat::DirsSnapshot;
     use crate::chat::ask::{
-        AllowedBy, AncestorGrant, AskAnswer, AskId, AskSeverity, AskView, DeniedBy, DirChange,
-        DirLifetime, DirRow, GrantAction, OffReason, Scope, SubjectView, ToolOutcome, ToolsState,
+        AllowedBy, AncestorGrant, AskAnswer, AskId, AskKind, AskSeverity, AskView, DeniedBy,
+        DirChange, DirLifetime, DirRow, GrantAction, OffReason, Scope, SubjectRole, SubjectView,
+        ToolOutcome, ToolsState,
     };
     use crate::chat::copy;
     use crate::chat::state::{Entry, Outcome};
@@ -550,6 +551,7 @@ mod rows {
             tool: safe("write_file"),
             summary: safe("write a file"),
             subjects: vec![SubjectView {
+                role: SubjectRole::Path,
                 label: safe("/p/notes.md"),
                 action: GrantAction::Write,
                 covers: None,
@@ -563,6 +565,11 @@ mod rows {
             over_cap: false,
             only_once_why: None,
             tainted: false,
+            kind: AskKind::Files,
+            what: None,
+            case: None,
+            overwrite: false,
+            create_dirs: false,
         }
     }
 

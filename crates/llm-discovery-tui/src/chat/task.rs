@@ -8,7 +8,8 @@ use llm_discovery::{sanitize_display, sanitize_multiline};
 use tokio::sync::mpsc;
 
 use super::ask::{
-    AllowedBy, AskId, AskSeverity, AskView, DeniedBy, GrantAction, Scope, SubjectView, ToolOutcome,
+    AllowedBy, AskId, AskKind, AskSeverity, AskView, DeniedBy, GrantAction, ManageCase, Scope,
+    SubjectRole, SubjectView, ToolOutcome,
 };
 
 /// What replaces a control character, so the text still shows that something was there.
@@ -263,6 +264,8 @@ pub enum RawEvent {
 /// One thing an ask is about, unsanitized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSubjectView {
+    /// The part this path plays (a move's source or destination).
+    pub role: SubjectRole,
     /// What the call touches.
     pub label: String,
     /// What the call does to it.
@@ -302,6 +305,16 @@ pub struct RawAskView {
     pub only_once_why: Option<String>,
     /// A subject of the ask comes from an untrusted source (ID10).
     pub tainted: bool,
+    /// Which kind of tool asks.
+    pub kind: AskKind,
+    /// The library's summary of a delete or a move.
+    pub what: Option<String>,
+    /// The prompt case of a delete or a move.
+    pub case: Option<ManageCase>,
+    /// A move's `overwrite` flag (a decode failure counts as on).
+    pub overwrite: bool,
+    /// A move's `create_dirs` flag (a decode failure counts as on).
+    pub create_dirs: bool,
 }
 
 /// Why a call was denied, unsanitized.
@@ -488,6 +501,7 @@ impl RawAskView {
                 .subjects
                 .into_iter()
                 .map(|s| SubjectView {
+                    role: s.role,
                     label: SafeText::path(&s.label),
                     action: s.action,
                     covers: s.covers.map(|c| SafeText::path(&c)),
@@ -502,6 +516,11 @@ impl RawAskView {
             over_cap: self.over_cap,
             only_once_why: self.only_once_why.map(|w| SafeText::line(&w)),
             tainted: self.tainted,
+            kind: self.kind,
+            what: self.what.map(|w| SafeText::line(&w)),
+            case: self.case,
+            overwrite: self.overwrite,
+            create_dirs: self.create_dirs,
         }
     }
 }
@@ -675,6 +694,7 @@ mod tests {
             tool: hostile.clone(),
             summary: hostile.clone(),
             subjects: vec![RawSubjectView {
+                role: SubjectRole::From,
                 label: hostile.clone(),
                 action: GrantAction::Write,
                 covers: Some(hostile.clone()),
@@ -688,6 +708,11 @@ mod tests {
             over_cap: false,
             only_once_why: Some(hostile.clone()),
             tainted: true,
+            kind: AskKind::Move,
+            what: Some(hostile.clone()),
+            case: Some(ManageCase::MoveFile),
+            overwrite: true,
+            create_dirs: false,
         })
         .sanitize();
         let ChatMsg::Ask(view) = ask else {
@@ -695,6 +720,11 @@ mod tests {
         };
         assert_eq!(view.id, AskId("a1".into()));
         assert_eq!(view.call_id, SafeText::line("x·[2Jy"));
+        assert_eq!(view.subjects[0].role, SubjectRole::From);
+        assert_eq!(view.what, Some(SafeText::line("x·[2Jy")));
+        assert_eq!(view.case, Some(ManageCase::MoveFile));
+        assert_eq!(view.kind, AskKind::Move);
+        assert!(view.overwrite && !view.create_dirs);
         assert_eq!(view.subjects[0].label, hidden);
         assert_eq!(view.subjects[0].covers, Some(hidden));
         assert_eq!(view.subjects[0].untrusted, Some(SafeText::line("x·[2Jy")));
