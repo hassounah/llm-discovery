@@ -878,8 +878,9 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         self
     }
 
-    /// Registers the fs toolkit and wraps the policy in the toolkit's own (D255): the policy set so far, or
-    /// `AllowAll`, becomes its fallback. Call it after `policy(..)`: a policy set afterwards replaces the wrap,
+    /// Registers the fs toolkit (and `fs_manage` with `delete_file` and `move_file` when
+    /// [`FsAccess::with_delete_and_move`](crate::fs_tools::FsAccess::with_delete_and_move) is on) and wraps the
+    /// policy in the toolkit's own (D255): the policy set so far, or `AllowAll`, becomes its fallback. Call it after `policy(..)`: a policy set afterwards replaces the wrap,
     /// and `build()` then fails with `ToolkitError::PolicyMissing`.
     #[cfg(feature = "fs-tools")]
     #[cfg_attr(docsrs, doc(cfg(feature = "fs-tools")))]
@@ -890,7 +891,14 @@ impl<C: Send + Sync + 'static> AgentBuilder<C> {
         self.policy = Some(Arc::new(access.policy().with_fallback(fallback)));
         // every turn protects the session store's folder before any tool runs (D255); the toolkit carries the hook,
         // so an app that registers the toolkit by hand gets it too
-        self.toolkit(access.toolkit())
+        let manage = access
+            .delete_and_move()
+            .then(|| access.manage_toolkit::<C>());
+        let this = self.toolkit(access.toolkit());
+        match manage {
+            Some(manage) => this.toolkit(manage),
+            None => this,
+        }
     }
 
     /// Sets the sink that receives every Session and Always grant and every revoke (D245). Without one,

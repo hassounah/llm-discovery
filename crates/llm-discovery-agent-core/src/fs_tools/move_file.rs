@@ -286,9 +286,8 @@ mod tests {
         assert!(tree.root.join("a.txt").exists());
     }
 
-    /// dt04 (folder source cells): they need the folder scan of P1d, so they stay ignored until P3.4.
+    /// dt04 (folder source cells): a folder never replaces a file, with or without `overwrite`.
     #[test]
-    #[ignore = "folder source needs P1d; un-ignored in P3.4"]
     fn dt04_a_folder_cannot_replace_a_file() {
         let tree = Tree::new();
         std::fs::create_dir(tree.root.join("d")).unwrap();

@@ -1784,6 +1784,220 @@ mod rows {
         assert!(seen.iter().all(|name| name != "read_file"), "{seen:?}");
     }
 
+    // 0012: delete_file and move_file, end to end -------------------------------------------------------------
+
+    /// The reply script of a model that loads `fs` and `fs_manage` first: for each turn, one reply per step, then
+    /// a final word.
+    fn manage_script(turns: Vec<Vec<Vec<ToolCall>>>) -> Vec<ChatResponse> {
+        let mut replies = Vec::new();
+        for steps in turns {
+            replies.push(asks(vec![
+                ToolCall::new("load", "load_toolkit", json!({"name": "fs"})),
+                ToolCall::new("load2", "load_toolkit", json!({"name": "fs_manage"})),
+            ]));
+            replies.extend(steps.into_iter().map(asks));
+            replies.push(said("done"));
+        }
+        replies
+    }
+
+    fn move_call(id: &str, from: &str, to: &str, overwrite: bool) -> ToolCall {
+        ToolCall::new(
+            id,
+            "move_file",
+            json!({"from": from, "to": to, "overwrite": overwrite}),
+        )
+    }
+
+    /// The real install with the opt-in on: `fs` and `fs_manage` on one agent.
+    fn managed() -> Real {
+        let mut real = Real::new();
+        real.access = real.access.clone().with_delete_and_move(true);
+        real
+    }
+
+    /// dt13 (a)-(c): the two-turn recovery. Turn 1 moves a folder onto an existing file and the model gets the
+    /// folder hint, side-prefixed, with no word about "overwrite"; turn 2 gives a new name and it moves.
+    #[tokio::test]
+    async fn dt13_a_folder_onto_a_file_is_recovered_with_a_new_name() {
+        // outside the entries, where the user approves the call and the tool itself refuses (inside an entry the
+        // policy refuses a taken name before the tool runs, with the sandbox's text)
+        let real = managed();
+        let (folder, taken, fresh) = (real.other("sub"), real.other("a.txt"), real.other("moved"));
+        let replies = manage_script(vec![
+            vec![vec![move_call("m1", &folder, &taken, false)]],
+            vec![vec![move_call("m2", &folder, &fresh, false)]],
+        ]);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let approver = answering(vec![ApprovalDecision::approve(); 2], &asked);
+        let (agent, model) = real.agent(replies, approver, None);
+        let session = Session::transient();
+        turn(&agent, &session, "one").await;
+        let first = answer(&model, "m1");
+        assert!(first.starts_with("to \""), "{first}");
+        assert!(
+            first.ends_with(" A folder cannot replace a file. Choose another name."),
+            "{first}"
+        );
+        assert!(!first.contains("overwrite"), "{first}");
+        assert!(real.other.join("sub").is_dir());
+        turn(&agent, &session, "two").await;
+        let second = answer(&model, "m2");
+        assert!(second.starts_with("moved "), "{second}");
+        assert!(real.other.join("moved/b.txt").is_file() && !real.other.join("sub").exists());
+        assert_eq!(fs::read(real.other.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// dt13 (d): a file onto a file gets the overwrite hint; the call with `overwrite` asks once and then works.
+    #[tokio::test]
+    async fn dt13_a_file_onto_a_file_needs_overwrite_and_one_approval() {
+        let real = managed();
+        fs::write(real.other.join("b.txt"), "old").unwrap();
+        let (from, to) = (real.other("a.txt"), real.other("b.txt"));
+        let replies = manage_script(vec![vec![
+            vec![move_call("m1", &from, &to, false)],
+            vec![move_call("m2", &from, &to, true)],
+        ]]);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let approver = answering(vec![ApprovalDecision::approve(); 2], &asked);
+        let (agent, model) = real.agent(replies, approver, None);
+        drain(agent.ask("go")).await;
+        let requests = model.requests();
+        let first = unfence(&answer_to(&requests[2], "m1"));
+        assert!(first.starts_with("to \""), "{first}");
+        assert!(
+            first.ends_with(" To replace a file, set overwrite to true."),
+            "{first}"
+        );
+        let second = answer(&model, "m2");
+        assert!(second.contains("replacing the old file"), "{second}");
+        assert_eq!(fs::read(real.other.join("b.txt")).unwrap(), b"alpha");
+        assert!(!real.other.join("a.txt").exists());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// dt16 (D430, §9 S-H1): `[t]` on a file move outside; then a `delete_file` in that folder asks with `[Once]`
+    /// only, and a `write_file` there is granted without a question.
+    #[tokio::test]
+    async fn dt16_a_move_grant_for_the_turn_does_not_cover_a_delete() {
+        let real = managed();
+        let raw: Arc<Mutex<Vec<ApprovalRequest>>> = Arc::default();
+        let keep = Arc::clone(&raw);
+        let queue = Arc::new(Mutex::new(VecDeque::from(vec![
+            ApprovalDecision::approve_for(GrantScope::Turn),
+            ApprovalDecision::approve(),
+        ])));
+        let approver = ApproverFn::<()>::new(move |request, _cx| {
+            keep.lock().unwrap().push(request.clone());
+            let queue = Arc::clone(&queue);
+            async move {
+                queue
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| ApprovalDecision::deny("no more answers"))
+            }
+        });
+        let write = ToolCall::new(
+            "w1",
+            "write_file",
+            json!({"path": real.other("new.txt"), "content": "n"}),
+        );
+        let delete = ToolCall::new(
+            "d1",
+            "delete_file",
+            json!({"path": real.other("sub/b.txt")}),
+        );
+        let replies = manage_script(vec![vec![
+            vec![move_call(
+                "m1",
+                &real.other("a.txt"),
+                &real.other("c.txt"),
+                false,
+            )],
+            vec![delete],
+            vec![write],
+        ]]);
+        let (agent, model) = real.agent(replies, approver, None);
+        drain(agent.ask("go")).await;
+        let raw = raw.lock().unwrap().clone();
+        assert_eq!(
+            raw.len(),
+            2,
+            "the move and the delete asked, the write did not"
+        );
+        let scopes = |request: &ApprovalRequest| request.detail.as_ref().unwrap().scopes().to_vec();
+        assert_eq!(scopes(&raw[0]), [GrantScope::Once, GrantScope::Turn]);
+        assert_eq!(scopes(&raw[1]), [GrantScope::Once]);
+        assert!(real.other.join("c.txt").exists());
+        assert!(
+            !real.other.join("sub/b.txt").exists(),
+            "the delete was approved once"
+        );
+        assert_eq!(fs::read(real.other.join("new.txt")).unwrap(), b"n");
+        assert!(answer(&model, "w1").contains("new.txt"));
+    }
+
+    /// dt07 (end to end): without the opt-in `fs_tools` registers no `fs_manage`, so the model cannot load it; with
+    /// it, the toolkit loads.
+    #[tokio::test]
+    async fn dt07_fs_manage_is_registered_only_with_the_opt_in() {
+        for on in [false, true] {
+            let mut real = Real::new();
+            real.access = real.access.clone().with_delete_and_move(on);
+            let replies = manage_script(vec![vec![]]);
+            let (agent, model) = real.agent(replies, answering(Vec::new(), &Arc::default()), None);
+            drain(agent.ask("go")).await;
+            let loaded = answer(&model, "load2");
+            assert_eq!(loaded.contains("delete_file"), on, "{on}: {loaded}");
+        }
+    }
+
+    /// dt12 (D432): without the opt-in, an app's own tool named `move_file` is not claimed by the fs policy: the
+    /// call reaches the fallback policy, which asks.
+    #[tokio::test]
+    async fn dt12_an_app_tool_named_move_file_reaches_the_fallback_policy() {
+        struct Asking;
+        impl ToolPolicy<()> for Asking {
+            fn check<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+                _spec: &'a ToolSpec,
+                _cx: &'a TurnContext<()>,
+            ) -> BoxFuture<'a, Verdict> {
+                Box::pin(std::future::ready(Verdict::ask("the app's own policy")))
+            }
+        }
+        let real = Real::new();
+        let app = FnTool::<()>::new(
+            ToolSpec::new("move_file", "the app's own", json!({"type": "object"})),
+            |_: Value, _cx| async { Ok(ToolOutput::text("app")) },
+        );
+        let raw: Arc<Mutex<Vec<ApprovalRequest>>> = Arc::default();
+        let keep = Arc::clone(&raw);
+        let approver = ApproverFn::<()>::new(move |request, _cx| {
+            keep.lock().unwrap().push(request.clone());
+            async { ApprovalDecision::deny("no") }
+        });
+        let replies = vec![
+            asks(vec![ToolCall::new("m1", "move_file", json!({}))]),
+            said("done"),
+        ];
+        let (_model, b) = builder(scripted(replies));
+        let agent = b
+            .policy(Asking)
+            .tool(app)
+            .fs_tools(real.access.clone())
+            .approver(approver)
+            .build()
+            .unwrap();
+        drain(agent.ask("go")).await;
+        let raw = raw.lock().unwrap().clone();
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].reason, "the app's own policy");
+    }
+
     /// K13: installing twice is the duplicate-toolkit error, naming `fs`.
     #[tokio::test]
     async fn k13_installing_twice_is_a_duplicate_toolkit_error() {

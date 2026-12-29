@@ -134,6 +134,8 @@ pub(crate) mod hooks {
         BeforeUnlink,
         /// In `rename`, after the scan and the stop check, right before the commit.
         BeforeRename,
+        /// In `rename` of a folder, after the scan walked the subtree.
+        AfterScan,
     }
 
     /// What [`on`] returns: the hook runs on this thread until it is dropped.
@@ -150,6 +152,7 @@ pub(crate) mod hooks {
             let wanted = match at {
                 At::BeforeUnlink => Point::BeforeUnlink,
                 At::BeforeRename => Point::BeforeRename,
+                At::AfterScan => Point::AfterScan,
             };
             if point == wanted {
                 hook();

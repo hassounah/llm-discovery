@@ -136,6 +136,57 @@ async fn dt15_i_a_cancel_before_the_rename_stops_the_move() {
     assert!(tmp.path().join("a.txt").exists() && !tmp.path().join("b.txt").exists());
 }
 
+/// dt15 (i, folder): a cancel while the worker is past the scan of a folder move stops it before the commit, and
+/// the folder is where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dt15_i_a_cancel_after_the_scan_stops_a_folder_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("d")).unwrap();
+    std::fs::write(tmp.path().join("d/x.txt"), "x").unwrap();
+    let access = access_for(&tmp);
+    let gate = gate(&access, At::AfterScan);
+    let cx = tool_context((), "c1");
+    let token = cx.cancel().clone();
+    let tool = MoveFile::new(access);
+    let running = tokio::spawn(async move {
+        let call = ToolCall::new("c1", MOVE_TOOL, json!({"from": "d", "to": "e"}));
+        Tool::<()>::call(&tool, call, cx).await
+    });
+    gate.arrived().await;
+    token.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gate.release_and_wait();
+    let text = message(running.await.unwrap());
+    assert!(text.contains("stopped before anything changed"), "{text}");
+    assert!(tmp.path().join("d/x.txt").exists() && !tmp.path().join("e").exists());
+}
+
+/// dt11 (folder): a timeout while the scan is done and the worker waits gives `TIMED_OUT_MAYBE` for the move; the
+/// dropped future sets the flag, so the worker ends `Stopped` and nothing moves afterwards (D431).
+#[tokio::test(start_paused = true)]
+async fn dt11_a_folder_move_that_times_out_is_stopped_afterwards() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("d")).unwrap();
+    std::fs::write(tmp.path().join("d/x.txt"), "x").unwrap();
+    let access = access_for(&tmp);
+    let gate = gate(&access, At::AfterScan);
+    let tool = MoveFile::new(access);
+    let cx = tool_context((), "c1");
+    let running = tokio::spawn(async move {
+        let call = ToolCall::new("c1", MOVE_TOOL, json!({"from": "d", "to": "e"}));
+        Tool::<()>::call(&tool, call, cx).await
+    });
+    gate.arrived().await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let text = message(running.await.unwrap());
+    assert!(
+        text.contains("timed out; it may still have been moved"),
+        "{text}"
+    );
+    gate.release_and_wait();
+    assert!(tmp.path().join("d/x.txt").exists() && !tmp.path().join("e").exists());
+}
+
 /// A cancel that is not delivered until after the commit reports the true result: the worker is let go with no
 /// cancel, so the call succeeds (the bridge never aborts).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -411,7 +411,7 @@ impl FsAccess {
     /// assert!(!access.delete_and_move());
     /// let access = access.with_delete_and_move(true);
     /// assert!(access.delete_and_move());
-    /// // stub until P3.4: `AgentBuilder::fs_tools` does not register `fs_manage` yet.
+    /// // `AgentBuilder::fs_tools(access)` now registers `fs_manage` next to `fs`.
     /// # }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
