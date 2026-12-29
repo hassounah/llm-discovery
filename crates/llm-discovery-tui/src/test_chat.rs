@@ -526,8 +526,8 @@ mod rows {
     use crate::chat::DirsSnapshot;
     use crate::chat::ask::{
         AllowedBy, AncestorGrant, AskAnswer, AskId, AskKind, AskSeverity, AskView, DeniedBy,
-        DirChange, DirLifetime, DirRow, GrantAction, OffReason, Scope, SubjectRole, SubjectView,
-        ToolOutcome, ToolsState,
+        DirChange, DirLifetime, DirRow, GrantAction, ManageCase, OffReason, Scope, SubjectRole,
+        SubjectView, ToolOutcome, ToolsState,
     };
     use crate::chat::copy;
     use crate::chat::state::{Entry, Outcome};
@@ -1883,6 +1883,239 @@ mod rows {
         v.subjects[0].label = SafeText::path("/home/u/src/app/notes.md");
         v.subjects[0].covers = Some(SafeText::path("/home/u/src/app"));
         v
+    }
+
+    /// The ask of `delete_file` for a folder outside the allowed ones: only "This call" is offered.
+    fn delete_view() -> AskView {
+        let mut v = anchored();
+        v.tool = SafeText::line("delete_file");
+        v.summary = SafeText::line("delete a folder (only if it is empty)");
+        v.what = Some(SafeText::line(
+            "delete a folder (only if it is empty) outside the allowed folders",
+        ));
+        v.kind = AskKind::Delete;
+        v.case = Some(ManageCase::DeleteFolder);
+        v.subjects[0].label = SafeText::path("/srv/out/build");
+        v.subjects[0].covers = None;
+        v.scopes = vec![Scope::Once];
+        v.arguments = SafeText::multiline("path: /srv/out/build");
+        v.only_once_why = Some(SafeText::line(copy::ONLY_ONCE_DELETE));
+        v
+    }
+
+    /// The ask of `move_file` of a file into an allowed folder, from a folder that is not one.
+    fn move_view() -> AskView {
+        let mut v = anchored();
+        v.tool = SafeText::line("move_file");
+        v.what = Some(SafeText::line("move a file outside the allowed folders"));
+        v.kind = AskKind::Move;
+        v.case = Some(ManageCase::MoveFile);
+        let side = |role, label: &str, covers: &str| SubjectView {
+            role,
+            label: SafeText::path(label),
+            action: GrantAction::Write,
+            covers: Some(SafeText::path(covers)),
+            untrusted: None,
+            truncated: false,
+            changed: false,
+        };
+        v.subjects = vec![
+            side(SubjectRole::From, "/srv/out/a.txt", "/srv/out"),
+            side(SubjectRole::To, "/home/u/proj/a.txt", "/home/u/proj"),
+        ];
+        v.scopes = vec![Scope::Once, Scope::Turn];
+        v.arguments = SafeText::multiline("from: /srv/out/a.txt\nto: /home/u/proj/a.txt");
+        v
+    }
+
+    /// The text of every row of the built prompt at `width`, `[o/Enter]` row last.
+    fn prompt_rows(v: &AskView, width: u16) -> Vec<String> {
+        let opts = Opts {
+            confirm: false,
+            ready: true,
+            armed: true,
+            read_only: None,
+            tainted: false,
+        };
+        approval::build(v, &opts, width, 60, 60)
+            .rows
+            .into_iter()
+            .map(|r| r.text)
+            .collect()
+    }
+
+    /// td02: a delete says what it is, draws the path, the no-trash line and only "This call".
+    #[test]
+    fn td02_a_delete_prompt_is_one_call_with_the_no_trash_line() {
+        let rows = prompt_rows(&delete_view(), 76);
+        assert_eq!(rows[0], copy::HEAD_DELETE_FOLDER);
+        assert!(rows[1].starts_with(copy::WHAT_LABEL), "{rows:?}");
+        assert!(rows[2].starts_with(copy::PATH_LABEL), "{rows:?}");
+        let joined = rows.join("\n");
+        assert!(joined.contains(copy::NO_TRASH), "{joined}");
+        assert!(joined.contains(copy::ONLY_ONCE_DELETE), "{joined}");
+        for key in ["[s]", "[a]", "[t]", "[o/Enter] This call"] {
+            assert_eq!(
+                joined.contains(key),
+                key.starts_with("[o"),
+                "{key} in\n{joined}"
+            );
+        }
+        let (app, screen) = armed_screen(delete_view(), 100, 40);
+        assert!(screen.contains(copy::NO_TRASH), "{screen}");
+        snap("approval_delete_100x40", &app, 100, 40);
+    }
+
+    /// td03: a move draws `from:`, `to:`, then a `covers:` row per side, and the warning of `[t]` above the keys.
+    #[test]
+    fn td03_a_move_prompt_labels_the_sides_and_warns_about_the_turn() {
+        // Wide enough that the long warning is one row.
+        let rows = prompt_rows(&move_view(), 100);
+        let at = |label: &str| rows.iter().position(|r| r.starts_with(label)).expect(label);
+        assert_eq!(rows[0], copy::HEAD_MOVE_FILE);
+        assert!(at(copy::WHAT_LABEL) < at(copy::FROM_LABEL));
+        assert!(at(copy::FROM_LABEL) < at(copy::TO_LABEL));
+        assert!(at(copy::TO_LABEL) < at(copy::COVERS_LABEL));
+        let covers: Vec<&String> = rows
+            .iter()
+            .filter(|r| r.starts_with(copy::COVERS_LABEL))
+            .collect();
+        assert_eq!(covers.len(), 2, "{rows:?}");
+        assert!(covers[0].ends_with(copy::COVERS_SIDE_FROM), "{covers:?}");
+        assert!(covers[1].ends_with(copy::COVERS_SIDE_TO), "{covers:?}");
+        let keys = at("[o/Enter]");
+        assert_eq!(rows[keys - 1], copy::TURN_MOVE_COVERS, "{rows:?}");
+        assert!(rows[keys].contains("[t] Rest of this turn"), "{rows:?}");
+        let (app, _) = armed_screen(move_view(), 100, 40);
+        snap("approval_move_100x40", &app, 100, 40);
+    }
+
+    /// td04: the line of `[t]` shows only when `[t]` is offered, and `overwrite` and `create_dirs` show from the
+    /// model's arguments, the overwrite warning last, directly above the keys.
+    #[test]
+    fn td04_the_move_warnings_follow_the_offer_and_the_arguments() {
+        let mut once = move_view();
+        once.scopes = vec![Scope::Once];
+        let rows = prompt_rows(&once, 76).join("\n");
+        assert!(!rows.contains(copy::TURN_MOVE_COVERS), "{rows}");
+        assert!(!rows.contains(copy::OVERWRITE_WARN), "{rows}");
+        assert!(!rows.contains(copy::CREATE_DIRS_NOTE), "{rows}");
+
+        let mut both = move_view();
+        both.overwrite = true;
+        both.create_dirs = true;
+        let rows = prompt_rows(&both, 76);
+        let keys = rows
+            .iter()
+            .position(|r| r.starts_with("[o/Enter]"))
+            .unwrap();
+        assert_eq!(rows[keys - 1], copy::OVERWRITE_WARN, "{rows:?}");
+        assert!(rows.iter().any(|r| r == copy::CREATE_DIRS_NOTE), "{rows:?}");
+        // A delete never shows the move's lines, whatever the flags say.
+        let mut delete = delete_view();
+        delete.overwrite = true;
+        delete.create_dirs = true;
+        let rows = prompt_rows(&delete, 76).join("\n");
+        assert!(!rows.contains("overwrite is on"), "{rows}");
+        let (app, _) = armed_screen(both, 100, 40);
+        snap("approval_move_flags_100x40", &app, 100, 40);
+    }
+
+    /// td01: both prompts fit at 40 columns, and no row of them is wider.
+    #[test]
+    fn td01_the_prompts_wrap_at_40_columns() {
+        let mut replacing = move_view();
+        replacing.case = Some(ManageCase::MoveFileReplacing);
+        replacing.overwrite = true;
+        replacing.create_dirs = true;
+        replacing.scopes = vec![Scope::Once];
+        replacing.only_once_why = Some(SafeText::line(copy::ONLY_ONCE_MOVE_REPLACING));
+        for (name, v) in [
+            ("delete", delete_view()),
+            ("move", move_view()),
+            ("replacing", replacing),
+        ] {
+            // The pane is 80 columns at least, so the 40-column case is the builder's own rows.
+            let rows = prompt_rows(&v, 38);
+            for row in &rows {
+                assert!(
+                    crate::ui::modals::display_width(row) <= 38,
+                    "{name}: {row:?}"
+                );
+            }
+            insta::assert_snapshot!(format!("approval_{name}_38_columns"), rows.join("\n"));
+        }
+    }
+
+    /// td08/td14: the headline follows the library's case, and a missing case falls back to the kind's own.
+    #[test]
+    fn td08_the_headline_follows_the_case_with_a_fallback() {
+        let cases = [
+            (
+                AskKind::Delete,
+                ManageCase::DeleteFile,
+                copy::HEAD_DELETE_FILE,
+            ),
+            (
+                AskKind::Delete,
+                ManageCase::DeleteFolder,
+                copy::HEAD_DELETE_FOLDER,
+            ),
+            (
+                AskKind::Delete,
+                ManageCase::DeleteLink,
+                copy::HEAD_DELETE_LINK,
+            ),
+            (
+                AskKind::Delete,
+                ManageCase::DeleteUnknown,
+                copy::HEAD_DELETE,
+            ),
+            (AskKind::Move, ManageCase::MoveFile, copy::HEAD_MOVE_FILE),
+            (
+                AskKind::Move,
+                ManageCase::MoveFileReplacing,
+                copy::HEAD_MOVE_FILE,
+            ),
+            (
+                AskKind::Move,
+                ManageCase::MoveFolder,
+                copy::HEAD_MOVE_FOLDER,
+            ),
+            (AskKind::Move, ManageCase::MoveLink, copy::HEAD_MOVE_LINK),
+            (AskKind::Move, ManageCase::MoveUnknown, copy::HEAD_MOVE),
+            (AskKind::Move, ManageCase::CaseOnly, copy::HEAD_RENAME_CASE),
+        ];
+        for (kind, case, want) in cases {
+            let mut v = if kind == AskKind::Delete {
+                delete_view()
+            } else {
+                move_view()
+            };
+            v.case = Some(case);
+            assert_eq!(prompt_rows(&v, 76)[0], want, "{case:?}");
+        }
+        for (mut v, want) in [
+            (delete_view(), copy::HEAD_DELETE),
+            (move_view(), copy::HEAD_MOVE),
+        ] {
+            v.case = None;
+            assert_eq!(prompt_rows(&v, 76)[0], want);
+        }
+    }
+
+    /// A delete or a move never offers a session or a saved grant, even if the library listed one.
+    #[test]
+    fn a_delete_and_a_move_never_offer_session_or_always() {
+        for mut v in [delete_view(), move_view()] {
+            v.scopes = vec![Scope::Once, Scope::Turn, Scope::Session, Scope::Always];
+            assert!(!v.offers(Scope::Session) && !v.offers(Scope::Always));
+            let joined = prompt_rows(&v, 76).join("\n");
+            assert!(
+                !joined.contains("[s]") && !joined.contains("[a]"),
+                "{joined}"
+            );
+        }
     }
 
     #[test]

@@ -175,60 +175,42 @@ pub const ONLY_ONCE_PREFIX: &str = "Only \"This call\": ";
 // reason in the commit message. Each const loses its `expect` in the step named in its reason.
 
 /// The headline of a delete whose case is unknown.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_DELETE: &str = "The model wants to delete a file or folder";
 /// The headline of a delete of a file.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_DELETE_FILE: &str = "The model wants to delete a file";
 /// The headline of a delete of a folder.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_DELETE_FOLDER: &str = "The model wants to delete a folder";
 /// The headline of a delete of a symbolic link.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_DELETE_LINK: &str = "The model wants to delete a symbolic link";
 /// The headline of a move whose case is unknown.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_MOVE: &str = "The model wants to move a file or folder";
 /// The headline of a move of a file.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_MOVE_FILE: &str = "The model wants to move a file";
 /// The headline of a move of a folder.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_MOVE_FOLDER: &str = "The model wants to move a folder";
 /// The headline of a move of a symbolic link.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_MOVE_LINK: &str = "The model wants to move a symbolic link";
 /// The headline of a rename that only changes the letter case.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const HEAD_RENAME_CASE: &str = "The model wants to change the letter case of a name";
 /// The label of the `what:` row.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const WHAT_LABEL: &str = "what:   ";
 /// The label of a move's source row.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const FROM_LABEL: &str = "from:   ";
 /// The label of a move's destination row.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const TO_LABEL: &str = "to:     ";
 /// The tag of a `covers:` row that belongs to the source.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const COVERS_SIDE_FROM: &str = " (from)";
 /// The tag of a `covers:` row that belongs to the destination.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const COVERS_SIDE_TO: &str = " (to)";
 /// The warning under a delete.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const NO_TRASH: &str = "Deleted items do not go to the trash.";
 /// The warning above the keys of a move that offers "Rest of this turn".
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const TURN_MOVE_COVERS: &str =
     "Rest of this turn also lets it change and replace files in the covered folders.";
 /// The warning of a move with `overwrite: true` in its arguments.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const OVERWRITE_WARN: &str =
     "! overwrite is on: if a file is already at \"to\", it is replaced";
 /// The note of a move with `create_dirs: true` in its arguments.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.3"))]
 pub const CREATE_DIRS_NOTE: &str = "Missing folders in \"to\" are created.";
 /// The reason a delete is only offered once (shown after [`ONLY_ONCE_PREFIX`]).
 pub const ONLY_ONCE_DELETE: &str = "a delete cannot be undone, so each one is asked.";

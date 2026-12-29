@@ -173,8 +173,15 @@ impl AskView {
                 .copied()
                 .filter(|s| *s == Scope::Once)
                 .collect()
-        } else {
+        } else if self.kind == AskKind::Files {
             self.scopes.clone()
+        } else {
+            // A delete or a move never offers a session or a saved grant, whatever the library listed (D423).
+            self.scopes
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, Scope::Once | Scope::Turn))
+                .collect()
         }
     }
 

@@ -10,7 +10,9 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::chat::ask::{AskView, GrantAction, Scope, SubjectView};
+use crate::chat::ask::{
+    AskKind, AskView, GrantAction, ManageCase, Scope, SubjectRole, SubjectView,
+};
 use crate::chat::copy;
 use crate::chat::task::SafeText;
 use crate::style::Styles;
@@ -116,6 +118,7 @@ fn hidden(text: &SafeText) -> bool {
 /// never cut and the fit tests count it (ID33).
 fn text_hidden(view: &AskView) -> bool {
     hidden(&view.arguments)
+        || view.what.as_ref().is_some_and(hidden)
         || view.only_once_why.as_ref().is_some_and(hidden)
         || view
             .subjects
@@ -123,30 +126,51 @@ fn text_hidden(view: &AskView) -> bool {
             .any(|s| s.untrusted.as_ref().is_some_and(hidden))
 }
 
+/// The headline: by the library's case for a delete or a move (D436), the generic one of the kind when the case
+/// is not known, and by the subjects for every other tool.
 fn headline(view: &AskView) -> &'static str {
-    if view.subjects.is_empty() {
-        copy::HEAD_OTHER
-    } else if view.subjects.iter().any(|s| s.action == GrantAction::Write) {
-        copy::HEAD_WRITE
-    } else {
-        copy::HEAD_READ
+    match (view.kind, view.case) {
+        (AskKind::Delete, Some(ManageCase::DeleteFile)) => copy::HEAD_DELETE_FILE,
+        (AskKind::Delete, Some(ManageCase::DeleteFolder)) => copy::HEAD_DELETE_FOLDER,
+        (AskKind::Delete, Some(ManageCase::DeleteLink)) => copy::HEAD_DELETE_LINK,
+        (AskKind::Delete, _) => copy::HEAD_DELETE,
+        (AskKind::Move, Some(ManageCase::MoveFile | ManageCase::MoveFileReplacing)) => {
+            copy::HEAD_MOVE_FILE
+        }
+        (AskKind::Move, Some(ManageCase::MoveFolder)) => copy::HEAD_MOVE_FOLDER,
+        (AskKind::Move, Some(ManageCase::MoveLink)) => copy::HEAD_MOVE_LINK,
+        (AskKind::Move, Some(ManageCase::CaseOnly)) => copy::HEAD_RENAME_CASE,
+        (AskKind::Move, _) => copy::HEAD_MOVE,
+        (AskKind::Files, _) if view.subjects.is_empty() => copy::HEAD_OTHER,
+        (AskKind::Files, _) if view.subjects.iter().any(|s| s.action == GrantAction::Write) => {
+            copy::HEAD_WRITE
+        }
+        (AskKind::Files, _) => copy::HEAD_READ,
     }
 }
 
-/// The rows that say what a subject is: its name, the folder an approval covers, flags, and any text
-/// that came from the model or a file under its own header.
-fn subject_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
+/// The label of a subject's name row, by the part it plays.
+fn name_label(role: SubjectRole) -> &'static str {
+    match role {
+        SubjectRole::Path => copy::PATH_LABEL,
+        SubjectRole::From => copy::FROM_LABEL,
+        SubjectRole::To => copy::TO_LABEL,
+    }
+}
+
+/// The row of a subject's name.
+fn name_row(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
     hang(
         out,
-        copy::PATH_LABEL,
+        name_label(subject.role),
         subject.label.as_str(),
         width,
         Kind::Plain,
     );
-    if let Some(covers) = &subject.covers {
-        let text = format!("{}{}", covers.as_str(), copy::COVERS_TAIL);
-        hang(out, copy::COVERS_LABEL, &text, width, Kind::Plain);
-    }
+}
+
+/// The flags of a subject, and any text that came from the model or a file under its own header.
+fn flag_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
     let covered_hidden = subject.covers.as_ref().is_some_and(hidden);
     if hidden(&subject.label) || covered_hidden {
         hang(out, "", copy::FLAG_HIDDEN_CHARS, width, Kind::Warn);
@@ -160,6 +184,48 @@ fn subject_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
     }
 }
 
+/// The row of the folder an approval of `subject` would cover. A move's row says which side it is (U-M4).
+fn covers_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
+    let Some(covers) = &subject.covers else {
+        return;
+    };
+    let side = match subject.role {
+        SubjectRole::Path => "",
+        SubjectRole::From => copy::COVERS_SIDE_FROM,
+        SubjectRole::To => copy::COVERS_SIDE_TO,
+    };
+    let text = format!("{}{}{side}", covers.as_str(), copy::COVERS_TAIL);
+    hang(out, copy::COVERS_LABEL, &text, width, Kind::Plain);
+}
+
+/// The rows of every subject. The other tools draw each subject whole, its name then its folder. A delete or a
+/// move draws the names first (`from:`, then `to:`), then the `covers:` rows, so that each folder reads against
+/// the side it belongs to (U-M4, D440).
+fn subject_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if view.kind == AskKind::Files {
+        for subject in &view.subjects {
+            name_row(out, subject, width);
+            covers_rows(out, subject, width);
+            flag_rows(out, subject, width);
+        }
+        return;
+    }
+    for subject in &view.subjects {
+        name_row(out, subject, width);
+        flag_rows(out, subject, width);
+    }
+    for subject in &view.subjects {
+        covers_rows(out, subject, width);
+    }
+}
+
+/// The `what:` row of a delete or a move: the library's own summary, first in the body.
+fn what_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if let Some(what) = &view.what {
+        hang(out, copy::WHAT_LABEL, what.as_str(), width, Kind::Plain);
+    }
+}
+
 /// The arguments, one wrapped row per line, each indented.
 fn argument_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
     hang(out, "  ", view.arguments.as_str(), width, Kind::Plain);
@@ -168,9 +234,8 @@ fn argument_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
 /// Everything under the headline that the buttons do not hold: the subjects, then the arguments.
 fn body_rows(view: &AskView, width: usize) -> Vec<Row> {
     let mut out = Vec::new();
-    for subject in &view.subjects {
-        subject_rows(&mut out, subject, width);
-    }
+    what_rows(&mut out, view, width);
+    subject_rows(&mut out, view, width);
     if !view.arguments.is_empty() {
         hang(&mut out, "", copy::ARGUMENTS_HEADER, width, Kind::Dim);
         argument_rows(&mut out, view, width);
@@ -238,6 +303,9 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     if text_hidden(view) {
         hang(&mut out, "", copy::FLAG_HIDDEN_TEXT, width, Kind::Warn);
     }
+    if view.kind == AskKind::Delete {
+        hang(&mut out, "", copy::NO_TRASH, width, Kind::Plain);
+    }
     if let Some(why) = &view.only_once_why {
         hang(
             &mut out,
@@ -249,6 +317,19 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     }
     if view.subjects.iter().any(|s| s.truncated) {
         hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
+    }
+    if view.kind == AskKind::Move {
+        // The warnings of a move sit directly above the keys (U-M5). `[t]` covers more than the one move, and
+        // the model's own arguments decide the two flags, so they may show when nothing is there (D430).
+        if view.offers(Scope::Turn) {
+            hang(&mut out, "", copy::TURN_MOVE_COVERS, width, Kind::Warn);
+        }
+        if view.create_dirs {
+            hang(&mut out, "", copy::CREATE_DIRS_NOTE, width, Kind::Plain);
+        }
+        if view.overwrite {
+            hang(&mut out, "", copy::OVERWRITE_WARN, width, Kind::Warn);
+        }
     }
     let cursor = out.len();
     let mut items: Vec<String> = view
@@ -340,9 +421,8 @@ fn too_wide(rows: &[Row], width: usize) -> bool {
 pub fn subjects_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     let width = usize::from(inner_width).max(1);
     let mut rows = Vec::new();
-    for subject in &view.subjects {
-        subject_rows(&mut rows, subject, width);
-    }
+    what_rows(&mut rows, view, width);
+    subject_rows(&mut rows, view, width);
     if too_wide(&rows, width) {
         return false;
     }
@@ -621,11 +701,10 @@ pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -
             Kind::Plain,
         );
     }
-    for subject in &view.subjects {
-        subject_rows(&mut out, subject, width);
-        if subject.truncated {
-            hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
-        }
+    what_rows(&mut out, view, width);
+    subject_rows(&mut out, view, width);
+    if view.subjects.iter().any(|s| s.truncated) {
+        hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
     }
     hang(&mut out, "", copy::ARGUMENTS_HEADER, width, Kind::Dim);
     if view.arguments.is_empty() {
