@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::super::deny::{
-    Matcher, Pat, ProtectedSet, RULES, Scope, evaluate, evaluate_dir, is_dir_never_eligible,
+    DenyHits, KindSet, Matcher, Pat, ProtectedSet, RULES, Scope, evaluate, evaluate_dir, is_dir_never_eligible,
     under_system_volumes,
 };
 use super::super::error::{DenyKind, Op, SandboxErrorKind};
@@ -882,6 +882,35 @@ fn protected_arc_shares_the_set_without_copying_it() {
     let set = Arc::new(ProtectedSet::new([vec!["p", "app"]]));
     let rest = Rest::mint(&["a"], vec!["a".to_owned()], Op::Read, Arc::clone(&set)).unwrap();
     assert!(Arc::ptr_eq(&rest.protected_arc(), &set));
+}
+
+#[test]
+fn deny_hits_bitsets_keep_evaluate_order() {
+    let mut set = KindSet::empty();
+    assert!(set.is_empty());
+    assert_eq!(set.strongest(), None);
+    set.insert(DenyKind::AutoRun);
+    set.insert(DenyKind::Secret);
+    assert!(set.contains(DenyKind::AutoRun) && set.contains(DenyKind::Secret));
+    assert!(!set.contains(DenyKind::SystemDir) && !set.contains(DenyKind::Protected));
+    assert_eq!(set.strongest(), Some(DenyKind::Secret));
+
+    let mut other = KindSet::empty();
+    other.insert(DenyKind::Secret);
+    other.insert(DenyKind::Protected);
+    let diff = set.symmetric_difference(other);
+    assert!(diff.contains(DenyKind::AutoRun) && diff.contains(DenyKind::Protected));
+    assert!(!diff.contains(DenyKind::Secret));
+    assert_eq!(diff.strongest(), Some(DenyKind::Protected));
+
+    let hits = DenyHits {
+        path: KindSet::empty(),
+        last: set,
+    };
+    assert!(!hits.is_empty());
+    assert_eq!(hits.strongest(), Some(DenyKind::Secret));
+    assert!(DenyHits::default().is_empty());
+    assert_eq!(DenyHits::default().strongest(), None);
 }
 
 #[test]

@@ -448,6 +448,94 @@ impl Matcher {
     }
 }
 
+/// A set of [`DenyKind`]s, as a small bitset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct KindSet(u8);
+
+/// The kinds in `evaluate`'s order: the strongest first (D438).
+const KIND_ORDER: [DenyKind; 4] = [
+    DenyKind::SystemDir,
+    DenyKind::Protected,
+    DenyKind::Secret,
+    DenyKind::AutoRun,
+];
+
+impl KindSet {
+    /// The set with no kind.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.4 commit 2 and P0.3"))]
+    pub(super) const fn empty() -> Self {
+        Self(0)
+    }
+
+    const fn bit(kind: DenyKind) -> u8 {
+        match kind {
+            DenyKind::SystemDir => 1,
+            DenyKind::Protected => 2,
+            DenyKind::Secret => 4,
+            DenyKind::AutoRun => 8,
+        }
+    }
+
+    /// Adds `kind`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.4 commit 2"))]
+    pub(super) fn insert(&mut self, kind: DenyKind) {
+        self.0 |= Self::bit(kind);
+    }
+
+    /// Whether `kind` is in the set.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.4 commit 2"))]
+    pub(super) const fn contains(self, kind: DenyKind) -> bool {
+        self.0 & Self::bit(kind) != 0
+    }
+
+    /// Whether the set holds no kind.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.3"))]
+    pub(super) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The kinds that are in exactly one of the two sets.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.3"))]
+    pub(super) const fn symmetric_difference(self, other: Self) -> Self {
+        Self(self.0 ^ other.0)
+    }
+
+    /// The strongest kind in the set, in `evaluate`'s order: `SystemDir`, `Protected`, `Secret`, `AutoRun`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.3"))]
+    pub(super) fn strongest(self) -> Option<DenyKind> {
+        KIND_ORDER.into_iter().find(|k| self.contains(*k))
+    }
+}
+
+/// Every deny kind that a path hits, split by where the hit comes from (D438). `path` holds the kinds from rules
+/// about a directory prefix (`Root`, `Any`, `Seq`, the protected and auto-run forms, `/System/Volumes`): they
+/// stay true for everything below the path. `last` holds the kinds from `Matcher::Final` rules, which are about
+/// the last component only and so do not carry to a child.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.4 commit 2 and P0.3"))]
+pub(super) struct DenyHits {
+    /// Kinds hit by a prefix-form rule.
+    pub(super) path: KindSet,
+    /// Kinds hit by a `Matcher::Final` rule.
+    pub(super) last: KindSet,
+}
+
+impl DenyHits {
+    /// Whether nothing hits.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.3"))]
+    pub(super) const fn is_empty(self) -> bool {
+        self.path.is_empty() && self.last.is_empty()
+    }
+
+    /// The strongest kind of both sets together, in `evaluate`'s order.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.3"))]
+    pub(super) fn strongest(self) -> Option<DenyKind> {
+        KIND_ORDER
+            .into_iter()
+            .find(|k| self.path.contains(*k) || self.last.contains(*k))
+    }
+}
+
 /// The protected dirs of one sandbox, as folded component lists (lexical and canonical forms alike). The
 /// sandbox builds it once and shares it as an `Arc`; it builds a fresh one per call only while a protected
 /// dir does not exist yet, because its canonical form is then recomputed (D154).
