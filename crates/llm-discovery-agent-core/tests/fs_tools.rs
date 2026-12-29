@@ -1839,7 +1839,8 @@ mod rows {
             first.ends_with(" A folder cannot replace a file. Choose another name."),
             "{first}"
         );
-        assert!(!first.contains("overwrite"), "{first}");
+        // the base sentence names overwrite; the hint for a file source does not belong to a folder source
+        assert!(!first.contains("set overwrite"), "{first}");
         assert!(real.other.join("sub").is_dir());
         turn(&agent, &session, "two").await;
         let second = answer(&model, "m2");
