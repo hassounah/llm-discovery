@@ -347,8 +347,8 @@ flag is read once more right before the commit, and a call without one cannot be
   name that is not UTF-8 inside the depth, and never follows a link. Below the depth, mounts and names are not
   looked at, because they cannot change a verdict.
 - **Case-only renames** (`a.txt` to `A.txt`) use a plain rename on a case-insensitive volume.
-- **Without a guard.** [`Sandbox::with_guarded`] adds folders that a standing grant covers: moving or deleting one,
-  or a folder above it, is `ContainsProtected`, so two moves cannot re-point a grant at new content.
+- **Granted folders are guarded.** [`Sandbox::with_guarded`] adds folders that a standing grant covers: moving or
+  deleting one, or a folder above it, is `ContainsProtected`, so two moves cannot re-point a grant at new content.
 
 **Windows is best-effort.** A file is moved by hard link and then remove, with a check that the new name is the
 file that was seen; where the volume has no hard links, by a look and a rename. Any reparse point that is not a link

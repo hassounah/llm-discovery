@@ -562,10 +562,10 @@ fn scan_timing_10k_entries() {
     }
     let started = Instant::now();
     scan(&dir, "d", &["b", "d"], &plain()).unwrap();
-    println!(
+    crate::obs::tests::note(&format!(
         "scan_timing: {MAX_MOVE_TREE_ENTRIES} entries within D took {:?}",
         started.elapsed()
-    );
+    ));
 }
 
 /// TRD 10.5: a repository-shaped tree of about 50,000 entries, most of them below `D`, moves (a timing log).
@@ -583,10 +583,10 @@ fn scan_timing_50k_tree_moves() {
     fs::write(root.join("repo/package.json"), b"{}").unwrap();
     let started = Instant::now();
     let report = fx.sandbox().rename("repo", "repo2", &plain()).unwrap();
-    println!(
+    crate::obs::tests::note(&format!(
         "scan_timing: a 50,000-entry tree moved in {:?}",
         started.elapsed()
-    );
+    ));
     assert_eq!(report.kind, super::super::EntryKind::Dir);
     assert!(root.join("repo2/package.json").exists());
 }

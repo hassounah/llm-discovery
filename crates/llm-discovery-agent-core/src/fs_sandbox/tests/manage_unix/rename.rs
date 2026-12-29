@@ -443,7 +443,7 @@ fn dm36_the_second_parent_sync_failing_alone_is_not_durable() {
 #[test]
 fn both_names_left_when_the_old_name_cannot_be_removed() {
     if rustix::process::geteuid().is_root() {
-        println!("skip: root ignores the folder mode");
+        crate::obs::tests::note("skip: root ignores the folder mode");
         return;
     }
     let fx = Fx::new();
@@ -467,7 +467,7 @@ fn both_names_left_when_the_old_name_cannot_be_removed() {
 #[test]
 fn dm18_another_users_file_is_not_overwritten_or_moved() {
     if !rustix::process::geteuid().is_root() {
-        println!("skip dm18: only root can chown to another user");
+        crate::obs::tests::note("skip dm18: only root can chown to another user");
         return;
     }
     let fx = Fx::new();

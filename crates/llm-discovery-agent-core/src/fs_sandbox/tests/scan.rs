@@ -398,9 +398,9 @@ fn dm42_the_bounded_scan_equals_the_full_scan() {
             sysvol += 1;
         }
     }
-    eprintln!(
+    crate::obs::tests::note(&format!(
         "dm42: refused {refused}, at depth D {at_depth}, final-ending {masked}, system/volumes {sysvol}, fold {fold}, resampled {resampled}"
-    );
+    ));
     assert!(refused >= 200, "refused {refused}");
     assert!(at_depth >= 20, "at depth D {at_depth}");
     assert!(masked >= 20, "final-ending {masked}");

@@ -156,8 +156,8 @@ With `FsAccess::with_delete_and_move(true)` the fs policy also decides `delete_f
 
 **Subjects.** A delete has one subject. A move has two, **always in the order `from`, then `to`**, even when one
 side is inside an allowed folder, so the person sees both paths. A subject carries `covers` whenever "this turn"
-is offered and its side is not inside a read+write folder, because a "this turn" answer records a grant for every
-subject. Severity is high, and the summary is library text that holds no path.
+is offered and its side is not inside a read+write folder (with `ask_writes` on, on every side), because a "this
+turn" answer records a grant for every subject. Severity is high, and the summary is library text that holds no path.
 
 **What a prompt offers.**
 

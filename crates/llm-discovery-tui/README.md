@@ -155,12 +155,13 @@ llm-discovery-tui --allow-dir .
 
 Then press Enter on a model.
 
-- **Folders.** `--allow-dir PATH` lets the tools read and write PATH, `--allow-dir-read-only PATH` only read it
+- **Folders.** `--allow-dir PATH` lets the tools read PATH and change, move and delete files in it,
+  `--allow-dir-read-only PATH` only read it
   (both repeatable; your shell expands `~`). A folder that is missing, is a file, or cannot be allowed whole
   (your home folder, `/`, a system or temp folder) stops the start with exit code 2, so `--allow-dir ~` is
   refused. `/dirs` (or Alt-W) in the chat lists the folders and edits them. `--no-tools` offers no tools at all.
 - **Approvals.** A read or write outside the folders you allowed asks first; inside a folder allowed with
-  `--allow-dir` the tools read and write without asking. A write into a folder allowed with
+  `--allow-dir` the tools read, change, move and delete files without asking. A write into a folder allowed with
   `--allow-dir-read-only` asks first, like one outside the folders. The prompt keys are
   `o` or Enter (this call only), `t` (this turn), `s` (this session), `a` then `y` (always), `n` or Esc (deny)
   and `x` (deny and stop). The approve keys count only after one second with no key pressed (every key
@@ -175,7 +176,7 @@ Then press Enter on a model.
 
   | Action | In a read+write folder | Outside the folders, or in a read-only folder |
   |---|---|---|
-  | read, list, search | no ask (outside every folder: asks) | asks; a read-only folder allows reads |
+  | read, list, search | no ask | asks outside the folders; a read-only folder allows reads |
   | write, edit | no ask | asks; this call, this turn, this session or always |
   | delete | no ask, no trash | asks every time; this call only |
   | move or rename | no ask | asks for each side that is not in a read+write folder; this call, or this turn for a file that replaces nothing |

@@ -486,6 +486,7 @@ impl KindSet {
     }
 
     /// Whether the set holds no kind.
+    #[cfg(test)]
     pub(super) const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -515,13 +516,13 @@ pub(super) struct DenyHits {
 
 impl DenyHits {
     /// Whether nothing hits.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.3"))]
+    #[cfg(test)]
     pub(super) const fn is_empty(self) -> bool {
         self.path.is_empty() && self.last.is_empty()
     }
 
     /// The strongest kind of both sets together, in `evaluate`'s order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P0.3"))]
+    #[cfg(test)]
     pub(super) fn strongest(self) -> Option<DenyKind> {
         KIND_ORDER
             .into_iter()
