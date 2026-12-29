@@ -460,7 +460,9 @@ pub struct ToolkitCost {
     pub name: ToolkitName,
     /// Its specs, counted as the schema budget counts them.
     pub tokens: u64,
-    /// The effective budget left after the base and meta tools, `None` when the window is not known.
+    /// The effective budget left after the base and meta tools, `None` when the window is not known. It is one
+    /// figure shared by every toolkit, not reduced by the toolkits before it: a caller that preloads several
+    /// compares the sum of their `tokens` with it.
     pub room: Option<u64>,
 }
 
