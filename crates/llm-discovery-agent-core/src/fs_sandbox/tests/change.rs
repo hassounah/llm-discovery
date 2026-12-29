@@ -5,7 +5,7 @@ use std::io;
 
 use super::super::EntryKind;
 use super::super::change::{
-    self, Guards, case_only, contains_protected, deny_diff, io_kind_map, pair_rule,
+    Guards, case_only, contains_protected, deny_diff, io_kind_map, pair_rule,
 };
 use super::super::deny::{DenyHits, KindSet};
 use super::super::error::{DenyKind, SandboxErrorKind as K};
@@ -169,8 +169,10 @@ fn a_case_only_rename_needs_one_identity_and_one_name() {
 mod errno {
     use rustix::io::Errno;
 
+    use super::super::super::change::{
+        RenameCtx, RenameFail, UnlinkFail, rename_errno, unlink_errno,
+    };
     use super::*;
-    use change::{RenameCtx, RenameFail, UnlinkFail, rename_errno, unlink_errno};
 
     fn ctx(into_itself: bool, file_link_route: bool) -> RenameCtx {
         RenameCtx {
