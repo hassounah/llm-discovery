@@ -426,10 +426,12 @@ impl ChatBackend for AgentBackend {
             });
         }
         let folders = hub.live_folders();
+        // delete and move are preloaded wherever they are offered; P4.4 (build_agent) records the small window
+        let manage = true;
         if Self::reported(model) {
-            ToolsState::On { folders }
+            ToolsState::On { folders, manage }
         } else {
-            ToolsState::OnByUser { folders }
+            ToolsState::OnByUser { folders, manage }
         }
     }
 

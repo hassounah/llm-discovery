@@ -3210,7 +3210,10 @@ mod rows {
             !screen(&app, 100, 30).contains("file tools"),
             "no backend: nothing"
         );
-        app.set_tools_state(ToolsState::On { folders: 2 });
+        app.set_tools_state(ToolsState::On {
+            folders: 2,
+            manage: true,
+        });
         assert!(screen(&app, 100, 30).contains("file tools: on · 2 folders"));
         snap("status_line_on_100x30", &app, 100, 30);
         // the common size keeps a pointer to /dirs (G3)
@@ -3221,7 +3224,10 @@ mod rows {
             "the 80x24 line points to /dirs: {at_80}"
         );
         snap("status_line_on_80x24", &app, 80, 24);
-        app.set_tools_state(ToolsState::On { folders: 0 });
+        app.set_tools_state(ToolsState::On {
+            folders: 0,
+            manage: true,
+        });
         assert!(screen(&app, 100, 30).contains("no folder allowed yet"));
         for (reason, text) in [
             (OffReason::Flag, "--no-tools"),
@@ -3241,7 +3247,10 @@ mod rows {
     #[test]
     fn s13b_the_status_line_for_a_user_choice_and_a_model_that_does_not_report() {
         let mut app = asked(100, 30, "hi");
-        app.set_tools_state(ToolsState::OnByUser { folders: 2 });
+        app.set_tools_state(ToolsState::OnByUser {
+            folders: 2,
+            manage: true,
+        });
         let at_80 = screen(&app, 80, 24);
         assert!(at_80.contains("on by you"), "{at_80}");
         assert!(at_80.contains("/tools"), "{at_80}");
@@ -3263,7 +3272,10 @@ mod rows {
     #[test]
     fn s13d_the_status_line_says_off_after_this_reply_while_streaming() {
         let mut app = opened(100, 30);
-        app.set_tools_state(ToolsState::OnByUser { folders: 2 });
+        app.set_tools_state(ToolsState::OnByUser {
+            folders: 2,
+            manage: true,
+        });
         type_text(&mut app, "hi");
         assert_eq!(app.on_key(&code(KeyCode::Enter)), Effect::SendChat);
         app.set_tools_state(ToolsState::Off(OffReason::ByUser));

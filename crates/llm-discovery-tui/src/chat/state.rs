@@ -1913,7 +1913,10 @@ mod tests {
     fn tools_turned_off_during_a_reply_say_after_this_reply() {
         let now = t0();
         let mut chat = ChatState::new();
-        chat.set_tools_state(ToolsState::OnByUser { folders: 1 });
+        chat.set_tools_state(ToolsState::OnByUser {
+            folders: 1,
+            manage: true,
+        });
         send(&mut chat, "hello", now);
         assert!(!chat.tools_off_after_reply(), "still on");
         chat.set_tools_state(ToolsState::Off(OffReason::ByUser));

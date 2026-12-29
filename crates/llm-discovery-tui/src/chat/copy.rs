@@ -218,8 +218,7 @@ pub const ONLY_ONCE_DELETE: &str = "a delete cannot be undone, so each one is as
 pub const ONLY_ONCE_MOVE_FOLDER_OR_LINK: &str = "folders and links are asked one move at a time.";
 /// The reason a move that replaces a file is only offered once.
 pub const ONLY_ONCE_MOVE_REPLACING: &str = "a move that replaces a file is asked one at a time.";
-/// What `/tools` says when only the file tools are preloaded (D433).
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P4.4"))]
+/// What the status line says when only the file tools are preloaded (D433).
 pub const TOOLS_ON_FS_ONLY: &str = "on, with file read, write and search. Delete and move load when the model asks, because this model's window is small.";
 /// What read+write means in the legend of the folder list (D437).
 pub const MODE_WRITE_MEANS: &str =
@@ -614,8 +613,40 @@ pub fn status_line_after_reply(width: usize) -> String {
 /// `None` when there is nothing to say (the backend has no tools).
 #[must_use]
 pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
-    let candidates: Vec<String> = match state {
-        ToolsState::On { folders: 0 } => vec![
+    if matches!(state, ToolsState::Off(OffReason::NoBackend)) {
+        return None;
+    }
+    // A window that held only `fs` (D433): the forms that say so come first, so the status never claims delete
+    // and move are loaded when they are not. They give up the folder count and the pointers to fit.
+    let fs_only = matches!(
+        state,
+        ToolsState::On { manage: false, .. } | ToolsState::OnByUser { manage: false, .. }
+    );
+    let mut candidates: Vec<String> = if fs_only {
+        let by_you = if matches!(state, ToolsState::OnByUser { .. }) {
+            " by you"
+        } else {
+            ""
+        };
+        vec![
+            format!("file tools: {TOOLS_ON_FS_ONLY}"),
+            format!("file tools: on{by_you} (delete and move load when asked; small window)"),
+            format!("file tools: on{by_you} (no delete or move yet; small window)"),
+            format!("file tools: on{by_you} (small window: no delete/move)"),
+            format!("file tools: on{by_you} (no delete/move yet)"),
+        ]
+    } else {
+        Vec::new()
+    };
+    candidates.extend(status_forms(state));
+    let fits = candidates.iter().find(|c| c.chars().count() <= width);
+    fits.or(candidates.last()).cloned()
+}
+
+/// The forms of the status line for `state`, from the longest to the shortest.
+fn status_forms(state: &ToolsState) -> Vec<String> {
+    match state {
+        ToolsState::On { folders: 0, .. } => vec![
             "file tools: on · no folder allowed yet · /dirs or Alt-W to add · /tools to turn off"
                 .to_owned(),
             "file tools: on · no folder allowed yet · /dirs or Alt-W to add".to_owned(),
@@ -624,7 +655,7 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
             "file tools: on · no folder allowed yet".to_owned(),
             "file tools: on".to_owned(),
         ],
-        ToolsState::On { folders } => {
+        ToolsState::On { folders, .. } => {
             let noun = if *folders == 1 { "folder" } else { "folders" };
             vec![
                 format!(
@@ -637,7 +668,7 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
                 "file tools: on".to_owned(),
             ]
         }
-        ToolsState::OnByUser { folders } => {
+        ToolsState::OnByUser { folders, .. } => {
             let count = match folders {
                 0 => "no folder yet".to_owned(),
                 1 => "1 folder".to_owned(),
@@ -656,7 +687,8 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
                 "file tools: on by you".to_owned(),
             ]
         }
-        ToolsState::Off(OffReason::NoBackend) => return None,
+        // `status_line` returns before this for a backend with no tools
+        ToolsState::Off(OffReason::NoBackend) => Vec::new(),
         ToolsState::Off(reason) => {
             let mut forms = vec![format!("file tools: {}", off_why(reason))];
             if matches!(reason, OffReason::NotReported) {
@@ -669,9 +701,7 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
             forms.push("file tools: off".to_owned());
             forms
         }
-    };
-    let fits = candidates.iter().find(|c| c.chars().count() <= width);
-    fits.or(candidates.last()).cloned()
+    }
 }
 
 // ---- CLI and notes (lane A calls these) ----
@@ -796,7 +826,10 @@ mod rows {
 
     #[test]
     fn the_status_line_drops_the_parenthesis_then_the_count() {
-        let on = ToolsState::On { folders: 3 };
+        let on = ToolsState::On {
+            folders: 3,
+            manage: true,
+        };
         assert_eq!(
             status_line(&on, 80).as_deref(),
             Some("file tools: on · 3 folders · /dirs or Alt-W to change · /tools to turn off")
@@ -812,10 +845,42 @@ mod rows {
         assert_eq!(status_line(&on, 20).as_deref(), Some("file tools: on"));
     }
 
+    /// D433: a window that held only `fs` says so, at every width, and never claims delete and move are loaded.
+    #[test]
+    fn the_status_line_of_an_fs_only_window_says_delete_and_move_wait_to_be_asked() {
+        let fs_only = |manage| ToolsState::On { folders: 2, manage };
+        assert_eq!(
+            status_line(&fs_only(false), 200).as_deref(),
+            Some(format!("file tools: {TOOLS_ON_FS_ONLY}").as_str())
+        );
+        for width in [41, 60, 78] {
+            let line = status_line(&fs_only(false), width).expect("a line");
+            assert!(line.contains("delete"), "{width}: {line}");
+            assert!(line.chars().count() <= width, "{width}: {line}");
+        }
+        // the normal on-state forms are unchanged
+        assert_eq!(
+            status_line(&fs_only(true), 80).as_deref(),
+            Some("file tools: on · 2 folders · /dirs or Alt-W to change · /tools to turn off")
+        );
+        let by_user = ToolsState::OnByUser {
+            folders: 2,
+            manage: false,
+        };
+        let line = status_line(&by_user, 78).expect("a line");
+        assert!(
+            line.contains("on by you") && line.contains("small window"),
+            "{line}"
+        );
+    }
+
     /// G3: a pointer to /dirs survives every width that has room for any of its forms (80x24 is the common size).
     #[test]
     fn the_status_line_keeps_a_dirs_pointer_as_long_as_one_form_fits() {
-        let on = ToolsState::On { folders: 2 };
+        let on = ToolsState::On {
+            folders: 2,
+            manage: true,
+        };
         for width in [41, 44, 50, 53, 60] {
             let line = status_line(&on, width).expect("a line");
             assert!(line.contains("/dirs"), "{width}: {line}");
@@ -842,7 +907,10 @@ mod rows {
     /// TU04/TU05: the 80x24 forms and the wide form.
     #[test]
     fn the_by_user_and_not_reported_lines_name_their_way_out() {
-        let on = ToolsState::OnByUser { folders: 2 };
+        let on = ToolsState::OnByUser {
+            folders: 2,
+            manage: true,
+        };
         let narrow = status_line(&on, 78).expect("a line");
         assert!(
             narrow.contains("on by you") && narrow.contains("/tools"),
@@ -858,9 +926,15 @@ mod rows {
         let wide = status_line(&on, 140).expect("a line");
         assert!(wide.contains("did not report"), "{wide}");
         assert!(
-            status_line(&ToolsState::OnByUser { folders: 0 }, 78)
-                .expect("a line")
-                .contains("no folder yet")
+            status_line(
+                &ToolsState::OnByUser {
+                    folders: 0,
+                    manage: true
+                },
+                78
+            )
+            .expect("a line")
+            .contains("no folder yet")
         );
         let off = status_line(&ToolsState::Off(OffReason::NotReported), 78).expect("a line");
         assert_eq!(off, "file tools: off (not reported; /tools turns them on)");
@@ -868,7 +942,11 @@ mod rows {
         let off_46 = status_line(&ToolsState::Off(OffReason::NotReported), 46).expect("a line");
         assert_eq!(off_46, "file tools: off (not reported; /tools)");
         // the reported model's line names the way out where it fits
-        let on = status_line(&ToolsState::On { folders: 2 }, 78).expect("a line");
+        let on = ToolsState::On {
+            folders: 2,
+            manage: true,
+        };
+        let on = status_line(&on, 78).expect("a line");
         assert!(on.ends_with("/tools to turn off"), "{on}");
     }
 
@@ -876,7 +954,14 @@ mod rows {
     #[test]
     fn the_new_status_lines_fit_every_width_and_keep_their_pointer() {
         let cases = [
-            (ToolsState::OnByUser { folders: 2 }, "/tools", 42_usize),
+            (
+                ToolsState::OnByUser {
+                    folders: 2,
+                    manage: true,
+                },
+                "/tools",
+                42_usize,
+            ),
             (ToolsState::Off(OffReason::NotReported), "/tools", 36),
             (ToolsState::Off(OffReason::ByUser), "/tools", 36),
         ];

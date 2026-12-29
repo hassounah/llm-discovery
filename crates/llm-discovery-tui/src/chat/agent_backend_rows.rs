@@ -1304,7 +1304,8 @@ async fn tt02_toggling_on_offers_the_six_tools_to_a_card_without_tools() {
     assert_eq!(
         tools_state_of(&backend, &plain_record()),
         ToolsState::OnByUser {
-            folders: hub.live_folders()
+            folders: hub.live_folders(),
+            manage: true
         }
     );
     let mut conversation = backend.open(&plain_record(), None);

@@ -346,11 +346,16 @@ pub enum ToolsState {
     On {
         /// The number of folders.
         folders: usize,
+        /// `false` when the model's window held only the `fs` toolkit, so `fs_manage` (delete and move) is
+        /// catalogued but not preloaded (D433). `true` otherwise, also when delete and move are not offered.
+        manage: bool,
     },
     /// On because the user turned them on with `/tools`; the card does not report them (D368).
     OnByUser {
         /// The number of folders.
         folders: usize,
+        /// As for [`On`](Self::On).
+        manage: bool,
     },
     /// Off, for this reason.
     Off(OffReason),
