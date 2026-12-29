@@ -1,0 +1,17 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "rows.join(\"\\n\")"
+---
+The model wants to delete a folder
+what:   delete a folder (only if it is
+        empty) outside the allowed
+        folders
+path:   /srv/out/build
+arguments (from the model):
+  path: /srv/out/build
+Deleted items do not go to the trash.
+Only "This call": a delete cannot be
+                  undone, so each one
+                  is asked.
+[o/Enter] This call  [n/Esc] Deny
+[x] Deny and stop  [v] Details
