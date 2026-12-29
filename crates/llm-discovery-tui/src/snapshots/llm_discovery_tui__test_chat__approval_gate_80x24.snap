@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
@@ -19,8 +20,8 @@ llm-discovery  done
 ││path:   /p/notes.md                                                         ││
 ││arguments (from the model):                                                 ││
 ││  path: notes.md                                                            ││
-││  mode: overwrite                                                           ││
-││… 3 more lines · v to read all                                              ││
+││… 4 more lines · v to read all                                              ││
+││Turn, session and always also let it delete files here.                     ││
 ││[o/Enter] This call  [t] Rest of this turn  [s] This session                ││
 ││[a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details            ││
 │└────────────────────────────────────────────────────────────────────────────┘│

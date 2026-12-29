@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
@@ -24,5 +25,5 @@ llm-discovery  done
 │  [x] PortSweep             ││┌Message───────────────────────────────────────┐│
 │  [x] Identify              │││>                                             ││
 │  [x] Enrich                ││└──────────────────────────────────────────────┘│
-└────────────────────────────┘└───file tools: on (small window: no delete/move)┘
+└────────────────────────────┘└────file tools: on (delete/move load on request)┘
 Esc stop · Alt-H help · Ctrl-D close · Ctrl-C quit

@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
@@ -28,16 +29,16 @@ llm-discovery  done
 │                            ││                                                                                                                                │
 │                            ││                                                                                                                                │
 │                            ││                                                                                                                                │
-└────────────────────────────┘│                                                                                                                                │
-┌Targets─────────────────────┐│┌Approval needed · write_file──────────────────────────────────────────────────────────────────────────────────────────────────┐│
-│(local)                     │││The model wants to change your files                                                                                          ││
-│                            │││path:   /p/notes.md                                                                                                           ││
-└────────────────────────────┘││arguments (from the model):                                                                                                   ││
-┌Mode────────────────────────┐││  path: notes.md                                                                                                              ││
-│Preset: Standard            │││  mode: overwrite                                                                                                             ││
-│  [ ] Hints                 │││  content: # Notes                                                                                                            ││
-│  [ ] HostAlive             │││    - item one                                                                                                                ││
-│  [x] PortSweep             │││    - item two                                                                                                                ││
+└────────────────────────────┘│┌Approval needed · write_file──────────────────────────────────────────────────────────────────────────────────────────────────┐│
+┌Targets─────────────────────┐││The model wants to change your files                                                                                          ││
+│(local)                     │││path:   /p/notes.md                                                                                                           ││
+│                            │││arguments (from the model):                                                                                                   ││
+└────────────────────────────┘││  path: notes.md                                                                                                              ││
+┌Mode────────────────────────┐││  mode: overwrite                                                                                                             ││
+│Preset: Standard            │││  content: # Notes                                                                                                            ││
+│  [ ] Hints                 │││    - item one                                                                                                                ││
+│  [ ] HostAlive             │││    - item two                                                                                                                ││
+│  [x] PortSweep             │││Turn, session and always also let it delete files here.                                                                       ││
 │  [x] Identify              │││[o/Enter] This call  [t] Rest of this turn  [s] This session  [a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details││
 │  [x] Enrich                ││└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│
 └────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

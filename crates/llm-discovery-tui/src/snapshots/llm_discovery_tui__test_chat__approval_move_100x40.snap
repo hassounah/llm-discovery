@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
@@ -36,7 +37,7 @@ llm-discovery  done
 ┌Mode────────────────────────┐││  from: /srv/out/a.txt                                            ││
 │Preset: Standard            │││  to: /home/u/proj/a.txt                                          ││
 │  [ ] Hints                 │││Rest of this turn also lets it change and replace files in the    ││
-│  [ ] HostAlive             │││covered folders.                                                  ││
+│  [ ] HostAlive             │││covered folders, but not delete them.                             ││
 │  [x] PortSweep             │││[o/Enter] This call  [t] Rest of this turn  [n/Esc] Deny          ││
 │  [x] Identify              │││[x] Deny and stop  [v] Details                                    ││
 │  [x] Enrich                ││└──────────────────────────────────────────────────────────────────┘│

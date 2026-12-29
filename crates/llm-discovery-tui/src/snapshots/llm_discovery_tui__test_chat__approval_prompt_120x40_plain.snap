@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
@@ -26,17 +27,17 @@ llm-discovery  done
 │                            ││                                                                                        │
 │                            ││                                                                                        │
 │                            ││                                                                                        │
-│                            ││                                                                                        │
 │                            ││┌Approval needed · write_file──────────────────────────────────────────────────────────┐│
-└────────────────────────────┘││The model wants to change your files                                                  ││
-┌Targets─────────────────────┐││path:   /home/u/src/app/notes.md                                                      ││
-│(local)                     │││covers: /home/u/src/app and everything below it                                       ││
-│                            │││arguments (from the model):                                                           ││
-└────────────────────────────┘││  path: notes.md                                                                      ││
-┌Mode────────────────────────┐││  mode: overwrite                                                                     ││
-│Preset: Standard            │││  content: # Notes                                                                    ││
-│  [ ] Hints                 │││    - item one                                                                        ││
-│  [ ] HostAlive             │││    - item two                                                                        ││
+│                            │││The model wants to change your files                                                  ││
+└────────────────────────────┘││path:   /home/u/src/app/notes.md                                                      ││
+┌Targets─────────────────────┐││covers: /home/u/src/app and everything below it                                       ││
+│(local)                     │││arguments (from the model):                                                           ││
+│                            │││  path: notes.md                                                                      ││
+└────────────────────────────┘││  mode: overwrite                                                                     ││
+┌Mode────────────────────────┐││  content: # Notes                                                                    ││
+│Preset: Standard            │││    - item one                                                                        ││
+│  [ ] Hints                 │││    - item two                                                                        ││
+│  [ ] HostAlive             │││Turn, session and always also let it delete files here.                               ││
 │  [x] PortSweep             │││[o/Enter] This call  [t] Rest of this turn  [s] This session  [a] Always (saved)      ││
 │  [x] Identify              │││[n/Esc] Deny  [x] Deny and stop  [v] Details                                          ││
 │  [x] Enrich                ││└──────────────────────────────────────────────────────────────────────────────────────┘│

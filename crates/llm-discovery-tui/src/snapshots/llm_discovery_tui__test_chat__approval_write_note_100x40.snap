@@ -1,0 +1,45 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌Providers───────────────────┐┌llama3.2:latest · Ollama · http://192.168.1.20:11434───* generating…┐
+│  [x] TabbyAPI              ││You: hi                                                             │
+│  [x] KoboldCpp             ││                                                                    │
+│  [x] LocalAI               ││tool: write_file "/home/u/src/app/notes.md" · waiting for you       │
+│  [x] LiteLLM               ││                                                                    │
+│  [x] Xinference            ││                                                                    │
+│  [x] SGLang                ││                                                                    │
+│  [x] Text Generation Infere││                                                                    │
+│  [x] llama.cpp             ││                                                                    │
+│  [x] vLLM                  ││                                                                    │
+│  [x] LM Studio             ││                                                                    │
+│  [x] Ollama                ││                                                                    │
+│  [x] OpenAI-compatible     ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││┌Approval needed · write_file · keys ready in 1 s──────────────────┐│
+│                            │││The model wants to change your files                              ││
+└────────────────────────────┘││path:   /home/u/src/app/notes.md                                  ││
+┌Targets─────────────────────┐││covers: /home/u/src/app and everything below it                   ││
+│(local)                     │││arguments (from the model):                                       ││
+│                            │││  path: notes.md                                                  ││
+└────────────────────────────┘││  mode: overwrite                                                 ││
+┌Mode────────────────────────┐││  content: # Notes                                                ││
+│Preset: Standard            │││    - item one                                                    ││
+│  [ ] Hints                 │││    - item two                                                    ││
+│  [ ] HostAlive             │││Turn, session and always also let it delete files here.           ││
+│  [x] PortSweep             │││[o/Enter] This call  [t] Rest of this turn  [s] This session      ││
+│  [x] Identify              │││[a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details  ││
+│  [x] Enrich                ││└──────────────────────────────────────────────────────────────────┘│
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+o approve · n deny · x deny and stop · v details · Alt-H help

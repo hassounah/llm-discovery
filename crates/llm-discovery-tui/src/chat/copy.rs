@@ -128,7 +128,7 @@ pub const ALWAYS_THIS_SESSION_ONLY: &str =
     "this session only (saved folders cannot be changed this run)";
 /// The Always confirm's last line (D357).
 pub const ALWAYS_ENTRY_LINE: &str =
-    "Like --allow-dir, this also covers sub-folders that a session approval would ask about again.";
+    "Like --allow-dir, this lets the model change, move and delete files here without asking, and also covers sub-folders that a session approval would ask about again.";
 /// The Always confirm's footer.
 pub const ALWAYS_CONFIRM_KEYS: &str = "Press y to confirm, any other key to go back.";
 /// The Always confirm's first line.
@@ -206,7 +206,9 @@ pub const COVERS_SIDE_TO: &str = " (to)";
 pub const NO_TRASH: &str = "Deleted items do not go to the trash.";
 /// The warning above the keys of a move that offers "Rest of this turn".
 pub const TURN_MOVE_COVERS: &str =
-    "Rest of this turn also lets it change and replace files in the covered folders.";
+    "Rest of this turn also lets it change and replace files in the covered folders, but not delete them.";
+/// The warning above the keys of a write or edit prompt that offers Turn, Session or Always.
+pub const WRITE_SCOPES_DELETE_NOTE: &str = "Turn, session and always also let it delete files here.";
 /// The warning of a move with `overwrite: true` in its arguments.
 pub const OVERWRITE_WARN: &str =
     "! overwrite is on: if a file is already at \"to\", it is replaced";
@@ -222,7 +224,7 @@ pub const ONLY_ONCE_MOVE_REPLACING: &str = "a move that replaces a file is asked
 pub const TOOLS_ON_FS_ONLY: &str = "on, with file read, write and search. Delete and move load when the model asks, because this model's window is small.";
 /// What read+write means in the legend of the folder list (D437).
 pub const MODE_WRITE_MEANS: &str =
-    "read+write: the model can change, move and delete files here without asking.";
+    "read+write: the model can change, move and delete files here without asking. Deletes skip the trash.";
 
 /// The arguments, the reason or a file's text hold characters that draw as nothing (bidi controls, zero-width
 /// or tag characters): they are left out of the drawing, so this is the only sign of them (ID33).
@@ -630,10 +632,9 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
         };
         vec![
             format!("file tools: {TOOLS_ON_FS_ONLY}"),
-            format!("file tools: on{by_you} (delete and move load when asked; small window)"),
-            format!("file tools: on{by_you} (no delete or move yet; small window)"),
-            format!("file tools: on{by_you} (small window: no delete/move)"),
-            format!("file tools: on{by_you} (no delete/move yet)"),
+            format!("file tools: on{by_you} (model context small: delete/move on request)"),
+            format!("file tools: on{by_you} (delete/move load on request)"),
+            format!("file tools: on{by_you} (delete/move on request)"),
         ]
     } else {
         Vec::new()
@@ -855,9 +856,21 @@ mod rows {
         );
         for width in [41, 60, 78] {
             let line = status_line(&fs_only(false), width).expect("a line");
-            assert!(line.contains("delete"), "{width}: {line}");
+            assert!(line.contains("delete/move"), "{width}: {line}");
             assert!(line.chars().count() <= width, "{width}: {line}");
         }
+        assert_eq!(
+            status_line(&fs_only(false), 80).as_deref(),
+            Some("file tools: on (model context small: delete/move on request)")
+        );
+        assert_eq!(
+            status_line(&fs_only(false), 50).as_deref(),
+            Some("file tools: on (delete/move load on request)")
+        );
+        assert_eq!(
+            status_line(&fs_only(false), 41).as_deref(),
+            Some("file tools: on (delete/move on request)")
+        );
         // the normal on-state forms are unchanged
         assert_eq!(
             status_line(&fs_only(true), 80).as_deref(),
@@ -869,7 +882,7 @@ mod rows {
         };
         let line = status_line(&by_user, 78).expect("a line");
         assert!(
-            line.contains("on by you") && line.contains("small window"),
+            line.contains("on by you") && line.contains("on request"),
             "{line}"
         );
     }
@@ -1172,6 +1185,8 @@ mod rows {
         .map(|reason| format!("{ONLY_ONCE_PREFIX}{reason}"));
         let long = [
             TURN_MOVE_COVERS,
+            WRITE_SCOPES_DELETE_NOTE,
+            ALWAYS_ENTRY_LINE,
             OVERWRITE_WARN,
             CREATE_DIRS_NOTE,
             NO_TRASH,

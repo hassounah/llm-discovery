@@ -295,6 +295,32 @@ fn delete_notice(out: &mut Vec<Row>, view: &AskView, width: usize) {
     }
 }
 
+/// The line above the keys of a write or edit prompt that offers Turn, Session or Always: those answers also
+/// cover a delete in the folder.
+fn write_notice(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if write_notice_applies(view) {
+        hang(out, "", copy::WRITE_SCOPES_DELETE_NOTE, width, Kind::Warn);
+    }
+}
+
+/// Whether `view` is a write or edit prompt that offers a scope wider than "This call".
+fn write_notice_applies(view: &AskView) -> bool {
+    view.kind == AskKind::Files
+        && view.subjects.iter().any(|s| s.action == GrantAction::Write)
+        && [Scope::Turn, Scope::Session, Scope::Always]
+            .into_iter()
+            .any(|s| view.offers(s))
+}
+
+/// Whether the prompt shows the write note at `inner_width` in `budget` rows. The note is optional: the Always
+/// confirm carries the full disclosure at every size. The note is shown only when the subjects still fit with
+/// its row counted in the worst-case tail; otherwise it is dropped, so it never pushes a prompt behind the
+/// viewer (an 80x24 write ask with a folder would be gated by that one row). It is counted whenever it is shown.
+fn show_write_note(view: &AskView, inner_width: u16, budget: u16) -> bool {
+    write_notice_applies(view)
+        && subjects_total(view, usize::from(inner_width).max(1), true) <= usize::from(budget)
+}
+
 /// The lines of a move that sit directly above the keys (U-M5). `[t]` covers more than the one move, and the
 /// model's own arguments decide the two flags, so they may show when nothing is there (D430).
 fn move_notices(out: &mut Vec<Row>, view: &AskView, width: usize) {
@@ -316,12 +342,13 @@ fn move_notices(out: &mut Vec<Row>, view: &AskView, width: usize) {
 /// given when the prompt has no room (U-M5).
 fn notice_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
     delete_notice(out, view, width);
+    write_notice(out, view, width);
     move_notices(out, view, width);
 }
 
 /// The rows under the arguments: notes, then the key rows, or the Always confirm instead of them.
 /// Returns the rows and the index of the row the real cursor sits on.
-fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize) {
+fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize, note: bool) -> (Vec<Row>, usize) {
     if opts.confirm {
         return confirm_rows(view, opts, width);
     }
@@ -346,6 +373,9 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     }
     if view.subjects.iter().any(|s| s.truncated) {
         hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
+    }
+    if note {
+        write_notice(&mut out, view, width);
     }
     move_notices(&mut out, view, width);
     let cursor = out.len();
@@ -395,7 +425,7 @@ fn confirm_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usi
 /// The most rows the prompt can need under the buttons, for any state it can be in: the Always row with
 /// its longer read-only words, and the taint line. The fit test uses it so that what it calls "fits"
 /// still fits when those rows appear.
-fn worst_tail(view: &AskView, width: usize) -> usize {
+fn worst_tail(view: &AskView, width: usize, note: bool) -> usize {
     let opts = Opts {
         confirm: false,
         ready: true,
@@ -403,7 +433,7 @@ fn worst_tail(view: &AskView, width: usize) -> usize {
         read_only: Some(""),
         tainted: true,
     };
-    tail_rows(view, &opts, width).0.len()
+    tail_rows(view, &opts, width, note).0.len()
 }
 
 /// Whether the arguments of `view` fit in the prompt at `inner_width`, borders included, within `budget`
@@ -421,7 +451,8 @@ pub fn args_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     if too_wide(&body, width) {
         return false;
     }
-    let total = 1 + body.len() + worst_tail(view, width) + 2;
+    let note = show_write_note(view, inner_width, budget);
+    let total = 1 + body.len() + worst_tail(view, width, note) + 2;
     total <= usize::from(budget)
 }
 
@@ -443,8 +474,17 @@ pub fn subjects_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     if too_wide(&rows, width) {
         return false;
     }
-    let total = 1 + rows.len() + 1 + worst_tail(view, width) + 2;
-    total <= usize::from(budget)
+    let note = show_write_note(view, inner_width, budget);
+    subjects_total(view, width, note) <= usize::from(budget)
+}
+
+/// The rows a prompt needs for its subjects alone: the headline, the subject rows, a marker row, the worst
+/// tail (with the write note when `note`) and the borders.
+fn subjects_total(view: &AskView, width: usize, note: bool) -> usize {
+    let mut rows = Vec::new();
+    what_rows(&mut rows, view, width);
+    subject_rows(&mut rows, view, width);
+    1 + rows.len() + 1 + worst_tail(view, width, note) + 2
 }
 
 /// The rows a prompt gets in a pane `inner_height` rows tall with `avail` rows free: half the pane, at least
@@ -598,7 +638,8 @@ pub fn build(
             fallback: false,
         };
     }
-    let (tail, tail_cursor) = tail_rows(view, opts, width);
+    let note = show_write_note(view, inner_width, rows_budget);
+    let (tail, tail_cursor) = tail_rows(view, opts, width, note);
     // The confirm names the entry and nothing else: the arguments were already read to get here.
     let body = if opts.confirm {
         Vec::new()

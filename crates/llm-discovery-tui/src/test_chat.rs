@@ -2047,6 +2047,55 @@ mod rows {
         }
     }
 
+    /// H2: a write or edit prompt that offers Turn, Session or Always says they also let it delete, when the
+    /// note fits without gating the ask; it is dropped (never gating) at 80x24, and wraps whole at 38 columns.
+    #[test]
+    fn h2_the_write_note_shows_when_it_fits_and_never_gates_the_ask() {
+        // 100x40: room, so the note shows
+        let big = screen(&app_with(100, 40, anchored()), 100, 40);
+        assert!(big.contains(copy::WRITE_SCOPES_DELETE_NOTE), "{big}");
+        snap(
+            "approval_write_note_100x40",
+            &app_with(100, 40, anchored()),
+            100,
+            40,
+        );
+        // 80x24: the note would gate the ask, so it is dropped, and the ask is open
+        let mut small = app_with(80, 24, anchored());
+        let t0 = small.now;
+        let shown = screen(&small, 80, 24);
+        assert!(!shown.contains("also let it delete"), "{shown}");
+        at(&mut small, t0, 2000);
+        assert_eq!(press(&mut small, 'o'), Effect::AnswerAsk, "{shown}");
+        // only "This call" offered: no note at any size
+        let mut once = anchored();
+        once.scopes = vec![Scope::Once];
+        let rows = prompt_rows(&once, 76);
+        assert!(!rows.iter().any(|r| r.contains("also let it delete")));
+        // 38 columns: the note wraps on word boundaries with nothing cut, above the keys
+        let rows = prompt_rows(&anchored(), 38);
+        let at_note = rows
+            .iter()
+            .position(|r| r.starts_with("Turn, session"))
+            .expect("the note shows");
+        let note: Vec<&str> = rows[at_note..]
+            .iter()
+            .take_while(|r| !r.starts_with("[o/Enter]"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            note.join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            copy::WRITE_SCOPES_DELETE_NOTE
+        );
+        for row in &rows {
+            assert!(crate::ui::modals::display_width(row) <= 38, "{row:?}");
+        }
+        insta::assert_snapshot!("approval_write_note_38_columns", rows.join("\n"));
+    }
+
     /// td08/td14: the headline follows the library's case, and a missing case falls back to the kind's own.
     #[test]
     fn td08_the_headline_follows_the_case_with_a_fallback() {
@@ -3232,7 +3281,10 @@ mod rows {
             manage: false,
         });
         let fs_only = screen(&app, 80, 24);
-        assert!(fs_only.contains("no delete/move"), "{fs_only}");
+        assert!(
+            fs_only.contains("file tools: on (delete/move load on request)"),
+            "{fs_only}"
+        );
         snap("status_line_fs_only_80x24", &app, 80, 24);
         snap("status_line_fs_only_100x30", &app, 100, 30);
         app.set_tools_state(ToolsState::On {

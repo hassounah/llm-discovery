@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/ui/dirs.rs
+assertion_line: 541
 expression: "screen(&view, 40, 16)"
 ---
 ┌Allowed folders───────────────────────┐
@@ -13,7 +14,7 @@ expression: "screen(&view, 40, 16)"
 │now                                   │
 │read+write: the model can change, move│
 │and delete files here without asking. │
-│                                      │
+│Deletes skip the trash.               │
 │                                      │
 │                                      │
 │                                      │
