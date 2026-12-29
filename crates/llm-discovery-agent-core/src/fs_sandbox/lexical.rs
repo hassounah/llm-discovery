@@ -94,6 +94,38 @@ pub(super) struct Front {
     pub(super) grant_new_dirs: Option<usize>,
 }
 
+/// Whether a test turned the ancestor rules of a move off on this thread (`ForceNoAncestorRule`).
+#[cfg(all(test, unix))]
+fn ancestor_rule_off() -> bool {
+    super::unix::ancestor_rule_off()
+}
+
+/// Never in a production build, and never off unix.
+#[cfg(not(all(test, unix)))]
+fn ancestor_rule_off() -> bool {
+    false
+}
+
+/// What `rename` gets from the front half of both sides (D402 step 1): the two permits and bases, the inputs for
+/// the error texts, and what the lexical pair rule left open.
+#[derive(Debug)]
+pub(super) struct MoveJob<'a> {
+    /// The source side.
+    pub(super) from: Front,
+    /// The destination side.
+    pub(super) to: Front,
+    /// The model's text of the source.
+    pub(super) from_input: &'a str,
+    /// The model's text of the destination.
+    pub(super) to_input: &'a str,
+    /// The two inputs are one path under the deny fold without being the same text: a case-only rename on a
+    /// case-insensitive volume, or two names that only differ in case on a case-sensitive one. The identity of
+    /// the two names decides, at tool time (D406).
+    pub(super) fold_equal: bool,
+    /// The D408 forms, for the pass on the real paths.
+    pub(super) guards: Guards,
+}
+
 /// Mints the permit for `rest` below `full`, running the deny check, and shows `input` in a refusal. Private
 /// on purpose: only `front` mints, so no resolver can build a permit of its own (N2).
 fn mint(
@@ -555,7 +587,7 @@ impl Sandbox {
         }
         // D408: a delete or a move never takes a guarded dir or an ancestor of one. It comes before the entry
         // match, so an ancestor of an entry is `ContainsProtected` and not `NotAllowed`.
-        let guards = want.manages().then(|| self.guards());
+        let guards = (want.manages() && !ancestor_rule_off()).then(|| self.guards());
         let guarded = |components: &[String]| {
             guards
                 .as_ref()
@@ -618,7 +650,7 @@ impl Sandbox {
         Ok(Front {
             base,
             rest,
-            grant_new_dirs: if want == Want::Write {
+            grant_new_dirs: if want == Want::Write || want == Want::MoveTo {
                 grant_new_dirs
             } else {
                 None
@@ -690,6 +722,39 @@ enum Pair {
 }
 
 impl Sandbox {
+    /// The front half of `rename`: both sides (the source first), then the lexical pair rules of D407. The same
+    /// text twice is `SamePath` and a destination below the source is `IntoItself`, both naming the destination.
+    /// A pair that is one path only under the deny fold is left to the identity of the two names (D406).
+    pub(super) fn front_move<'a>(
+        &self,
+        from: &'a str,
+        to: &'a str,
+    ) -> Result<MoveJob<'a>, SandboxError> {
+        let source = self.front(from, Want::MoveFrom)?;
+        let dest = self.front(to, Want::MoveTo)?;
+        let on_to = |error: SandboxError| error.with_op(Op::Move).with_side(MoveSide::To);
+        let raw_from = anchored(self, from).map_err(on_to)?;
+        let raw_to = anchored(self, to).map_err(on_to)?;
+        let mut fold_equal = false;
+        match change::pair_rule(&refs(&raw_from), &refs(&raw_to)) {
+            Some(SandboxErrorKind::SamePath) if raw_from == raw_to => {
+                return Err(on_to(SandboxError::input(SandboxErrorKind::SamePath, to)));
+            }
+            Some(SandboxErrorKind::SamePath) => fold_equal = true,
+            Some(_) if ancestor_rule_off() => {}
+            Some(kind) => return Err(on_to(SandboxError::input(kind, to))),
+            None => {}
+        }
+        Ok(MoveJob {
+            from: source,
+            to: dest,
+            from_input: from,
+            to_input: to,
+            fold_equal,
+            guards: self.guards(),
+        })
+    }
+
     /// The policy side of `remove` (D414): the parent is resolved as `check` resolves a dir, and the name is
     /// lstat'ed and never followed. A missing source below an entry is `NotFound`.
     pub(super) fn check_remove_impl(&self, path: &str) -> Result<Checked, SandboxError> {

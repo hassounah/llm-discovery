@@ -490,14 +490,7 @@ fn dm35_check_makes_no_more_probes_than_before() {
     );
 }
 
-/// `rename` fails closed with `Internal` until P1c.2 lands.
-#[test]
-fn p0_the_rename_seam_fails_closed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite).unwrap();
-    let error = sandbox.rename("a", "b", &RenameOptions::new()).unwrap_err();
-    assert_eq!(error.kind(), SandboxErrorKind::Internal, "{error}");
-}
+mod rename;
 
 /// Hooks and forced failures of the unix resolver, for the `remove` rows.
 mod remove {

@@ -533,7 +533,7 @@ pub(super) fn check_filesystem(fd: &impl AsFd) -> Result<(), Fail> {
 }
 
 /// What a file looked like at open: `(dev, ino, size, mtime ns, ctime ns)`.
-fn stamp(stat: &rustix::fs::Stat) -> FileStamp {
+pub(super) fn stamp(stat: &rustix::fs::Stat) -> FileStamp {
     let nanos = |secs: i128, nsec: i128| secs * 1_000_000_000 + nsec;
     FileStamp::from_parts([
         i128::from(stat.st_dev),
@@ -657,7 +657,6 @@ pub(super) enum Point {
     /// the stop flag. The hook gets the name.
     BeforeUnlink,
     /// In `rename`, after the scan and the stop check, right before the commit. The hook gets the source's name.
-    #[expect(dead_code, reason = "fired by P1c.2")]
     BeforeRename,
     /// In `rename` of a folder, after the scan walked the subtree, before the identity recheck. The hook gets
     /// the source's name.
@@ -979,14 +978,14 @@ thread_local! {
     static NO_ANCESTOR_RULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Turns off the rule that a folder move cannot go into its own subtree, on this thread, until it is dropped, so
-/// that the kernel's own `EINVAL` can be reached (dm10).
+/// Turns off the ancestor rules of a move on this thread, until it is dropped: the lexical `IntoItself` of the
+/// front half and D408 (`ContainsProtected`) on the canonical and real paths. So the kernel's own `EINVAL` can be
+/// reached (dm10, dm21), and the scan can be shown a folder whose new prefix lies above a protected dir (the
+/// real-walker rows of P1d).
 #[cfg(test)]
-#[expect(dead_code, reason = "used by dm10 in P1c.2")]
 pub(super) struct ForceNoAncestorRule;
 
 #[cfg(test)]
-#[expect(dead_code, reason = "used by dm10 in P1c.2")]
 impl ForceNoAncestorRule {
     pub(super) fn on() -> Self {
         NO_ANCESTOR_RULE.with(|flag| flag.set(true));
@@ -1003,7 +1002,6 @@ impl Drop for ForceNoAncestorRule {
 
 /// Whether a test turned the ancestor rule off on this thread.
 #[cfg(test)]
-#[expect(dead_code, reason = "read by P1c.2")]
 pub(super) fn ancestor_rule_off() -> bool {
     NO_ANCESTOR_RULE.with(std::cell::Cell::get)
 }

@@ -13,19 +13,23 @@
 //! the parent that was checked.
 
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::Ordering;
 
 use rustix::fs::{AtFlags, FileType, Mode};
 use rustix::io::Errno;
 
 use super::canonical::{CanonicalDir, counter};
-use super::change::{self, RenameCtx, RenameFail, UnlinkFail};
+use super::change::{self, Guards, RenameCtx, RenameFail, UnlinkFail};
 use super::display;
-use super::error::{SandboxError, SandboxErrorKind};
+use super::error::{MoveSide, Op, SandboxError, SandboxErrorKind};
+use super::lexical::MoveJob;
 use super::permit::Rest;
 use super::unix::{self, Commit, Fail};
-use super::{CommitKind, EntryKind, RemoveOptions, RemoveReport, RenameOptions, RenameReport};
+use super::unix_scan::{self, ScanJob};
+use super::{
+    CommitKind, EntryKind, Expect, RemoveOptions, RemoveReport, RenameOptions, RenameReport,
+};
 
 /// Deletes the file, link or empty folder `rest` below `base` (D400). The caller has run the front half.
 pub(super) fn remove(
@@ -161,7 +165,6 @@ pub(super) enum Route<'a> {
     /// `write_file`: the source is its own temp file, and one dir holds both names.
     Write,
     /// `rename`: two dirs, and the facts of the source.
-    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1c.2"))]
     Move(&'a MoveCtx),
 }
 
@@ -368,12 +371,305 @@ fn commit_write(
     }
 }
 
-/// Renames `from` to `to`. A stub until P1c.2.
+/// A failure of the move: the side it is about and what failed, or an error that is already complete.
+enum Failed {
+    On(MoveSide, Fail),
+    Error(SandboxError),
+}
+
+/// Renames the source to the destination of `job` on two pinned parent fds (D401 to D409, D442 to D446). The
+/// caller has run the front half of both sides. A folder source is scanned first (D409); the scan is a stub that
+/// fails closed until P1d.
 pub(super) fn rename(
-    from: &str,
-    to: &str,
+    job: &MoveJob<'_>,
     options: &RenameOptions,
 ) -> Result<RenameReport, SandboxError> {
-    let _ = (from, to, options);
-    Err(SandboxError::path(SandboxErrorKind::Internal))
+    counter::bump("rename");
+    rename_inner(job, options).map_err(|failed| match failed {
+        Failed::Error(error) => error,
+        Failed::On(side, fail) => {
+            let input = match side {
+                MoveSide::From => job.from_input,
+                MoveSide::To => job.to_input,
+            };
+            fail.error(Op::Move, input)
+                .with_op(Op::Move)
+                .with_side(side)
+        }
+    })
+}
+
+/// `(dev, ino)` of an open dir.
+fn dir_identity(fd: &impl AsFd) -> Result<(i128, i128), Fail> {
+    Ok(identity(&rustix::fs::fstat(fd)?))
+}
+
+/// D408 on the real path of a parent plus the name: a move never takes a guarded dir or an ancestor of one, whatever
+/// the spelling that got here. A real path that cannot be read passes, as in `check_real_path`.
+fn check_guarded(parent: &OwnedFd, name: &str, guards: &Guards) -> Result<(), Fail> {
+    #[cfg(test)]
+    if unix::ancestor_rule_off() {
+        return Ok(());
+    }
+    let Some(real) = unix::real_path_of(parent) else {
+        return Ok(());
+    };
+    let Some(text) = real.to_str() else {
+        return Ok(());
+    };
+    let mut parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).collect();
+    parts.push(name);
+    if change::contains_protected(&parts, guards) {
+        Err(Fail::Kind(SandboxErrorKind::ContainsProtected))
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the real path of the destination parent is the source or below it, for the `EINVAL` of a folder
+/// rename (D434).
+fn is_below(to_parent: &OwnedFd, from_parent: &OwnedFd, from_name: &str) -> bool {
+    match (
+        unix::real_path_of(to_parent),
+        unix::real_path_of(from_parent),
+    ) {
+        (Some(to), Some(from)) => to.starts_with(from.join(from_name)),
+        _ => false,
+    }
+}
+
+/// A plain `renameat`, for a confirmed overwrite and a case-only change, with its errno resolved (D434).
+fn plain_rename(
+    from_parent: &OwnedFd,
+    from: &str,
+    to_parent: &OwnedFd,
+    to: &str,
+    into_itself: bool,
+) -> Result<(), Fail> {
+    rustix::fs::renameat(from_parent, from, to_parent, to).map_err(|errno| {
+        let ctx = RenameCtx {
+            into_itself,
+            file_link_route: false,
+        };
+        match change::rename_errno(errno, ctx) {
+            RenameFail::Kind(kind) => Fail::Kind(kind),
+            RenameFail::Io(kind) => Fail::Io(io::Error::from(kind)),
+            RenameFail::Fallback => Fail::from(errno),
+        }
+    })
+}
+
+/// The side that a commit failure is about: the destination for what is there or what it is under, the source
+/// for what changed under the call.
+fn commit_failed(failed: CommitFail) -> Failed {
+    match failed {
+        CommitFail::Exists => Failed::On(MoveSide::To, Fail::Kind(SandboxErrorKind::AlreadyExists)),
+        CommitFail::Errno(errno) => Failed::On(MoveSide::From, Fail::from(errno)),
+        CommitFail::Kind(
+            kind @ (SandboxErrorKind::IntoItself
+            | SandboxErrorKind::AlreadyExists
+            | SandboxErrorKind::NotReplaced
+            | SandboxErrorKind::CrossDevice),
+        ) => Failed::On(MoveSide::To, Fail::Kind(kind)),
+        CommitFail::Kind(kind) => Failed::On(MoveSide::From, Fail::Kind(kind)),
+        CommitFail::Io(kind) => Failed::On(MoveSide::From, Fail::Io(io::Error::from(kind))),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameReport, Failed> {
+    let src = |fail: Fail| Failed::On(MoveSide::From, fail);
+    let dst = |fail: Fail| Failed::On(MoveSide::To, fail);
+    let (from_rest, to_rest) = (job.from.rest.components(), job.to.rest.components());
+    // 2. Pin both bases.
+    let from_pin = unix::pin(&job.from.base).map_err(src)?;
+    let to_pin = unix::pin(&job.to.base).map_err(dst)?;
+    // 3. Open both parents; the destination's missing levels are made only when asked (D158 rules, D402).
+    let (from_parent, from_name) = unix::open_parent(from_pin.as_fd(), from_rest).map_err(src)?;
+    let (to_parent, to_name, created_dirs) = if options.create_dirs {
+        unix::create_parent(to_pin.as_fd(), to_rest, job.to.grant_new_dirs, &Expect::Any)
+            .map_err(dst)?
+    } else {
+        let (fd, name) = unix::open_parent(to_pin.as_fd(), to_rest).map_err(dst)?;
+        (fd, name, 0)
+    };
+    // 4. The file system and the real path of both parents: deny, `Alias`, and D408 again.
+    unix::check_filesystem(&from_parent).map_err(src)?;
+    unix::check_filesystem(&to_parent).map_err(dst)?;
+    let below = |rest: &[String]| rest[..rest.len() - 1].to_vec();
+    unix::check_real_path(
+        &from_parent,
+        &job.from.base,
+        &below(from_rest),
+        Some(from_name),
+        &job.from.rest,
+    )
+    .map_err(src)?;
+    unix::check_real_path(
+        &to_parent,
+        &job.to.base,
+        &below(to_rest),
+        Some(to_name),
+        &job.to.rest,
+    )
+    .map_err(dst)?;
+    check_guarded(&from_parent, from_name, &job.guards).map_err(src)?;
+    check_guarded(&to_parent, to_name, &job.guards).map_err(dst)?;
+    // 5. What the two names are: the kind, D413, the case-only decision (D406) and the overwrite checks.
+    let from_stat = match rustix::fs::statat(&from_parent, from_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::NOENT) => return Err(src(Fail::Kind(SandboxErrorKind::NotFound))),
+        Err(errno) => return Err(src(errno.into())),
+    };
+    let from_kind = kind_of(from_stat.st_mode);
+    if from_kind == EntryKind::Other {
+        return Err(src(Fail::Kind(SandboxErrorKind::NotRegular)));
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    if from_kind != EntryKind::Symlink && from_stat.st_uid != euid {
+        return Err(src(Fail::Kind(SandboxErrorKind::NotOwned)));
+    }
+    let to_stat = match rustix::fs::statat(&to_parent, to_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Some(stat),
+        Err(Errno::NOENT) => None,
+        Err(errno) => return Err(dst(errno.into())),
+    };
+    // `st_nlink` is `u64` on Linux and narrower elsewhere.
+    #[allow(clippy::useless_conversion)]
+    let from_links = u64::from(from_stat.st_nlink);
+    let mut case_only = false;
+    let mut replaced = None;
+    let mut restamp = None;
+    if let Some(to_stat) = &to_stat {
+        let same = identity(&from_stat) == identity(to_stat);
+        let one_parent =
+            dir_identity(&from_parent).map_err(src)? == dir_identity(&to_parent).map_err(dst)?;
+        if job.fold_equal && same {
+            // Two names of one object under one parent: a case-only rename on a case-insensitive volume when
+            // the object is a folder or has one name, and `SamePath` for two hard links (D406, D412).
+            if one_parent
+                && change::case_only(
+                    identity(&from_stat),
+                    identity(to_stat),
+                    from_kind,
+                    Some(from_links),
+                    true,
+                )
+            {
+                case_only = true;
+            } else {
+                return Err(dst(Fail::Kind(SandboxErrorKind::SamePath)));
+            }
+        }
+        if !case_only {
+            let to_kind = kind_of(to_stat.st_mode);
+            if !options.overwrite {
+                return Err(dst(Fail::Kind(SandboxErrorKind::AlreadyExists)));
+            }
+            // A folder or a link at the destination is never replaced (D403, D404), and a folder source
+            // never replaces anything, whatever `overwrite` says.
+            if to_kind != EntryKind::File {
+                return Err(dst(Fail::Kind(SandboxErrorKind::NotReplaced)));
+            }
+            if from_kind == EntryKind::Dir {
+                return Err(dst(Fail::Kind(SandboxErrorKind::AlreadyExists)));
+            }
+            #[allow(clippy::useless_conversion)]
+            let to_links = u64::from(to_stat.st_nlink);
+            unix::check_target(to_stat.st_uid, euid, to_links, FileType::RegularFile)
+                .map_err(|kind| dst(Fail::Kind(kind)))?;
+            if !Mode::from_bits_truncate(to_stat.st_mode).contains(Mode::WUSR) {
+                return Err(dst(Fail::Io(io::Error::from(
+                    io::ErrorKind::PermissionDenied,
+                ))));
+            }
+            replaced = Some(u64::try_from(to_stat.st_size).unwrap_or(0));
+            restamp = Some(unix::stamp(to_stat));
+        }
+    }
+    // 6. A folder source: the depth-bounded deny-diff scan (D409). It fails closed until P1d.
+    if from_kind == EntryKind::Dir {
+        let prefix = |base: &CanonicalDir, rest: &[String]| -> Vec<String> {
+            base.components()
+                .into_iter()
+                .map(str::to_owned)
+                .chain(rest.iter().cloned())
+                .collect()
+        };
+        let scan = ScanJob {
+            parent: from_parent.as_fd(),
+            name: from_name,
+            old_prefix: prefix(&job.from.base, from_rest),
+            new_prefix: prefix(&job.to.base, to_rest),
+            protected: job.from.rest.protected(),
+        };
+        unix_scan::scan_tree(&scan, options).map_err(|mut error| {
+            if error.input.is_none() {
+                error = error
+                    .with_input(job.from_input)
+                    .with_op(Op::Move)
+                    .with_side(MoveSide::From);
+            }
+            Failed::Error(error)
+        })?;
+    }
+    // 7. The stop check right before the commit (D431). After the commit syscall the flag is ignored.
+    #[cfg(test)]
+    unix::fire(unix::Point::BeforeRename, from_name);
+    if options
+        .stop
+        .as_ref()
+        .is_some_and(|stop| stop.load(Ordering::SeqCst))
+    {
+        return Err(src(Fail::Kind(SandboxErrorKind::Stopped)));
+    }
+    // 8. The commit (D402, D442, D445).
+    let into_itself = from_kind == EntryKind::Dir && is_below(&to_parent, &from_parent, from_name);
+    let (commit, both_names_left) = if case_only {
+        plain_rename(&from_parent, from_name, &to_parent, to_name, into_itself).map_err(dst)?;
+        (CommitKind::CaseOnly, false)
+    } else if let Some(want) = restamp {
+        // A confirmed overwrite of a regular file: the name must still be the file that was checked (D403).
+        match rustix::fs::statat(&to_parent, to_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if unix::stamp(&stat) == want => {}
+            Ok(_) | Err(Errno::NOENT) => return Err(dst(Fail::Kind(SandboxErrorKind::Changed))),
+            Err(errno) => return Err(dst(errno.into())),
+        }
+        plain_rename(&from_parent, from_name, &to_parent, to_name, into_itself).map_err(dst)?;
+        (CommitKind::Replace, false)
+    } else {
+        let ctx = MoveCtx {
+            into_itself,
+            source_id: (from_kind == EntryKind::File).then(|| identity(&from_stat)),
+        };
+        let done = commit_chain(
+            from_parent.as_fd(),
+            from_name,
+            to_parent.as_fd(),
+            to_name,
+            Route::Move(&ctx),
+        )
+        .map_err(commit_failed)?;
+        (CommitKind::from(done.strategy), done.both_names_left)
+    };
+    // 9. Both parents are synced, best effort; two names left, or either sync failing, is not durable (D421).
+    let synced =
+        |result: Result<(), Errno>| result.map_or_else(unix::fsync_is_best_effort, |()| true);
+    let from_synced = synced(unix::sync_dir(&from_parent));
+    let to_synced = synced(unix::sync_dir(&to_parent));
+    let shown = |rest: &[String]| display::escape_capped(&rest.join("/"));
+    Ok(RenameReport {
+        kind: from_kind,
+        replaced,
+        case_only,
+        created_dirs,
+        link_count: (from_kind != EntryKind::Dir).then_some(from_links),
+        from_base: job.from.base.clone(),
+        from_display: shown(from_rest),
+        to_base: job.to.base.clone(),
+        to_display: shown(to_rest),
+        commit,
+        both_names_left,
+        durable: from_synced && to_synced && !both_names_left,
+    })
 }

@@ -1400,10 +1400,19 @@ impl Sandbox {
     /// let tmp = tempfile::tempdir()?;
     /// std::fs::write(tmp.path().join("a.txt"), b"x")?;
     /// let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite)?;
+    /// let report = sandbox.rename("a.txt", "b.txt", &RenameOptions::new())?;
+    /// assert_eq!(report.to_display, "b.txt");
+    /// assert!(tmp.path().join("b.txt").exists() && !tmp.path().join("a.txt").exists());
+    ///
+    /// // A name that is not there is refused, and the text names the side.
     /// let error = sandbox
-    ///     .rename("a.txt", "b.txt", &RenameOptions::new())
+    ///     .rename("missing.txt", "c.txt", &RenameOptions::new())
     ///     .unwrap_err();
-    /// // stub until P1c.2: the call fails closed.
+    /// assert_eq!(error.kind(), SandboxErrorKind::NotFound);
+    ///
+    /// // A folder fails closed (`Internal`) until P1d; stub until P1d.
+    /// std::fs::create_dir(tmp.path().join("d"))?;
+    /// let error = sandbox.rename("d", "e", &RenameOptions::new()).unwrap_err();
     /// assert_eq!(error.kind(), SandboxErrorKind::Internal);
     /// # }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -1419,8 +1428,8 @@ impl Sandbox {
         to: &str,
         options: &RenameOptions,
     ) -> Result<RenameReport, SandboxError> {
-        // Fails closed until P1c.2.
-        platform_change::rename(from, to, options)
+        let job = self.front_move(from, to)?;
+        platform_change::rename(&job, options)
     }
 }
 
