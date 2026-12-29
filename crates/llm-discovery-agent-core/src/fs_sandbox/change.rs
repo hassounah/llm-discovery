@@ -173,7 +173,13 @@ pub(super) fn unlink_errno(
 
 /// The kinds that a `std::io::ErrorKind` has of its own, for the portable path (compiled on every platform):
 /// `CrossesDevices` is `CrossDevice` and `DirectoryNotEmpty` is `NotEmpty`. Every other kind is an `Io` error.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P2.1"))]
+#[cfg_attr(
+    all(unix, not(test)),
+    allow(
+        dead_code,
+        reason = "used by the portable walker, which builds on unix only for the unit tests"
+    )
+)]
 pub(super) fn io_kind_map(kind: io::ErrorKind) -> Option<SandboxErrorKind> {
     match kind {
         io::ErrorKind::CrossesDevices => Some(SandboxErrorKind::CrossDevice),

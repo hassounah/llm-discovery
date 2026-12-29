@@ -141,7 +141,7 @@ pub(super) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<us
 
 /// Whether a committed write is durable on Windows: the temp file's `sync_all` succeeded before the rename (a
 /// failure there is an error and nothing is committed), and there is no parent sync to confirm (B-H2).
-const WINDOWS_DURABLE: bool = true;
+pub(super) const WINDOWS_DURABLE: bool = true;
 
 /// The kind a pure attribute check gives (H73): a symlink or junction is `Symlink`, any other reparse point is
 /// `ReparsePoint`, and anything else is `None`. `is_symlink` is `file_type().is_symlink()`.
@@ -157,13 +157,13 @@ pub(super) fn classify(attributes: u32, is_symlink: bool) -> Option<SandboxError
 
 /// `dwFileAttributes` of `meta`; unix has none.
 #[cfg(windows)]
-fn attributes(meta: &Metadata) -> u32 {
+pub(super) fn attributes(meta: &Metadata) -> u32 {
     std::os::windows::fs::MetadataExt::file_attributes(meta)
 }
 
 /// `dwFileAttributes` of `meta`; unix has none.
 #[cfg(not(windows))]
-fn attributes(_meta: &Metadata) -> u32 {
+pub(super) fn attributes(_meta: &Metadata) -> u32 {
     0
 }
 
@@ -224,7 +224,7 @@ fn check_components(components: &[String]) -> Result<(), Fail> {
 }
 
 /// `symlink_metadata` of `path`, with a missing path as `NotFound`.
-fn lstat(path: &Path) -> Result<Metadata, Fail> {
+pub(super) fn lstat(path: &Path) -> Result<Metadata, Fail> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta),
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -271,7 +271,7 @@ pub(super) fn pin(base: &CanonicalDir) -> Result<(), Fail> {
 }
 
 /// Checks that an open dir is still the one that was recorded.
-fn recheck_dir(handle: &DirHandle) -> Result<(), Fail> {
+pub(super) fn recheck_dir(handle: &DirHandle) -> Result<(), Fail> {
     let changed = Fail::Kind(SandboxErrorKind::RootChanged);
     let meta = match fs::symlink_metadata(&handle.path) {
         Ok(meta) => meta,
@@ -320,7 +320,7 @@ fn check_new_dirs(count: usize, grant_new_dirs: Option<usize>) -> Result<(), Fai
 /// is set. Returns the parent, the target's name and the number of folders made. Nothing is rolled back (S-L7).
 /// With `Expect::Unchanged` a missing level is `Changed` before any folder is made: a file below a level that
 /// did not exist cannot match a stamp, so making the folders first would only leave them behind.
-fn open_parent<'r>(
+pub(super) fn open_parent<'r>(
     start: &Path,
     rest: &'r [String],
     create_dirs: bool,
@@ -374,7 +374,7 @@ fn open_parent<'r>(
 }
 
 /// `base` components, then `below`.
-fn expected<'a>(base: &'a CanonicalDir, below: &'a [String]) -> Vec<&'a str> {
+pub(super) fn expected<'a>(base: &'a CanonicalDir, below: &'a [String]) -> Vec<&'a str> {
     let mut parts = base.components();
     parts.extend(below.iter().map(String::as_str));
     parts
@@ -451,7 +451,7 @@ fn open_regular(path: &Path) -> Result<(File, Metadata), Fail> {
 }
 
 /// The handle of the directory `path`, with the identity it has now.
-fn dir_handle(
+pub(super) fn dir_handle(
     path: PathBuf,
     below: Vec<String>,
     protected: Arc<ProtectedSet>,
@@ -1043,6 +1043,32 @@ pub(super) mod hooks {
         fn drop(&mut self) {
             BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = None);
         }
+    }
+
+    thread_local! {
+        static ATTRIBUTES: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Makes the attribute reader of the delete and the move return `attributes` for every name, until it is
+    /// dropped: a placeholder (a OneDrive or dedup reparse point) on a platform that has none (SP-M2).
+    pub(in super::super) struct Attributes;
+
+    impl Attributes {
+        pub(in super::super) fn set(attributes: u32) -> Self {
+            ATTRIBUTES.with(|slot| slot.set(Some(attributes)));
+            Attributes
+        }
+    }
+
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            ATTRIBUTES.with(|slot| slot.set(None));
+        }
+    }
+
+    /// The override of the attribute reader, if one is set.
+    pub(in super::super) fn attributes_override() -> Option<u32> {
+        ATTRIBUTES.with(Cell::get)
     }
 
     /// Calls the hook, if one is set.
