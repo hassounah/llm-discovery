@@ -697,10 +697,19 @@ impl Sandbox {
         let raw_to = anchored(self, to).map_err(on(MoveSide::To))?;
         let mut case_only = false;
         if let Some(kind) = change::pair_rule(&refs(&raw_from), &refs(&raw_to)) {
-            let pair = if kind == SandboxErrorKind::SamePath {
+            let inside = source.entry.is_some() && dest.entry.is_some();
+            let pair = if kind != SandboxErrorKind::SamePath {
+                Pair::Same
+            } else if raw_from == raw_to {
+                // The same input twice: lexical, no state is read.
+                Pair::Same
+            } else if inside {
                 Self::pair_of(&raw_from, &raw_to, &source, &dest)
             } else {
-                Pair::Same
+                // PS-H3: a side outside every entry gets no state refusal, and the pair is not looked up on
+                // disk either, or the refusal would tell whether the path exists. The case-only decision and
+                // the identity check happen at tool time, after any approval (P1c.2).
+                Pair::Ordinary
             };
             match pair {
                 Pair::Same => return Err(on(MoveSide::To)(SandboxError::input(kind, to))),

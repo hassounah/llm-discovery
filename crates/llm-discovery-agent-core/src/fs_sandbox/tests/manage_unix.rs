@@ -214,6 +214,52 @@ fn dm21_the_pair_rules_name_the_destination() {
     }
 }
 
+/// PS-H3 (fix of P1a.2): case variants outside every entry give the same answer in every state of the disk, and
+/// the pair is never looked up (no `LstatFacts` probe): the identity decision waits for tool time.
+#[test]
+fn ps_h3_case_variants_outside_an_entry_leak_no_state() {
+    let fx = Fx::new();
+    let outside = fx.base.join("outside");
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let (from, to) = (fx.out("a.txt"), fx.out("A.txt"));
+    let facts_probes = || {
+        probe::calls()
+            .iter()
+            .filter(|(call, _)| *call == probe::Call::LstatFacts)
+            .count()
+    };
+    // The two names are each lstat'ed once, for `target_kind` (D414); a pair lookup would add more.
+    for state in ["both missing", "one present", "two hard links"] {
+        match state {
+            "one present" => fs::write(outside.join("a.txt"), b"a").unwrap(),
+            "two hard links" => {
+                fs::hard_link(outside.join("a.txt"), outside.join("A.txt")).unwrap();
+            }
+            _ => {}
+        }
+        probe::clear();
+        let moved = sandbox
+            .check_move(&from, &to, &RenameOptions::new())
+            .unwrap();
+        assert!(!moved.case_only(), "{state}");
+        assert_eq!(moved.source().standing(), Standing::Outside, "{state}");
+        assert_eq!(facts_probes(), 2, "{state}");
+    }
+    // The parent missing: the same answer, and no name is looked at.
+    let (from, to) = (fx.out("gone/a.txt"), fx.out("gone/A.txt"));
+    probe::clear();
+    let moved = sandbox
+        .check_move(&from, &to, &RenameOptions::new())
+        .unwrap();
+    assert!(!moved.case_only());
+    assert_eq!(facts_probes(), 0);
+    // The same input twice stays a lexical `SamePath`.
+    assert_eq!(
+        kind(sandbox.check_move(&from, &from, &RenameOptions::new())),
+        SandboxErrorKind::SamePath
+    );
+}
+
 /// dm16 (the check half): names that differ in case only. Where the volume is case-sensitive they are two
 /// files, so the move is an ordinary one (`AlreadyExists` when `to` exists); two hard links of one file are
 /// one object with two names, which is not a case-only rename.
