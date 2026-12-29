@@ -2088,6 +2088,205 @@ fn h92_with_protected_adds_one_dir_and_keeps_the_rest() {
     );
 }
 
+const MANAGE_WANTS: [Want; 3] = [Want::Remove, Want::MoveFrom, Want::MoveTo];
+
+/// P1a.1: the three new wants need a write, so a read-only entry is `ReadOnly` and an outside path is
+/// `NotAllowed`, and an ordinary name below a read-write entry mints a permit.
+#[test]
+fn p1a1_the_manage_wants_need_a_write_and_mint_below_an_entry() {
+    let fx = Fx::new();
+    let read = fx.sandbox(Access::Read);
+    let write = fx.sandbox(Access::ReadWrite);
+    for want in MANAGE_WANTS {
+        assert_eq!(kind(read.front("a/f", want)), SandboxErrorKind::ReadOnly);
+        assert_eq!(
+            kind(write.front(&fx.abs(&fx.outside, "f"), want)),
+            SandboxErrorKind::NotAllowed
+        );
+        let front = write.front("a/f", want).unwrap();
+        assert_eq!(front.rest.components(), ["a", "f"]);
+        assert_eq!(front.rest.op(), want.op_for_test());
+        assert_eq!(front.base, fx.root);
+        assert_eq!(front.grant_new_dirs, None);
+    }
+}
+
+impl Want {
+    fn op_for_test(self) -> super::super::error::Op {
+        use super::super::error::Op;
+        match self {
+            Want::Remove => Op::Delete,
+            _ => Op::Move,
+        }
+    }
+}
+
+/// dm13 (the deny part): the deny set runs first, with the op of the want, and the error carries the op and the
+/// side, so a move reads `from "<input>": ` or `to "<input>": `.
+#[test]
+fn dm13_the_deny_check_runs_with_the_manage_op_and_the_side() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    for want in MANAGE_WANTS {
+        let error = sandbox.front(".git/config", want).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::Denied(DenyKind::AutoRun));
+        let text = error.to_string();
+        match want {
+            Want::MoveFrom => assert!(text.starts_with("from \".git/config\": "), "{text}"),
+            Want::MoveTo => assert!(text.starts_with("to \".git/config\": "), "{text}"),
+            _ => assert!(text.starts_with(".git/config: "), "{text}"),
+        }
+        assert_eq!(
+            kind(sandbox.front(".env", want)),
+            SandboxErrorKind::Denied(DenyKind::Secret)
+        );
+    }
+}
+
+/// dm14 (D408): the entry, an ancestor of it and the filesystem root are `ContainsProtected`, whatever the
+/// want, and so is an empty rest below the entry (the entry itself).
+#[test]
+fn dm14_a_guarded_dir_and_its_ancestors_are_contains_protected() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    for want in MANAGE_WANTS {
+        for input in [
+            fx.abs(&fx.root, ""),
+            fx.base.to_str().unwrap().to_owned(),
+            fx.base
+                .ancestors()
+                .last()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            // The home dir is guarded too.
+            fx.abs(&fx.home, ""),
+        ] {
+            assert_eq!(
+                kind(sandbox.front(&input, want)),
+                SandboxErrorKind::ContainsProtected,
+                "{input}"
+            );
+        }
+    }
+}
+
+/// dm14 (D441): a `with_guarded` dir and its ancestors are guarded, and a name below it is not.
+#[test]
+fn dm14_a_with_guarded_dir_is_guarded_and_its_children_are_not() {
+    let fx = Fx::new();
+    fs::create_dir(fx.base.join("root").join("keep")).unwrap();
+    let keep = CanonicalDir::new(fx.base.join("root").join("keep")).unwrap();
+    let sandbox = fx.sandbox(Access::ReadWrite).with_guarded([keep]);
+    for want in MANAGE_WANTS {
+        assert_eq!(
+            kind(sandbox.front("keep", want)),
+            SandboxErrorKind::ContainsProtected
+        );
+        assert!(sandbox.front("keep/f", want).is_ok());
+        assert!(sandbox.front("other", want).is_ok());
+    }
+    // A read of the guarded dir is not a delete: the rule belongs to the manage wants only.
+    assert!(sandbox.front("keep", Want::Dir).is_ok());
+}
+
+/// dm15 (D408): a protected dir is guarded in its lexical form, and so is an ancestor of it. A protected dir
+/// that is missing at `build` is guarded too.
+#[test]
+fn dm15_a_protected_dir_and_its_ancestors_are_contains_protected() {
+    let fx = Fx::new();
+    fs::create_dir_all(fx.base.join("root").join("p").join("q")).unwrap();
+    let sandbox = fx
+        .builder(Access::ReadWrite)
+        .protect(fx.base.join("root").join("p").join("q"))
+        .protect(fx.base.join("root").join("later"))
+        .build()
+        .unwrap();
+    for want in MANAGE_WANTS {
+        // The protected dir itself is a deny hit, and the deny check comes first; its ancestor is guarded.
+        assert_eq!(
+            kind(sandbox.front("p", want)),
+            SandboxErrorKind::ContainsProtected
+        );
+        for input in ["p/q", "later"] {
+            assert_eq!(
+                kind(sandbox.front(input, want)),
+                SandboxErrorKind::Denied(DenyKind::Protected),
+                "{input}"
+            );
+        }
+    }
+}
+
+/// dm27 (D411): temp names and `..namedfork` are `ReservedName` on every component, with the rule that picks the
+/// text, for a delete and for both sides of a move. A read of a temp name stays fine.
+#[test]
+fn dm27_reserved_names_are_refused_on_every_component() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let temp = ".x.0123456789abcdef.tmp";
+    for want in MANAGE_WANTS {
+        for input in [temp.to_owned(), format!("d/{temp}"), format!("{temp}/d")] {
+            let error = sandbox.front(&input, want).unwrap_err();
+            assert_eq!(error.kind(), SandboxErrorKind::ReservedName, "{input}");
+        }
+        let error = sandbox.front("d/..namedfork/rsrc", want).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::ReservedName);
+        assert!(error.to_string().contains("..namedfork"), "{error}");
+        let error = sandbox.front("f/..NamedFork", want).unwrap_err();
+        assert_eq!(error.kind(), SandboxErrorKind::ReservedName);
+    }
+    assert!(sandbox.front(temp, Want::File).is_ok());
+}
+
+/// dm04: the front half of a delete or a move makes no probe at all (the file system is not read before the
+/// deny check, nor after it).
+#[test]
+fn dm04_the_manage_front_half_makes_no_probe() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    counter::reset();
+    for want in MANAGE_WANTS {
+        let _ = sandbox.front(".env", want);
+        let _ = sandbox.front("a/b/c", want);
+        let _ = sandbox.front("", want);
+    }
+    assert_eq!(counter::count(), 0);
+}
+
+/// dm44 (the plain-file rule stays): a read or a write front half of an empty rest keeps `NotRegular`.
+#[test]
+fn dm44_the_old_wants_keep_their_empty_rest_rule() {
+    let fx = Fx::new();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    for want in [Want::File, Want::Write] {
+        assert_eq!(
+            kind(sandbox.front(&fx.abs(&fx.root, ""), want)),
+            SandboxErrorKind::NotRegular
+        );
+    }
+}
+
+/// SP-L4: a `Target` grant's `dir` is the parent, so the grant guards the parent and its ancestors and never
+/// the target. An empty outside folder deleted under its own once grant is `Ok`, and its parent cannot be
+/// deleted through that grant. It needs `check_remove`, which lands in P1a.2.
+#[test]
+#[ignore = "needs check_remove (P1a.2)"]
+fn sp_l4_a_once_grant_guards_the_parent_and_not_the_target() {
+    let fx = Fx::new();
+    fs::create_dir(fx.base.join("outside").join("empty")).unwrap();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let input = fx.abs(&fx.outside, "empty");
+    let checked = sandbox.check_remove(&input).unwrap();
+    let granted = sandbox.with_grant(&checked.grant_once()).unwrap();
+    assert!(granted.front(&input, Want::Remove).is_ok());
+    assert_eq!(
+        kind(granted.front(&fx.abs(&fx.outside, ""), Want::Remove)),
+        SandboxErrorKind::ContainsProtected
+    );
+}
+
 #[cfg(unix)]
 mod rows {
     use std::os::unix::fs::symlink;

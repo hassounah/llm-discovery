@@ -19,14 +19,12 @@ pub(super) enum Op {
     Write,
     CreateFolder,
     /// Removing a file, a link or an empty folder.
-    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.1"))]
     Delete,
     /// Renaming a file, a link or a folder to another path.
     Move,
 }
 
 /// Which path of a move an error is about. It is shown as a prefix of the echoed input (D446).
-#[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MoveSide {
     /// The source of the move.
@@ -176,7 +174,6 @@ impl SandboxError {
 
     /// The same error, for `op`: the op picks the wording of the kinds that read differently for a delete or a
     /// move (`Denied(AutoRun)`, `NotOwned`, `NotRegular`, `ReservedName`, `Changed`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.1"))]
     pub(super) fn with_op(mut self, op: Op) -> Self {
         self.op = Some(op);
         self
@@ -184,7 +181,6 @@ impl SandboxError {
 
     /// The same error, marked as about `side` of a move, so the text reads `from "<input>": ` or `to "<input>": `.
     /// It has no effect on an error with no input.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.2"))]
     pub(super) fn with_side(mut self, side: MoveSide) -> Self {
         self.side = Some(side);
         self

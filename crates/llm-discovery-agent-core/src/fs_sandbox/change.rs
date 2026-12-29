@@ -18,14 +18,12 @@ use super::error::{DenyKind, SandboxErrorKind};
 /// deny fold. The caller builds it from every protected dir (the lexical and the canonical form), every entry, the
 /// dir of every grant, every guarded dir, home and the anchor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.1"))]
 pub(super) struct Guards {
     forms: Vec<Vec<String>>,
 }
 
 impl Guards {
     /// The guards of `forms`, a list of component lists. The components are folded here.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.1"))]
     pub(super) fn new<I, F, S>(forms: I) -> Self
     where
         I: IntoIterator<Item = F>,
@@ -48,7 +46,6 @@ impl Guards {
 /// Whether `path` (a list of components) equals, or is an ancestor of, a guard (D408). Components are compared
 /// under the deny fold on every platform, so it also catches case variants on a case-sensitive volume. The root
 /// (an empty path) is an ancestor of every guard, and no guard at all means nothing is protected.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1a.1"))]
 pub(super) fn contains_protected(path: &[&str], guards: &Guards) -> bool {
     let folded: Vec<String> = path.iter().map(|c| deny::deny_fold(c)).collect();
     guards.forms.iter().any(|guard| guard.starts_with(&folded))

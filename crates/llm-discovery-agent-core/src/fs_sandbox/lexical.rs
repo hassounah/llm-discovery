@@ -13,9 +13,10 @@
 use std::sync::Arc;
 
 use super::canonical::{CanonicalDir, join_components, join_text, probe, split_components};
+use super::change::{self, Guards};
 use super::deny::{self, ProtectedSet};
 use super::display;
-use super::error::{DenyKind, Op, SandboxError, SandboxErrorKind};
+use super::error::{DenyKind, MoveSide, Op, SandboxError, SandboxErrorKind};
 use super::fold;
 use super::permit::Rest;
 use super::shape;
@@ -31,6 +32,15 @@ pub(super) enum Want {
     Dir,
     /// A regular file, for an atomic write (`write_file`).
     Write,
+    /// The name to delete: a file, a link or an empty folder, whose parent is opened (`remove`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
+    Remove,
+    /// The source of a move (`rename`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
+    MoveFrom,
+    /// The destination of a move (`rename`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "built by P1a.2"))]
+    MoveTo,
 }
 
 impl Want {
@@ -38,13 +48,29 @@ impl Want {
         match self {
             Want::File | Want::Dir => Op::Open,
             Want::Write => Op::Write,
+            Want::Remove => Op::Delete,
+            Want::MoveFrom | Want::MoveTo => Op::Move,
         }
     }
 
     fn need(self) -> Access {
         match self {
             Want::File | Want::Dir => Access::Read,
-            Want::Write => Access::ReadWrite,
+            Want::Write | Want::Remove | Want::MoveFrom | Want::MoveTo => Access::ReadWrite,
+        }
+    }
+
+    /// Whether this is a delete or a move (the wants with the D408 and D411 rules).
+    fn manages(self) -> bool {
+        matches!(self, Want::Remove | Want::MoveFrom | Want::MoveTo)
+    }
+
+    /// The side of a move that an error is about (D446).
+    fn side(self) -> Option<MoveSide> {
+        match self {
+            Want::MoveFrom => Some(MoveSide::From),
+            Want::MoveTo => Some(MoveSide::To),
+            _ => None,
         }
     }
 }
@@ -432,7 +458,51 @@ impl Sandbox {
     /// any syscall is `NotAllowed`, `ReadOnly` or `Denied`. There is no lstat walk and no canonicalize of the
     /// model's path here. The one file access is the app's own: a `protect` dir that did not exist at `build` is
     /// canonicalized again on each call (B-M2, D156), along paths the app named and never along the input.
+    ///
+    /// For a delete or a move the front half also applies the D408 rule (`ContainsProtected`) and the D411 reserved
+    /// names, and every error carries the op (so the op-aware texts apply) and, for a move, its side (D446).
     pub(super) fn front(&self, path: &str, want: Want) -> Result<Front, SandboxError> {
+        self.front_of(path, want).map_err(|error| {
+            if !want.manages() {
+                return error;
+            }
+            let error = error.with_op(want.op());
+            match want.side() {
+                Some(side) => error.with_side(side),
+                None => error,
+            }
+        })
+    }
+
+    /// The component lists that a delete or a move never touches, nor their ancestors (D408, D441): the entries,
+    /// the dir of every grant this sandbox holds (the parent, for a `Target` grant), the guarded dirs, home, the
+    /// anchor, and the protected dirs in their lexical and canonical forms, with the form that D154 recomputes
+    /// while a protected dir is missing.
+    fn guards(&self) -> Guards {
+        let mut forms: Vec<Vec<String>> = self
+            .inner
+            .entries
+            .iter()
+            .map(AllowedEntry::dir)
+            .chain(self.inner.grants.iter().map(|grant| &grant.dir))
+            .chain(self.inner.guarded.iter())
+            .chain(self.inner.home.iter())
+            .chain(std::iter::once(&self.inner.anchor))
+            .map(|dir| dir.components().into_iter().map(str::to_owned).collect())
+            .collect();
+        for protected in self.inner.protected.iter() {
+            forms.push(protected.lexical.clone());
+            forms.push(protected.canonical.clone());
+            if !protected.complete
+                && let Some((now, _)) = super::canonical_form(&protected.lexical)
+            {
+                forms.push(now);
+            }
+        }
+        Guards::new(forms)
+    }
+
+    fn front_of(&self, path: &str, want: Want) -> Result<Front, SandboxError> {
         let need = want.need();
         let op = want.op();
         let raw = anchored(self, path)?;
@@ -440,6 +510,18 @@ impl Sandbox {
         let protected = self.protected_set();
         if let Some(kind) = deny::evaluate(&refs(&raw), op, &protected) {
             return Err(denied(path, kind));
+        }
+        // D408: a delete or a move never takes a guarded dir or an ancestor of one. It comes before the entry
+        // match, so an ancestor of an entry is `ContainsProtected` and not `NotAllowed`.
+        let guards = want.manages().then(|| self.guards());
+        let guarded = |components: &[String]| {
+            guards
+                .as_ref()
+                .is_some_and(|g| change::contains_protected(&refs(components), g))
+        };
+        let contains = || SandboxError::input(SandboxErrorKind::ContainsProtected, path);
+        if guarded(&raw) {
+            return Err(contains());
         }
         let (base, rest, grant_new_dirs, full) = match self.target_of(&raw, &folded, need) {
             Target::Entry { entry, len } => {
@@ -461,6 +543,9 @@ impl Sandbox {
                 if let Some(kind) = deny::evaluate(&refs(&canonical), op, &protected) {
                     return Err(denied(path, kind));
                 }
+                if guarded(&canonical) {
+                    return Err(contains());
+                }
                 (grant.dir.clone(), rest, new_dirs, canonical)
             }
             Target::ReadOnly => {
@@ -470,14 +555,20 @@ impl Sandbox {
                 return Err(SandboxError::input(SandboxErrorKind::NotAllowed, path));
             }
         };
-        if rest.is_empty() && want != Want::Dir {
+        if want.manages() {
+            // An empty rest is the entry or the grant dir itself, which is guarded by construction (D441, D408).
+            if rest.is_empty() {
+                return Err(contains());
+            }
+        } else if rest.is_empty() && want != Want::Dir {
             return Err(SandboxError::input(SandboxErrorKind::NotRegular, path));
         }
         // CR-5 N2: a write may not create a name that a listing hides (`.<name>.<16 hex>.tmp`), whether a file
         // or a folder on the way: it would be a stash that nobody sees. The sandbox's own temp files never go
         // through here. The name is also tried without trailing dots and spaces, which vfat and SMB strip, so
-        // `.x.<16 hex>.tmp.` would land on a hidden name too (F4).
-        if want == Want::Write
+        // `.x.<16 hex>.tmp.` would land on a hidden name too (F4). A delete or a move refuses the same names
+        // (D411), and also a `..namedfork` component, on every platform.
+        if (want == Want::Write || want.manages())
             && rest.iter().any(|c| {
                 super::is_temp_name(c) || super::is_temp_name(c.trim_end_matches(['.', ' ']))
             })
@@ -486,6 +577,13 @@ impl Sandbox {
                 SandboxErrorKind::ReservedName,
                 path,
                 super::message::TEMP_NAME_RULE,
+            ));
+        }
+        if want.manages() && rest.iter().any(|c| deny::deny_fold(c) == "..namedfork") {
+            return Err(SandboxError::rule(
+                SandboxErrorKind::ReservedName,
+                path,
+                super::message::NAMEDFORK_RULE,
             ));
         }
         let rest = mint(&refs(&full), rest, op, protected, path)?;
