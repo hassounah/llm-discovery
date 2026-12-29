@@ -1224,7 +1224,7 @@ fn fill_and_commit(
             Fail::Kind(SandboxErrorKind::AlreadyExists)
         }
         CommitFail::Exists => Fail::Kind(SandboxErrorKind::Changed),
-        CommitFail::Errno(errno) => Fail::from(errno),
+        CommitFail::Errno(errno) | CommitFail::AtDestination(errno) => Fail::from(errno),
         // Only the move route builds these.
         CommitFail::Kind(kind) => Fail::Kind(kind),
         CommitFail::Io(kind) => Fail::Io(io::Error::from(kind)),

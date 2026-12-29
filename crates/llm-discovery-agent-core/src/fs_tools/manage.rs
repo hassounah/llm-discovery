@@ -17,8 +17,8 @@ pub enum ManageAskCase {
     DeleteFolder,
     /// `delete_file` on a symbolic link: the link only.
     DeleteLink,
-    /// `delete_file` where nothing is known yet (a path outside the allowed folders is not looked at before the
-    /// person says yes).
+    /// `delete_file` where nothing is at this path (outside the allowed folders the policy reads the kind for the
+    /// person only; the model learns the state only after approval).
     DeleteUnknown,
     /// `move_file` of a file, replacing nothing.
     MoveFile,
@@ -28,7 +28,8 @@ pub enum ManageAskCase {
     MoveFolder,
     /// `move_file` of a symbolic link: the link only.
     MoveLink,
-    /// `move_file` where nothing is known yet (outside the allowed folders).
+    /// `move_file` where nothing is at this path (outside the allowed folders the policy reads the kind for the
+    /// person only; the model learns the state only after approval).
     MoveUnknown,
     /// `move_file` that changes only the letter case of a name.
     CaseOnly,

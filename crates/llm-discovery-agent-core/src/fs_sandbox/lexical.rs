@@ -92,6 +92,9 @@ pub(super) struct Front {
     pub(super) rest: Rest,
     /// The new levels a `Target` grant allows, for a write; `None` when an entry or a `Dir` grant covers it.
     pub(super) grant_new_dirs: Option<usize>,
+    /// The folders a delete or a move never takes (D408); empty for the other ops. The body checks them against
+    /// the real path of the parent.
+    pub(super) guards: Guards,
 }
 
 /// Whether a test turned the ancestor rules of a move off on this thread (`ForceNoAncestorRule`).
@@ -656,6 +659,7 @@ impl Sandbox {
             } else {
                 None
             },
+            guards: guards.unwrap_or_default(),
         })
     }
 

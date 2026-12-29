@@ -43,10 +43,11 @@ pub(super) fn remove(
     base: &CanonicalDir,
     rest: &Rest,
     options: &RemoveOptions,
+    guards: &Guards,
 ) -> Result<RemoveReport, SandboxError> {
     counter::bump("remove");
     let input = rest.components().join("/");
-    remove_inner(base, rest, options, &input).map_err(|fail| fail.error(rest.op(), &input))
+    remove_inner(base, rest, options, guards, &input).map_err(|fail| fail.error(rest.op(), &input))
 }
 
 /// The kind of an entry from the mode of its `lstat`.
@@ -63,6 +64,7 @@ fn remove_inner(
     base: &CanonicalDir,
     rest: &Rest,
     options: &RemoveOptions,
+    guards: &Guards,
     input: &str,
 ) -> Result<RemoveReport, Fail> {
     let pinned = unix::pin(base)?;
@@ -70,6 +72,8 @@ fn remove_inner(
     unix::check_filesystem(&parent)?;
     let parents = &rest.components()[..rest.components().len() - 1];
     unix::check_real_path(&parent, base, parents, Some(name), rest)?;
+    // D408 on the real path, as a move does: a spelling that got past the lexical front half is caught here.
+    check_guarded(&parent, name, guards)?;
     let stat = match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(Errno::NOENT) => return Err(Fail::Kind(SandboxErrorKind::NotFound)),
@@ -79,9 +83,9 @@ fn remove_inner(
     match kind {
         // A pipe, socket or device is never opened, and never removed (D400).
         EntryKind::Other => return Err(Fail::Kind(SandboxErrorKind::NotRegular)),
-        EntryKind::File | EntryKind::Dir => {
-            // D413: a name the euid does not own is `NotOwned`; a file without the owner write bit is refused
-            // (B-H1), though `unlinkat` itself would not care.
+        EntryKind::File | EntryKind::Dir | EntryKind::Symlink => {
+            // D413: a name the euid does not own is `NotOwned`, a link included (its `lstat` owner is the link's);
+            // a file without the owner write bit is refused (B-H1), though `unlinkat` itself would not care.
             if stat.st_uid != rustix::process::geteuid().as_raw() {
                 return Err(Fail::Kind(SandboxErrorKind::NotOwned));
             }
@@ -91,7 +95,6 @@ fn remove_inner(
                 return Err(Fail::Io(io::Error::from(io::ErrorKind::PermissionDenied)));
             }
         }
-        EntryKind::Symlink => {}
     }
     #[cfg(test)]
     unix::fire(unix::Point::BeforeUnlink, name);
@@ -149,6 +152,8 @@ pub(super) enum CommitFail {
     Exists,
     /// An operating-system error.
     Errno(Errno),
+    /// An operating-system error from looking at the destination.
+    AtDestination(Errno),
     /// A move that is refused with this kind (D434).
     Kind(SandboxErrorKind),
     /// A move that fails with an `Io` error of this kind (D434).
@@ -340,7 +345,7 @@ fn commit_move_chain(
                 match rustix::fs::statat(to_dir, to, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(_) => return Err(CommitFail::Kind(SandboxErrorKind::AlreadyExists)),
                     Err(Errno::NOENT) => {}
-                    Err(errno) => return Err(CommitFail::Errno(errno)),
+                    Err(errno) => return Err(CommitFail::AtDestination(errno)),
                 }
                 return match rustix::fs::renameat(from_dir, from, to_dir, to) {
                     Ok(()) => done(false),
@@ -398,7 +403,7 @@ fn commit_write(
                 match rustix::fs::statat(to_dir, to, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(_) => return Err(CommitFail::Exists),
                     Err(Errno::NOENT) => {}
-                    Err(errno) => return Err(CommitFail::Errno(errno)),
+                    Err(errno) => return Err(CommitFail::AtDestination(errno)),
                 }
                 return rustix::fs::renameat(from_dir, from, to_dir, to)
                     .map(|()| strategy)
@@ -549,11 +554,25 @@ fn undo_move(from_dir: BorrowedFd<'_>, from: &str, to_dir: BorrowedFd<'_>, to: &
     let _ = unix::rename_noreplace_at(to_dir, to, from_dir, from);
 }
 
+/// The side of a commit failure, for the rows.
+#[cfg(test)]
+pub(super) fn commit_side(failed: CommitFail) -> MoveSide {
+    match commit_failed(failed) {
+        Failed::On(side, _) => side,
+        Failed::Error(_) => MoveSide::From,
+    }
+}
+
 /// The side that a commit failure is about: the destination for what is there or what it is under, the source
 /// for what changed under the call.
 fn commit_failed(failed: CommitFail) -> Failed {
     match failed {
         CommitFail::Exists => Failed::On(MoveSide::To, Fail::Kind(SandboxErrorKind::AlreadyExists)),
+        // A full or read-only destination, or a failed look at it, is about the destination.
+        CommitFail::AtDestination(errno)
+        | CommitFail::Errno(errno @ (Errno::NOSPC | Errno::DQUOT | Errno::ROFS)) => {
+            Failed::On(MoveSide::To, Fail::from(errno))
+        }
         CommitFail::Errno(errno) => Failed::On(MoveSide::From, Fail::from(errno)),
         CommitFail::Kind(
             kind @ (SandboxErrorKind::IntoItself
@@ -562,6 +581,11 @@ fn commit_failed(failed: CommitFail) -> Failed {
             | SandboxErrorKind::CrossDevice),
         ) => Failed::On(MoveSide::To, Fail::Kind(kind)),
         CommitFail::Kind(kind) => Failed::On(MoveSide::From, Fail::Kind(kind)),
+        CommitFail::Io(
+            kind @ (io::ErrorKind::StorageFull
+            | io::ErrorKind::QuotaExceeded
+            | io::ErrorKind::ReadOnlyFilesystem),
+        ) => Failed::On(MoveSide::To, Fail::Io(io::Error::from(kind))),
         CommitFail::Io(kind) => Failed::On(MoveSide::From, Fail::Io(io::Error::from(kind))),
     }
 }
@@ -616,7 +640,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
         return Err(src(Fail::Kind(SandboxErrorKind::NotRegular)));
     }
     let euid = rustix::process::geteuid().as_raw();
-    if from_kind != EntryKind::Symlink && from_stat.st_uid != euid {
+    if from_stat.st_uid != euid {
         return Err(src(Fail::Kind(SandboxErrorKind::NotOwned)));
     }
     let to_stat = match rustix::fs::statat(&to_parent, to_name, AtFlags::SYMLINK_NOFOLLOW) {

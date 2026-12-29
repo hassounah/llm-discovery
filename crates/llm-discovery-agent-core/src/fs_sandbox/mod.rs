@@ -1449,7 +1449,7 @@ impl Sandbox {
         options: &RemoveOptions,
     ) -> Result<RemoveReport, SandboxError> {
         let front = self.front(path, Want::Remove)?;
-        platform_change::remove(&front.base, &front.rest, options)
+        platform_change::remove(&front.base, &front.rest, options, &front.guards)
             .map_err(|error| error.with_input(path).with_op(Op::Delete))
     }
 

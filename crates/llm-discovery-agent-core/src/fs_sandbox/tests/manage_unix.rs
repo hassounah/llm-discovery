@@ -5,8 +5,13 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
+use rustix::io::Errno;
+
 use super::super::canonical::{CanonicalDir, probe};
-use super::super::error::{DenyKind, SandboxErrorKind};
+use super::super::change::Guards;
+use super::super::error::{DenyKind, Op, SandboxErrorKind};
+use super::super::permit::Rest;
+use super::super::unix_change;
 use super::super::{
     Access, AllowedEntry, EntryKind, RemoveOptions, RenameOptions, Sandbox, SandboxError, Standing,
 };
@@ -415,6 +420,93 @@ fn dm09_guarded_dirs_are_refused_on_both_passes() {
         SandboxErrorKind::ContainsProtected
     );
     assert!(guarded.check_remove(&fx.out("app/cfg")).is_ok());
+}
+
+/// D408 in the body of a delete, as in a move: the real path of the parent plus the name is checked against the
+/// guards even when the front half let the spelling pass. A guarded empty folder stays; with no guard it goes.
+#[test]
+fn dm09b_the_delete_body_refuses_a_guarded_folder_on_the_real_path() {
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    fs::create_dir(root.join("g")).unwrap();
+    let rest = Rest::for_test(vec!["g".to_owned()], Op::Delete);
+    let guarded = Guards::new([root
+        .join("g")
+        .to_str()
+        .unwrap()
+        .split('/')
+        .filter(|c| !c.is_empty())]);
+    let error = unix_change::remove(&fx.root, &rest, &RemoveOptions::new(), &guarded).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::ContainsProtected, "{error}");
+    assert!(root.join("g").is_dir());
+    let ancestor = Guards::new([root
+        .join("g/deeper")
+        .to_str()
+        .unwrap()
+        .split('/')
+        .filter(|c| !c.is_empty())]);
+    let error = unix_change::remove(&fx.root, &rest, &RemoveOptions::new(), &ancestor).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::ContainsProtected, "{error}");
+    unix_change::remove(&fx.root, &rest, &RemoveOptions::new(), &Guards::default()).unwrap();
+    assert!(!root.join("g").exists());
+}
+
+/// BE-L1: a full, over-quota or read-only destination, and a failed look at it, are about `to`; the other errors of
+/// the commit stay about `from`.
+#[test]
+fn dm41_destination_side_commit_errors_are_about_to() {
+    use super::super::error::MoveSide;
+    use super::super::unix_change::{CommitFail, commit_side};
+    use std::io::ErrorKind as E;
+    for kind in [E::StorageFull, E::QuotaExceeded, E::ReadOnlyFilesystem] {
+        assert_eq!(commit_side(CommitFail::Io(kind)), MoveSide::To, "{kind:?}");
+    }
+    for errno in [Errno::NOSPC, Errno::DQUOT, Errno::ROFS, Errno::ACCESS] {
+        assert_eq!(
+            commit_side(CommitFail::AtDestination(errno)),
+            MoveSide::To,
+            "{errno:?}"
+        );
+    }
+    for errno in [Errno::NOSPC, Errno::DQUOT, Errno::ROFS] {
+        assert_eq!(commit_side(CommitFail::Errno(errno)), MoveSide::To);
+    }
+    assert_eq!(commit_side(CommitFail::Errno(Errno::IO)), MoveSide::From);
+    assert_eq!(
+        commit_side(CommitFail::Io(E::PermissionDenied)),
+        MoveSide::From
+    );
+}
+
+/// SA-L3 (root-only): a symbolic link that another user owns is not deleted or moved (`NotOwned`), as a file or
+/// a folder is not. Only root can hand a link to another user, so the row skips elsewhere.
+#[test]
+fn dm18b_another_users_link_is_not_deleted_or_moved() {
+    if !rustix::process::geteuid().is_root() {
+        crate::obs::tests::note("skip dm18b: only root can chown a link to another user");
+        return;
+    }
+    let fx = Fx::new();
+    let root = fx.base.join("root");
+    symlink("nowhere", root.join("l")).unwrap();
+    rustix::fs::chownat(
+        rustix::fs::CWD,
+        root.join("l"),
+        Some(rustix::fs::Uid::from_raw(1)),
+        None,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    assert_eq!(
+        kind(sandbox.remove("l", &RemoveOptions::new())),
+        SandboxErrorKind::NotOwned
+    );
+    assert_eq!(
+        kind(sandbox.rename("l", "m", &RenameOptions::new())),
+        SandboxErrorKind::NotOwned
+    );
+    assert!(fs::symlink_metadata(root.join("l")).is_ok());
 }
 
 /// UP-H1: an outside `to` that is refused shows the model's input and no canonical path.

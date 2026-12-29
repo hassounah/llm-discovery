@@ -642,6 +642,53 @@ async fn up_h1_a_denied_move_starts_with_its_side() {
     assert!(denied(&outside).starts_with("to \""), "{outside:?}");
 }
 
+/// SA-L5: every input that `Manage::of` rejects is also rejected by the tool's own decode before any I/O, so the
+/// policy's `Allow` for it never lets a call run. The files stay where they are.
+#[tokio::test]
+async fn sa_l5_what_the_policy_cannot_decode_the_tool_refuses_before_any_io() {
+    let rig = Rig::new();
+    let file = rig.put(&rig.root, "f.txt");
+    let access = rig.access.clone();
+    let shapes = [
+        (DELETE_TOOL, json!({})),
+        (DELETE_TOOL, json!({"path": null})),
+        (DELETE_TOOL, json!({"path": 7})),
+        (DELETE_TOOL, json!({"path": file, "extra": true})),
+        (DELETE_TOOL, json!(file)),
+        (MOVE_TOOL, json!({})),
+        (MOVE_TOOL, json!({"from": file})),
+        (MOVE_TOOL, json!({"to": "x"})),
+        (MOVE_TOOL, json!({"from": file, "to": 3})),
+        (MOVE_TOOL, json!({"from": file, "to": "x", "overwrite": 1})),
+        (
+            MOVE_TOOL,
+            json!({"from": file, "to": "x", "create_dirs": "no"}),
+        ),
+        (MOVE_TOOL, json!({"from": file, "to": "x", "mode": "fast"})),
+    ];
+    for (name, args) in shapes {
+        let call = ToolCall::new("c1", name, args.clone());
+        let tool = FsTool::of(name, true).unwrap();
+        assert!(Manage::of(tool, &call).is_none(), "{args}");
+        assert_eq!(
+            verdict(&access, name, args.clone(), Vec::new()).await,
+            Verdict::Allow,
+            "{args}"
+        );
+        let cx = testing::tool_context((), "c1");
+        let got = if name == DELETE_TOOL {
+            Tool::<()>::call(&DeleteFile::new(access.clone()), call, cx).await
+        } else {
+            Tool::<()>::call(&MoveFile::new(access.clone()), call, cx).await
+        };
+        assert!(
+            matches!(got, Err(crate::tool::ToolError::InvalidArguments { .. })),
+            "{args}: {got:?}"
+        );
+    }
+    assert!(rig.root.join("f.txt").exists() && !rig.root.join("x").exists());
+}
+
 /// dp22 (SP-H4): a call that does not decode reaches the tool, even with `ask_writes`, which fails it with the
 /// tool's own text before any I/O; `overwrite: true` is decoded by the policy and offers `[Once]`.
 #[tokio::test]

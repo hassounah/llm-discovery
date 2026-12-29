@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::super::canonical::CanonicalDir;
+use super::super::change::Guards;
 use super::super::error::{DenyKind, Op, SandboxError, SandboxErrorKind};
 use super::super::permit::Rest;
 #[cfg(unix)]
@@ -36,7 +37,7 @@ fn remove_with(
 ) -> Result<RemoveReport, SandboxError> {
     let base = CanonicalDir::new(dir).unwrap();
     let rest = Rest::for_test(path.split('/').map(str::to_owned).collect(), Op::Delete);
-    portable_change::remove(&base, &rest, options)
+    portable_change::remove(&base, &rest, options, &Guards::default())
 }
 
 fn tmp() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -449,7 +450,7 @@ fn p2_dm29_verbatim_device_and_unc_input_is_refused_in_every_field() {
 /// lists as Windows does and runs the pure rule on them.
 #[test]
 fn p2_dm30_d408_hits_both_ways_between_verbatim_and_plain_forms() {
-    use super::super::change::{Guards, contains_protected};
+    use super::super::change::contains_protected;
 
     fn windows_components(path: &str) -> Vec<String> {
         let shown = path.strip_prefix(r"\\?\").unwrap_or(path);
@@ -496,7 +497,8 @@ fn p2_a_base_that_changed_is_root_changed() {
     fs::rename(&dir, &moved).unwrap();
     fs::create_dir(&dir).unwrap();
     let rest = Rest::for_test(vec!["f.txt".to_owned()], Op::Delete);
-    let error = portable_change::remove(&base, &rest, &RemoveOptions::new()).unwrap_err();
+    let error = portable_change::remove(&base, &rest, &RemoveOptions::new(), &Guards::default())
+        .unwrap_err();
     assert_eq!(error.kind(), SandboxErrorKind::RootChanged);
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&moved, &dir).unwrap();

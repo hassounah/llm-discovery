@@ -553,6 +553,7 @@ fn dm39_the_flag_set_at_after_scan_stops_the_move() {
 
 /// TRD 10.5: a scan of 10,000 entries within `D` (a timing log, not an assertion).
 #[test]
+#[ignore = "timing log, run with --ignored"]
 fn scan_timing_10k_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
@@ -570,6 +571,7 @@ fn scan_timing_10k_entries() {
 
 /// TRD 10.5: a repository-shaped tree of about 50,000 entries, most of them below `D`, moves (a timing log).
 #[test]
+#[ignore = "timing log, run with --ignored"]
 fn scan_timing_50k_tree_moves() {
     let fx = Fx::new();
     let root = fx.dir();

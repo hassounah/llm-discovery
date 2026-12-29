@@ -84,16 +84,18 @@ pub(super) fn remove(
     base: &CanonicalDir,
     rest: &Rest,
     options: &RemoveOptions,
+    guards: &Guards,
 ) -> Result<RemoveReport, SandboxError> {
     counter::bump("remove");
     let input = rest.components().join("/");
-    remove_inner(base, rest, options, &input).map_err(|fail| fail.error(rest.op(), &input))
+    remove_inner(base, rest, options, guards, &input).map_err(|fail| fail.error(rest.op(), &input))
 }
 
 fn remove_inner(
     base: &CanonicalDir,
     rest: &Rest,
     options: &RemoveOptions,
+    guards: &Guards,
     input: &str,
 ) -> Result<RemoveReport, Fail> {
     portable::pin(base)?;
@@ -110,6 +112,8 @@ fn remove_inner(
         rest.op(),
         rest.protected(),
     )?;
+    // D408 on the real path, as a move does.
+    check_guarded(&parent, name, guards)?;
     let target = parent.join(name);
     let meta = portable::lstat(&target)?;
     let kind = kind_of(&meta)?;

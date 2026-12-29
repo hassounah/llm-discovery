@@ -12,6 +12,7 @@ use super::access::{FsAccess, FsLimits};
 use super::delete::DeleteFile;
 use super::key::{DELETE_TOOL, MOVE_TOOL};
 use super::move_file::MoveFile;
+use super::run::probe;
 use crate::fs_sandbox::hooks::{At, on};
 use crate::fs_sandbox::{Access, Sandbox};
 use crate::testing::tool_context;
@@ -99,14 +100,14 @@ async fn dt15_ii_a_cancel_before_the_unlink_stops_the_delete() {
     let gate = gate(&access, At::BeforeUnlink);
     let cx = tool_context((), "c1");
     let token = cx.cancel().clone();
-    let tool = DeleteFile::new(access);
+    let tool = DeleteFile::new(access.clone());
     let running = tokio::spawn(async move {
         let call = ToolCall::new("c1", DELETE_TOOL, json!({"path": "a.txt"}));
         Tool::<()>::call(&tool, call, cx).await
     });
     gate.arrived().await;
     token.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    probe::flag_set(&access).await;
     gate.release_and_wait();
     let text = message(running.await.unwrap());
     assert!(text.contains("stopped before anything changed"), "{text}");
@@ -122,14 +123,14 @@ async fn dt15_i_a_cancel_before_the_rename_stops_the_move() {
     let gate = gate(&access, At::BeforeRename);
     let cx = tool_context((), "c1");
     let token = cx.cancel().clone();
-    let tool = MoveFile::new(access);
+    let tool = MoveFile::new(access.clone());
     let running = tokio::spawn(async move {
         let call = ToolCall::new("c1", MOVE_TOOL, json!({"from": "a.txt", "to": "b.txt"}));
         Tool::<()>::call(&tool, call, cx).await
     });
     gate.arrived().await;
     token.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    probe::flag_set(&access).await;
     gate.release_and_wait();
     let text = message(running.await.unwrap());
     assert!(text.contains("stopped before anything changed"), "{text}");
@@ -147,14 +148,14 @@ async fn dt15_i_a_cancel_after_the_scan_stops_a_folder_move() {
     let gate = gate(&access, At::AfterScan);
     let cx = tool_context((), "c1");
     let token = cx.cancel().clone();
-    let tool = MoveFile::new(access);
+    let tool = MoveFile::new(access.clone());
     let running = tokio::spawn(async move {
         let call = ToolCall::new("c1", MOVE_TOOL, json!({"from": "d", "to": "e"}));
         Tool::<()>::call(&tool, call, cx).await
     });
     gate.arrived().await;
     token.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    probe::flag_set(&access).await;
     gate.release_and_wait();
     let text = message(running.await.unwrap());
     assert!(text.contains("stopped before anything changed"), "{text}");
