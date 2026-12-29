@@ -3224,6 +3224,15 @@ mod rows {
             "the 80x24 line points to /dirs: {at_80}"
         );
         snap("status_line_on_80x24", &app, 80, 24);
+        // D433: a window that held only `fs` says delete and move wait to be asked
+        app.set_tools_state(ToolsState::On {
+            folders: 2,
+            manage: false,
+        });
+        let fs_only = screen(&app, 80, 24);
+        assert!(fs_only.contains("no delete/move"), "{fs_only}");
+        snap("status_line_fs_only_80x24", &app, 80, 24);
+        snap("status_line_fs_only_100x30", &app, 100, 30);
         app.set_tools_state(ToolsState::On {
             folders: 0,
             manage: true,
