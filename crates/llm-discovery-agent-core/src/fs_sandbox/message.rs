@@ -120,11 +120,12 @@ impl SandboxError {
             K::TooManyNewDirs => format!(
                 "it needs more than {MAX_NEW_DIRS} new folders. Create a shallower path."
             ),
+            K::AlreadyExists if self.op == Some(Op::Move) => "it already exists, and a move does not replace it unless overwrite is true (files only).".into(),
             K::AlreadyExists => "it already exists. Read it, then replace it or choose another name.".into(),
             K::TooLarge => "the content is over the write limit. Write a smaller file, or tell the user.".into(),
             K::Changed if self.op == Some(Op::Move) => "it changed while it was being moved. Check it and try again.".into(),
             K::Changed => "it changed since you read it. Read it again, then redo the edit.".into(),
-            K::NotEmpty => "the folder is not empty, and only empty folders are deleted. List it with list_files, delete the files in it one by one, then delete the folder; if it holds many files, tell the user instead.".into(),
+            K::NotEmpty => "the folder is not empty, and only empty folders are deleted. List it with list_files. If it holds only a few entries, delete them one by one, then the folder; otherwise tell the user, who can delete it faster.".into(),
             K::Stopped => "stopped before anything changed, because the call was cancelled or timed out.".into(),
             K::NotReplaced => "it is a folder or a symbolic link, and overwrite replaces only a file. Choose another destination.".into(),
             K::ReplacedByOther => format!(

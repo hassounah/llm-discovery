@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+src/notes.txt: it already exists, and a move does not replace it unless overwrite is true (files only).

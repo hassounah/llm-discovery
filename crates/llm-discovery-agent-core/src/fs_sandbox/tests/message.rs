@@ -85,7 +85,7 @@ const IO_OPS: usize = 7;
 /// The op-aware arms for a delete (`Denied(AutoRun)`, `NotOwned`, `NotRegular`, `ReservedName` temp and
 /// `ReservedName` namedfork) and for a move (the same five, and `Changed`).
 const DELETE_ARMS: usize = 5;
-const MOVE_ARMS: usize = 6;
+const MOVE_ARMS: usize = 7;
 /// The two side prefixes of a move error.
 const SIDES: usize = 2;
 
@@ -432,6 +432,10 @@ fn op_aware(op: Op) -> Vec<(&'static str, SandboxError)> {
             "changed",
             SandboxError::input(K::Changed, input).with_op(op),
         ));
+        arms.push((
+            "alreadyexists",
+            SandboxError::input(K::AlreadyExists, input).with_op(op),
+        ));
     }
     arms
 }
@@ -457,6 +461,14 @@ fn the_op_aware_arms_do_not_change_the_text_for_the_old_ops() {
             sample(K::Denied(DenyKind::AutoRun), "x").to_string()
         );
     }
+    // A move says its own words for `AlreadyExists` too; read, write and edit keep theirs.
+    let exists = |op| {
+        SandboxError::input(K::AlreadyExists, "x")
+            .with_op(op)
+            .to_string()
+    };
+    assert_eq!(exists(Op::Write), sample(K::AlreadyExists, "x").to_string());
+    assert_ne!(exists(Op::Move), sample(K::AlreadyExists, "x").to_string());
     // A move says its own words for `Changed`; a delete keeps the edit text.
     let changed = |op| SandboxError::input(K::Changed, "x").with_op(op).to_string();
     assert_eq!(changed(Op::Delete), sample(K::Changed, "x").to_string());

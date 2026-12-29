@@ -179,11 +179,11 @@ Match on [`SandboxErrorKind`] to decide, never on the text.
 | `NotOwned` | `the file belongs to another user and is not replaced. Write under a new name or tell the user.` |
 | `MultipleLinks` | `the file has several hard links and is not replaced. Write under a new name or tell the user.` |
 | `TooManyNewDirs` | `it needs more than 8 new folders. Create a shallower path.` |
-| `AlreadyExists` | `it already exists. Read it, then replace it or choose another name.` |
+| `AlreadyExists` | `it already exists. Read it, then replace it or choose another name.` For a move: `it already exists, and a move does not replace it unless overwrite is true (files only).` |
 | `Changed` | `it changed since you read it. Read it again, then redo the edit.` |
 | `TooLarge` | `the content is over the write limit. Write a smaller file, or tell the user.` |
 | `NonUtf8` | `a folder name is not valid UTF-8 and cannot be used. Tell the user the path; it cannot be opened by this tool.` |
-| `NotEmpty` | `the folder is not empty, and only empty folders are deleted. List it with list_files, delete the files in it one by one, then delete the folder; if it holds many files, tell the user instead.` |
+| `NotEmpty` | `the folder is not empty, and only empty folders are deleted. List it with list_files. If it holds only a few entries, delete them one by one, then the folder; otherwise tell the user, who can delete it faster.` |
 | `Stopped` | `stopped before anything changed, because the call was cancelled or timed out.` |
 | `NotReplaced` | `it is a folder or a symbolic link, and overwrite replaces only a file. Choose another destination.` |
 | `ReplacedByOther` | `the old file here was replaced, but by something other than the checked file from "the source". The old file cannot be restored. Check both names with list_files and tell the user.` |

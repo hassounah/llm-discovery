@@ -503,7 +503,8 @@ async fn d435_the_policy_deny_of_a_taken_destination_carries_the_hint() {
         text.ends_with(" A folder cannot replace a file. Choose another name."),
         "{text}"
     );
-    assert!(!text.contains("overwrite"), "{text}");
+    // the base sentence names overwrite; the hint for a file source does not belong to a folder source
+    assert!(!text.contains("set overwrite"), "{text}");
     let got = move_of(&rig.access, "a.txt", "b.txt", Vec::new()).await;
     assert!(
         denied(&got).ends_with(" To replace a file, set overwrite to true."),
@@ -560,7 +561,7 @@ async fn the_deny_of_a_taken_destination_does_not_reveal_an_outside_source() {
             texts[0] == texts[1] && texts[1] == texts[2],
             "{to}: {texts:?}"
         );
-        assert!(!texts[0].contains("overwrite"), "{texts:?}");
+        assert!(!texts[0].contains("set overwrite"), "{texts:?}");
         assert!(!texts[0].contains("cannot replace"), "{texts:?}");
     }
 }
