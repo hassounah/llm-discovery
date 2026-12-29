@@ -181,13 +181,13 @@ pub(super) fn creation(meta: &Metadata) -> u64 {
 
 /// The last-write time of `meta`.
 #[cfg(windows)]
-fn last_write(meta: &Metadata) -> i128 {
+pub(super) fn last_write(meta: &Metadata) -> i128 {
     i128::from(std::os::windows::fs::MetadataExt::last_write_time(meta))
 }
 
 /// The last-write time of `meta`.
 #[cfg(not(windows))]
-fn last_write(meta: &Metadata) -> i128 {
+pub(super) fn last_write(meta: &Metadata) -> i128 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -1114,6 +1114,8 @@ pub(super) mod hooks {
         /// In `rename`, after that look and the stop check, right before the commit. The hook gets the
         /// source's path.
         Commit,
+        /// In `rename`, right after a rename call returned. The hook gets the new name's path.
+        Committed,
     }
 
     type ScanHookFn = Rc<dyn Fn(ScanPoint, &str)>;

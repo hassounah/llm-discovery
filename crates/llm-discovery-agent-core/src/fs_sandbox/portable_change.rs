@@ -231,10 +231,42 @@ fn recheck_source(path: &Path, seen: &Metadata, kind: EntryKind) -> Result<(), F
     }
 }
 
-/// After a rename: the new name must be the entry that was seen at the old one. If another entry was moved (the
-/// source was swapped in the window), it is moved back where that is possible, and the call is `Changed`.
-fn confirm_moved(from: &Path, to: &Path, seen: u64) -> Result<(), Fail> {
-    if fs::symlink_metadata(to).is_ok_and(|now| identity_of(&now) == seen) {
+/// What a rename leaves as it was, taken from the source before the commit.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    kind: EntryKind,
+    len: u64,
+    written: i128,
+}
+
+impl Seen {
+    fn of(meta: &Metadata, kind: EntryKind) -> Self {
+        Self {
+            kind,
+            len: meta.len(),
+            written: portable::last_write(meta),
+        }
+    }
+}
+
+/// After a rename that replaced nothing: the new name must be the entry that was seen at the old one. If another
+/// entry was moved (the source was swapped in the window), it is moved back where that is possible, and the call
+/// is `Changed`.
+///
+/// It compares the kind, and for a file the size and the last-write time. It does not compare the creation time:
+/// NTFS file-name tunneling gives a file that takes a name deleted or replaced in the same folder in the last
+/// seconds the old file's creation time, so that time says nothing here after a rename (a delete and then a move
+/// to the same name is common). A move that replaced a file is never confirmed or undone: the destination is
+/// already gone, so a move back would lose it.
+fn confirm_moved(from: &Path, to: &Path, seen: Seen) -> Result<(), Fail> {
+    #[cfg(test)]
+    portable::hooks::scan_point(portable::hooks::ScanPoint::Committed, &to.to_string_lossy());
+    let same = fs::symlink_metadata(to).is_ok_and(|now| {
+        kind_of(&now).ok() == Some(seen.kind)
+            && (seen.kind != EntryKind::File
+                || (now.len() == seen.len && portable::last_write(&now) == seen.written))
+    });
+    if same {
         return Ok(());
     }
     if fs::symlink_metadata(from).is_err() {
@@ -409,7 +441,7 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
     // 7. The commit (D402, D442, D445).
     let (commit, both_names_left) = if case_only {
         fs::rename(&from_path, &to_path).map_err(|e| dst(commit_failed(e)))?;
-        confirm_moved(&from_path, &to_path, identity_of(&from_meta)).map_err(src)?;
+        confirm_moved(&from_path, &to_path, Seen::of(&from_meta, from_kind)).map_err(src)?;
         (CommitKind::CaseOnly, false)
     } else if let Some(want) = restamp {
         // A confirmed overwrite of a regular file: the name must still be the file that was checked (D403).
@@ -420,11 +452,18 @@ fn rename_inner(job: &MoveJob<'_>, options: &RenameOptions) -> Result<RenameRepo
             }
             Err(fail) => return Err(dst(fail)),
         }
+        // The destination is replaced by this call. The move is reported as it happened: it is neither confirmed
+        // nor moved back, because the old file at `to` could not be brought back.
         fs::rename(&from_path, &to_path).map_err(|e| dst(commit_failed(e)))?;
-        confirm_moved(&from_path, &to_path, identity_of(&from_meta)).map_err(src)?;
         (CommitKind::Replace, false)
     } else {
-        commit_new_name(&from_path, &to_path, from_kind, identity_of(&from_meta))?
+        commit_new_name(
+            &from_path,
+            &to_path,
+            from_kind,
+            identity_of(&from_meta),
+            Seen::of(&from_meta, from_kind),
+        )?
     };
     // 8. Windows has no parent sync to confirm; two names left is not durable (D421).
     let shown = |rest: &[String]| display::escape_capped(&rest.join("/"));
@@ -452,6 +491,7 @@ fn commit_new_name(
     to: &Path,
     kind: EntryKind,
     seen: u64,
+    stat: Seen,
 ) -> Result<(CommitKind, bool), Failed> {
     let src = |fail: Fail| Failed::On(MoveSide::From, fail);
     let dst = |fail: Fail| Failed::On(MoveSide::To, fail);
@@ -462,7 +502,7 @@ fn commit_new_name(
             Err(source) => return Err(dst(Fail::Io(source))),
         }
         fs::rename(from, to).map_err(|e| dst(commit_failed(e)))?;
-        confirm_moved(from, to, seen).map_err(src)?;
+        confirm_moved(from, to, stat).map_err(src)?;
         Ok((CommitKind::StatRename, false))
     };
     if kind != EntryKind::File {

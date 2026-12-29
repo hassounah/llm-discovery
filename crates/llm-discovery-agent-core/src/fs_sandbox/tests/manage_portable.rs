@@ -963,6 +963,75 @@ fn p2_a_swap_after_the_recheck_is_moved_back_and_changed() {
     assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"swapped");
 }
 
+/// Rewrites the file at `path` with `bytes` and the last-write time it had, so that only its creation time (on
+/// unix, its inode) differs: what NTFS file-name tunneling does to a file that takes a recently freed name.
+#[cfg(unix)]
+fn recreate_with_old_mtime(path: &std::path::Path, bytes: &[u8]) {
+    let mtime = fs::metadata(path).unwrap().modified().unwrap();
+    fs::remove_file(path).unwrap();
+    let file = fs::File::create(path).unwrap();
+    io::Write::write_all(&mut &file, bytes).unwrap();
+    file.set_modified(mtime).unwrap();
+}
+
+/// A creation time that changed in the rename (tunneling) is not a swap: the confirmation compares the kind, the
+/// size and the last-write time, so the move stands. A different size is a swap, and the entry goes back.
+#[cfg(unix)]
+#[test]
+fn p2_the_confirmation_ignores_the_creation_time_and_not_the_size() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"seen").unwrap();
+    let _no_links = NoHardLinks::on();
+    let at = dir.clone();
+    let hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::Committed {
+            recreate_with_old_mtime(&at.join("b.txt"), b"seen");
+        }
+    });
+    let report = rename(&dir, "a.txt", "b.txt", &RenameOptions::new()).unwrap();
+    assert_eq!(report.commit, CommitKind::StatRename);
+    assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"seen");
+    drop(hook);
+
+    let at = dir.clone();
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::Committed {
+            recreate_with_old_mtime(&at.join("c.txt"), b"a different size");
+        }
+    });
+    let error = rename(&dir, "b.txt", "c.txt", &RenameOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), SandboxErrorKind::Changed, "{error}");
+    assert!(!dir.join("c.txt").exists(), "the other entry went back");
+    assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"a different size");
+}
+
+/// A move that replaced a file is never undone and never `Changed`: the old destination is gone, so a move back
+/// would lose it. A file other than the one that was checked is reported as moved, which is what happened.
+#[cfg(unix)]
+#[test]
+fn p2_a_replacing_move_is_not_confirmed_or_moved_back() {
+    let (_guard, dir) = tmp();
+    fs::write(dir.join("a.txt"), b"seen").unwrap();
+    fs::write(dir.join("dest.txt"), b"old destination").unwrap();
+    let at = dir.clone();
+    let _hook = ScanHook::set(move |point, _| {
+        if point == ScanPoint::Commit {
+            fs::write(at.join("other.txt"), b"swapped").unwrap();
+            fs::rename(at.join("other.txt"), at.join("a.txt")).unwrap();
+        }
+    });
+    let report = rename(
+        &dir,
+        "a.txt",
+        "dest.txt",
+        &RenameOptions::new().with_overwrite(true),
+    )
+    .unwrap();
+    assert_eq!(report.commit, CommitKind::Replace);
+    assert!(!dir.join("a.txt").exists(), "nothing was moved back");
+    assert_eq!(fs::read(dir.join("dest.txt")).unwrap(), b"swapped");
+}
+
 /// A junction in the tree is a leaf: it is judged by name, never followed, and it moves as the junction it is.
 #[cfg(windows)]
 #[test]
