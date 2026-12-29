@@ -1,11 +1,18 @@
 //! Unit tests of `fs_sandbox`. Each area has its own file; this one declares them and holds the tests of the
 //! skeleton types of `mod.rs` (step 1).
 
+mod change;
 mod deny;
 mod docs;
 mod lexical;
+mod manage_portable;
+#[cfg(unix)]
+mod manage_unix;
 mod message;
 mod portable;
+mod scan;
+#[cfg(unix)]
+mod scan_unix;
 mod shape;
 mod syntax;
 #[cfg(unix)]

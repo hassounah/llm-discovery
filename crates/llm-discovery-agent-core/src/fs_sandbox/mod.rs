@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 mod build_error;
 mod canonical;
+mod change;
 mod deny;
 mod display;
 mod error;
@@ -37,8 +38,22 @@ mod linux;
     )
 )]
 mod portable;
+// The delete and move of the portable resolver, with the same reason for the dead code on unix.
+#[cfg(any(not(unix), test))]
+#[cfg_attr(
+    unix,
+    allow(
+        dead_code,
+        reason = "on unix only the unit tests use the portable resolver"
+    )
+)]
+mod portable_change;
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+mod unix_change;
+#[cfg(unix)]
+mod unix_scan;
 
 #[cfg(test)]
 mod tests;
@@ -47,6 +62,11 @@ mod tests;
 use portable as platform;
 #[cfg(unix)]
 use unix as platform;
+// The delete and move live in their own files, with the same split: the unix build never sees portable code.
+#[cfg(not(unix))]
+use portable_change as platform_change;
+#[cfg(unix)]
+use unix_change as platform_change;
 
 pub use build_error::{SandboxBuildError, SandboxBuildErrorKind};
 pub use canonical::CanonicalDir;
@@ -1360,9 +1380,8 @@ impl Sandbox {
         path: &str,
         options: &RemoveOptions,
     ) -> Result<RemoveReport, SandboxError> {
-        let _ = (path, options);
         // Fails closed until P1b.
-        Err(SandboxError::path(SandboxErrorKind::Internal))
+        platform_change::remove(path, options)
     }
 
     /// Tool side. Renames `from` to `to` on two pinned parent fds (D402 to D409). Needs `ReadWrite` on both.
@@ -1396,9 +1415,8 @@ impl Sandbox {
         to: &str,
         options: &RenameOptions,
     ) -> Result<RenameReport, SandboxError> {
-        let _ = (from, to, options);
         // Fails closed until P1c.2.
-        Err(SandboxError::path(SandboxErrorKind::Internal))
+        platform_change::rename(from, to, options)
     }
 }
 

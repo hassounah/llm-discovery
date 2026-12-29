@@ -183,7 +183,7 @@ fn beneath(dir: BorrowedFd<'_>, rel: &str, flags: OFlags) -> Beneath {
 
 /// Reopens the base dir by its path and checks its identity (D141 item 1). A dir that is gone, replaced, or
 /// replaced by a link is `RootChanged`.
-fn pin(base: &CanonicalDir) -> Result<OwnedFd, Fail> {
+pub(super) fn pin(base: &CanonicalDir) -> Result<OwnedFd, Fail> {
     counter::bump("pin");
     let fd = match rustix::fs::open(base.path(), OFlags::RDONLY | DIR, Mode::empty()) {
         Ok(fd) => fd,
@@ -408,7 +408,10 @@ fn open_dir(start: BorrowedFd<'_>, rest: &[String]) -> Result<OwnedFd, Fail> {
 
 /// Opens the parent dir of the write target `rest` below `start`, and returns it with the target's name. A
 /// target at the top of `start` has `start` itself (reopened) as its parent.
-fn open_parent<'r>(start: BorrowedFd<'_>, rest: &'r [String]) -> Result<(OwnedFd, &'r str), Fail> {
+pub(super) fn open_parent<'r>(
+    start: BorrowedFd<'_>,
+    rest: &'r [String],
+) -> Result<(OwnedFd, &'r str), Fail> {
     let Some((name, parents)) = rest.split_last() else {
         return Err(Fail::Kind(SandboxErrorKind::NotRegular));
     };
@@ -473,7 +476,7 @@ impl Drop for RealPathOverride {
 }
 
 /// The real path of `fd`, or what a test set.
-fn real_path_of(fd: &OwnedFd) -> Option<std::path::PathBuf> {
+pub(super) fn real_path_of(fd: &OwnedFd) -> Option<std::path::PathBuf> {
     #[cfg(test)]
     if let Some(forced) = REAL_PATH.with(|slot| slot.borrow().clone()) {
         return forced;
@@ -484,7 +487,7 @@ fn real_path_of(fd: &OwnedFd) -> Option<std::path::PathBuf> {
 /// The post-open real path check (D154): the equality with the base plus `below` first (`Alias`), then the deny
 /// set on the real components (with `tail`, the name of a write target, appended). A real path that cannot be
 /// read passes.
-fn check_real_path(
+pub(super) fn check_real_path(
     fd: &OwnedFd,
     base: &CanonicalDir,
     below: &[String],
@@ -516,7 +519,7 @@ fn check_real_path(
 }
 
 /// The file system check (D142): a kernel or device file system is `SpecialFilesystem`.
-fn check_filesystem(fd: &impl AsFd) -> Result<(), Fail> {
+pub(super) fn check_filesystem(fd: &impl AsFd) -> Result<(), Fail> {
     #[cfg(test)]
     if FORCE_SPECIAL.with(std::cell::Cell::get) {
         return Err(Fail::Kind(SandboxErrorKind::SpecialFilesystem));
@@ -649,6 +652,20 @@ pub(super) enum Point {
     BeforeCommit,
     /// In a listing, after the names are read and before the first is stat'ed. The hook gets an empty name.
     AfterNames,
+    /// In `remove`, after the stat and the stop check, right before `unlinkat`. The hook gets the name.
+    #[expect(dead_code, reason = "fired by P1b")]
+    BeforeUnlink,
+    /// In `rename`, after the scan and the stop check, right before the commit. The hook gets the source's name.
+    #[expect(dead_code, reason = "fired by P1c.2")]
+    BeforeRename,
+    /// In `rename` of a folder, after the scan walked the subtree, before the identity recheck. The hook gets
+    /// the source's name.
+    #[expect(dead_code, reason = "fired by P1d")]
+    AfterScan,
+    /// In the scan, once for every entry it visits (for the rows that act after N entries). The hook gets the
+    /// entry's name.
+    #[expect(dead_code, reason = "fired by P1d")]
+    ScanEntry,
 }
 
 #[cfg(test)]
@@ -807,7 +824,7 @@ pub(super) fn check_target(
 /// The bounds are checked at each missing level against what was made so far plus what is still missing, so a
 /// folder that appears or vanishes during the walk cannot push the count past either bound. Nothing made is
 /// rolled back (S-L7). Returns the parent, the target's name and the folders made.
-fn create_parent<'r>(
+pub(super) fn create_parent<'r>(
     start: BorrowedFd<'_>,
     rest: &'r [String],
     grant_new_dirs: Option<usize>,
@@ -949,6 +966,40 @@ impl Drop for ForceNameMax {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static NO_ANCESTOR_RULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turns off the rule that a folder move cannot go into its own subtree, on this thread, until it is dropped, so
+/// that the kernel's own `EINVAL` can be reached (dm10).
+#[cfg(test)]
+#[expect(dead_code, reason = "used by dm10 in P1c.2")]
+pub(super) struct ForceNoAncestorRule;
+
+#[cfg(test)]
+#[expect(dead_code, reason = "used by dm10 in P1c.2")]
+impl ForceNoAncestorRule {
+    pub(super) fn on() -> Self {
+        NO_ANCESTOR_RULE.with(|flag| flag.set(true));
+        ForceNoAncestorRule
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceNoAncestorRule {
+    fn drop(&mut self) {
+        NO_ANCESTOR_RULE.with(|flag| flag.set(false));
+    }
+}
+
+/// Whether a test turned the ancestor rule off on this thread.
+#[cfg(test)]
+#[expect(dead_code, reason = "read by P1c.2")]
+pub(super) fn ancestor_rule_off() -> bool {
+    NO_ANCESTOR_RULE.with(std::cell::Cell::get)
+}
+
 /// `openat` of the temp file, or `ENAMETOOLONG` when a test says the name is over the limit.
 fn open_temp(parent: &OwnedFd, temp: &str, flags: OFlags, mode: Mode) -> Result<OwnedFd, Errno> {
     #[cfg(test)]
@@ -1018,7 +1069,7 @@ fn check_expect(expect: &Expect, target: Option<&rustix::fs::Stat>) -> Result<()
 
 /// `Expect::Unchanged` again, after the data is synced: the held fd and the name must both still have the
 /// stamp. A window of a few syscalls remains; this is documented.
-fn recheck_unchanged(
+pub(super) fn recheck_unchanged(
     parent: &OwnedFd,
     name: &str,
     held: &OwnedFd,
@@ -1274,7 +1325,7 @@ fn write_target(
 }
 
 /// `fsync` of a folder; a test can make it fail with a chosen errno (B-H2).
-fn sync_dir(dir: impl AsFd) -> Result<(), Errno> {
+pub(super) fn sync_dir(dir: impl AsFd) -> Result<(), Errno> {
     #[cfg(test)]
     {
         DIR_SYNCS.with(|count| count.set(count.get() + 1));
