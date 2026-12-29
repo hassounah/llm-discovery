@@ -86,7 +86,6 @@ pub(super) fn case_only<I: PartialEq>(
 /// What the move does after a `renameat` or `linkat` errno (D434).
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1c.2"))]
 pub(super) enum RenameFail {
     /// The move fails with this kind.
     Kind(SandboxErrorKind),
@@ -99,7 +98,6 @@ pub(super) enum RenameFail {
 /// What the caller knows about the failing rename.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1c.2"))]
 pub(super) struct RenameCtx {
     /// The real path of `to`'s parent is `from`'s real path or below it (already read by `check_real_path`).
     pub(super) into_itself: bool,
@@ -114,17 +112,22 @@ pub(super) struct RenameCtx {
 ///   supported", and the next strategy is tried.
 /// - `EPERM` falls back only on the file `LinkUnlink` route; otherwise it is `Io(PermissionDenied)` (a sticky,
 ///   immutable or append-only entry), never a downgrade to a weaker strategy.
+/// - `ENOSYS`, `ENOTSUP` and `EOPNOTSUPP` mean that the volume or the kernel lacks the call: the next strategy
+///   is tried (FAT, exFAT, SMB, some FUSE).
 /// - `EEXIST` and `ENOTEMPTY` are `AlreadyExists`.
 /// - `ENOTDIR` and `EISDIR` are `NotReplaced`.
 /// - Anything else, `EBUSY` included, is an `Io` error of its own kind.
 #[cfg(unix)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by P1c.2"))]
 pub(super) fn rename_errno(errno: rustix::io::Errno, ctx: RenameCtx) -> RenameFail {
     use rustix::io::Errno;
     match errno {
         Errno::XDEV => RenameFail::Kind(SandboxErrorKind::CrossDevice),
         Errno::INVAL if ctx.into_itself => RenameFail::Kind(SandboxErrorKind::IntoItself),
         Errno::INVAL => RenameFail::Fallback,
+        // `NOTSUP` and `OPNOTSUPP` are one value on Linux and two on macOS.
+        other if [Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&other) => {
+            RenameFail::Fallback
+        }
         Errno::PERM if ctx.file_link_route => RenameFail::Fallback,
         Errno::PERM => RenameFail::Io(io::ErrorKind::PermissionDenied),
         Errno::EXIST | Errno::NOTEMPTY => RenameFail::Kind(SandboxErrorKind::AlreadyExists),

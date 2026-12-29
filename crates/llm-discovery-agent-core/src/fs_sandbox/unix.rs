@@ -1219,6 +1219,7 @@ fn fill_and_commit(
         name,
         unix_change::Route::Write,
     )
+    .map(|_| ())
     .map_err(|failed| match failed {
         // No `Created` is ever reported for a file that was replaced (S-M1).
         CommitFail::Exists if matches!(expect, Expect::Absent) => {
@@ -1226,6 +1227,9 @@ fn fill_and_commit(
         }
         CommitFail::Exists => Fail::Kind(SandboxErrorKind::Changed),
         CommitFail::Errno(errno) => Fail::from(errno),
+        // Only the move route builds these.
+        CommitFail::Kind(kind) => Fail::Kind(kind),
+        CommitFail::Io(kind) => Fail::Io(io::Error::from(kind)),
     })
 }
 

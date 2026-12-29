@@ -232,6 +232,19 @@ mod errno {
     }
 
     #[test]
+    fn a_missing_call_falls_back() {
+        for errno in [Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP] {
+            for plain in [ctx(false, false), ctx(true, false), ctx(false, true)] {
+                assert_eq!(
+                    rename_errno(errno, plain),
+                    RenameFail::Fallback,
+                    "{errno:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn eperm_falls_back_only_on_the_file_link_route() {
         assert_eq!(
             rename_errno(Errno::PERM, ctx(false, true)),

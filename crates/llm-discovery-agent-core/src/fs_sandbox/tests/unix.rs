@@ -1886,6 +1886,160 @@ fn commit_sequence_is_unchanged() {
     }
 }
 
+/// The move route of `commit_chain` (P1c.1 commit 2), between two dirs.
+mod move_route {
+    use std::os::fd::AsFd;
+
+    use super::super::super::unix_change::{CommitFail, MoveCtx, Route, commit_chain};
+    use super::*;
+
+    fn dirs(fx: &Fx) -> (fs::File, fs::File) {
+        fs::create_dir(fx.root.join("a")).unwrap();
+        fs::create_dir(fx.root.join("b")).unwrap();
+        (
+            fs::File::open(fx.root.join("a")).unwrap(),
+            fs::File::open(fx.root.join("b")).unwrap(),
+        )
+    }
+
+    fn id_of(path: &Path) -> (i128, i128) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        (i128::from(meta.dev()), i128::from(meta.ino()))
+    }
+
+    fn file_ctx(path: &Path) -> MoveCtx {
+        MoveCtx {
+            into_itself: false,
+            source_id: Some(id_of(path)),
+        }
+    }
+
+    fn go(a: &fs::File, b: &fs::File, ctx: &MoveCtx) -> Result<Commit, CommitFail> {
+        commit_chain(a.as_fd(), "f", b.as_fd(), "g", Route::Move(ctx)).map(|done| {
+            assert!(!done.both_names_left);
+            done.strategy
+        })
+    }
+
+    /// Each strategy moves a file across two dirs, and the forced one is the one that ran.
+    #[test]
+    fn each_strategy_moves_a_file_between_two_dirs() {
+        each_strategy(|strategy| {
+            let fx = Fx::new();
+            let (a, b) = dirs(&fx);
+            fs::write(fx.root.join("a/f"), b"data").unwrap();
+            let _force = ForceCommit::on(strategy);
+            let ctx = file_ctx(&fx.root.join("a/f"));
+            assert_eq!(go(&a, &b, &ctx).unwrap(), strategy);
+            assert_eq!(unix::last_commit(), Some(strategy));
+            assert_eq!(fs::read(fx.root.join("b/g")).unwrap(), b"data");
+            assert!(fs::symlink_metadata(fx.root.join("a/f")).is_err());
+        });
+        // Unforced, the chain stops at the first strategy.
+        let fx = Fx::new();
+        let (a, b) = dirs(&fx);
+        fs::write(fx.root.join("a/f"), b"data").unwrap();
+        let ctx = file_ctx(&fx.root.join("a/f"));
+        assert_eq!(go(&a, &b, &ctx).unwrap(), Commit::NoReplace);
+    }
+
+    /// Nothing is replaced: an existing name is `AlreadyExists` under each strategy, and both files stay.
+    #[test]
+    fn an_existing_destination_is_already_exists_under_each_strategy() {
+        each_strategy(|strategy| {
+            let fx = Fx::new();
+            let (a, b) = dirs(&fx);
+            fs::write(fx.root.join("a/f"), b"mine").unwrap();
+            fs::write(fx.root.join("b/g"), b"theirs").unwrap();
+            let _force = ForceCommit::on(strategy);
+            let ctx = file_ctx(&fx.root.join("a/f"));
+            match go(&a, &b, &ctx) {
+                Err(CommitFail::Kind(kind)) => assert_eq!(kind, K::AlreadyExists, "{strategy:?}"),
+                other => panic!("{strategy:?}: {other:?}"),
+            }
+            assert_eq!(fs::read(fx.root.join("b/g")).unwrap(), b"theirs");
+            assert_eq!(fs::read(fx.root.join("a/f")).unwrap(), b"mine");
+        });
+    }
+
+    /// SP-L1: after the link, the new name must be the file that was seen. A source swapped for a link is linked
+    /// as the link itself, which is another inode: the new name is removed and the result is `Changed`.
+    #[test]
+    fn a_link_that_is_not_the_seen_file_is_unlinked_and_changed() {
+        let fx = Fx::new();
+        let (a, b) = dirs(&fx);
+        fs::write(fx.root.join("a/real"), b"seen").unwrap();
+        let seen = id_of(&fx.root.join("a/real"));
+        fs::write(fx.outside.join("t"), b"outside").unwrap();
+        symlink(fx.outside.join("t"), fx.root.join("a/f")).unwrap();
+        let _force = ForceCommit::on(Commit::LinkUnlink);
+        let ctx = MoveCtx {
+            into_itself: false,
+            source_id: Some(seen),
+        };
+        match go(&a, &b, &ctx) {
+            Err(CommitFail::Kind(kind)) => assert_eq!(kind, K::Changed),
+            other => panic!("{other:?}"),
+        }
+        assert!(fs::symlink_metadata(fx.root.join("b/g")).is_err());
+        assert!(fs::symlink_metadata(fx.root.join("a/f")).is_ok());
+        assert_eq!(fs::read(fx.outside.join("t")).unwrap(), b"outside");
+    }
+
+    /// D434: `EINVAL` of a folder renamed into itself is `IntoItself` before any fallback, and no later
+    /// strategy runs. Without the lexical knowledge it is "not supported" and the plain rename's own `EINVAL`
+    /// is the answer.
+    #[test]
+    fn einval_is_into_itself_before_any_fallback() {
+        let fx = Fx::new();
+        fs::create_dir_all(fx.root.join("d/sub")).unwrap();
+        let top = fs::File::open(&fx.root).unwrap();
+        let sub = fs::File::open(fx.root.join("d/sub")).unwrap();
+        let into = MoveCtx {
+            into_itself: true,
+            source_id: None,
+        };
+        let moved = commit_chain(top.as_fd(), "d", sub.as_fd(), "x", Route::Move(&into));
+        match moved {
+            Err(CommitFail::Kind(kind)) => assert_eq!(kind, K::IntoItself),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(unix::last_commit(), Some(Commit::NoReplace));
+        let blind = MoveCtx {
+            into_itself: false,
+            source_id: None,
+        };
+        let moved = commit_chain(top.as_fd(), "d", sub.as_fd(), "x", Route::Move(&blind));
+        assert!(
+            matches!(moved, Err(CommitFail::Errno(Errno::INVAL))),
+            "{moved:?}"
+        );
+        assert_eq!(unix::last_commit(), Some(Commit::StatRename));
+        assert!(fx.root.join("d/sub").exists());
+    }
+
+    /// A folder and a link take no link route: forced `LinkUnlink` is refused, and `StatRename` moves them.
+    #[test]
+    fn a_folder_moves_by_rename_and_never_by_link() {
+        let fx = Fx::new();
+        let (a, b) = dirs(&fx);
+        fs::create_dir(fx.root.join("a/f")).unwrap();
+        let ctx = MoveCtx {
+            into_itself: false,
+            source_id: None,
+        };
+        {
+            let _force = ForceCommit::on(Commit::LinkUnlink);
+            assert!(matches!(
+                go(&a, &b, &ctx),
+                Err(CommitFail::Kind(K::Internal))
+            ));
+        }
+        assert_eq!(go(&a, &b, &ctx).unwrap(), Commit::NoReplace);
+        assert!(fx.root.join("b/g").is_dir());
+    }
+}
+
 #[test]
 fn the_temp_name_is_recognised_and_fits_a_file_name() {
     let short = temp_name("f.txt");
