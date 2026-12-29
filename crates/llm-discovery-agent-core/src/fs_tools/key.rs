@@ -944,7 +944,6 @@ pub(super) fn sandbox_with(
 
 /// What a path of a delete or a move is for, so the tool side asks the right question of the sandbox (D419).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called by the tools of P3.2"))]
 pub(super) enum Side {
     /// The target of `delete_file`: grants recorded by `move_file` do not cover it (D430).
     Remove,
@@ -984,7 +983,6 @@ pub(super) fn live_guarded(live: &GrantsView) -> Vec<CanonicalDir> {
 ///
 /// As [`sandbox_with`]: the sandbox's own refusal, `CHANGED` when no admitting grant covers a path any more, and
 /// `OWN_APPROVAL` when only a wide grant covers it and the folder cannot carry one.
-#[cfg_attr(not(test), expect(dead_code, reason = "called by the tools of P3.2"))]
 pub(super) fn sandbox_with_paths(
     access: &FsAccess,
     admission: &CallAdmission,

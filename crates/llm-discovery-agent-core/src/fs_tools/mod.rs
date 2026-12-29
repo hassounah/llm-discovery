@@ -18,6 +18,9 @@ mod glob;
 mod key;
 mod list;
 mod manage;
+#[cfg(test)]
+#[cfg(unix)]
+mod manage_calls;
 mod move_file;
 mod policy;
 mod read;
@@ -288,37 +291,44 @@ mod tests {
             assert_eq!(moved.max_grant_scope, GrantScope::Turn);
         }
 
-        /// The bodies fail closed until P3.2, with a fixed text, after the arguments are decoded (D24).
+        /// The tools run through the `Tool` trait: arguments are decoded first (D24), then the sandbox does the work
+        /// and the output is the text of §6.4.
         #[tokio::test]
-        async fn p0_the_manage_tools_fail_closed() {
+        async fn p3_the_manage_tools_run_through_the_trait() {
             use crate::tool::{Tool, ToolContext, ToolError};
             let tmp = tempfile::tempdir().unwrap();
-            let sandbox =
-                crate::fs_sandbox::Sandbox::for_dir(tmp.path(), crate::fs_sandbox::Access::Read)
-                    .unwrap();
+            std::fs::write(tmp.path().join("a"), b"x").unwrap();
+            let sandbox = crate::fs_sandbox::Sandbox::for_dir(
+                tmp.path(),
+                crate::fs_sandbox::Access::ReadWrite,
+            )
+            .unwrap();
             let access = FsAccess::new(sandbox);
             let call = |name: &str, args: serde_json::Value| crate::ToolCall::new("c1", name, args);
             let delete = delete::DeleteFile::new(access.clone());
             let moved = move_file::MoveFile::new(access);
             let cx = || -> ToolContext<()> { crate::testing::tool_context((), "c1") };
             let out = Tool::<()>::call(
-                &delete,
-                call(DELETE_TOOL, serde_json::json!({"path": "a"})),
-                cx(),
-            )
-            .await;
-            assert!(
-                matches!(out, Err(ToolError::Failed { ref message }) if message == delete::NOT_READY)
-            );
-            let out = Tool::<()>::call(
                 &moved,
                 call(MOVE_TOOL, serde_json::json!({"from": "a", "to": "b"})),
                 cx(),
             )
             .await;
-            assert!(
-                matches!(out, Err(ToolError::Failed { ref message }) if message == move_file::NOT_READY)
+            assert_eq!(
+                out.unwrap(),
+                crate::ToolOutput::text("moved a to b.".to_owned())
             );
+            let out = Tool::<()>::call(
+                &delete,
+                call(DELETE_TOOL, serde_json::json!({"path": "b"})),
+                cx(),
+            )
+            .await;
+            assert_eq!(
+                out.unwrap(),
+                crate::ToolOutput::text("deleted b (1 bytes).".to_owned())
+            );
+            assert!(!tmp.path().join("b").exists());
             // An unknown field is refused before the body runs.
             let out = Tool::<()>::call(
                 &delete,
@@ -524,6 +534,19 @@ mod tests {
                     "edit_file result too large",
                     edit::RESULT_TOO_LARGE.to_owned(),
                 ),
+                (
+                    "delete_file/move_file other names",
+                    manage::OTHER_NAMES.to_owned(),
+                ),
+                (
+                    "delete_file timed out",
+                    manage::timed_out_maybe("<path>", "deleted"),
+                ),
+                (
+                    "move_file timed out",
+                    manage::timed_out_maybe("<from>", "moved"),
+                ),
+                ("move_file both names", manage::both_names("<from>")),
             ];
             lines.extend(
                 tool_texts

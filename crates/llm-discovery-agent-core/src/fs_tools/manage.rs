@@ -60,6 +60,32 @@ pub(super) const MOVE_LINK: &str = "move a symbolic link (the link only)";
 pub(super) const MOVE_UNKNOWN: &str = "move whatever is at this path";
 pub(super) const CASE_ONLY: &str = "rename (only the letter case changes)";
 
+// ----------------------------------------------------------------------------------- model-facing output (6.4)
+
+/// The note after a file that has other names (U-L4).
+pub(super) const OTHER_NAMES: &str = " It had other names, which keep its content.";
+
+/// How much sooner than the dispatcher's timeout a tool gives up on its own. The tool owns the timeout text
+/// (`timed_out_maybe`), so its timer must fire first.
+pub(super) const TIMEOUT_SLACK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The text of a call that timed out: the commit may have been issued just before the flag was set (D431).
+/// `done` is `deleted` or `moved`.
+pub(super) fn timed_out_maybe(input: &str, done: &str) -> String {
+    format!(
+        "{}: timed out; it may still have been {done}; check with list_files.",
+        super::text::echo(input)
+    )
+}
+
+/// The note after a move that left both names (D402, S-L8).
+pub(super) fn both_names(from: &str) -> String {
+    format!(
+        " The old name could not be removed (it may be open in another program), so the file now has both names, and a change through either name changes both; delete {} to finish.",
+        super::text::echo(from)
+    )
+}
+
 /// The summary of `case`, without its location.
 const fn base(case: ManageAskCase) -> &'static str {
     match case {

@@ -125,6 +125,37 @@ pub(crate) mod hooks {
         OPEN_DIRS.with(|count| count.set(0));
         super::canonical::counter::reset();
     }
+
+    /// Where in a delete or a move a test hook runs (dt11, dt15).
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        /// In `remove`, after the stat and before the stop check and the unlink.
+        BeforeUnlink,
+        /// In `rename`, after the scan and the stop check, right before the commit.
+        BeforeRename,
+    }
+
+    /// What [`on`] returns: the hook runs on this thread until it is dropped.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) struct Installed(super::unix::RaceHook);
+
+    /// Runs `hook` on this thread each time a delete or a move reaches `at`, until the result is dropped. A test
+    /// installs it from `FsAccess::set_worker_hook_for_test`, so it runs on the worker thread (SP-H1).
+    #[cfg(unix)]
+    pub(crate) fn on(at: At, mut hook: impl FnMut() + 'static) -> Installed {
+        use super::unix::{Point, RaceHook};
+        Installed(RaceHook::on(move |point, _| {
+            let wanted = match at {
+                At::BeforeUnlink => Point::BeforeUnlink,
+                At::BeforeRename => Point::BeforeRename,
+            };
+            if point == wanted {
+                hook();
+            }
+        }))
+    }
 }
 
 /// The longest path a model may give, in bytes.
@@ -1410,10 +1441,11 @@ impl Sandbox {
     ///     .unwrap_err();
     /// assert_eq!(error.kind(), SandboxErrorKind::NotFound);
     ///
-    /// // A folder fails closed (`Internal`) until P1d; stub until P1d.
+    /// // A folder moves after its top levels are checked, so that the move cannot change what is protected.
     /// std::fs::create_dir(tmp.path().join("d"))?;
-    /// let error = sandbox.rename("d", "e", &RenameOptions::new()).unwrap_err();
-    /// assert_eq!(error.kind(), SandboxErrorKind::Internal);
+    /// let report = sandbox.rename("d", "e", &RenameOptions::new())?;
+    /// assert_eq!(report.kind, llm_discovery_agent_core::fs_sandbox::EntryKind::Dir);
+    /// assert!(tmp.path().join("e").is_dir() && !tmp.path().join("d").exists());
     /// # }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```

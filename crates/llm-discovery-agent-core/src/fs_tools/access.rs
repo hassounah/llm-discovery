@@ -625,7 +625,6 @@ impl FsAccess {
     /// Installs the test hook of the worker thread, if a test set one. The blocking closure of `delete_file` and
     /// `move_file` calls this first and holds the guard to its end, so a race hook (a `RaceHook`, for example) lives
     /// on the thread that does the work. Nothing outside the unit rows installs one (SP-H1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by P3.2"))]
     pub(super) fn worker_hook(&self) -> WorkerHookGuard {
         #[cfg(test)]
         {

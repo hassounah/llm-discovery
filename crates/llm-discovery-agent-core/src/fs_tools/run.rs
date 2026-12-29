@@ -91,6 +91,51 @@ where
     }
 }
 
+/// [`blocking`] for `delete_file` and `move_file`, whose work takes the stop **flag** itself, because
+/// `RemoveOptions::with_stop` and `RenameOptions::with_stop` take an `Arc<AtomicBool>` (D431, SP-H1).
+///
+/// **Cancel semantics (checked in `tool/dispatcher.rs`).** A turn cancel does **not** drop the tool's future at
+/// once: the dispatcher lets it run for `cancel_grace` and drops it only after that; a timeout and the turn's
+/// deadline drop it at once, which sets the flag through `StopOnDrop`. So on a cancel the future is still
+/// awaited, and nothing would set the flag during the grace. This function does: `cancelled()` stores the flag
+/// and the handle is **awaited to the end**, so the true result of the work is returned (a commit that was
+/// already issued is reported as done). It spawns no task and aborts nothing. A token that is already cancelled
+/// resolves at once, which covers a cancel before the start.
+///
+/// # Errors
+///
+/// What `work` returns, and `Failed` when the work was lost.
+pub(super) async fn blocking_with_flag<T, F>(
+    access: &FsAccess,
+    cancel: &CancelToken,
+    work: F,
+) -> Result<T, ToolError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, ToolError> + Send + 'static,
+{
+    let permit = Arc::clone(access.permits())
+        .acquire_owned()
+        .await
+        .map_err(|_| ToolError::failed(LOST))?;
+    // a cancel that came before the start is in the flag before the worker exists
+    let flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
+    let _guard = StopOnDrop(Arc::clone(&flag));
+    let worker_flag = Arc::clone(&flag);
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work(worker_flag)
+    });
+    let joined = tokio::select! {
+        done = &mut handle => done,
+        () = cancel.cancelled() => {
+            flag.store(true, Ordering::SeqCst);
+            handle.await
+        }
+    };
+    joined.unwrap_or_else(|_| Err(ToolError::failed(LOST)))
+}
+
 /// An argument that is in `lo..=hi`, or `default` when it is absent. A failure names the field and the range, never
 /// the value (D24).
 ///
