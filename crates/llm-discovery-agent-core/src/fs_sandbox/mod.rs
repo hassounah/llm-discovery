@@ -998,6 +998,8 @@ pub struct Checked {
     owner: u64,
     /// What the target is, from lstat at check time.
     target_kind: Option<EntryKind>,
+    /// Which check built it: its once grant matches only the same kind of call.
+    op: grant::GrantOp,
 }
 
 impl Checked {

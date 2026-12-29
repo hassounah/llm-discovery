@@ -245,6 +245,7 @@ fn checked(sandbox: &Sandbox, always_eligible: bool) -> Checked {
         canonical_rest: vec!["new".to_owned(), "f.md".to_owned()],
         owner: sandbox.inner.id,
         target_kind: None,
+        op: super::grant::GrantOp::Access,
     }
 }
 

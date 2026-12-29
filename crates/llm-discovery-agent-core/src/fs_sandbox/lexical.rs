@@ -18,6 +18,7 @@ use super::deny::{self, ProtectedSet};
 use super::display;
 use super::error::{DenyKind, MoveSide, Op, SandboxError, SandboxErrorKind};
 use super::fold;
+use super::grant::GrantOp;
 use super::permit::Rest;
 use super::shape;
 use super::syntax::{self, Flavor};
@@ -60,6 +61,16 @@ impl Want {
     /// Whether this is a delete or a move (the wants with the D408 and D411 rules).
     fn manages(self) -> bool {
         matches!(self, Want::Remove | Want::MoveFrom | Want::MoveTo)
+    }
+
+    /// The kind of once grant that this want matches (a read, a write and an edit are one kind).
+    fn grant_op(self) -> GrantOp {
+        match self {
+            Want::File | Want::Dir | Want::Write => GrantOp::Access,
+            Want::Remove => GrantOp::Remove,
+            Want::MoveFrom => GrantOp::MoveFrom,
+            Want::MoveTo => GrantOp::MoveTo,
+        }
     }
 
     /// The side of a move that an error is about (D446).
@@ -363,6 +374,7 @@ impl Sandbox {
             canonical_rest: rest[existing_dirs..].to_vec(),
             owner: self.inner.id,
             target_kind,
+            op: GrantOp::Access,
         })
     }
 
@@ -479,6 +491,7 @@ impl Sandbox {
             canonical_rest,
             owner: self.inner.id,
             target_kind: None,
+            op: GrantOp::Access,
         })
     }
 
@@ -552,38 +565,39 @@ impl Sandbox {
         if guarded(&raw) {
             return Err(contains());
         }
-        let (base, rest, grant_new_dirs, full) = match self.target_of(&raw, &folded, need) {
-            Target::Entry { entry, len } => {
-                (entry.dir().clone(), raw[len..].to_vec(), None, raw.clone())
-            }
-            Target::Grant {
-                grant,
-                rest,
-                new_dirs,
-            } => {
-                // PS-M1: the grant's canonical form is denied too, with no syscall.
-                let mut canonical: Vec<String> = grant
-                    .dir
-                    .components()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
-                canonical.extend(rest.iter().cloned());
-                if let Some(kind) = deny::evaluate(&refs(&canonical), op, &protected) {
-                    return Err(denied(path, kind));
+        let (base, rest, grant_new_dirs, full) =
+            match self.target_of(&raw, &folded, need, want.grant_op()) {
+                Target::Entry { entry, len } => {
+                    (entry.dir().clone(), raw[len..].to_vec(), None, raw.clone())
                 }
-                if guarded(&canonical) {
-                    return Err(contains());
+                Target::Grant {
+                    grant,
+                    rest,
+                    new_dirs,
+                } => {
+                    // PS-M1: the grant's canonical form is denied too, with no syscall.
+                    let mut canonical: Vec<String> = grant
+                        .dir
+                        .components()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    canonical.extend(rest.iter().cloned());
+                    if let Some(kind) = deny::evaluate(&refs(&canonical), op, &protected) {
+                        return Err(denied(path, kind));
+                    }
+                    if guarded(&canonical) {
+                        return Err(contains());
+                    }
+                    (grant.dir.clone(), rest, new_dirs, canonical)
                 }
-                (grant.dir.clone(), rest, new_dirs, canonical)
-            }
-            Target::ReadOnly => {
-                return Err(SandboxError::input(SandboxErrorKind::ReadOnly, path));
-            }
-            Target::NotAllowed => {
-                return Err(SandboxError::input(SandboxErrorKind::NotAllowed, path));
-            }
-        };
+                Target::ReadOnly => {
+                    return Err(SandboxError::input(SandboxErrorKind::ReadOnly, path));
+                }
+                Target::NotAllowed => {
+                    return Err(SandboxError::input(SandboxErrorKind::NotAllowed, path));
+                }
+            };
         if want.manages() {
             // An empty rest is the entry or the grant dir itself, which is guarded by construction (D441, D408).
             if rest.is_empty() {
@@ -613,7 +627,17 @@ impl Sandbox {
     }
 
     /// Matches the entries, then the grants of this sandbox, for `need`. It is pure.
-    fn target_of<'a>(&'a self, raw: &[String], folded: &[String], need: Access) -> Target<'a> {
+    ///
+    /// A `Target` grant matches only a front half of the kind that minted it (`op`): a once grant for a write
+    /// says nothing about a delete of the same name, since `check` follows a final link and `check_remove` does
+    /// not (D414). A `Dir` grant covers by scope and ignores `op`.
+    fn target_of<'a>(
+        &'a self,
+        raw: &[String],
+        folded: &[String],
+        need: Access,
+        op: GrantOp,
+    ) -> Target<'a> {
         let found = find_entry(&self.inner.entries, raw);
         if let Some((entry, len)) = found
             && entry.access().covers(need)
@@ -627,7 +651,7 @@ impl Sandbox {
                 continue;
             }
             match grant.scope {
-                GrantScope::Target if grant.lexical == folded => {
+                GrantScope::Target if grant.lexical == folded && grant.op == op => {
                     return Target::Grant {
                         grant,
                         rest: grant.canonical_rest.clone(),
@@ -903,6 +927,7 @@ impl Sandbox {
             canonical_rest,
             owner: self.inner.id,
             target_kind: kind,
+            op: want.grant_op(),
         })
     }
 

@@ -260,6 +260,85 @@ fn ps_h3_case_variants_outside_an_entry_leak_no_state() {
     );
 }
 
+/// A once grant is bound to the kind of check that minted it: an approval to write `link` (which `check`
+/// resolves to its target) does not let `remove("link")` run, and an approval to delete does not let a write
+/// through. The matching kind still works.
+#[test]
+fn a_target_grant_is_bound_to_the_op_that_minted_it() {
+    use super::super::lexical::Want;
+
+    let fx = Fx::new();
+    let outside = fx.base.join("outside");
+    fs::write(outside.join("target"), b"keep").unwrap();
+    symlink(outside.join("target"), outside.join("link")).unwrap();
+    fs::write(outside.join("plain"), b"p").unwrap();
+    let sandbox = fx.sandbox(Access::ReadWrite);
+    let (link, plain) = (fx.out("link"), fx.out("plain"));
+
+    // A write approval for the link name, which `check` resolves to the target.
+    let write_grant = sandbox
+        .check(&link, Access::ReadWrite)
+        .unwrap()
+        .grant_once();
+    let granted = sandbox.with_grant(&write_grant).unwrap();
+    assert!(granted.front(&link, Want::Write).is_ok());
+    assert_eq!(
+        kind(granted.front(&link, Want::Remove)),
+        SandboxErrorKind::NotAllowed
+    );
+    assert_eq!(
+        kind(granted.remove(&link, &RemoveOptions::new())),
+        SandboxErrorKind::NotAllowed
+    );
+    assert_eq!(fs::read(outside.join("target")).unwrap(), b"keep");
+    assert!(fs::symlink_metadata(outside.join("link")).is_ok());
+
+    // A delete approval does not authorize a write, and works for a delete.
+    let remove_grant = sandbox.check_remove(&plain).unwrap().grant_once();
+    let granted = sandbox.with_grant(&remove_grant).unwrap();
+    assert_eq!(
+        kind(granted.front(&plain, Want::Write)),
+        SandboxErrorKind::NotAllowed
+    );
+    assert_eq!(
+        kind(granted.front(&plain, Want::File)),
+        SandboxErrorKind::NotAllowed
+    );
+    assert!(granted.front(&plain, Want::Remove).is_ok());
+    granted.remove(&plain, &RemoveOptions::new()).unwrap();
+    assert!(!outside.join("plain").exists());
+
+    // The delete approval of the link name removes the link, and never its target.
+    let link_grant = sandbox.check_remove(&link).unwrap().grant_once();
+    let granted = sandbox.with_grant(&link_grant).unwrap();
+    let report = granted.remove(&link, &RemoveOptions::new()).unwrap();
+    assert_eq!(report.kind, EntryKind::Symlink);
+    assert_eq!(fs::read(outside.join("target")).unwrap(), b"keep");
+
+    // The move halves are their own kinds too (P1c.2 adds the rename rows).
+    fs::write(outside.join("m"), b"m").unwrap();
+    let moved = sandbox
+        .check_move(&fx.out("m"), &fx.out("n"), &RenameOptions::new())
+        .unwrap();
+    let from_grant = sandbox.with_grant(&moved.source().grant_once()).unwrap();
+    assert!(from_grant.front(&fx.out("m"), Want::MoveFrom).is_ok());
+    for want in [Want::Remove, Want::Write, Want::MoveTo] {
+        assert_eq!(
+            kind(from_grant.front(&fx.out("m"), want)),
+            SandboxErrorKind::NotAllowed,
+            "{want:?}"
+        );
+    }
+    let to_grant = sandbox
+        .with_grant(&moved.destination().grant_once())
+        .unwrap();
+    assert!(to_grant.front(&fx.out("n"), Want::MoveTo).is_ok());
+    assert_eq!(
+        kind(to_grant.front(&fx.out("n"), Want::MoveFrom)),
+        SandboxErrorKind::NotAllowed
+    );
+}
+
 /// dm16 (the check half): names that differ in case only. Where the volume is case-sensitive they are two
 /// files, so the move is an ordinary one (`AlreadyExists` when `to` exists); two hard links of one file are
 /// one object with two names, which is not a case-only rename.
