@@ -1,7 +1,8 @@
 # The fs toolkit
 
 The `fs` toolkit gives a model six tools to look at and change files inside a `Sandbox`: `list_files`,
-`find_files`, `search_text`, `read_file`, `write_file` and `edit_file`. It needs the `fs-tools` feature.
+`find_files`, `search_text`, `read_file`, `write_file` and `edit_file`. It needs the `fs-tools` feature. A second
+toolkit, `fs_manage`, adds `delete_file` and `move_file` when the app opts in.
 
 ```
 use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
@@ -21,6 +22,95 @@ assert!(toolkit.validate().is_ok());
 Every tool takes a `path` that is relative to the working folder or absolute, refuses `~`, `..` and links, and
 never follows a link or runs anything. A tool's work runs on the blocking pool while it holds one of
 `FsLimits::max_concurrent` permits, and it stops within one entry of a cancel or a timeout.
+
+| Toolkit | Tool | Does | Needs |
+|---|---|---|---|
+| `fs` | `list_files`, `find_files`, `search_text`, `read_file` | looks | read |
+| `fs` | `write_file`, `edit_file` | changes the content of a file | write |
+| `fs_manage` | `delete_file` | deletes a file, a link or an empty folder | write |
+| `fs_manage` | `move_file` | moves or renames a file, a link or a folder | write on both paths |
+
+`fs_manage` is off unless the app opts in; see [Delete and move are opt-in](#delete-and-move-are-opt-in).
+
+## Delete and move are opt-in
+
+The two tools of `fs_manage` exist only after `FsAccess::with_delete_and_move(true)`. Without it nothing changes:
+the toolkit is not registered, the policy does not claim the names, and an app that has its own tools called
+`delete_file` or `move_file` keeps them and their policy exactly as before.
+
+```
+use llm_discovery_agent_core::fs_sandbox::{Access, Sandbox};
+use llm_discovery_agent_core::fs_tools::FsAccess;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let dir = tempfile::tempdir()?;
+let access = FsAccess::new(Sandbox::for_dir(dir.path(), Access::ReadWrite)?).with_delete_and_move(true);
+assert!(access.delete_and_move());
+assert_eq!(access.manage_toolkit::<()>().name().as_str(), "fs_manage");
+# Ok(())
+# }
+```
+
+`AgentBuilder::fs_tools(access)` then registers `fs_manage` beside `fs`. The toolkit is listed in the catalogue
+with a description that names delete and move, so a model can load it when it needs it; an app that preloads both
+(`ToolkitConfig::with_preload`) pays for both toolkits' schemas in every request, and `ToolkitCost` says how much.
+
+What the model can do to your files, with each tool and what asks:
+
+| Tool | Inside a read+write folder | Elsewhere (outside every folder, or a write in a read-only one) |
+|---|---|---|
+| `read_file`, `list_files`, `find_files`, `search_text` | allowed (also in a read-only folder) | asked outside every folder |
+| `write_file`, `edit_file` | allowed | asked; "this turn", "this session" and "always" may be offered |
+| `delete_file` | allowed, nothing asked, and **there is no trash** | asked, unless a "this turn", "this session" or "always" answer to a write or edit covers the folder; "this call" only |
+| `move_file` | allowed, nothing asked | asked on each side that is not in a read+write folder; "this call", or "this turn" for a file move that replaces nothing |
+
+A delete or move is asked outside a read+write folder, unless an earlier "this turn", "this session" or "always"
+answer to a write or edit covers the folder; it is never asked inside a read+write folder unless
+`FsAccess::with_ask_writes(true)` is on. A move's "this turn" never covers a delete. An approval summary is text
+for the person only: an app must not echo it to the model.
+
+A delete is final. A read+write folder therefore lets the model change, move and delete files in it without
+asking; give that mode only to folders you could restore. Neither tool is ever offered "this session" or "always".
+
+### `delete_file`
+
+Deletes a file, a symbolic link (the link only, never what it points to) or an empty folder. A folder with
+anything in it is refused with the next step spelled out in the text.
+
+```text
+deleted a/b.txt (3 bytes).
+deleted the empty folder a/old.
+deleted the link a/latest (not what it pointed to).
+```
+
+A name with other hard links adds ` It had other names, which keep its content.` Windows does not report the
+link count, so the note is not added there.
+
+### `move_file`
+
+Moves or renames a file, a link or a folder, with `from`, `to` (the full new path), and two flags that default to
+false. `overwrite` replaces a **file** at `to`, and only a file; `create_dirs` makes the missing folders, like
+`write_file`.
+
+```text
+moved a/b.txt to c/b.txt.
+moved the folder a to b, with everything in it.
+moved a.txt to b.txt, replacing the old file (5 bytes).
+renamed a.txt to A.txt.
+```
+
+An existing `to` without `overwrite` is refused with a hint that fits the call (to replace a file, to choose
+another name, or to give the full path when `to` is a folder). When the old name of a file cannot be removed on
+Windows (an editor holds it), the text says that the file now has both names. A call that times out before its
+worker started says that nothing was changed; one that timed out after it started says that it may still have been
+deleted or moved, and to check with `list_files` (a move names both paths).
+
+**Outputs echo the input.** Every text uses the paths the model typed, never a canonical path, so an app can show
+a result without leaking a location. For a move the error text names the side: `from "<input>": ...` or
+`to "<input>": ...`.
+
+**Calls do not overlap.** Both tools are `parallel_safe(false)`. The model's other calls in the same step, reads
+included, wait behind a running delete or move, and the result order is kept.
 
 ## What each tool prints
 
@@ -165,6 +255,9 @@ fallback.
 | a write inside a read-only entry, or any path in no entry | asked, unless a live grant covers it |
 | in no entry, and a link leads into an entry | refused with the entry-relative name to use instead; never asked |
 | a secret, a start-up file, this app's settings, the session store | refused with the sandbox's own text; no grant lifts it |
+
+With `with_delete_and_move(true)` the same policy decides `delete_file` and `move_file`; the approvals guide
+says what each ask offers and what an earlier grant covers.
 
 The ask names the folder that a grant would cover: the target itself when it is a folder, else its parent. It
 offers `Once` always, and `Turn`, `Session` and `Always` only where `wide_grant_eligible` holds. That is false for

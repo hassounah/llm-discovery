@@ -1,0 +1,50 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_tools/mod.rs
+expression: specs
+---
+[
+  {
+    "name": "delete_file",
+    "description": "Delete a file, a symbolic link (the link only) or an empty folder. A folder with anything in it is refused. There is no undo.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "move_file",
+    "description": "Move or rename a file, symbolic link or folder. to is the full new path. An existing to is refused unless overwrite is true, which replaces a file only.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "create_dirs": {
+          "description": "create missing folders",
+          "type": "boolean"
+        },
+        "from": {
+          "type": "string"
+        },
+        "overwrite": {
+          "description": "replace an existing file at to",
+          "type": "boolean"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    }
+  }
+]

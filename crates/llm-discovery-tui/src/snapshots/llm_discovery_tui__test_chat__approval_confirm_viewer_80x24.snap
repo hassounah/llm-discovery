@@ -1,8 +1,9 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
-┌Approval details · write_file─────────────────────────────────────line 1 of 25┐
+┌Approval details · write_file─────────────────────────────────────line 1 of 27┐
 │Always allow this folder in every chat?                                       │
 │entry:  /home/u/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
 │        ep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
@@ -11,10 +12,12 @@ expression: "render(app, &plain(), w, h)"
 │Part of this request came from the model or a file. Check it before you save  │
 │it.                                                                           │
 │It is saved, and stays allowed after you close this app.                      │
-│Like --allow-dir, this also covers sub-folders that a session approval would  │
-│ask about again.                                                              │
+│Like --allow-dir, this lets the model change, move and delete files here      │
+│without asking, and also covers sub-folders that a session approval would ask │
+│about again.                                                                  │
 │Press y to confirm, any other key to go back.                                 │
 │                                                                              │
+│Turn, session and always also let it delete files here.                       │
 │path:   /home/u/src/app/notes.md                                              │
 │covers: /home/u/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
 │        ep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/de│
@@ -23,6 +26,4 @@ expression: "render(app, &plain(), w, h)"
 │from the model or a file:                                                     │
 │  from a file                                                                 │
 │arguments (from the model):                                                   │
-│  path: notes.md                                                              │
-│  mode: overwrite                                                             │
 └y confirm Always · any other key goes back · x deny and stop──────────────────┘

@@ -91,9 +91,15 @@ pub(super) fn open_beneath(dir: BorrowedFd<'_>, rel: &str, flags: OFlags) -> Ben
     Beneath::Walk
 }
 
-/// Renames `from` to `to` below `dir`, and fails with `EEXIST` when `to` exists (S-M1, D158).
-pub(super) fn rename_noreplace(dir: BorrowedFd<'_>, from: &str, to: &str) -> Result<(), Errno> {
-    rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE)
+/// Renames `from` below `from_dir` to `to` below `to_dir`, and fails with `EEXIST` when `to` exists (S-M1, D158,
+/// D402). The two dirs are one for a write.
+pub(super) fn rename_noreplace_at(
+    from_dir: BorrowedFd<'_>,
+    from: &str,
+    to_dir: BorrowedFd<'_>,
+    to: &str,
+) -> Result<(), Errno> {
+    rustix::fs::renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE)
 }
 
 /// The kernel and device file systems that are never readable (S-H4), by `f_type` magic number.

@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
@@ -25,4 +26,4 @@ llm-discovery  done
 ││[a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details            ││
 │└────────────────────────────────────────────────────────────────────────────┘│
 └──────────────────────────────────────────────────────────────────────────────┘
-o approve · n deny · x deny and stop · v details · Alt-H help
+t/s/a: deletes too · o approve · n deny · x deny and stop · v details

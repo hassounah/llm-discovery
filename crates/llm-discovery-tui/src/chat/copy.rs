@@ -39,6 +39,34 @@ pub const FLASH_TOO_TALL: &str =
 pub const FLASH_DENIED_STOP: &str = "denied · x stops the reply";
 /// The footer while a prompt is open.
 pub const FOOTER_ASK: &str = "o approve · n deny · x deny and stop · v details · Alt-H help";
+/// The lead of the footer when the write note was dropped for lack of room: the disclosure stays on screen.
+pub const FOOTER_DELETE_LEAD: &str = "t/s/a also allow deletes here";
+/// The same lead at a narrow width.
+pub const FOOTER_DELETE_LEAD_SHORT: &str = "t/s/a: deletes too";
+
+/// The footer while a prompt is open. When `lead` (the write note was dropped and Turn or Session is offered), it
+/// opens with a short disclosure that deletes are covered too; the lead is first so a narrow row cuts the keys,
+/// never the disclosure.
+#[must_use]
+pub fn footer_ask(width: usize, lead: bool) -> String {
+    if !lead {
+        return FOOTER_ASK.to_owned();
+    }
+    let short = FOOTER_DELETE_LEAD_SHORT;
+    let forms = [
+        format!("{FOOTER_DELETE_LEAD} · {FOOTER_ASK}"),
+        format!("{short} · {FOOTER_ASK}"),
+        format!("{short} · o approve · n deny · x deny and stop · v details"),
+        format!("{short} · o approve · n deny"),
+        format!("{short} · o approve"),
+        short.to_owned(),
+    ];
+    forms
+        .iter()
+        .find(|f| f.chars().count() <= width)
+        .unwrap_or(&forms[5])
+        .clone()
+}
 /// The footer while the cut-arguments gate holds the approve keys, or the prompt is the fallback (G3, UX H1).
 pub const FOOTER_ASK_GATED: &str = "v read details first · n deny · x deny and stop · Alt-H help";
 /// The flash when an approve key is refused because the gate is closed (G3, UX H1).
@@ -127,8 +155,7 @@ pub const KEYS_TAIL: &str = "[n/Esc] Deny  [x] Deny and stop  [v] Details";
 pub const ALWAYS_THIS_SESSION_ONLY: &str =
     "this session only (saved folders cannot be changed this run)";
 /// The Always confirm's last line (D357).
-pub const ALWAYS_ENTRY_LINE: &str =
-    "Like --allow-dir, this also covers sub-folders that a session approval would ask about again.";
+pub const ALWAYS_ENTRY_LINE: &str = "Like --allow-dir, this lets the model change, move and delete files here without asking, and also covers sub-folders that a session approval would ask about again.";
 /// The Always confirm's footer.
 pub const ALWAYS_CONFIRM_KEYS: &str = "Press y to confirm, any other key to go back.";
 /// The Always confirm's first line.
@@ -170,6 +197,60 @@ pub const CONFIRM_NEEDS_VIEWER: &str =
 /// What the only-once line starts with. A wrapped row of the reason is indented by its width, so it never
 /// starts with `[`, which would read like a key.
 pub const ONLY_ONCE_PREFIX: &str = "Only \"This call\": ";
+
+// Delete and move prompts (0012, TRD 7.3). Frozen at P4.1 (UP-L2): a later change needs the lead's OK and a
+// reason in the commit message. Each const loses its `expect` in the step named in its reason.
+
+/// The headline of a delete whose case is unknown.
+pub const HEAD_DELETE: &str = "The model wants to delete a file or folder";
+/// The headline of a delete of a file.
+pub const HEAD_DELETE_FILE: &str = "The model wants to delete a file";
+/// The headline of a delete of a folder.
+pub const HEAD_DELETE_FOLDER: &str = "The model wants to delete a folder";
+/// The headline of a delete of a symbolic link.
+pub const HEAD_DELETE_LINK: &str = "The model wants to delete a symbolic link";
+/// The headline of a move whose case is unknown.
+pub const HEAD_MOVE: &str = "The model wants to move a file or folder";
+/// The headline of a move of a file.
+pub const HEAD_MOVE_FILE: &str = "The model wants to move a file";
+/// The headline of a move of a folder.
+pub const HEAD_MOVE_FOLDER: &str = "The model wants to move a folder";
+/// The headline of a move of a symbolic link.
+pub const HEAD_MOVE_LINK: &str = "The model wants to move a symbolic link";
+/// The headline of a rename that only changes the letter case.
+pub const HEAD_RENAME_CASE: &str = "The model wants to change the letter case of a name";
+/// The label of the `what:` row.
+pub const WHAT_LABEL: &str = "what:   ";
+/// The label of a move's source row.
+pub const FROM_LABEL: &str = "from:   ";
+/// The label of a move's destination row.
+pub const TO_LABEL: &str = "to:     ";
+/// The tag of a `covers:` row that belongs to the source.
+pub const COVERS_SIDE_FROM: &str = " (from)";
+/// The tag of a `covers:` row that belongs to the destination.
+pub const COVERS_SIDE_TO: &str = " (to)";
+/// The warning under a delete.
+pub const NO_TRASH: &str = "Deleted items do not go to the trash.";
+/// The warning above the keys of a move that offers "Rest of this turn".
+pub const TURN_MOVE_COVERS: &str = "Rest of this turn also lets it change and replace files in the covered folders, but not delete them.";
+/// The warning above the keys of a write or edit prompt that offers Turn, Session or Always.
+pub const WRITE_SCOPES_DELETE_NOTE: &str =
+    "Turn, session and always also let it delete files here.";
+/// The warning of a move with `overwrite: true` in its arguments.
+pub const OVERWRITE_WARN: &str =
+    "! overwrite is on: if a file is already at \"to\", it is replaced";
+/// The note of a move with `create_dirs: true` in its arguments.
+pub const CREATE_DIRS_NOTE: &str = "Missing folders in \"to\" are created.";
+/// The reason a delete is only offered once (shown after [`ONLY_ONCE_PREFIX`]).
+pub const ONLY_ONCE_DELETE: &str = "a delete cannot be undone, so each one is asked.";
+/// The reason a move of a folder or a link is only offered once.
+pub const ONLY_ONCE_MOVE_FOLDER_OR_LINK: &str = "folders and links are asked one move at a time.";
+/// The reason a move that replaces a file is only offered once.
+pub const ONLY_ONCE_MOVE_REPLACING: &str = "a move that replaces a file is asked one at a time.";
+/// What the status line says when only the file tools are preloaded (D433).
+pub const TOOLS_ON_FS_ONLY: &str = "on, with file read, write and search. Delete and move load when the model asks, because this model's window is small.";
+/// What read+write means in the legend of the folder list (D437).
+pub const MODE_WRITE_MEANS: &str = "read+write: the model can change, move and delete files here without asking. Deletes skip the trash.";
 
 /// The arguments, the reason or a file's text hold characters that draw as nothing (bidi controls, zero-width
 /// or tag characters): they are left out of the drawing, so this is the only sign of them (ID33).
@@ -560,8 +641,39 @@ pub fn status_line_after_reply(width: usize) -> String {
 /// `None` when there is nothing to say (the backend has no tools).
 #[must_use]
 pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
-    let candidates: Vec<String> = match state {
-        ToolsState::On { folders: 0 } => vec![
+    if matches!(state, ToolsState::Off(OffReason::NoBackend)) {
+        return None;
+    }
+    // A window that held only `fs` (D433): the forms that say so come first, so the status never claims delete
+    // and move are loaded when they are not. They give up the folder count and the pointers to fit.
+    let fs_only = matches!(
+        state,
+        ToolsState::On { manage: false, .. } | ToolsState::OnByUser { manage: false, .. }
+    );
+    let mut candidates: Vec<String> = if fs_only {
+        let by_you = if matches!(state, ToolsState::OnByUser { .. }) {
+            " by you"
+        } else {
+            ""
+        };
+        vec![
+            format!("file tools: {TOOLS_ON_FS_ONLY}"),
+            format!("file tools: on{by_you} (model context small: delete/move on request)"),
+            format!("file tools: on{by_you} (delete/move load on request)"),
+            format!("file tools: on{by_you} (delete/move on request)"),
+        ]
+    } else {
+        Vec::new()
+    };
+    candidates.extend(status_forms(state));
+    let fits = candidates.iter().find(|c| c.chars().count() <= width);
+    fits.or(candidates.last()).cloned()
+}
+
+/// The forms of the status line for `state`, from the longest to the shortest.
+fn status_forms(state: &ToolsState) -> Vec<String> {
+    match state {
+        ToolsState::On { folders: 0, .. } => vec![
             "file tools: on · no folder allowed yet · /dirs or Alt-W to add · /tools to turn off"
                 .to_owned(),
             "file tools: on · no folder allowed yet · /dirs or Alt-W to add".to_owned(),
@@ -570,7 +682,7 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
             "file tools: on · no folder allowed yet".to_owned(),
             "file tools: on".to_owned(),
         ],
-        ToolsState::On { folders } => {
+        ToolsState::On { folders, .. } => {
             let noun = if *folders == 1 { "folder" } else { "folders" };
             vec![
                 format!(
@@ -583,7 +695,7 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
                 "file tools: on".to_owned(),
             ]
         }
-        ToolsState::OnByUser { folders } => {
+        ToolsState::OnByUser { folders, .. } => {
             let count = match folders {
                 0 => "no folder yet".to_owned(),
                 1 => "1 folder".to_owned(),
@@ -602,7 +714,8 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
                 "file tools: on by you".to_owned(),
             ]
         }
-        ToolsState::Off(OffReason::NoBackend) => return None,
+        // `status_line` returns before this for a backend with no tools
+        ToolsState::Off(OffReason::NoBackend) => Vec::new(),
         ToolsState::Off(reason) => {
             let mut forms = vec![format!("file tools: {}", off_why(reason))];
             if matches!(reason, OffReason::NotReported) {
@@ -615,9 +728,7 @@ pub fn status_line(state: &ToolsState, width: usize) -> Option<String> {
             forms.push("file tools: off".to_owned());
             forms
         }
-    };
-    let fits = candidates.iter().find(|c| c.chars().count() <= width);
-    fits.or(candidates.last()).cloned()
+    }
 }
 
 // ---- CLI and notes (lane A calls these) ----
@@ -663,7 +774,7 @@ pub fn merge_note_for(folder: &str) -> String {
 pub const HEADLESS_ALLOW_DIR: &str = "--allow-dir and --allow-dir-read-only do nothing without the chat (this run is headless or this build has no chat)";
 
 /// The empty `/dirs` list (UX M6).
-pub const DIRS_NO_FOLDERS: &str = "No folders are allowed yet. Restart with --allow-dir <PATH>, or choose [a] Always in an approval to save one.";
+pub const DIRS_NO_FOLDERS: &str = "No folders are allowed yet. Restart with --allow-dir <PATH> (the model can then change, move and delete files there without asking), or choose [a] Always in an approval to save one.";
 
 /// The `/dirs` key footer, keys only, pinned to the border (UX M4).
 pub const DIRS_KEYS_FOOTER: &str = "↑/↓ select · d remove · m mode · s apply · Esc close";
@@ -708,7 +819,7 @@ fn refusal_clause(why: &WideRefusal) -> String {
 #[must_use]
 pub fn first_run_note(refusal: Option<&WideRefusal>) -> String {
     match refusal {
-        None => "No folder is allowed yet. The model will ask first. The first ask covers the current folder and everything below it. To skip the asks next time, start with --allow-dir . (Each turn allows 10 asks.)".to_owned(),
+        None => "No folder is allowed yet. The model will ask first. The first ask covers the current folder and everything below it. To skip the asks next time, start with --allow-dir . (the model can then change, move and delete files there without asking). Each turn allows 10 asks.".to_owned(),
         Some(why) => format!(
             "This folder cannot be approved as a whole: {}. Each ask names the folder of the file instead, and a folder that cannot be approved as a whole is allowed one call at a time. Start the TUI in a project folder under your home, or use --allow-dir <project folder>.",
             refusal_clause(why)
@@ -742,7 +853,10 @@ mod rows {
 
     #[test]
     fn the_status_line_drops_the_parenthesis_then_the_count() {
-        let on = ToolsState::On { folders: 3 };
+        let on = ToolsState::On {
+            folders: 3,
+            manage: true,
+        };
         assert_eq!(
             status_line(&on, 80).as_deref(),
             Some("file tools: on · 3 folders · /dirs or Alt-W to change · /tools to turn off")
@@ -758,10 +872,70 @@ mod rows {
         assert_eq!(status_line(&on, 20).as_deref(), Some("file tools: on"));
     }
 
+    /// D433: a window that held only `fs` says so, at every width, and never claims delete and move are loaded.
+    #[test]
+    fn the_status_line_of_an_fs_only_window_says_delete_and_move_wait_to_be_asked() {
+        let fs_only = |manage| ToolsState::On { folders: 2, manage };
+        assert_eq!(
+            status_line(&fs_only(false), 200).as_deref(),
+            Some(format!("file tools: {TOOLS_ON_FS_ONLY}").as_str())
+        );
+        for width in [41, 60, 78] {
+            let line = status_line(&fs_only(false), width).expect("a line");
+            assert!(line.contains("delete/move"), "{width}: {line}");
+            assert!(line.chars().count() <= width, "{width}: {line}");
+        }
+        assert_eq!(
+            status_line(&fs_only(false), 80).as_deref(),
+            Some("file tools: on (model context small: delete/move on request)")
+        );
+        assert_eq!(
+            status_line(&fs_only(false), 50).as_deref(),
+            Some("file tools: on (delete/move load on request)")
+        );
+        assert_eq!(
+            status_line(&fs_only(false), 41).as_deref(),
+            Some("file tools: on (delete/move on request)")
+        );
+        // the normal on-state forms are unchanged
+        assert_eq!(
+            status_line(&fs_only(true), 80).as_deref(),
+            Some("file tools: on · 2 folders · /dirs or Alt-W to change · /tools to turn off")
+        );
+        let by_user = ToolsState::OnByUser {
+            folders: 2,
+            manage: false,
+        };
+        let line = status_line(&by_user, 78).expect("a line");
+        assert!(
+            line.contains("on by you") && line.contains("on request"),
+            "{line}"
+        );
+    }
+
+    /// The footer of a prompt whose write note was dropped leads with the disclosure at every width, and is
+    /// unchanged when the note fits.
+    #[test]
+    fn the_ask_footer_leads_with_the_delete_disclosure_when_the_note_dropped() {
+        assert_eq!(footer_ask(100, false), FOOTER_ASK);
+        assert_eq!(footer_ask(38, false), FOOTER_ASK);
+        for width in [18, 30, 38, 60, 80, 100, 160] {
+            let line = footer_ask(width, true);
+            assert!(line.starts_with("t/s/a"), "{width}: {line}");
+            assert!(line.chars().count() <= width, "{width}: {line}");
+        }
+        assert!(footer_ask(160, true).starts_with(FOOTER_DELETE_LEAD));
+        assert!(footer_ask(38, true).starts_with(FOOTER_DELETE_LEAD_SHORT));
+        assert!(footer_ask(80, true).contains("v details"));
+    }
+
     /// G3: a pointer to /dirs survives every width that has room for any of its forms (80x24 is the common size).
     #[test]
     fn the_status_line_keeps_a_dirs_pointer_as_long_as_one_form_fits() {
-        let on = ToolsState::On { folders: 2 };
+        let on = ToolsState::On {
+            folders: 2,
+            manage: true,
+        };
         for width in [41, 44, 50, 53, 60] {
             let line = status_line(&on, width).expect("a line");
             assert!(line.contains("/dirs"), "{width}: {line}");
@@ -788,7 +962,10 @@ mod rows {
     /// TU04/TU05: the 80x24 forms and the wide form.
     #[test]
     fn the_by_user_and_not_reported_lines_name_their_way_out() {
-        let on = ToolsState::OnByUser { folders: 2 };
+        let on = ToolsState::OnByUser {
+            folders: 2,
+            manage: true,
+        };
         let narrow = status_line(&on, 78).expect("a line");
         assert!(
             narrow.contains("on by you") && narrow.contains("/tools"),
@@ -804,9 +981,15 @@ mod rows {
         let wide = status_line(&on, 140).expect("a line");
         assert!(wide.contains("did not report"), "{wide}");
         assert!(
-            status_line(&ToolsState::OnByUser { folders: 0 }, 78)
-                .expect("a line")
-                .contains("no folder yet")
+            status_line(
+                &ToolsState::OnByUser {
+                    folders: 0,
+                    manage: true
+                },
+                78
+            )
+            .expect("a line")
+            .contains("no folder yet")
         );
         let off = status_line(&ToolsState::Off(OffReason::NotReported), 78).expect("a line");
         assert_eq!(off, "file tools: off (not reported; /tools turns them on)");
@@ -814,7 +997,11 @@ mod rows {
         let off_46 = status_line(&ToolsState::Off(OffReason::NotReported), 46).expect("a line");
         assert_eq!(off_46, "file tools: off (not reported; /tools)");
         // the reported model's line names the way out where it fits
-        let on = status_line(&ToolsState::On { folders: 2 }, 78).expect("a line");
+        let on = ToolsState::On {
+            folders: 2,
+            manage: true,
+        };
+        let on = status_line(&on, 78).expect("a line");
         assert!(on.ends_with("/tools to turn off"), "{on}");
     }
 
@@ -822,7 +1009,14 @@ mod rows {
     #[test]
     fn the_new_status_lines_fit_every_width_and_keep_their_pointer() {
         let cases = [
-            (ToolsState::OnByUser { folders: 2 }, "/tools", 42_usize),
+            (
+                ToolsState::OnByUser {
+                    folders: 2,
+                    manage: true,
+                },
+                "/tools",
+                42_usize,
+            ),
             (ToolsState::Off(OffReason::NotReported), "/tools", 36),
             (ToolsState::Off(OffReason::ByUser), "/tools", 36),
         ];
@@ -994,6 +1188,84 @@ mod rows {
             }
             let found = long_literals(source);
             assert!(found.is_empty(), "{name} has text for copy.rs: {found:#?}");
+        }
+    }
+
+    /// td15 (D437): every place that explains read+write says what it lets the model do. The first-run note is
+    /// part of the chat pane, so the row runs with `chat` only.
+    #[cfg(feature = "chat")]
+    #[test]
+    fn every_read_write_explanation_says_change_move_and_delete() {
+        use crate::keymap::Mode;
+        use crate::ui::modals::help_lines;
+        let texts = [
+            ("DIRS_NO_FOLDERS", DIRS_NO_FOLDERS.to_owned()),
+            ("the first-run note", first_run_note(None)),
+            ("the /dirs legend", MODE_WRITE_MEANS.to_owned()),
+            ("the /dirs help", help_lines(Mode::Dirs).join("\n")),
+            ("the chat /help", help_lines(Mode::Chat).join("\n")),
+        ];
+        for (name, text) in texts {
+            assert!(text.contains("move and delete"), "{name}: {text}");
+        }
+        // The old wording of what read+write allows is gone.
+        for (name, text) in [
+            ("note", first_run_note(None)),
+            ("legend", MODE_WRITE_MEANS.to_owned()),
+        ] {
+            assert!(!text.contains("change and replace"), "{name}: {text}");
+        }
+    }
+
+    /// td16 (the wrap half, UP-L3): each long const of the delete and move prompts wraps at 40 columns on word
+    /// boundaries, with nothing cut and no word split. The render half is in P4.3.
+    #[test]
+    fn the_long_delete_and_move_texts_wrap_at_40_columns_with_nothing_cut() {
+        let only_once = [
+            ONLY_ONCE_DELETE,
+            ONLY_ONCE_MOVE_FOLDER_OR_LINK,
+            ONLY_ONCE_MOVE_REPLACING,
+        ]
+        .map(|reason| format!("{ONLY_ONCE_PREFIX}{reason}"));
+        let long = [
+            TURN_MOVE_COVERS,
+            WRITE_SCOPES_DELETE_NOTE,
+            ALWAYS_ENTRY_LINE,
+            OVERWRITE_WARN,
+            CREATE_DIRS_NOTE,
+            NO_TRASH,
+            TOOLS_ON_FS_ONLY,
+            MODE_WRITE_MEANS,
+            HEAD_RENAME_CASE,
+            HEAD_DELETE,
+            HEAD_DELETE_FILE,
+            HEAD_DELETE_FOLDER,
+            HEAD_DELETE_LINK,
+            HEAD_MOVE,
+            HEAD_MOVE_FILE,
+            HEAD_MOVE_FOLDER,
+            HEAD_MOVE_LINK,
+            WHAT_LABEL,
+            FROM_LABEL,
+            TO_LABEL,
+            COVERS_SIDE_FROM,
+            COVERS_SIDE_TO,
+        ];
+        for text in long
+            .iter()
+            .copied()
+            .chain(only_once.iter().map(String::as_str))
+        {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            assert!(words.iter().all(|w| w.chars().count() <= 40), "{text}");
+            let rows: Vec<String> =
+                crate::ui::modals::wrap_rows(text, 40, ratatui::style::Style::default())
+                    .into_iter()
+                    .map(|line| line.to_string())
+                    .collect();
+            assert!(rows.iter().all(|r| r.chars().count() <= 40), "{rows:?}");
+            let back: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+            assert_eq!(back, words, "{text}");
         }
     }
 

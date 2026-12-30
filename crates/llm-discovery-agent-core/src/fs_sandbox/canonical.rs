@@ -280,6 +280,7 @@ pub(super) mod probe {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(in super::super) enum Call {
         LstatKind,
+        LstatFacts,
         RealPath,
         OpenDirIdentity,
     }
@@ -322,6 +323,48 @@ pub(super) mod probe {
         } else {
             EntryKind::Other
         })
+    }
+
+    /// What `lstat` says about a name, for `check_remove` and `check_move`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) struct Facts {
+        /// What the name is.
+        pub(in super::super) kind: EntryKind,
+        /// The identity of the object: `(dev, ino)` on unix; on Windows `(0, hash of the real path)`, which two
+        /// case variants of one name share on a case-insensitive volume (best effort, D406).
+        pub(in super::super) id: (u64, u64),
+        /// The number of names of the object; `None` where it is not read (Windows).
+        pub(in super::super) nlink: Option<u64>,
+    }
+
+    /// `lstat` of `path` with identity and link count, without following a final link.
+    pub(in super::super) fn lstat_facts(path: &Path) -> io::Result<Facts> {
+        record(Call::LstatFacts, path);
+        let meta = std::fs::symlink_metadata(path)?;
+        let file_type = meta.file_type();
+        let kind = if file_type.is_symlink() {
+            EntryKind::Symlink
+        } else if file_type.is_dir() {
+            EntryKind::Dir
+        } else if file_type.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        #[cfg(unix)]
+        let (id, nlink) = {
+            use std::os::unix::fs::MetadataExt;
+            ((meta.dev(), meta.ino()), Some(meta.nlink()))
+        };
+        #[cfg(not(unix))]
+        let (id, nlink) = {
+            let mut hasher = std::hash::DefaultHasher::new();
+            std::fs::canonicalize(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+                .hash(&mut hasher);
+            ((0, hasher.finish()), None)
+        };
+        Ok(Facts { kind, id, nlink })
     }
 
     /// The real path of `path`, following links.

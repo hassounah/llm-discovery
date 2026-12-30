@@ -32,6 +32,7 @@ use super::error::{Op, SandboxError, SandboxErrorKind};
 use super::fold;
 use super::lexical;
 use super::permit::Rest;
+use super::unix_change::{self, CommitFail};
 use super::{
     DirEntry, EntryKind, Expect, FileStamp, How, Listing, MAX_COMPONENT_BYTES, MAX_DIR_NAMES,
     MAX_NEW_DIRS, Resolved, SandboxDir, SandboxFile, WriteOptions, WriteOutcome, WriteReport,
@@ -71,7 +72,7 @@ pub(super) enum Fail {
 
 impl Fail {
     /// The error for the model, echoing `input`.
-    fn error(self, op: Op, input: &str) -> SandboxError {
+    pub(super) fn error(self, op: Op, input: &str) -> SandboxError {
         match self {
             Fail::Kind(kind) => SandboxError::input(kind, input),
             Fail::Io(source) => SandboxError::io(op, input, source),
@@ -183,7 +184,7 @@ fn beneath(dir: BorrowedFd<'_>, rel: &str, flags: OFlags) -> Beneath {
 
 /// Reopens the base dir by its path and checks its identity (D141 item 1). A dir that is gone, replaced, or
 /// replaced by a link is `RootChanged`.
-fn pin(base: &CanonicalDir) -> Result<OwnedFd, Fail> {
+pub(super) fn pin(base: &CanonicalDir) -> Result<OwnedFd, Fail> {
     counter::bump("pin");
     let fd = match rustix::fs::open(base.path(), OFlags::RDONLY | DIR, Mode::empty()) {
         Ok(fd) => fd,
@@ -408,7 +409,10 @@ fn open_dir(start: BorrowedFd<'_>, rest: &[String]) -> Result<OwnedFd, Fail> {
 
 /// Opens the parent dir of the write target `rest` below `start`, and returns it with the target's name. A
 /// target at the top of `start` has `start` itself (reopened) as its parent.
-fn open_parent<'r>(start: BorrowedFd<'_>, rest: &'r [String]) -> Result<(OwnedFd, &'r str), Fail> {
+pub(super) fn open_parent<'r>(
+    start: BorrowedFd<'_>,
+    rest: &'r [String],
+) -> Result<(OwnedFd, &'r str), Fail> {
     let Some((name, parents)) = rest.split_last() else {
         return Err(Fail::Kind(SandboxErrorKind::NotRegular));
     };
@@ -473,7 +477,7 @@ impl Drop for RealPathOverride {
 }
 
 /// The real path of `fd`, or what a test set.
-fn real_path_of(fd: &OwnedFd) -> Option<std::path::PathBuf> {
+pub(super) fn real_path_of(fd: &OwnedFd) -> Option<std::path::PathBuf> {
     #[cfg(test)]
     if let Some(forced) = REAL_PATH.with(|slot| slot.borrow().clone()) {
         return forced;
@@ -484,7 +488,7 @@ fn real_path_of(fd: &OwnedFd) -> Option<std::path::PathBuf> {
 /// The post-open real path check (D154): the equality with the base plus `below` first (`Alias`), then the deny
 /// set on the real components (with `tail`, the name of a write target, appended). A real path that cannot be
 /// read passes.
-fn check_real_path(
+pub(super) fn check_real_path(
     fd: &OwnedFd,
     base: &CanonicalDir,
     below: &[String],
@@ -516,7 +520,7 @@ fn check_real_path(
 }
 
 /// The file system check (D142): a kernel or device file system is `SpecialFilesystem`.
-fn check_filesystem(fd: &impl AsFd) -> Result<(), Fail> {
+pub(super) fn check_filesystem(fd: &impl AsFd) -> Result<(), Fail> {
     #[cfg(test)]
     if FORCE_SPECIAL.with(std::cell::Cell::get) {
         return Err(Fail::Kind(SandboxErrorKind::SpecialFilesystem));
@@ -529,7 +533,7 @@ fn check_filesystem(fd: &impl AsFd) -> Result<(), Fail> {
 }
 
 /// What a file looked like at open: `(dev, ino, size, mtime ns, ctime ns)`.
-fn stamp(stat: &rustix::fs::Stat) -> FileStamp {
+pub(super) fn stamp(stat: &rustix::fs::Stat) -> FileStamp {
     let nanos = |secs: i128, nsec: i128| secs * 1_000_000_000 + nsec;
     FileStamp::from_parts([
         i128::from(stat.st_dev),
@@ -649,6 +653,17 @@ pub(super) enum Point {
     BeforeCommit,
     /// In a listing, after the names are read and before the first is stat'ed. The hook gets an empty name.
     AfterNames,
+    /// In `remove`, after the stat and before the stop check and `unlinkat`, so a hook can swap the name or set
+    /// the stop flag. The hook gets the name.
+    BeforeUnlink,
+    /// In `rename`, after the scan and the stop check, right before the commit. The hook gets the source's name.
+    BeforeRename,
+    /// In `rename` of a folder, after the scan walked the subtree, before the identity recheck. The hook gets
+    /// the source's name.
+    AfterScan,
+    /// In the scan, once for every entry it visits (for the rows that act after N entries). The hook gets the
+    /// entry's name.
+    ScanEntry,
 }
 
 #[cfg(test)]
@@ -660,8 +675,11 @@ thread_local! {
     static FORCE_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
     static FORCE_SPECIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_CHOWN_PERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_EUID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static FORCE_DIR_SYNC: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
     static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many folder syncs succeed before `FORCE_DIR_SYNC` starts to fail them.
+    static DIR_SYNCS_OK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FORCE_STAT_ERR: std::cell::RefCell<Option<(Vec<u8>, Errno)>> =
         const { std::cell::RefCell::new(None) };
     static LAST_COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
@@ -714,7 +732,7 @@ impl Drop for RaceHook {
 
 /// Runs the test hook, if there is one.
 #[cfg(test)]
-fn fire(point: Point, name: &str) {
+pub(super) fn fire(point: Point, name: &str) {
     HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {
             hook(point, name);
@@ -754,22 +772,29 @@ impl Drop for ForceCommit {
 }
 
 #[cfg(test)]
-fn forced_commit() -> Option<Commit> {
+pub(super) fn forced_commit() -> Option<Commit> {
     FORCE_COMMIT.with(std::cell::Cell::get)
 }
 
 #[cfg(not(test))]
-fn forced_commit() -> Option<Commit> {
+pub(super) fn forced_commit() -> Option<Commit> {
     None
 }
 
-/// Why a new target could not be committed.
-#[derive(Debug)]
-enum CommitFail {
-    /// The target appeared while the temp file was written.
-    Exists,
-    /// An operating-system error.
-    Errno(Errno),
+/// Records the strategy that a commit is about to try (tests only: `last_commit`).
+#[cfg(test)]
+pub(super) fn record_commit(strategy: Commit) {
+    LAST_COMMIT.with(|slot| slot.set(Some(strategy)));
+}
+
+/// `renameat` with `NOREPLACE` between two dirs (one dir for a write): the platform call, behind one name.
+pub(super) fn rename_noreplace_at(
+    from_dir: BorrowedFd<'_>,
+    from: &str,
+    to_dir: BorrowedFd<'_>,
+    to: &str,
+) -> Result<(), Errno> {
+    sys::rename_noreplace_at(from_dir, from, to_dir, to)
 }
 
 /// Which bound a count of new folders breaks: `MAX_NEW_DIRS` is `TooManyNewDirs`, a grant's `new_dirs` is
@@ -807,7 +832,7 @@ pub(super) fn check_target(
 /// The bounds are checked at each missing level against what was made so far plus what is still missing, so a
 /// folder that appears or vanishes during the walk cannot push the count past either bound. Nothing made is
 /// rolled back (S-L7). Returns the parent, the target's name and the folders made.
-fn create_parent<'r>(
+pub(super) fn create_parent<'r>(
     start: BorrowedFd<'_>,
     rest: &'r [String],
     grant_new_dirs: Option<usize>,
@@ -949,6 +974,39 @@ impl Drop for ForceNameMax {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static NO_ANCESTOR_RULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turns off the ancestor rules of a move on this thread, until it is dropped: the lexical `IntoItself` of the
+/// front half and D408 (`ContainsProtected`) on the canonical and real paths. So the kernel's own `EINVAL` can be
+/// reached (dm10, dm21), and the scan can be shown a folder whose new prefix lies above a protected dir (the
+/// real-walker rows of P1d).
+#[cfg(test)]
+pub(super) struct ForceNoAncestorRule;
+
+#[cfg(test)]
+impl ForceNoAncestorRule {
+    pub(super) fn on() -> Self {
+        NO_ANCESTOR_RULE.with(|flag| flag.set(true));
+        ForceNoAncestorRule
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceNoAncestorRule {
+    fn drop(&mut self) {
+        NO_ANCESTOR_RULE.with(|flag| flag.set(false));
+    }
+}
+
+/// Whether a test turned the ancestor rule off on this thread.
+#[cfg(test)]
+pub(super) fn ancestor_rule_off() -> bool {
+    NO_ANCESTOR_RULE.with(std::cell::Cell::get)
+}
+
 /// `openat` of the temp file, or `ENAMETOOLONG` when a test says the name is over the limit.
 fn open_temp(parent: &OwnedFd, temp: &str, flags: OFlags, mode: Mode) -> Result<OwnedFd, Errno> {
     #[cfg(test)]
@@ -1018,7 +1076,7 @@ fn check_expect(expect: &Expect, target: Option<&rustix::fs::Stat>) -> Result<()
 
 /// `Expect::Unchanged` again, after the data is synced: the held fd and the name must both still have the
 /// stamp. A window of a few syscalls remains; this is documented.
-fn recheck_unchanged(
+pub(super) fn recheck_unchanged(
     parent: &OwnedFd,
     name: &str,
     held: &OwnedFd,
@@ -1032,54 +1090,6 @@ fn recheck_unchanged(
         Ok(stat) if stamp(&stat) == *want => Ok(()),
         Ok(_) | Err(Errno::NOENT) => Err(changed()),
         Err(errno) => Err(errno.into()),
-    }
-}
-
-/// Commits the temp file `temp` as the new target `name` (S-M1, D158): `NOREPLACE`, then link and unlink, then
-/// a look and a rename. A strategy that is not usable here falls to the next; a test can force one.
-fn commit_new(parent: &OwnedFd, temp: &str, name: &str) -> Result<(), CommitFail> {
-    let forced = forced_commit();
-    let mut strategy = forced.unwrap_or(Commit::NoReplace);
-    loop {
-        let may_fall = forced.is_none();
-        #[cfg(test)]
-        LAST_COMMIT.with(|slot| slot.set(Some(strategy)));
-        match strategy {
-            Commit::NoReplace => match sys::rename_noreplace(parent.as_fd(), temp, name) {
-                Ok(()) => return Ok(()),
-                Err(Errno::EXIST) => return Err(CommitFail::Exists),
-                Err(errno) if may_fall && noreplace_unsupported(errno) => {
-                    strategy = Commit::LinkUnlink;
-                }
-                Err(errno) => return Err(CommitFail::Errno(errno)),
-            },
-            Commit::LinkUnlink => {
-                match rustix::fs::linkat(parent, temp, parent, name, AtFlags::empty()) {
-                    Ok(()) => {
-                        // The data is committed. Unlink the temp name, once more if that fails; a name that
-                        // stays is hidden by `is_temp_name` and leaves the target with two links, which a
-                        // later write refuses (documented).
-                        if rustix::fs::unlinkat(parent, temp, AtFlags::empty()).is_err() {
-                            let _ = rustix::fs::unlinkat(parent, temp, AtFlags::empty());
-                        }
-                        return Ok(());
-                    }
-                    Err(Errno::EXIST) => return Err(CommitFail::Exists),
-                    Err(errno) if may_fall && link_unsupported(errno) => {
-                        strategy = Commit::StatRename;
-                    }
-                    Err(errno) => return Err(CommitFail::Errno(errno)),
-                }
-            }
-            Commit::StatRename => {
-                match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => return Err(CommitFail::Exists),
-                    Err(Errno::NOENT) => {}
-                    Err(errno) => return Err(CommitFail::Errno(errno)),
-                }
-                return rustix::fs::renameat(parent, temp, parent, name).map_err(CommitFail::Errno);
-            }
-        }
     }
 }
 
@@ -1168,6 +1178,35 @@ impl Drop for ForceChownPerm {
     }
 }
 
+/// The user that owns what a delete or a move may take: the effective user, or what a test set.
+pub(super) fn owner_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_EUID.with(std::cell::Cell::get) {
+        return forced;
+    }
+    rustix::process::geteuid().as_raw()
+}
+
+/// Makes the delete and the move on this thread see `uid` as the effective user, until it is dropped, so that a
+/// file of the test user is foreign without root (SA-L3).
+#[cfg(test)]
+pub(super) struct ForceEuid;
+
+#[cfg(test)]
+impl ForceEuid {
+    pub(super) fn on(uid: u32) -> Self {
+        FORCE_EUID.with(|slot| slot.set(Some(uid)));
+        ForceEuid
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceEuid {
+    fn drop(&mut self) {
+        FORCE_EUID.with(|slot| slot.set(None));
+    }
+}
+
 /// Fills the temp file, re-checks `Expect`, and commits it. The caller removes the temp file on an error.
 fn fill_and_commit(
     job: &Job<'_>,
@@ -1201,13 +1240,24 @@ fn fill_and_commit(
     if held.is_some() {
         return rustix::fs::renameat(parent, temp, parent, name).map_err(Fail::from);
     }
-    commit_new(parent, temp, name).map_err(|failed| match failed {
+    unix_change::commit_chain(
+        parent.as_fd(),
+        temp,
+        parent.as_fd(),
+        name,
+        unix_change::Route::Write,
+    )
+    .map(|_| ())
+    .map_err(|failed| match failed {
         // No `Created` is ever reported for a file that was replaced (S-M1).
         CommitFail::Exists if matches!(expect, Expect::Absent) => {
             Fail::Kind(SandboxErrorKind::AlreadyExists)
         }
         CommitFail::Exists => Fail::Kind(SandboxErrorKind::Changed),
-        CommitFail::Errno(errno) => Fail::from(errno),
+        CommitFail::Errno(errno) | CommitFail::AtDestination(errno) => Fail::from(errno),
+        // Only the move route builds these.
+        CommitFail::Kind(kind) => Fail::Kind(kind),
+        CommitFail::Io(kind) => Fail::Io(io::Error::from(kind)),
     })
 }
 
@@ -1274,12 +1324,19 @@ fn write_target(
 }
 
 /// `fsync` of a folder; a test can make it fail with a chosen errno (B-H2).
-fn sync_dir(dir: impl AsFd) -> Result<(), Errno> {
+pub(super) fn sync_dir(dir: impl AsFd) -> Result<(), Errno> {
     #[cfg(test)]
     {
         DIR_SYNCS.with(|count| count.set(count.get() + 1));
         if let Some(errno) = FORCE_DIR_SYNC.with(std::cell::Cell::get) {
-            return Err(errno);
+            let spared = DIR_SYNCS_OK.with(|ok| {
+                let left = ok.get();
+                ok.set(left.saturating_sub(1));
+                left > 0
+            });
+            if !spared {
+                return Err(errno);
+            }
         }
     }
     rustix::fs::fsync(dir)
@@ -1311,6 +1368,12 @@ pub(super) struct ForceDirSync;
 #[cfg(test)]
 impl ForceDirSync {
     pub(super) fn on(errno: Errno) -> Self {
+        Self::after(0, errno)
+    }
+
+    /// The first `ok` folder syncs succeed and every later one fails with `errno` (dm36: the second alone).
+    pub(super) fn after(ok: usize, errno: Errno) -> Self {
+        DIR_SYNCS_OK.with(|slot| slot.set(ok));
         FORCE_DIR_SYNC.with(|slot| slot.set(Some(errno)));
         ForceDirSync
     }
@@ -1402,7 +1465,7 @@ pub(super) fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::
 }
 
 /// The `lstat` of one listed name; a test can make it fail for a chosen name (B-M6).
-fn stat_name(dir: BorrowedFd<'_>, name: &[u8]) -> Result<rustix::fs::Stat, Errno> {
+pub(super) fn stat_name(dir: BorrowedFd<'_>, name: &[u8]) -> Result<rustix::fs::Stat, Errno> {
     #[cfg(test)]
     if let Some((victim, errno)) = FORCE_STAT_ERR.with(|slot| slot.borrow().clone())
         && victim == name
@@ -1565,9 +1628,10 @@ mod other {
         Ok(false)
     }
 
-    pub(super) fn rename_noreplace(
-        _dir: BorrowedFd<'_>,
+    pub(super) fn rename_noreplace_at(
+        _from_dir: BorrowedFd<'_>,
         _from: &str,
+        _to_dir: BorrowedFd<'_>,
         _to: &str,
     ) -> Result<(), Errno> {
         Err(Errno::NOSYS)

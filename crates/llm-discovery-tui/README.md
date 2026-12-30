@@ -155,12 +155,13 @@ llm-discovery-tui --allow-dir .
 
 Then press Enter on a model.
 
-- **Folders.** `--allow-dir PATH` lets the tools read and write PATH, `--allow-dir-read-only PATH` only read it
+- **Folders.** `--allow-dir PATH` lets the tools read PATH and change, move and delete files in it,
+  `--allow-dir-read-only PATH` only read it
   (both repeatable; your shell expands `~`). A folder that is missing, is a file, or cannot be allowed whole
   (your home folder, `/`, a system or temp folder) stops the start with exit code 2, so `--allow-dir ~` is
   refused. `/dirs` (or Alt-W) in the chat lists the folders and edits them. `--no-tools` offers no tools at all.
 - **Approvals.** A read or write outside the folders you allowed asks first; inside a folder allowed with
-  `--allow-dir` the tools read and write without asking. A write into a folder allowed with
+  `--allow-dir` the tools read, change, move and delete files without asking. A write into a folder allowed with
   `--allow-dir-read-only` asks first, like one outside the folders. The prompt keys are
   `o` or Enter (this call only), `t` (this turn), `s` (this session), `a` then `y` (always), `n` or Esc (deny)
   and `x` (deny and stop). The approve keys count only after one second with no key pressed (every key
@@ -169,6 +170,22 @@ Then press Enter on a model.
   Esc row of the key table below is for when no prompt is open); `x` denies and stops.
   A turn asks at most 10 times; more are denied and the model is told. The chat needs a window of at least
   80x24; on a smaller screen an open prompt can only be denied.
+- **What the model can do to your files.** In a folder allowed with read+write the model can change, move and
+  delete files without asking. There is no trash: a delete is final, so allow read+write only for folders you
+  could restore (version control helps).
+
+  | Action | In a read+write folder | Outside the folders, or in a read-only folder |
+  |---|---|---|
+  | read, list, search | no ask | asks outside the folders; a read-only folder allows reads |
+  | write, edit | no ask | asks; this call, this turn, this session or always |
+  | delete | no ask, no trash | asks, unless a "this turn", "this session" or "always" answer to a write or edit covers the folder; this call only |
+  | move or rename | no ask | asks for each side that is not in a read+write folder; this call, or this turn for a file that replaces nothing |
+
+  A delete or move is asked outside a read+write folder, unless an earlier "this turn", "this session" or "always"
+  answer to a write or edit covers the folder; it is never asked inside a read+write folder unless ask-writes is
+  on. A move that replaces a file and a move of a folder are asked one at a time. A "this turn" answer
+  to a move lets the model change and replace files in the covered folders for the rest of the turn, but never
+  delete them. Neither a delete nor a move is offered "this session" or "always".
 - **Always.** An "always" answer is saved as a folder in `allowed-dirs.json`, in the `llm-discovery` folder of
   your config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS,
   `%APPDATA%` on Windows). A saved folder covers the whole folder and what is under it, which is more than the
@@ -226,7 +243,7 @@ send Alt as Meta/Esc (macOS: enable "Use Option as Meta key" or "Esc+"); otherwi
 |---|---|
 | ↑/↓ k/j | Select a folder |
 | d | Remove the selected folder (staged until s) |
-| m | Switch the selected folder between read and read+write (staged until s) |
+| m | Switch the selected folder between read and read+write, where the model can change, move and delete files without asking (staged until s) |
 | s | Apply the staged changes (a second s confirms what else would be removed) |
 | y, n | Answer the question that is open |
 | Esc | Close (asks first when changes are staged) |

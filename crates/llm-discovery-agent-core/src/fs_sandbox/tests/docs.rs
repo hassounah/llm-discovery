@@ -4,9 +4,10 @@
 use std::io;
 
 use super::super::error::{Op, SandboxError, SandboxErrorKind as K};
+use super::super::message::{NAMEDFORK_RULE, TEMP_NAME_RULE};
 use super::super::syntax::{Flavor, parse};
 use super::super::{Access, Sandbox, WriteOptions};
-use super::message::{ALL, after_input, sample};
+use super::message::{ALL, after_input, is_unrefused, sample};
 
 const PAGE: &str = include_str!("../../../docs/fs-sandbox.md");
 
@@ -25,11 +26,7 @@ fn has_own_check(kind: K) -> bool {
 /// have no `refused, `: the whole text after the input is the row.
 fn reason(error: &SandboxError, input: &str) -> String {
     let text = after_input(error, input);
-    let unrefused = matches!(
-        error.kind(),
-        K::NotFound | K::Changed | K::AlreadyExists | K::RootChanged
-    );
-    if unrefused {
+    if is_unrefused(error.kind()) {
         assert!(!text.starts_with("refused"), "{text:?}");
         return text;
     }
@@ -74,6 +71,8 @@ fn the_io_text_matches_its_row_for_every_op() {
         (Op::List, "list"),
         (Op::Write, "write"),
         (Op::CreateFolder, "create folder"),
+        (Op::Delete, "delete"),
+        (Op::Move, "move"),
     ] {
         let error = SandboxError::io(op, INPUT, io::Error::from(io::ErrorKind::PermissionDenied));
         let text = after_input(&error, INPUT);
@@ -191,6 +190,44 @@ fn the_is_refusal_list_matches_the_code() {
     assert_eq!(listed, operational);
 }
 
+/// The texts that a delete or a move words differently are on the page, with the op they are for.
+#[test]
+fn the_delete_and_move_texts_are_on_the_page() {
+    let input = "src/notes.txt";
+    let arms = [
+        (K::Denied(super::super::error::DenyKind::AutoRun), None),
+        (K::NotOwned, None),
+        (K::NotRegular, None),
+        (K::Changed, Some(Op::Move)),
+    ];
+    for op in [Op::Delete, Op::Move] {
+        for (kind, only) in arms {
+            if only.is_some_and(|only| only != op) {
+                continue;
+            }
+            let text = reason(&SandboxError::input(kind, input).with_op(op), input);
+            assert!(
+                PAGE.contains(&format!("`{text}`")),
+                "no row for {kind:?} under {op:?}: {text}"
+            );
+        }
+        for rule in [TEMP_NAME_RULE, NAMEDFORK_RULE] {
+            let error = SandboxError::rule(K::ReservedName, input, rule).with_op(op);
+            let text = reason(&error, input);
+            assert!(
+                PAGE.contains(&format!("`{text}`")),
+                "no row for {rule} under {op:?}: {text}"
+            );
+        }
+    }
+}
+
+/// The side prefix of a move is on the page.
+#[test]
+fn the_move_side_prefix_is_on_the_page() {
+    assert!(PAGE.contains("`from \"<input>\": `") && PAGE.contains("`to \"<input>\": `"));
+}
+
 /// The `compile_fail` example that lists every kind must list exactly the kinds that exist, or it would fail to
 /// compile for the wrong reason.
 #[test]
@@ -225,8 +262,8 @@ fn the_page_keeps_its_limits_and_handoff_notes() {
         "An overwrite is checked against `Expect` just before a plain rename",
         "A write path may not name a temp-style file or folder",
         "Windows has no fd-relative open and is best-effort",
-        "`AlreadyExists` and `RootChanged` (the model can act on the text)",
-        "Four kinds are not refusals",
+        "`RootChanged`, `NotEmpty`, `NotReplaced` and `Stopped` (the model can act on the text)",
+        "Seven kinds say what happened and have no `refused,`",
         "retryable only when it depends on state that can change between calls",
         "# Setup errors",
         "never holds a path of the app, not even in `Debug`",

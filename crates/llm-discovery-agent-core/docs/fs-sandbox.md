@@ -85,7 +85,7 @@ The model reads *folder*; the API says *dir*.
 | covering dir | [`Checked::dir`]: the canonical nearest existing directory of the target |
 | canonical form | the real path, with links resolved, as UTF-8, with its identity taken from an open fd |
 | denied | hit by the fixed hard-deny set ([`SandboxErrorKind::Denied`]); never askable |
-| refused | the verb of a refusal in model-facing messages; an operational error (`NotFound`, `Changed`, `AlreadyExists`, `RootChanged`, `Io`) says what happened instead |
+| refused | the verb of a refusal in model-facing messages; an operational error (`NotFound`, `Changed`, `AlreadyExists`, `RootChanged`, `NotEmpty`, `Stopped`, `Io`) says what happened instead |
 | outside | in no entry ([`Standing::Outside`]); askable |
 
 Every link on this page is resolved when the docs are built, so a link that points nowhere fails the build.
@@ -114,6 +114,11 @@ What each call says about a path, and what a caller usually does with it.
 | `write_file` | `ReadWrite` | write tools |
 | `open_file`, then `write_file` | `ReadWrite` | an edit: it needs the strongest access of its two halves |
 | `with_grant` | | in the tool, before any of the above, when the app holds a grant for this call |
+| [`Sandbox::check_remove`] | `ReadWrite` | in the policy, for a delete: decides, asks no one, never follows the final name |
+| [`Sandbox::check_move`] | `ReadWrite` on both sides | in the policy, for a move: two paths, and the error text names the side |
+| [`Sandbox::remove`] | `ReadWrite` | in the tool, to delete a file, a link (the link only) or an empty folder |
+| [`Sandbox::rename`] | `ReadWrite` on both sides | in the tool, to move or rename a file, a link or a folder; never replaces a name it did not see |
+| [`Sandbox::with_guarded`] | | in the policy, before `check_move` and `check_remove`: folders that a live grant covers, which a move or delete may not take apart |
 
 The `check with` column is the `need` to pass to [`Sandbox::check`]. Check with the access the whole call needs, so
 the person is asked once and the answer covers both halves of an edit. `read_capped` moves the position of the
@@ -133,8 +138,10 @@ hold.
 
 Every refusal reads `<input>: refused, <reason>. <next step>.` where `<input>` is the model's own text, escaped
 and capped, or `the path` when the input is not safe to echo. The table gives the reason and next step, the text
-after `<input>: refused, `. Four kinds are not refusals and have no `refused,`: `NotFound`, `Changed`,
-`AlreadyExists` and `RootChanged` read `<input>: <text>`, because they say what happened on disk. Show every text to the model
+after `<input>: refused, `. Seven kinds say what happened and have no `refused,`: `NotFound`, `Changed`,
+`AlreadyExists`, `RootChanged`, `NotEmpty`, `ReplacedByOther` and `Stopped` read `<input>: <text>`. For a move, the echoed input has
+its side in front of it: `from "<input>": ` for the source and `to "<input>": ` for the destination, built from
+the model's own text only. Show every text to the model
 unchanged: it never holds an allowed folder, the home dir, a protected dir or a canonical path.
 Match on [`SandboxErrorKind`] to decide, never on the text.
 
@@ -172,20 +179,42 @@ Match on [`SandboxErrorKind`] to decide, never on the text.
 | `NotOwned` | `the file belongs to another user and is not replaced. Write under a new name or tell the user.` |
 | `MultipleLinks` | `the file has several hard links and is not replaced. Write under a new name or tell the user.` |
 | `TooManyNewDirs` | `it needs more than 8 new folders. Create a shallower path.` |
-| `AlreadyExists` | `it already exists. Read it, then replace it or choose another name.` |
+| `AlreadyExists` | `it already exists. Read it, then replace it or choose another name.` For a move: `it already exists, and a move does not replace it unless overwrite is true (files only).` |
 | `Changed` | `it changed since you read it. Read it again, then redo the edit.` |
 | `TooLarge` | `the content is over the write limit. Write a smaller file, or tell the user.` |
 | `NonUtf8` | `a folder name is not valid UTF-8 and cannot be used. Tell the user the path; it cannot be opened by this tool.` |
+| `NotEmpty` | `the folder is not empty, and only empty folders are deleted. List it with list_files. If it holds only a few entries, delete them one by one, then the folder; otherwise tell the user, who can delete it faster.` |
+| `Stopped` | `stopped before anything changed, because the call was cancelled or timed out.` |
+| `NotReplaced` | `it is a folder or a symbolic link, and overwrite replaces only a file. Choose another destination.` |
+| `ReplacedByOther` | `the old file here was replaced, but by something other than the checked file from "the source". The old file cannot be restored. Check both names with list_files and tell the user.` |
+| `SamePath` | `it is the same as the source. Give a different destination.` |
+| `IntoItself` | `a folder cannot be moved into itself. Choose a destination outside it.` |
+| `CrossDevice` | `the source and the destination are on different file systems, and a move cannot cross them. For a small text file, read it, write it under the new name, check it, then delete the old one. Otherwise tell the user.` |
+| `ContainsProtected` | `it is or holds an allowed folder, the working folder, your home folder or this app's own settings, which are never moved or deleted. Tell the user what you need.` |
+| `HoldsDenied(_)` | `the folder holds secret, build, start-up or app settings files whose protection the move would change. Tell the user; they can move it.` |
+| `TreeTooLarge` | `the folder holds more than 10000 entries in its top levels to check before a move. Move smaller folders, or tell the user.` |
 | `Internal` | `the sandbox was not built correctly (an internal check failed). Tell the user.` |
 | `Io` | `could not <op> it (<kind>). Tell the user if it keeps happening.` |
 
-`<op>` is `read`, `open`, `list`, `write` or `create folder`, and `<kind>` is the `std::io::ErrorKind` text, for
-example `permission denied`. The operating system's own message is dropped from `Display`.
+A delete or a move words some kinds differently. Their texts are:
+
+| Kind, for a delete or a move | Text |
+|---|---|
+| `Denied(AutoRun)` | `deleting or moving build, hook or start-up files is not allowed (reading is fine). Tell the user; they can do it.` |
+| `NotOwned` | `it belongs to another user and is not deleted or moved. Tell the user.` |
+| `NotRegular` | `it is a pipe, socket or device, which is not deleted or moved. Tell the user.` |
+| `ReservedName`, a temporary name | `a temporary file name (".<name>.<16 hex digits>.tmp") belongs to this app and is not deleted or moved. Use another name.` |
+| `ReservedName`, a resource fork | `"..namedfork" names a macOS resource fork, which is not deleted or moved. Use the file's own path.` |
+| `Changed`, for a move only | `it changed while it was being moved. Check it and try again.` |
+
+`<op>` is `read`, `open`, `list`, `write`, `create folder`, `delete` or `move`, and `<kind>` is the
+`std::io::ErrorKind` text, for example `permission denied`. The operating system's own message is dropped from
+`Display`.
 [`SandboxError::class`] says what to do with an error: [`ErrorClass::Retryable`] for the kinds `NotFound`, `Io`,
-`Changed`, `AlreadyExists` and `RootChanged` (the model can act on the text), and [`ErrorClass::Bug`] for
-`Internal`. Every other kind, including kinds added later, is an [`ErrorClass::Refusal`], so a caller that treats
-a refusal as final stays safe. [`SandboxError::is_refusal`] is true exactly for those, and is false for the six
-kinds above.
+`Changed`, `AlreadyExists`, `RootChanged`, `NotEmpty`, `NotReplaced` and `Stopped` (the model can act on the text),
+and [`ErrorClass::Bug`] for `Internal`. Every other kind, including kinds added later, is an
+[`ErrorClass::Refusal`], so a caller that treats a refusal as final stays safe. [`SandboxError::is_refusal`] is
+true exactly for those, and is false for the nine kinds above.
 
 The rule is that an error is retryable only when it depends on state that can change between calls. When the same
 call can never succeed unchanged, even if a different request would, it is a refusal and its text keeps
@@ -273,6 +302,10 @@ A new file is committed with a rename that cannot replace a file it did not see.
   opened, then its real path is compared with what was asked. A window remains between the check and the open,
   and the final rename resolves its paths again: a junction swapped in after the check can send the committed
   file outside the entry. That needs a second, hostile local process; the model has no tool that makes links.
+  For a delete and a move the same holds (see Delete and move): `remove_file`, `remove_dir`, `hard_link` and
+  `rename` resolve their paths again, so a junction swapped into a parent after the check can redirect the
+  operation outside the entry; a file that appears at the destination between the look and `rename` is replaced;
+  and the scan of a folder move and the rename are not atomic. Each needs a hostile local process.
 - **Windows has no system-folder rule.** The fixed `SystemDir` deny covers the kernel and device folders of Linux
   and macOS (`/proc`, `/sys`, `/dev`, `/net` and the like). On Windows only the device names are refused (by
   shape), so `C:\Windows` is as open as any other folder that an entry covers. Do not make it an entry, and
@@ -284,6 +317,78 @@ A new file is committed with a rename that cannot replace a file it did not see.
   NTFS mount on Linux or macOS can answer to them.
 - **The deny set is a second line, not a guarantee.** The `build.rs` and `Makefile` rules cannot stop
   `Cargo.toml` pointing `build = "x.rs"` at any file. Do not run what the model wrote without a person looking.
+
+# Delete and move
+
+[`Sandbox::remove`] and [`Sandbox::rename`] change the names in a folder, not the content of a file. Both take
+the options struct that carries the stop flag ([`RemoveOptions::with_stop`], [`RenameOptions::with_stop`]); the
+flag is read once more right before the commit, and a call without one cannot be cancelled.
+
+- **What goes.** A delete takes a file, a link (the link only, never what it points to) or an empty folder; a
+  folder with anything in it is `NotEmpty`, decided by the kernel when the call runs. There is no trash.
+- **Names, not paths.** Both resolve the parent of each name the way [`Sandbox::check`] does and act on that parent,
+  so the final name is never followed. On unix the work uses `unlinkat` and `renameat` on pinned parents. A
+  swapped link is deleted or moved as the link it is, and the target is untouched.
+- **A move never replaces what it did not see.** The destination must be missing, committed with a rename that
+  cannot replace (`renameat2` with `RENAME_NOREPLACE`, `renamex_np` with `RENAME_EXCL`). With
+  [`RenameOptions::with_overwrite`] a **file** may replace a file that was checked just before (a link, a folder or
+  a file with several hard links is never replaced). A folder or a link is always moved without replacing. On a
+  volume without a no-replace rename, a look and then a plain rename is used, and a name created in that gap is
+  replaced.
+- **Hard links.** One name of a file with several is deleted or moved; the other names keep the content, and the
+  report carries the link count (`None` on Windows, where it is not read).
+- **Folders.** A folder move is refused when it would hold itself (`IntoItself`), cross a device (`CrossDevice`),
+  or contain an entry, the working folder, home or a guarded folder (`ContainsProtected`). Its subtree is walked
+  to a depth that is worked out per move (at least the longest multi-component deny rule, and deeper where a
+  protected folder is deeper) and the deny verdicts of every path are compared before and after the move. A move
+  that would remove a secret's protecting parent (`~/.config` to `~/cfg`) or plant an auto-run or protected path
+  (`x` to `~/.config`) is `HoldsDenied`. A whole repository still moves, because its hooks are denied under both
+  names. The walk reads at most [`MAX_MOVE_TREE_ENTRIES`] (10,000) entries, or what
+  [`RenameOptions::with_max_tree_entries`] sets (`TreeTooLarge`), refuses another mount or a
+  name that is not UTF-8 inside the depth, and never follows a link. Below the depth, mounts and names are not
+  looked at, because they cannot change a verdict.
+- **When a rename can change the inode.** On file systems where a rename can change the inode (overlayfs without
+  xino, some FUSE file systems, FAT), a move can fail with `Changed` and is put back. Nothing is lost.
+- **A swap after the commit.** On the unix route that replaces a file, a swap or an identity miss found after the
+  commit is reported truthfully, and the old file is not restored.
+- **Case-only renames** (`a.txt` to `A.txt`) use a plain rename on a case-insensitive volume.
+- **Granted folders are guarded.** [`Sandbox::with_guarded`] adds folders that a standing grant covers: moving or
+  deleting one, or a folder above it, is `ContainsProtected`, so two moves cannot re-point a grant at new content.
+
+**Windows is best-effort.** A file is moved by hard link and then remove, with a check that the new name is the
+file that was seen; where the volume has no hard links, by a look and a rename. Any reparse point that is not a link
+or a junction (a cloud placeholder, a deduplicated file) is refused as `ReparsePoint`, also when it sits inside a
+folder that is moved. A file with the READONLY attribute is neither deleted nor replaced. When the old name of a
+moved file cannot be removed (a file open in an editor), the file has both names, the report says so, and a later
+write through either name changes both. Three windows remain, and each needs a second, hostile local process:
+
+- `remove_file`, `remove_dir`, `hard_link` and `rename` resolve their paths again, so a junction swapped into a
+  parent after the check can redirect the operation outside the entry;
+- a file that appears at the destination between the look and the rename is replaced;
+- the scan of a folder and the rename are not atomic.
+
+**What the sandbox does not close** for these two calls:
+
+- A local process can replace the final name between the look and the commit. The object is still a name in the
+  same pinned parent inside the entry, and the overwrite check narrows that case to a few system calls. The kind
+  that a person approved is not checked again for a "once" answer, so after such a swap a deleted link may have
+  become a deleted file.
+- The scan and the rename are not atomic. The model cannot add a file in between, because its calls do not run
+  together, and a call that timed out or was cancelled stops at its next check and never commits after it. A caller
+  without a stop flag does not get this.
+- Volumes without a no-replace rename (folders and links) can replace a destination created in the gap. A folder move there can also replace an empty destination folder.
+- Deleting one name of a hard-linked file leaves the content under the other names.
+- There is no trash: a delete is final, and version control is the user's recovery.
+- A broad write grant covers deletes and moves in its folder, and inside a read+write entry they are never asked.
+  A move's "this turn" answer never covers a delete.
+- A grant for a folder that has moved dangles by path until it expires; it never covers the new place.
+- Folders made by `create_dirs` stay after a later failure, `CrossDevice` included.
+- A relative link that is moved resolves differently for other programs. The sandbox never follows it, and the
+  model cannot make one.
+- On a case-insensitive Linux volume an entry still matches by exact name. The deny rules and the folder checks
+  fold case, so the gap fails closed for guarded paths.
+- The check of the real path after the open is skipped where `/proc` is not mounted (and on other unix). The walk
+  still holds the path inside the entry, and the checks by name have run.
 
 # Threat model
 
@@ -300,6 +405,11 @@ sandbox is not a boundary against a hostile local process.
 | a changed file between read and write | `Expect::Unchanged` with the stamp of the read |
 | a fifo, socket, device or special file system | `NotRegular`, `SpecialFilesystem` |
 | an automount reached through `/net`, `/misc`, `/afs`, `/Network` | the fixed roots are denied by name |
+| a delete or move of a protected folder or of a folder above one, or of an entry, the working folder or home | `ContainsProtected`, with case folded; an empty rest is the same |
+| a move that strips a secret's protecting parent, or plants an auto-run or protected path | the deny verdicts of the moved tree are compared before and after: `HoldsDenied` |
+| a final name swapped for a link before the delete or move | the final name is never followed: the link itself goes, and the target is untouched |
+| a move that replaces what it did not see | the destination must be missing (a rename that cannot replace); an overwrite is restamped and only replaces a file |
+| a call that commits after its timeout or cancel | the stop flag is read in the scan and right before the commit |
 
 What the sandbox does not close:
 
@@ -582,6 +692,8 @@ match kind {
     | K::NotADirectory | K::NotFound | K::NotRegular | K::SpecialFilesystem | K::RootChanged
     | K::MountBoundary | K::NotOwned | K::MultipleLinks | K::TooManyNewDirs | K::AlreadyExists
     | K::Changed | K::TooLarge | K::NonUtf8
+    | K::NotEmpty | K::NotReplaced | K::ReplacedByOther | K::SamePath | K::IntoItself | K::CrossDevice | K::ContainsProtected
+    | K::HoldsDenied(_) | K::TreeTooLarge | K::Stopped
     | K::Internal | K::Io => {}
 }
 # }

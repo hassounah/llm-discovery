@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 284
 expression: "render_with_styles(app, &colour(), w, h)"
 ---
 {Cyan+bold|llm-discovery}  {DarkGray|done}
@@ -26,17 +27,17 @@ expression: "render_with_styles(app, &colour(), w, h)"
 │                            ││                                                                                        │
 │                            ││                                                                                        │
 │                            ││                                                                                        │
-│                            ││                                                                                        │
 │                            ││┌{Cyan+bold|Approval needed · write_file}──────────────────────────────────────────────────────────┐│
-└────────────────────────────┘││{Cyan+bold|The model wants to change your files}                                                  ││
-┌Targets─────────────────────┐││path:   /home/u/src/app/notes.md                                                      ││
-│(local)                     │││covers: /home/u/src/app and everything below it                                       ││
-│                            │││{DarkGray|arguments (from the model):}                                                           ││
-└────────────────────────────┘││  path: notes.md                                                                      ││
-┌Mode────────────────────────┐││  mode: overwrite                                                                     ││
-│Preset: Standard            │││  content: # Notes                                                                    ││
-│  [ ] Hints                 │││    - item one                                                                        ││
-│  [ ] HostAlive             │││    - item two                                                                        ││
+│                            │││{Cyan+bold|The model wants to change your files}                                                  ││
+└────────────────────────────┘││path:   /home/u/src/app/notes.md                                                      ││
+┌Targets─────────────────────┐││covers: /home/u/src/app and everything below it                                       ││
+│(local)                     │││{DarkGray|arguments (from the model):}                                                           ││
+│                            │││  path: notes.md                                                                      ││
+└────────────────────────────┘││  mode: overwrite                                                                     ││
+┌Mode────────────────────────┐││  content: # Notes                                                                    ││
+│Preset: Standard            │││    - item one                                                                        ││
+│  [ ] Hints                 │││    - item two                                                                        ││
+│  [ ] HostAlive             │││{Yellow+bold|Turn, session and always also let it delete files here.}                               ││
 │  [x] PortSweep             │││[o/Enter] This call  [t] Rest of this turn  [s] This session  [a] Always (saved)      ││
 │  [x] Identify              │││[n/Esc] Deny  [x] Deny and stop  [v] Details                                          ││
 │  [x] Enrich                ││└──────────────────────────────────────────────────────────────────────────────────────┘│

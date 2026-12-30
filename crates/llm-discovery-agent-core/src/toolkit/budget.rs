@@ -372,4 +372,28 @@ mod tests {
         let with_skills = toolkit_costs(&base, &[kit], &config, Some(4096), Some("load_skill"));
         assert!(with_skills[0].room < known[0].room);
     }
+
+    /// BP-M4: `room` is one shared figure. It is not reduced by the toolkits before it, so a caller that preloads
+    /// several toolkits compares the sum of their `tokens` with it (the TUI does, D433).
+    #[test]
+    fn the_room_is_the_same_figure_for_every_toolkit() {
+        let git = Toolkit::<()>::named("git", "Read the repository")
+            .unwrap()
+            .tool(tool("log", "Show the log"));
+        let docs = Toolkit::<()>::named("docs", "Read the docs")
+            .unwrap()
+            .tool(tool("open", "Open a page"))
+            .tool(tool("find", "Find a page"));
+        let costs = toolkit_costs(
+            &ToolSet::<()>::new(),
+            &[git, docs],
+            &ToolkitConfig::default(),
+            Some(4096),
+            None,
+        );
+        assert_eq!(costs.len(), 2);
+        assert!(costs[0].room.is_some());
+        assert_eq!(costs[0].room, costs[1].room);
+        assert_ne!(costs[0].tokens, costs[1].tokens);
+    }
 }

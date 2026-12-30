@@ -241,7 +241,7 @@ call, and a cached "yes" for one set of arguments is not a "yes" for the next.
 | `context` | yes | `StagedContext`: fits the conversation to the model's window, with summaries and token counting |
 | `file-store` | yes | `FileStore`: durable sessions in a directory (unix hardening, see Security) |
 | `fs-sandbox` | no | `llm_discovery_agent::fs_sandbox`: checks a model's file path against allowed folders and a fixed deny set, then reads, lists or writes through held file descriptors, refusing links |
-| `fs-tools` | no | `llm_discovery_agent::fs_tools`: the `fs` toolkit (`list_files`, `find_files`, `search_text`, `read_file`, `write_file`, `edit_file`) and `AgentBuilder::fs_tools`, with approvals for paths outside the allowed folders. Implies `fs-sandbox` |
+| `fs-tools` | no | `llm_discovery_agent::fs_tools`: the `fs` toolkit (`list_files`, `find_files`, `search_text`, `read_file`, `write_file`, `edit_file`) and `AgentBuilder::fs_tools`, with approvals for paths outside the allowed folders; `FsAccess::with_delete_and_move(true)` adds the `fs_manage` toolkit (`delete_file`, `move_file`). Implies `fs-sandbox` |
 | `blocking` | no | `llm_discovery_agent::blocking`: an iterator of events instead of an async stream |
 | `schemars` | no | typed tools: `ToolSet::typed` and `TypedTool` derive the argument schema from a struct. Switch it on in `Cargo.toml` with `features = ["schemars"]`; `llm_discovery_agent::schemars` is the same crate, for `#[derive(JsonSchema)]` |
 

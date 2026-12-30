@@ -1,11 +1,18 @@
 //! Unit tests of `fs_sandbox`. Each area has its own file; this one declares them and holds the tests of the
 //! skeleton types of `mod.rs` (step 1).
 
+mod change;
 mod deny;
 mod docs;
 mod lexical;
+mod manage_portable;
+#[cfg(unix)]
+mod manage_unix;
 mod message;
 mod portable;
+mod scan;
+#[cfg(unix)]
+mod scan_unix;
 mod shape;
 mod syntax;
 #[cfg(unix)]
@@ -190,6 +197,8 @@ fn skeleton() -> (tempfile::TempDir, Sandbox) {
         protected: Arc::from(Vec::new()),
         protected_set: Arc::default(),
         home: None,
+        guarded: Arc::from(Vec::new()),
+        guarded_forms: Arc::from(Vec::new()),
     };
     (
         dir,
@@ -236,7 +245,59 @@ fn checked(sandbox: &Sandbox, always_eligible: bool) -> Checked {
         lexical: vec!["x".to_owned(), "new".to_owned(), "f.md".to_owned()],
         canonical_rest: vec!["new".to_owned(), "f.md".to_owned()],
         owner: sandbox.inner.id,
+        target_kind: None,
+        op: super::grant::GrantOp::Access,
     }
+}
+
+#[test]
+fn the_new_option_builders_set_their_fields() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let options = RenameOptions::new()
+        .with_overwrite(true)
+        .with_create_dirs(true)
+        .with_max_tree_entries(3)
+        .with_stop(Arc::clone(&stop));
+    assert!(options.overwrite && options.create_dirs);
+    assert_eq!(options.max_tree_entries, Some(3));
+    assert!(options.stop.is_some());
+    let plain = RenameOptions::new();
+    assert!(!plain.overwrite && !plain.create_dirs);
+    assert!(plain.max_tree_entries.is_none() && plain.stop.is_none());
+    assert!(
+        RemoveOptions::new()
+            .with_stop(stop)
+            .stop
+            .is_some_and(|flag| !flag.load(Ordering::Relaxed))
+    );
+    assert!(RemoveOptions::new().stop.is_none());
+}
+
+#[test]
+fn checked_move_holds_both_halves_and_the_case_flag() {
+    let (_guard, sandbox) = skeleton();
+    let moved = CheckedMove::new(checked(&sandbox, true), checked(&sandbox, false), true);
+    assert!(moved.source().always_eligible());
+    assert!(!moved.destination().always_eligible());
+    assert!(moved.case_only());
+    assert_eq!(moved.source().target_kind(), None);
+}
+
+#[test]
+fn with_guarded_adds_dirs_once_and_keeps_the_id() {
+    let (_guard, sandbox) = skeleton();
+    let other = tempfile::tempdir().unwrap();
+    let dir = CanonicalDir::new(other.path()).unwrap();
+    let guarded = sandbox.clone().with_guarded([dir.clone(), dir.clone()]);
+    assert_eq!(guarded.inner.guarded.len(), 1);
+    assert_eq!(guarded.inner.id, sandbox.inner.id);
+    assert_eq!(guarded.with_guarded([dir]).inner.guarded.len(), 1);
+    assert!(sandbox.inner.guarded.is_empty());
+}
+
+#[test]
+fn the_move_cap_is_ten_thousand() {
+    assert_eq!(MAX_MOVE_TREE_ENTRIES, 10_000);
 }
 
 #[test]

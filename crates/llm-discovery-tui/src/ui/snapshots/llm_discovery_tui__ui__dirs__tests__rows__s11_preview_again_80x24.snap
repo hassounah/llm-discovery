@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/ui/dirs.rs
+assertion_line: 480
 expression: "screen(&view, 80, 24)"
 ---
 ┌Allowed folders───────────────────────────────────────────────────────────────┐
@@ -12,14 +13,14 @@ expression: "screen(&view, 80, 24)"
 │[missing] the folder is not on disk now                                       │
 │[changed since saved] not the folder that was approved (moved, replaced or    │
 │refused), so it is not used                                                   │
+│read+write: the model can change, move and delete files here without asking.  │
+│Deletes skip the trash.                                                       │
 │                                                                              │
 │also removed: this session's write approval for /home/u/src (it covered       │
 │/home/u/src/app)                                                              │
 │Applying stops a running reply. Other chats' session grants for these folders │
 │are removed too.                                                              │
 │s again to apply, Esc to go back                                              │
-│                                                                              │
-│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │

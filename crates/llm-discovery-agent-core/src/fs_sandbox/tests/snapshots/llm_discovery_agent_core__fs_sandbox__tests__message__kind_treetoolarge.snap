@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+src/notes.txt: refused, the folder holds more than 10000 entries in its top levels to check before a move. Move smaller folders, or tell the user.

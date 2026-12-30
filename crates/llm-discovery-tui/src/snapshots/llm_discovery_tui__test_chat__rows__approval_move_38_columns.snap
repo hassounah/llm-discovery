@@ -1,0 +1,23 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 2046
+expression: "rows.join(\"\\n\")"
+---
+The model wants to move a file
+what:   move a file outside the
+        allowed folders
+from:   /srv/out/a.txt
+to:     /home/u/proj/a.txt
+covers: /srv/out and everything below
+        it (from)
+covers: /home/u/proj and everything
+        below it (to)
+arguments (from the model):
+  from: /srv/out/a.txt
+  to: /home/u/proj/a.txt
+Rest of this turn also lets it change
+and replace files in the covered
+folders, but not delete them.
+[o/Enter] This call
+[t] Rest of this turn  [n/Esc] Deny
+[x] Deny and stop  [v] Details

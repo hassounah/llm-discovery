@@ -141,7 +141,7 @@ pub(super) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<us
 
 /// Whether a committed write is durable on Windows: the temp file's `sync_all` succeeded before the rename (a
 /// failure there is an error and nothing is committed), and there is no parent sync to confirm (B-H2).
-const WINDOWS_DURABLE: bool = true;
+pub(super) const WINDOWS_DURABLE: bool = true;
 
 /// The kind a pure attribute check gives (H73): a symlink or junction is `Symlink`, any other reparse point is
 /// `ReparsePoint`, and anything else is `None`. `is_symlink` is `file_type().is_symlink()`.
@@ -157,37 +157,37 @@ pub(super) fn classify(attributes: u32, is_symlink: bool) -> Option<SandboxError
 
 /// `dwFileAttributes` of `meta`; unix has none.
 #[cfg(windows)]
-fn attributes(meta: &Metadata) -> u32 {
+pub(super) fn attributes(meta: &Metadata) -> u32 {
     std::os::windows::fs::MetadataExt::file_attributes(meta)
 }
 
 /// `dwFileAttributes` of `meta`; unix has none.
 #[cfg(not(windows))]
-fn attributes(_meta: &Metadata) -> u32 {
+pub(super) fn attributes(_meta: &Metadata) -> u32 {
     0
 }
 
 /// The creation time of `meta` (on unix, which only the tests use, the inode number stands in).
 #[cfg(windows)]
-fn creation(meta: &Metadata) -> u64 {
+pub(super) fn creation(meta: &Metadata) -> u64 {
     std::os::windows::fs::MetadataExt::creation_time(meta)
 }
 
 /// The creation time of `meta` (on unix, which only the tests use, the inode number stands in).
 #[cfg(not(windows))]
-fn creation(meta: &Metadata) -> u64 {
+pub(super) fn creation(meta: &Metadata) -> u64 {
     std::os::unix::fs::MetadataExt::ino(meta)
 }
 
 /// The last-write time of `meta`.
 #[cfg(windows)]
-fn last_write(meta: &Metadata) -> i128 {
+pub(super) fn last_write(meta: &Metadata) -> i128 {
     i128::from(std::os::windows::fs::MetadataExt::last_write_time(meta))
 }
 
 /// The last-write time of `meta`.
 #[cfg(not(windows))]
-fn last_write(meta: &Metadata) -> i128 {
+pub(super) fn last_write(meta: &Metadata) -> i128 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -195,7 +195,7 @@ fn last_write(meta: &Metadata) -> i128 {
 }
 
 /// What a file looked like: `(creation, last-write, size)`.
-fn stamp(meta: &Metadata) -> FileStamp {
+pub(super) fn stamp(meta: &Metadata) -> FileStamp {
     FileStamp::from_parts([
         i128::from(creation(meta)),
         last_write(meta),
@@ -224,7 +224,7 @@ fn check_components(components: &[String]) -> Result<(), Fail> {
 }
 
 /// `symlink_metadata` of `path`, with a missing path as `NotFound`.
-fn lstat(path: &Path) -> Result<Metadata, Fail> {
+pub(super) fn lstat(path: &Path) -> Result<Metadata, Fail> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta),
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -271,7 +271,7 @@ pub(super) fn pin(base: &CanonicalDir) -> Result<(), Fail> {
 }
 
 /// Checks that an open dir is still the one that was recorded.
-fn recheck_dir(handle: &DirHandle) -> Result<(), Fail> {
+pub(super) fn recheck_dir(handle: &DirHandle) -> Result<(), Fail> {
     let changed = Fail::Kind(SandboxErrorKind::RootChanged);
     let meta = match fs::symlink_metadata(&handle.path) {
         Ok(meta) => meta,
@@ -320,7 +320,7 @@ fn check_new_dirs(count: usize, grant_new_dirs: Option<usize>) -> Result<(), Fai
 /// is set. Returns the parent, the target's name and the number of folders made. Nothing is rolled back (S-L7).
 /// With `Expect::Unchanged` a missing level is `Changed` before any folder is made: a file below a level that
 /// did not exist cannot match a stamp, so making the folders first would only leave them behind.
-fn open_parent<'r>(
+pub(super) fn open_parent<'r>(
     start: &Path,
     rest: &'r [String],
     create_dirs: bool,
@@ -374,7 +374,7 @@ fn open_parent<'r>(
 }
 
 /// `base` components, then `below`.
-fn expected<'a>(base: &'a CanonicalDir, below: &'a [String]) -> Vec<&'a str> {
+pub(super) fn expected<'a>(base: &'a CanonicalDir, below: &'a [String]) -> Vec<&'a str> {
     let mut parts = base.components();
     parts.extend(below.iter().map(String::as_str));
     parts
@@ -451,7 +451,7 @@ fn open_regular(path: &Path) -> Result<(File, Metadata), Fail> {
 }
 
 /// The handle of the directory `path`, with the identity it has now.
-fn dir_handle(
+pub(super) fn dir_handle(
     path: PathBuf,
     below: Vec<String>,
     protected: Arc<ProtectedSet>,
@@ -607,7 +607,7 @@ fn commit_new(tmp: &Path, target: &Path, expect: Expect) -> Result<(), Fail> {
 }
 
 /// `fs::hard_link`, or a test's refusal of it.
-fn link(tmp: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn link(tmp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(test)]
     if let Some(kind) = hooks::NO_HARD_LINKS.with(std::cell::Cell::get) {
         return Err(io::Error::from(kind));
@@ -1045,8 +1045,111 @@ pub(super) mod hooks {
         }
     }
 
+    thread_local! {
+        static ATTRIBUTES: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Makes the attribute reader of the delete and the move return `attributes` for every name, until it is
+    /// dropped: a placeholder (a OneDrive or dedup reparse point) on a platform that has none (SP-M2).
+    pub(in super::super) struct Attributes;
+
+    impl Attributes {
+        pub(in super::super) fn set(attributes: u32) -> Self {
+            ATTRIBUTES.with(|slot| slot.set(Some(attributes)));
+            Attributes
+        }
+    }
+
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            ATTRIBUTES.with(|slot| slot.set(None));
+        }
+    }
+
+    /// The override of the attribute reader, if one is set.
+    pub(in super::super) fn attributes_override() -> Option<u32> {
+        ATTRIBUTES.with(Cell::get)
+    }
+
+    thread_local! {
+        static ATTRIBUTES_OF: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    }
+
+    /// Makes the walk of a folder move read `attributes` for the entries called `name`, until it is dropped: one
+    /// entry that is a reparse point that is not a link, with the rest of the tree as it is.
+    pub(in super::super) struct AttributesOf;
+
+    impl AttributesOf {
+        pub(in super::super) fn set(name: &str, attributes: u32) -> Self {
+            ATTRIBUTES_OF.with(|slot| *slot.borrow_mut() = Some((name.to_owned(), attributes)));
+            AttributesOf
+        }
+    }
+
+    impl Drop for AttributesOf {
+        fn drop(&mut self) {
+            ATTRIBUTES_OF.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// The forced attributes of the entry called `name`, if one is set.
+    pub(in super::super) fn attributes_of_name(name: &std::ffi::OsStr) -> Option<u32> {
+        ATTRIBUTES_OF.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(wanted, _)| std::ffi::OsStr::new(wanted) == name)
+                .map(|(_, attributes)| *attributes)
+        })
+    }
+
+    /// Where in the scan of a folder move a test hook runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) enum ScanPoint {
+        /// Once for every entry the scan visits. The hook gets the entry's name.
+        Entry,
+        /// After the walk, before the identity recheck. The hook gets the source's path.
+        After,
+        /// In `rename`, before the source is looked at once more for the commit. The hook gets its path.
+        SourceRecheck,
+        /// In `rename`, after that look and the stop check, right before the commit. The hook gets the
+        /// source's path.
+        Commit,
+        /// In `rename`, right after a rename call returned. The hook gets the new name's path.
+        Committed,
+    }
+
+    type ScanHookFn = Rc<dyn Fn(ScanPoint, &str)>;
+
+    thread_local! {
+        static SCAN_HOOK: RefCell<Option<ScanHookFn>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` at every [`ScanPoint`] of a portable scan on this thread, until it is dropped.
+    pub(in super::super) struct ScanHook;
+
+    impl ScanHook {
+        pub(in super::super) fn set(hook: impl Fn(ScanPoint, &str) + 'static) -> Self {
+            SCAN_HOOK.with(|slot| *slot.borrow_mut() = Some(Rc::new(hook)));
+            ScanHook
+        }
+    }
+
+    impl Drop for ScanHook {
+        fn drop(&mut self) {
+            SCAN_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Calls the scan hook, if one is set.
+    pub(in super::super) fn scan_point(point: ScanPoint, name: &str) {
+        let hook = SCAN_HOOK.with(|slot| slot.borrow().clone());
+        if let Some(hook) = hook {
+            hook(point, name);
+        }
+    }
+
     /// Calls the hook, if one is set.
-    pub(super) fn before_commit(target: &Path) {
+    pub(in super::super) fn before_commit(target: &Path) {
         let hook = BEFORE_COMMIT.with(|slot| slot.borrow().clone());
         if let Some(hook) = hook {
             hook(target);

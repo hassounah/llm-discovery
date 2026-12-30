@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 284
 expression: "render_with_styles(app, &colour(), w, h)"
 ---
 {Cyan+bold|llm-discovery}  {DarkGray|done}
@@ -25,4 +26,4 @@ expression: "render_with_styles(app, &colour(), w, h)"
 ││[a] Always (saved)  [n/Esc] Deny  [x] Deny and stop  [v] Details            ││
 │└────────────────────────────────────────────────────────────────────────────┘│
 └──────────────────────────────────────────────────────────────────────────────┘
-{DarkGray|o approve · n deny · x deny and stop · v details · Alt-H help}
+{DarkGray|t/s/a: deletes too · o approve · n deny · x deny and stop · v details}

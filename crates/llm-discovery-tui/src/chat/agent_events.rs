@@ -13,15 +13,19 @@ use std::time::Duration;
 use std::path::Path;
 
 use llm_discovery::{DiscoveredModel, ProviderId, credential_env_var};
-use llm_discovery_agent::fs_tools::{FsAccess, KEY_DIR, KEY_OWNER, wide_grant_refusal};
+use llm_discovery_agent::fs_tools::{
+    DELETE_TOOL, FsAccess, KEY_DIR, KEY_OWNER, MOVE_TOOL, ManageAskCase, manage_ask_case,
+    wide_grant_refusal,
+};
 use llm_discovery_agent::{
     AdmissionError, AgentError, AgentEvent, ApprovalRequest, CancelReason, ChatEvent, ClientError,
     Decision, DenyReason, ErrorKind, FinishReason, FitReport, Grant, GrantScope, InputRejection,
     LoadVia, ModelFailure, ModelInfo, ResetReason, RunOutcome, Severity, StopReason, SubjectAction,
-    ToolError, ToolExchange, ToolOutput, ToolResult, UsageTotals, Warning, WindowSource,
+    SubjectKind, ToolError, ToolExchange, ToolOutput, ToolResult, UsageTotals, Warning,
+    WindowSource,
 };
 
-use super::ask::{AskSeverity, GrantAction, Scope};
+use super::ask::{AskKind, AskSeverity, GrantAction, ManageCase, Scope, SubjectRole};
 use super::copy;
 use super::key_choice;
 use super::task::{
@@ -309,6 +313,8 @@ pub fn tainted(request: &ApprovalRequest) -> bool {
 /// summary and "This call" is the only scope.
 fn ask_view(request: &ApprovalRequest, ctx: &Ctx) -> RawAskView {
     let (arguments, over_cap) = arguments_text(&request.call.arguments);
+    let kind = ask_kind(&request.call.name);
+    let mut path_seen = 0;
     let (summary, subjects, scopes, severity) = match &request.detail {
         Some(detail) => (
             detail.summary().to_owned(),
@@ -316,6 +322,12 @@ fn ask_view(request: &ApprovalRequest, ctx: &Ctx) -> RawAskView {
                 .subjects()
                 .iter()
                 .map(|s| RawSubjectView {
+                    role: {
+                        let is_path = matches!(s.kind(), SubjectKind::Path);
+                        let role = subject_role(kind, is_path, path_seen);
+                        path_seen += usize::from(is_path);
+                        role
+                    },
                     label: s.label().to_owned(),
                     action: action_of(s.action()),
                     covers: s.covers().map(str::to_owned),
@@ -343,6 +355,28 @@ fn ask_view(request: &ApprovalRequest, ctx: &Ctx) -> RawAskView {
     } else {
         scopes
     };
+    let case = request
+        .detail
+        .as_ref()
+        .and_then(|detail| manage_ask_case(&request.call.name, detail))
+        .and_then(manage_case);
+    // Only a delete or a move shows the library's summary as its own `what:` row.
+    let what = (kind != AskKind::Files).then(|| summary.clone());
+    let (overwrite, create_dirs) = if kind == AskKind::Move {
+        (
+            flag_on(&request.call.arguments, "overwrite"),
+            flag_on(&request.call.arguments, "create_dirs"),
+        )
+    } else {
+        (false, false)
+    };
+    // The wide-folder reason first, then the reason of the case (only when "This call" is all that is offered).
+    let only_once_why = only_once_why(request, ctx).or_else(|| {
+        (scopes == [Scope::Once])
+            .then(|| case.and_then(case_only_once))
+            .flatten()
+            .map(str::to_owned)
+    });
     RawAskView {
         id: request.approval_id.as_str().to_owned(),
         call_id: request.call.id.clone(),
@@ -353,8 +387,74 @@ fn ask_view(request: &ApprovalRequest, ctx: &Ctx) -> RawAskView {
         severity,
         arguments,
         over_cap,
-        only_once_why: only_once_why(request, ctx),
+        only_once_why,
         tainted: tainted(request),
+        kind,
+        what,
+        case,
+        overwrite,
+        create_dirs,
+    }
+}
+
+/// Which kind of tool the call is for.
+fn ask_kind(tool: &str) -> AskKind {
+    match tool {
+        DELETE_TOOL => AskKind::Delete,
+        MOVE_TOOL => AskKind::Move,
+        _ => AskKind::Files,
+    }
+}
+
+/// The part of a subject: only the first two path subjects of a move are its source and its destination.
+fn subject_role(kind: AskKind, is_path: bool, paths_before: usize) -> SubjectRole {
+    match (kind, is_path, paths_before) {
+        (AskKind::Move, true, 0) => SubjectRole::From,
+        (AskKind::Move, true, 1) => SubjectRole::To,
+        _ => SubjectRole::Path,
+    }
+}
+
+/// Whether a boolean argument of a move is on. A missing field is off, as the tool reads it. Anything that
+/// does not decode as a boolean counts as on (D436), so the warning it guards is never missed.
+fn flag_on(arguments: &serde_json::Value, field: &str) -> bool {
+    match arguments {
+        serde_json::Value::Object(map) => match map.get(field) {
+            None => false,
+            Some(serde_json::Value::Bool(on)) => *on,
+            Some(_) => true,
+        },
+        _ => true,
+    }
+}
+
+/// The pane's case for the library's. A case added later has no mapping: the prompt keeps its generic headline.
+fn manage_case(case: ManageAskCase) -> Option<ManageCase> {
+    match case {
+        ManageAskCase::DeleteFile => Some(ManageCase::DeleteFile),
+        ManageAskCase::DeleteFolder => Some(ManageCase::DeleteFolder),
+        ManageAskCase::DeleteLink => Some(ManageCase::DeleteLink),
+        ManageAskCase::DeleteUnknown => Some(ManageCase::DeleteUnknown),
+        ManageAskCase::MoveFile => Some(ManageCase::MoveFile),
+        ManageAskCase::MoveFileReplacing => Some(ManageCase::MoveFileReplacing),
+        ManageAskCase::MoveFolder => Some(ManageCase::MoveFolder),
+        ManageAskCase::MoveLink => Some(ManageCase::MoveLink),
+        ManageAskCase::MoveUnknown => Some(ManageCase::MoveUnknown),
+        ManageAskCase::CaseOnly => Some(ManageCase::CaseOnly),
+        _ => None,
+    }
+}
+
+/// Why a case is only offered once, in the words of `chat/copy.rs` (D436).
+fn case_only_once(case: ManageCase) -> Option<&'static str> {
+    match case {
+        ManageCase::DeleteFile
+        | ManageCase::DeleteFolder
+        | ManageCase::DeleteLink
+        | ManageCase::DeleteUnknown => Some(copy::ONLY_ONCE_DELETE),
+        ManageCase::MoveFolder | ManageCase::MoveLink => Some(copy::ONLY_ONCE_MOVE_FOLDER_OR_LINK),
+        ManageCase::MoveFileReplacing => Some(copy::ONLY_ONCE_MOVE_REPLACING),
+        ManageCase::MoveFile | ManageCase::MoveUnknown | ManageCase::CaseOnly => None,
     }
 }
 

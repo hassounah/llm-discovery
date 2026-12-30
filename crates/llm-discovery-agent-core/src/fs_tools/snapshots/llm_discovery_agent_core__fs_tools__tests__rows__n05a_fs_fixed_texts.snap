@@ -57,3 +57,9 @@ edit_file many: the text to replace appears 2 times; include more of the surroun
 edit_file not utf8: the file is not valid UTF-8; edit_file only edits text files
 edit_file file too large: the file is larger than 2 MiB; edit_file cannot read it
 edit_file result too large: the edited file would be larger than 2 MiB; make a smaller change
+delete_file/move_file other names:  It had other names, which keep its content.
+delete_file timed out: <path>: timed out; it may still have been deleted; check with list_files.
+delete_file timed out before it started: <path>: timed out before it started; nothing was changed.
+move_file timed out: from "<from>" to "<to>": timed out; it may still have been moved; check both names with list_files.
+move_file timed out before it started: from "<from>" to "<to>": timed out before it started; nothing was changed.
+move_file both names:  The old name could not be removed (it may be open in another program), so the file now has both names, and a change through either name changes both; delete <from> to finish.

@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/ui/dirs.rs
+assertion_line: 412
 expression: "screen(&view, 80, 24)"
 ---
 ┌Allowed folders───────────────────────────────────────────────────────────────┐
@@ -12,8 +13,8 @@ expression: "screen(&view, 80, 24)"
 │[missing] the folder is not on disk now                                       │
 │[changed since saved] not the folder that was approved (moved, replaced or    │
 │refused), so it is not used                                                   │
-│                                                                              │
-│                                                                              │
+│read+write: the model can change, move and delete files here without asking.  │
+│Deletes skip the trash.                                                       │
 │                                                                              │
 │                                                                              │
 │                                                                              │

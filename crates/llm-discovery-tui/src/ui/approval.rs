@@ -10,7 +10,9 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::chat::ask::{AskView, GrantAction, Scope, SubjectView};
+use crate::chat::ask::{
+    AskKind, AskView, GrantAction, ManageCase, Scope, SubjectRole, SubjectView,
+};
 use crate::chat::copy;
 use crate::chat::task::SafeText;
 use crate::style::Styles;
@@ -116,6 +118,7 @@ fn hidden(text: &SafeText) -> bool {
 /// never cut and the fit tests count it (ID33).
 fn text_hidden(view: &AskView) -> bool {
     hidden(&view.arguments)
+        || view.what.as_ref().is_some_and(hidden)
         || view.only_once_why.as_ref().is_some_and(hidden)
         || view
             .subjects
@@ -123,30 +126,51 @@ fn text_hidden(view: &AskView) -> bool {
             .any(|s| s.untrusted.as_ref().is_some_and(hidden))
 }
 
+/// The headline: by the library's case for a delete or a move (D436), the generic one of the kind when the case
+/// is not known, and by the subjects for every other tool.
 fn headline(view: &AskView) -> &'static str {
-    if view.subjects.is_empty() {
-        copy::HEAD_OTHER
-    } else if view.subjects.iter().any(|s| s.action == GrantAction::Write) {
-        copy::HEAD_WRITE
-    } else {
-        copy::HEAD_READ
+    match (view.kind, view.case) {
+        (AskKind::Delete, Some(ManageCase::DeleteFile)) => copy::HEAD_DELETE_FILE,
+        (AskKind::Delete, Some(ManageCase::DeleteFolder)) => copy::HEAD_DELETE_FOLDER,
+        (AskKind::Delete, Some(ManageCase::DeleteLink)) => copy::HEAD_DELETE_LINK,
+        (AskKind::Delete, _) => copy::HEAD_DELETE,
+        (AskKind::Move, Some(ManageCase::MoveFile | ManageCase::MoveFileReplacing)) => {
+            copy::HEAD_MOVE_FILE
+        }
+        (AskKind::Move, Some(ManageCase::MoveFolder)) => copy::HEAD_MOVE_FOLDER,
+        (AskKind::Move, Some(ManageCase::MoveLink)) => copy::HEAD_MOVE_LINK,
+        (AskKind::Move, Some(ManageCase::CaseOnly)) => copy::HEAD_RENAME_CASE,
+        (AskKind::Move, _) => copy::HEAD_MOVE,
+        (AskKind::Files, _) if view.subjects.is_empty() => copy::HEAD_OTHER,
+        (AskKind::Files, _) if view.subjects.iter().any(|s| s.action == GrantAction::Write) => {
+            copy::HEAD_WRITE
+        }
+        (AskKind::Files, _) => copy::HEAD_READ,
     }
 }
 
-/// The rows that say what a subject is: its name, the folder an approval covers, flags, and any text
-/// that came from the model or a file under its own header.
-fn subject_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
+/// The label of a subject's name row, by the part it plays.
+fn name_label(role: SubjectRole) -> &'static str {
+    match role {
+        SubjectRole::Path => copy::PATH_LABEL,
+        SubjectRole::From => copy::FROM_LABEL,
+        SubjectRole::To => copy::TO_LABEL,
+    }
+}
+
+/// The row of a subject's name.
+fn name_row(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
     hang(
         out,
-        copy::PATH_LABEL,
+        name_label(subject.role),
         subject.label.as_str(),
         width,
         Kind::Plain,
     );
-    if let Some(covers) = &subject.covers {
-        let text = format!("{}{}", covers.as_str(), copy::COVERS_TAIL);
-        hang(out, copy::COVERS_LABEL, &text, width, Kind::Plain);
-    }
+}
+
+/// The flags of a subject, and any text that came from the model or a file under its own header.
+fn flag_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
     let covered_hidden = subject.covers.as_ref().is_some_and(hidden);
     if hidden(&subject.label) || covered_hidden {
         hang(out, "", copy::FLAG_HIDDEN_CHARS, width, Kind::Warn);
@@ -160,6 +184,48 @@ fn subject_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
     }
 }
 
+/// The row of the folder an approval of `subject` would cover. A move's row says which side it is (U-M4).
+fn covers_rows(out: &mut Vec<Row>, subject: &SubjectView, width: usize) {
+    let Some(covers) = &subject.covers else {
+        return;
+    };
+    let side = match subject.role {
+        SubjectRole::Path => "",
+        SubjectRole::From => copy::COVERS_SIDE_FROM,
+        SubjectRole::To => copy::COVERS_SIDE_TO,
+    };
+    let text = format!("{}{}{side}", covers.as_str(), copy::COVERS_TAIL);
+    hang(out, copy::COVERS_LABEL, &text, width, Kind::Plain);
+}
+
+/// The rows of every subject. The other tools draw each subject whole, its name then its folder. A delete or a
+/// move draws the names first (`from:`, then `to:`), then the `covers:` rows, so that each folder reads against
+/// the side it belongs to (U-M4, D440).
+fn subject_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if view.kind == AskKind::Files {
+        for subject in &view.subjects {
+            name_row(out, subject, width);
+            covers_rows(out, subject, width);
+            flag_rows(out, subject, width);
+        }
+        return;
+    }
+    for subject in &view.subjects {
+        name_row(out, subject, width);
+        flag_rows(out, subject, width);
+    }
+    for subject in &view.subjects {
+        covers_rows(out, subject, width);
+    }
+}
+
+/// The `what:` row of a delete or a move: the library's own summary, first in the body.
+fn what_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if let Some(what) = &view.what {
+        hang(out, copy::WHAT_LABEL, what.as_str(), width, Kind::Plain);
+    }
+}
+
 /// The arguments, one wrapped row per line, each indented.
 fn argument_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
     hang(out, "  ", view.arguments.as_str(), width, Kind::Plain);
@@ -168,9 +234,8 @@ fn argument_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
 /// Everything under the headline that the buttons do not hold: the subjects, then the arguments.
 fn body_rows(view: &AskView, width: usize) -> Vec<Row> {
     let mut out = Vec::new();
-    for subject in &view.subjects {
-        subject_rows(&mut out, subject, width);
-    }
+    what_rows(&mut out, view, width);
+    subject_rows(&mut out, view, width);
     if !view.arguments.is_empty() {
         hang(&mut out, "", copy::ARGUMENTS_HEADER, width, Kind::Dim);
         argument_rows(&mut out, view, width);
@@ -223,9 +288,76 @@ fn pack(items: &[String], width: usize, kind: Kind) -> Vec<Row> {
     rows
 }
 
+/// The line under a delete: nothing goes to the trash.
+fn delete_notice(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if view.kind == AskKind::Delete {
+        hang(out, "", copy::NO_TRASH, width, Kind::Plain);
+    }
+}
+
+/// The line above the keys of a write or edit prompt that offers Turn, Session or Always: those answers also
+/// cover a delete in the folder.
+fn write_notice(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if write_notice_applies(view) {
+        hang(out, "", copy::WRITE_SCOPES_DELETE_NOTE, width, Kind::Warn);
+    }
+}
+
+/// Whether `view` is a write or edit prompt that offers a scope wider than "This call".
+fn write_notice_applies(view: &AskView) -> bool {
+    view.kind == AskKind::Files
+        && view.subjects.iter().any(|s| s.action == GrantAction::Write)
+        && [Scope::Turn, Scope::Session, Scope::Always]
+            .into_iter()
+            .any(|s| view.offers(s))
+}
+
+/// Whether the prompt shows the write note at `inner_width` in `budget` rows. The note is optional: the Always
+/// confirm carries the full disclosure at every size. The note is shown only when the subjects still fit with
+/// its row counted in the worst-case tail; otherwise it is dropped, so it never pushes a prompt behind the
+/// viewer (an 80x24 write ask with a folder would be gated by that one row). It is counted whenever it is shown.
+fn show_write_note(view: &AskView, inner_width: u16, budget: u16) -> bool {
+    write_notice_applies(view)
+        && subjects_total(view, usize::from(inner_width).max(1), true) <= usize::from(budget)
+}
+
+/// Whether the write note applies to `view` but was dropped for lack of room, while Turn or Session (which
+/// cover deletes) is offered. The footer then carries a short form of the disclosure.
+#[must_use]
+pub fn write_note_dropped(view: &AskView, inner_width: u16, budget: u16) -> bool {
+    write_notice_applies(view)
+        && !show_write_note(view, inner_width, budget)
+        && (view.offers(Scope::Turn) || view.offers(Scope::Session))
+}
+
+/// The lines of a move that sit directly above the keys (U-M5). `[t]` covers more than the one move, and the
+/// model's own arguments decide the two flags, so they may show when nothing is there (D430).
+fn move_notices(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    if view.kind != AskKind::Move {
+        return;
+    }
+    if view.offers(Scope::Turn) {
+        hang(out, "", copy::TURN_MOVE_COVERS, width, Kind::Warn);
+    }
+    if view.create_dirs {
+        hang(out, "", copy::CREATE_DIRS_NOTE, width, Kind::Plain);
+    }
+    if view.overwrite {
+        hang(out, "", copy::OVERWRITE_WARN, width, Kind::Warn);
+    }
+}
+
+/// Every delete and move notice, for the viewer: it shows what the prompt shows, and it is where the answer is
+/// given when the prompt has no room (U-M5).
+fn notice_rows(out: &mut Vec<Row>, view: &AskView, width: usize) {
+    delete_notice(out, view, width);
+    write_notice(out, view, width);
+    move_notices(out, view, width);
+}
+
 /// The rows under the arguments: notes, then the key rows, or the Always confirm instead of them.
 /// Returns the rows and the index of the row the real cursor sits on.
-fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize) {
+fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize, note: bool) -> (Vec<Row>, usize) {
     if opts.confirm {
         return confirm_rows(view, opts, width);
     }
@@ -238,6 +370,7 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     if text_hidden(view) {
         hang(&mut out, "", copy::FLAG_HIDDEN_TEXT, width, Kind::Warn);
     }
+    delete_notice(&mut out, view, width);
     if let Some(why) = &view.only_once_why {
         hang(
             &mut out,
@@ -250,6 +383,10 @@ fn tail_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usize)
     if view.subjects.iter().any(|s| s.truncated) {
         hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
     }
+    if note {
+        write_notice(&mut out, view, width);
+    }
+    move_notices(&mut out, view, width);
     let cursor = out.len();
     let mut items: Vec<String> = view
         .offered()
@@ -297,7 +434,7 @@ fn confirm_rows(view: &AskView, opts: &Opts<'_>, width: usize) -> (Vec<Row>, usi
 /// The most rows the prompt can need under the buttons, for any state it can be in: the Always row with
 /// its longer read-only words, and the taint line. The fit test uses it so that what it calls "fits"
 /// still fits when those rows appear.
-fn worst_tail(view: &AskView, width: usize) -> usize {
+fn worst_tail(view: &AskView, width: usize, note: bool) -> usize {
     let opts = Opts {
         confirm: false,
         ready: true,
@@ -305,7 +442,7 @@ fn worst_tail(view: &AskView, width: usize) -> usize {
         read_only: Some(""),
         tainted: true,
     };
-    tail_rows(view, &opts, width).0.len()
+    tail_rows(view, &opts, width, note).0.len()
 }
 
 /// Whether the arguments of `view` fit in the prompt at `inner_width`, borders included, within `budget`
@@ -323,7 +460,8 @@ pub fn args_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     if too_wide(&body, width) {
         return false;
     }
-    let total = 1 + body.len() + worst_tail(view, width) + 2;
+    let note = show_write_note(view, inner_width, budget);
+    let total = 1 + body.len() + worst_tail(view, width, note) + 2;
     total <= usize::from(budget)
 }
 
@@ -340,14 +478,22 @@ fn too_wide(rows: &[Row], width: usize) -> bool {
 pub fn subjects_fit(view: &AskView, inner_width: u16, budget: u16) -> bool {
     let width = usize::from(inner_width).max(1);
     let mut rows = Vec::new();
-    for subject in &view.subjects {
-        subject_rows(&mut rows, subject, width);
-    }
+    what_rows(&mut rows, view, width);
+    subject_rows(&mut rows, view, width);
     if too_wide(&rows, width) {
         return false;
     }
-    let total = 1 + rows.len() + 1 + worst_tail(view, width) + 2;
-    total <= usize::from(budget)
+    let note = show_write_note(view, inner_width, budget);
+    subjects_total(view, width, note) <= usize::from(budget)
+}
+
+/// The rows a prompt needs for its subjects alone: the headline, the subject rows, a marker row, the worst
+/// tail (with the write note when `note`) and the borders.
+fn subjects_total(view: &AskView, width: usize, note: bool) -> usize {
+    let mut rows = Vec::new();
+    what_rows(&mut rows, view, width);
+    subject_rows(&mut rows, view, width);
+    1 + rows.len() + 1 + worst_tail(view, width, note) + 2
 }
 
 /// The rows a prompt gets in a pane `inner_height` rows tall with `avail` rows free: half the pane, at least
@@ -501,7 +647,8 @@ pub fn build(
             fallback: false,
         };
     }
-    let (tail, tail_cursor) = tail_rows(view, opts, width);
+    let note = show_write_note(view, inner_width, rows_budget);
+    let (tail, tail_cursor) = tail_rows(view, opts, width, note);
     // The confirm names the entry and nothing else: the arguments were already read to get here.
     let body = if opts.confirm {
         Vec::new()
@@ -621,11 +768,11 @@ pub fn viewer_rows_with(view: &AskView, width: usize, opts: Option<&Opts<'_>>) -
             Kind::Plain,
         );
     }
-    for subject in &view.subjects {
-        subject_rows(&mut out, subject, width);
-        if subject.truncated {
-            hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
-        }
+    notice_rows(&mut out, view, width);
+    what_rows(&mut out, view, width);
+    subject_rows(&mut out, view, width);
+    if view.subjects.iter().any(|s| s.truncated) {
+        hang(&mut out, "", copy::TRUNCATED_NOTE, width, Kind::Dim);
     }
     hang(&mut out, "", copy::ARGUMENTS_HEADER, width, Kind::Dim);
     if view.arguments.is_empty() {

@@ -909,6 +909,260 @@ mod tools {
         assert!(!ask.over_cap);
     }
 
+    fn manage_ask(
+        tool: &str,
+        arguments: serde_json::Value,
+        summary: &str,
+        paths: &[&str],
+        scopes: &[GrantScope],
+    ) -> crate::chat::task::RawAskView {
+        let tmp = crate::test_support::eligible_tmp();
+        let dir = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let canonical = llm_discovery_agent::fs_sandbox::CanonicalDir::new(&dir).expect("a folder");
+        let subjects = paths
+            .iter()
+            .map(|p| Subject::path(*p, SubjectAction::Write, dir_key(&canonical)))
+            .collect();
+        let detail = AskDetail::many(summary, subjects).with_scopes(scopes);
+        let spec = ToolSpec::new(tool, "x", json!({}));
+        let request = ApprovalRequest::new(
+            TurnId::generate(),
+            ToolCall::new("c1", tool, arguments),
+            spec,
+            summary,
+        )
+        .with_detail(detail);
+        let c = ctx(false);
+        let Some(RawEvent::Ask(ask)) = raw_event(AgentEvent::ApprovalRequested(request), &c) else {
+            panic!("an ask");
+        };
+        ask
+    }
+
+    /// td08/td14 (the mapping halves): a delete is its own kind, with the summary as `what`, its case, and
+    /// the reason it is asked once.
+    #[test]
+    fn a_delete_ask_has_its_kind_what_case_and_reason() {
+        let ask = manage_ask(
+            "delete_file",
+            json!({"path": "/srv/out/build"}),
+            "delete a folder (only if it is empty) outside the allowed folders",
+            &["/srv/out/build"],
+            &[GrantScope::Once],
+        );
+        assert_eq!(ask.kind, AskKind::Delete);
+        assert_eq!(
+            ask.what.as_deref(),
+            Some("delete a folder (only if it is empty) outside the allowed folders")
+        );
+        assert_eq!(ask.case, Some(ManageCase::DeleteFolder));
+        assert_eq!(ask.subjects[0].role, SubjectRole::Path);
+        assert_eq!(ask.only_once_why.as_deref(), Some(copy::ONLY_ONCE_DELETE));
+        assert!(!ask.overwrite && !ask.create_dirs);
+    }
+
+    #[test]
+    fn a_move_ask_labels_from_and_to_and_decodes_its_flags_safely() {
+        let summary = "move a file outside the allowed folders";
+        let both = [GrantScope::Once, GrantScope::Turn];
+        let ask = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b"}),
+            summary,
+            &["/a", "/b", "/c"],
+            &both,
+        );
+        assert_eq!(ask.kind, AskKind::Move);
+        assert_eq!(ask.what.as_deref(), Some(summary));
+        assert_eq!(ask.case, Some(ManageCase::MoveFile));
+        let roles: Vec<SubjectRole> = ask.subjects.iter().map(|s| s.role).collect();
+        assert_eq!(
+            roles,
+            [SubjectRole::From, SubjectRole::To, SubjectRole::Path]
+        );
+        assert!(!ask.overwrite && !ask.create_dirs);
+        // Turn is offered, so no reason is given for the file move.
+        assert_eq!(ask.only_once_why, None);
+
+        let on = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b", "overwrite": true, "create_dirs": true}),
+            summary,
+            &["/a", "/b"],
+            &both,
+        );
+        assert!(on.overwrite && on.create_dirs);
+        let off = manage_ask(
+            "move_file",
+            json!({"overwrite": false, "create_dirs": false}),
+            summary,
+            &["/a", "/b"],
+            &both,
+        );
+        assert!(!off.overwrite && !off.create_dirs);
+        // A value that does not decode as a boolean counts as on.
+        let bad = manage_ask(
+            "move_file",
+            json!({"overwrite": null, "create_dirs": "yes"}),
+            summary,
+            &["/a", "/b"],
+            &both,
+        );
+        assert!(bad.overwrite && bad.create_dirs);
+        let not_object = manage_ask("move_file", json!([1]), summary, &["/a", "/b"], &both);
+        assert!(not_object.overwrite && not_object.create_dirs);
+    }
+
+    #[test]
+    fn a_move_of_a_folder_or_a_replacing_move_says_why_it_is_asked_once() {
+        let folder = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b"}),
+            "move a folder and everything in it outside the allowed folders",
+            &["/a", "/b"],
+            &[GrantScope::Once],
+        );
+        assert_eq!(folder.case, Some(ManageCase::MoveFolder));
+        assert_eq!(
+            folder.only_once_why.as_deref(),
+            Some(copy::ONLY_ONCE_MOVE_FOLDER_OR_LINK)
+        );
+        let replacing = manage_ask(
+            "move_file",
+            json!({"from": "/a", "to": "/b", "overwrite": true}),
+            "move a file and replace the file at the destination outside the allowed folders",
+            &["/a", "/b"],
+            &[GrantScope::Once],
+        );
+        assert_eq!(replacing.case, Some(ManageCase::MoveFileReplacing));
+        assert_eq!(
+            replacing.only_once_why.as_deref(),
+            Some(copy::ONLY_ONCE_MOVE_REPLACING)
+        );
+    }
+
+    /// The pane's `ManageCase` is pinned to the library's `ManageAskCase`: for every case, the library's own
+    /// mapper reads the summary as that case (so the summary is the real text), and the pane maps it to the
+    /// same-named case with the right only-once reason. The library's enum is `non_exhaustive` and lists no
+    /// cases, so a variant added there needs a row here; `expected` panics on a variant this table lacks.
+    #[test]
+    fn every_library_case_maps_to_its_own_pane_case_and_reason() {
+        use llm_discovery_agent::fs_tools::{
+            DELETE_TOOL, MOVE_TOOL, ManageAskCase, manage_ask_case,
+        };
+
+        fn expected(case: ManageAskCase) -> (ManageCase, Option<&'static str>) {
+            match case {
+                ManageAskCase::DeleteFile => (ManageCase::DeleteFile, Some(copy::ONLY_ONCE_DELETE)),
+                ManageAskCase::DeleteFolder => {
+                    (ManageCase::DeleteFolder, Some(copy::ONLY_ONCE_DELETE))
+                }
+                ManageAskCase::DeleteLink => (ManageCase::DeleteLink, Some(copy::ONLY_ONCE_DELETE)),
+                ManageAskCase::DeleteUnknown => {
+                    (ManageCase::DeleteUnknown, Some(copy::ONLY_ONCE_DELETE))
+                }
+                ManageAskCase::MoveFile => (ManageCase::MoveFile, None),
+                ManageAskCase::MoveFileReplacing => (
+                    ManageCase::MoveFileReplacing,
+                    Some(copy::ONLY_ONCE_MOVE_REPLACING),
+                ),
+                ManageAskCase::MoveFolder => (
+                    ManageCase::MoveFolder,
+                    Some(copy::ONLY_ONCE_MOVE_FOLDER_OR_LINK),
+                ),
+                ManageAskCase::MoveLink => (
+                    ManageCase::MoveLink,
+                    Some(copy::ONLY_ONCE_MOVE_FOLDER_OR_LINK),
+                ),
+                ManageAskCase::MoveUnknown => (ManageCase::MoveUnknown, None),
+                ManageAskCase::CaseOnly => (ManageCase::CaseOnly, None),
+                other => panic!("a library case without a row: {other:?}"),
+            }
+        }
+
+        // (library case, tool, the library's summary of it, outside the allowed folders)
+        let table = [
+            (ManageAskCase::DeleteFile, DELETE_TOOL, "delete a file"),
+            (
+                ManageAskCase::DeleteFolder,
+                DELETE_TOOL,
+                "delete a folder (only if it is empty)",
+            ),
+            (
+                ManageAskCase::DeleteLink,
+                DELETE_TOOL,
+                "delete a symbolic link (the link only, not what it points to)",
+            ),
+            (
+                ManageAskCase::DeleteUnknown,
+                DELETE_TOOL,
+                "delete whatever is at this path, if it is a file, a symbolic link or an empty folder",
+            ),
+            (ManageAskCase::MoveFile, MOVE_TOOL, "move a file"),
+            (
+                ManageAskCase::MoveFileReplacing,
+                MOVE_TOOL,
+                "move a file and replace the file at the destination",
+            ),
+            (
+                ManageAskCase::MoveFolder,
+                MOVE_TOOL,
+                "move a folder and everything in it",
+            ),
+            (
+                ManageAskCase::MoveLink,
+                MOVE_TOOL,
+                "move a symbolic link (the link only)",
+            ),
+            (
+                ManageAskCase::MoveUnknown,
+                MOVE_TOOL,
+                "move whatever is at this path",
+            ),
+            (
+                ManageAskCase::CaseOnly,
+                MOVE_TOOL,
+                "rename (only the letter case changes)",
+            ),
+        ];
+        assert_eq!(table.len(), 10);
+        for (case, tool, base) in table {
+            let summary = format!("{base} outside the allowed folders");
+            // The library's own mapper reads this text as `case`: the row's summary is the real one.
+            let tmp = crate::test_support::eligible_tmp();
+            let dir = std::fs::canonicalize(tmp.path()).expect("a folder");
+            let detail = AskDetail::single(summary.as_str(), dir_subject(&dir));
+            assert_eq!(manage_ask_case(tool, &detail), Some(case), "{summary}");
+            let ask = manage_ask(
+                tool,
+                json!({}),
+                &summary,
+                &["/a", "/b"],
+                &[GrantScope::Once],
+            );
+            let (pane_case, reason) = expected(case);
+            assert_eq!(ask.case, Some(pane_case), "{summary}");
+            assert_eq!(ask.only_once_why.as_deref(), reason, "{summary}");
+        }
+    }
+
+    #[test]
+    fn another_tool_keeps_todays_view() {
+        let tmp = crate::test_support::eligible_tmp();
+        let dir = std::fs::canonicalize(tmp.path()).expect("a folder");
+        let detail = AskDetail::single("read a.txt", dir_subject(&dir));
+        let c = ctx(false);
+        let Some(RawEvent::Ask(ask)) =
+            raw_event(AgentEvent::ApprovalRequested(request(Some(detail))), &c)
+        else {
+            panic!("an ask");
+        };
+        assert_eq!(ask.kind, AskKind::Files);
+        assert_eq!((ask.what, ask.case), (None, None));
+        assert_eq!(ask.subjects[0].role, SubjectRole::Path);
+        assert!(!ask.overwrite && !ask.create_dirs);
+    }
+
     #[test]
     fn an_ask_with_no_detail_offers_this_call_only() {
         let c = ctx(false);

@@ -91,6 +91,103 @@ where
     }
 }
 
+/// [`blocking`] for `delete_file` and `move_file`, whose work takes the stop **flag** itself, because
+/// `RemoveOptions::with_stop` and `RenameOptions::with_stop` take an `Arc<AtomicBool>` (D431, SP-H1).
+///
+/// **Cancel semantics (checked in `tool/dispatcher.rs`).** A turn cancel does **not** drop the tool's future at
+/// once: the dispatcher lets it run for `cancel_grace` and drops it only after that; a timeout and the turn's
+/// deadline drop it at once, which sets the flag through `StopOnDrop`. So on a cancel the future is still
+/// awaited, and nothing would set the flag during the grace. This function does: `cancelled()` stores the flag
+/// and the handle is **awaited to the end**, so the true result of the work is returned (a commit that was
+/// already issued is reported as done). It spawns no task and aborts nothing. A token that is already cancelled
+/// resolves at once, which covers a cancel before the start.
+///
+/// # Errors
+///
+/// What `work` returns, and `Failed` when the work was lost.
+///
+/// `started` is set at the top of the blocking closure, once the permit is held and the worker thread runs. The
+/// caller reads it on a timeout to tell a call that never started from one that may have changed something.
+pub(super) async fn blocking_with_flag<T, F>(
+    access: &FsAccess,
+    cancel: &CancelToken,
+    started: Arc<AtomicBool>,
+    work: F,
+) -> Result<T, ToolError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, ToolError> + Send + 'static,
+{
+    let permit = Arc::clone(access.permits())
+        .acquire_owned()
+        .await
+        .map_err(|_| ToolError::failed(LOST))?;
+    // a cancel that came before the start is in the flag before the worker exists
+    let flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
+    #[cfg(test)]
+    probe::remember(access, &flag);
+    let _guard = StopOnDrop(Arc::clone(&flag));
+    let worker_flag = Arc::clone(&flag);
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        started.store(true, Ordering::SeqCst);
+        work(worker_flag)
+    });
+    let joined = tokio::select! {
+        done = &mut handle => done,
+        () = cancel.cancelled() => {
+            flag.store(true, Ordering::SeqCst);
+            handle.await
+        }
+    };
+    joined.unwrap_or_else(|_| Err(ToolError::failed(LOST)))
+}
+
+/// The stop flag of the last `blocking_with_flag` call of an access, so a row can poll it instead of sleeping.
+/// Keyed by the access's permits, so rows that run side by side do not meet.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use super::{Arc, AtomicBool, FsAccess, Ordering};
+
+    fn slots() -> &'static Mutex<HashMap<usize, Arc<AtomicBool>>> {
+        static SLOTS: OnceLock<Mutex<HashMap<usize, Arc<AtomicBool>>>> = OnceLock::new();
+        SLOTS.get_or_init(Mutex::default)
+    }
+
+    fn key(access: &FsAccess) -> usize {
+        Arc::as_ptr(access.permits()) as usize
+    }
+
+    pub(super) fn remember(access: &FsAccess, flag: &Arc<AtomicBool>) {
+        slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key(access), Arc::clone(flag));
+    }
+
+    /// Waits, at most ten seconds, until the stop flag of the access's last call is set.
+    #[cfg_attr(not(unix), allow(dead_code))] // only the unix rows (manage_calls) poll it
+    pub(in crate::fs_tools) async fn flag_set(access: &FsAccess) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let set = slots()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key(access))
+                .is_some_and(|flag| flag.load(Ordering::SeqCst));
+            if set {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the stop flag was never set");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
 /// An argument that is in `lo..=hi`, or `default` when it is absent. A failure names the field and the range, never
 /// the value (D24).
 ///

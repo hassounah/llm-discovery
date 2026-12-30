@@ -55,9 +55,62 @@ pub enum AskSeverity {
     High,
 }
 
+/// The part a path plays in an ask (0012, D423). Only a move has a source and a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubjectRole {
+    /// A path with no part: every file tool but `move_file`, and `delete_file`.
+    #[default]
+    Path,
+    /// The source of a move.
+    From,
+    /// The destination of a move.
+    To,
+}
+
+/// What kind of tool an ask is for (0012, D423): the other file tools, a delete, or a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskKind {
+    /// Any tool but the two below.
+    #[default]
+    Files,
+    /// `delete_file`.
+    Delete,
+    /// `move_file`.
+    Move,
+}
+
+/// Which prompt case a delete or a move is (D436). It mirrors the library's `ManageAskCase`, so that this model
+/// stays free of the agent crate. A case that the library adds later maps to `None`, and the prompt falls back
+/// to its generic headline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManageCase {
+    /// A delete of a file.
+    DeleteFile,
+    /// A delete of a folder.
+    DeleteFolder,
+    /// A delete of a symbolic link.
+    DeleteLink,
+    /// A delete where nothing is known yet.
+    DeleteUnknown,
+    /// A move of a file.
+    MoveFile,
+    /// A move of a file onto a file, replacing it.
+    MoveFileReplacing,
+    /// A move of a folder.
+    MoveFolder,
+    /// A move of a symbolic link.
+    MoveLink,
+    /// A move where nothing is known yet.
+    MoveUnknown,
+    /// A rename that changes only the letter case.
+    CaseOnly,
+}
+
 /// One thing an ask is about: a folder or a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubjectView {
+    /// The part this path plays (a move's source or destination), or none.
+    pub role: SubjectRole,
     /// What the call touches, with hidden characters shown.
     pub label: SafeText,
     /// What the call does to it.
@@ -97,6 +150,16 @@ pub struct AskView {
     pub only_once_why: Option<SafeText>,
     /// A subject of the ask comes from an untrusted source (ID10).
     pub tainted: bool,
+    /// Which kind of tool asks (0012, D423).
+    pub kind: AskKind,
+    /// The library's summary of a delete or a move, drawn as the `what:` row. `None` for the other tools.
+    pub what: Option<SafeText>,
+    /// The prompt case of a delete or a move, when the library's own summary says it (D436).
+    pub case: Option<ManageCase>,
+    /// A move's `overwrite` flag as the model sent it. A decode failure counts as on, which fails safe.
+    pub overwrite: bool,
+    /// A move's `create_dirs` flag as the model sent it. A decode failure counts as on, which fails safe.
+    pub create_dirs: bool,
 }
 
 impl AskView {
@@ -104,14 +167,22 @@ impl AskView {
     /// cut leaves only "This call" (H15).
     #[must_use]
     pub fn offered(&self) -> Vec<Scope> {
-        if self.subjects.iter().any(|s| s.truncated) {
+        if self.kind == AskKind::Delete || self.subjects.iter().any(|s| s.truncated) {
+            // a delete is final, so it is asked each time (D416); a cut name leaves only "This call" too
             self.scopes
                 .iter()
                 .copied()
                 .filter(|s| *s == Scope::Once)
                 .collect()
-        } else {
+        } else if self.kind == AskKind::Files {
             self.scopes.clone()
+        } else {
+            // A delete or a move never offers a session or a saved grant, whatever the library listed (D423).
+            self.scopes
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, Scope::Once | Scope::Turn))
+                .collect()
         }
     }
 
@@ -276,11 +347,16 @@ pub enum ToolsState {
     On {
         /// The number of folders.
         folders: usize,
+        /// `false` when the model's window held only the `fs` toolkit, so `fs_manage` (delete and move) is
+        /// catalogued but not preloaded (D433). `true` otherwise, also when delete and move are not offered.
+        manage: bool,
     },
     /// On because the user turned them on with `/tools`; the card does not report them (D368).
     OnByUser {
         /// The number of folders.
         folders: usize,
+        /// As for [`On`](Self::On).
+        manage: bool,
     },
     /// Off, for this reason.
     Off(OffReason),

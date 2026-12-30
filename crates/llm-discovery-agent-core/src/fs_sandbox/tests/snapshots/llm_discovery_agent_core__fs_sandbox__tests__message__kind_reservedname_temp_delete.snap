@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+src/notes.txt: refused, a temporary file name (".<name>.<16 hex digits>.tmp") belongs to this app and is not deleted or moved. Use another name.

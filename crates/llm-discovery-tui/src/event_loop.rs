@@ -993,7 +993,10 @@ mod chat_tests {
             {
                 return ToolsState::Off(OffReason::Window { tokens: 2048 });
             }
-            ToolsState::OnByUser { folders: 2 }
+            ToolsState::OnByUser {
+                folders: 2,
+                manage: true,
+            }
         }
 
         fn toggle_tools(&self, model: &DiscoveredModel) -> ToolsToggle {
@@ -1244,7 +1247,10 @@ mod chat_tests {
         assert_eq!(shown.matches(&note).count(), 1, "{shown}");
         assert_eq!(
             app.chat.as_ref().expect("open").tools_state(),
-            &ToolsState::OnByUser { folders: 2 }
+            &ToolsState::OnByUser {
+                folders: 2,
+                manage: true
+            }
         );
 
         let hooks = ChatHooks(Scripted::new());

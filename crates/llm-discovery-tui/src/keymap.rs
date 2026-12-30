@@ -430,7 +430,7 @@ pub static BINDINGS: &[Binding] = &[
     Binding {
         mode: Mode::Dirs,
         keys: "m",
-        help: "Switch the selected folder between read and read+write (staged until s)",
+        help: "Switch the selected folder between read and read+write, where the model can change, move and delete files without asking (staged until s)",
         entries: &[(ch('m'), A::DirsMode)],
     },
     Binding {

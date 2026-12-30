@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: "sample(kind, \"src/notes.txt\").to_string()"
+---
+src/notes.txt: the old file here was replaced, but by something other than the checked file from "the source". The old file cannot be restored. Check both names with list_files and tell the user.

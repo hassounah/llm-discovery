@@ -4,12 +4,15 @@
 use std::error::Error as _;
 use std::io;
 
-use super::super::error::{DenyKind, Op, SandboxError, SandboxErrorKind as K};
+use super::super::error::{DenyKind, MoveSide, Op, SandboxError, SandboxErrorKind as K};
+use super::super::message::{NAMEDFORK_RULE, TEMP_NAME_RULE};
 use super::super::syntax::{Flavor, parse};
-use super::super::{MAX_COMPONENT_BYTES, MAX_COMPONENTS, MAX_NEW_DIRS, MAX_PATH_BYTES};
+use super::super::{
+    MAX_COMPONENT_BYTES, MAX_COMPONENTS, MAX_MOVE_TREE_ENTRIES, MAX_NEW_DIRS, MAX_PATH_BYTES,
+};
 
 /// Every kind, in the order of the snapshots. A new variant must be added here and to [`sample`].
-pub(super) const ALL: [K; 41] = [
+pub(super) const ALL: [K; 51] = [
     K::Empty,
     K::TooLong,
     K::ComponentTooLong,
@@ -49,12 +52,46 @@ pub(super) const ALL: [K; 41] = [
     K::Changed,
     K::TooLarge,
     K::NonUtf8,
+    K::NotEmpty,
+    K::NotReplaced,
+    K::ReplacedByOther,
+    K::SamePath,
+    K::IntoItself,
+    K::CrossDevice,
+    K::ContainsProtected,
+    K::HoldsDenied(DenyKind::Secret),
+    K::TreeTooLarge,
+    K::Stopped,
     K::Internal,
     K::Io,
 ];
 
-/// The number of snapshot files: one per kind, one per `Op` of an `Io` error, one per Windows rule.
-const SNAPSHOTS: usize = ALL.len() + 5 + 4;
+/// The kinds whose text has no `refused, `: they say what happened.
+pub(super) fn is_unrefused(kind: K) -> bool {
+    matches!(
+        kind,
+        K::NotFound
+            | K::Changed
+            | K::AlreadyExists
+            | K::RootChanged
+            | K::NotEmpty
+            | K::Stopped
+            | K::ReplacedByOther
+    )
+}
+
+/// The ops of an `Io` error that have a snapshot.
+const IO_OPS: usize = 7;
+/// The op-aware arms for a delete (`Denied(AutoRun)`, `NotOwned`, `NotRegular`, `ReservedName` temp and
+/// `ReservedName` namedfork) and for a move (the same five, and `Changed`).
+const DELETE_ARMS: usize = 5;
+const MOVE_ARMS: usize = 7;
+/// The two side prefixes of a move error.
+const SIDES: usize = 2;
+
+/// The number of snapshot files: one per kind, one per `Op` of an `Io` error, one per Windows rule, one per
+/// op-aware arm, one per move side and one for the swapped overwrite with both names.
+const SNAPSHOTS: usize = ALL.len() + IO_OPS + 4 + DELETE_ARMS + MOVE_ARMS + SIDES + 1;
 
 /// An error of `kind`, built the way its owner builds it, over `input`. The match has no wildcard arm, so a
 /// new kind does not compile until it is listed here (and in the message table).
@@ -105,7 +142,17 @@ pub(super) fn sample(kind: K, input: &str) -> SandboxError {
         | K::TooManyNewDirs
         | K::AlreadyExists
         | K::Changed
-        | K::TooLarge => SandboxError::input(kind, input),
+        | K::TooLarge
+        | K::NotEmpty
+        | K::NotReplaced
+        | K::ReplacedByOther
+        | K::SamePath
+        | K::IntoItself
+        | K::CrossDevice
+        | K::ContainsProtected
+        | K::HoldsDenied(_)
+        | K::TreeTooLarge
+        | K::Stopped => SandboxError::input(kind, input),
     }
 }
 
@@ -144,7 +191,7 @@ fn snapshot_name(kind: K) -> String {
 
 #[test]
 fn the_list_of_kinds_is_complete_and_has_no_repeat() {
-    assert_eq!(ALL.len(), 41);
+    assert_eq!(ALL.len(), 51);
     for (i, a) in ALL.iter().enumerate() {
         assert!(!ALL[i + 1..].contains(a), "{a:?} is listed twice");
     }
@@ -168,6 +215,8 @@ fn io_has_a_snapshot_for_each_op() {
         (Op::List, "list"),
         (Op::Write, "write"),
         (Op::CreateFolder, "create_folder"),
+        (Op::Delete, "delete"),
+        (Op::Move, "move"),
     ] {
         let error = SandboxError::io(
             op,
@@ -220,10 +269,7 @@ fn every_text_has_the_template_shape() {
                 rest.starts_with("could not read it (permission denied). "),
                 "{rest}"
             );
-        } else if matches!(
-            kind,
-            K::NotFound | K::Changed | K::AlreadyExists | K::RootChanged
-        ) {
+        } else if is_unrefused(kind) {
             // An operational error says what happened. It is not a refusal, so it does not say "refused".
             assert!(!rest.starts_with("refused"), "{kind:?}: {rest}");
             assert!(!rest.contains("refused"), "{kind:?}: {rest}");
@@ -325,6 +371,9 @@ fn the_is_refusal_allow_list_holds_over_every_kind() {
         K::Changed,
         K::AlreadyExists,
         K::RootChanged,
+        K::NotEmpty,
+        K::NotReplaced,
+        K::Stopped,
         K::Internal,
     ];
     for kind in ALL {
@@ -351,4 +400,149 @@ fn display_error_and_source_agree() {
     assert_eq!(error.to_string(), error.message());
     assert!(error.source().is_some());
     assert!(sample(K::Symlink, "x").source().is_none());
+}
+
+/// The op-aware arm samples of one op: the kinds whose text differs for a delete or a move.
+fn op_aware(op: Op) -> Vec<(&'static str, SandboxError)> {
+    let input = "src/notes.txt";
+    let mut arms = vec![
+        (
+            "denied_autorun",
+            SandboxError::input(K::Denied(DenyKind::AutoRun), input).with_op(op),
+        ),
+        (
+            "notowned",
+            SandboxError::input(K::NotOwned, input).with_op(op),
+        ),
+        (
+            "notregular",
+            SandboxError::input(K::NotRegular, input).with_op(op),
+        ),
+        (
+            "reservedname_temp",
+            SandboxError::rule(K::ReservedName, input, TEMP_NAME_RULE).with_op(op),
+        ),
+        (
+            "reservedname_namedfork",
+            SandboxError::rule(K::ReservedName, input, NAMEDFORK_RULE).with_op(op),
+        ),
+    ];
+    if op == Op::Move {
+        arms.push((
+            "changed",
+            SandboxError::input(K::Changed, input).with_op(op),
+        ));
+        arms.push((
+            "alreadyexists",
+            SandboxError::input(K::AlreadyExists, input).with_op(op),
+        ));
+    }
+    arms
+}
+
+#[test]
+fn the_op_aware_arms_have_a_snapshot_for_delete_and_move() {
+    for (op, name) in [(Op::Delete, "delete"), (Op::Move, "move")] {
+        for (arm, error) in op_aware(op) {
+            insta::assert_snapshot!(format!("kind_{arm}_{name}"), error.to_string());
+        }
+    }
+}
+
+#[test]
+fn the_op_aware_arms_do_not_change_the_text_for_the_old_ops() {
+    for op in [Op::Read, Op::Open, Op::List, Op::Write, Op::CreateFolder] {
+        let old = |kind| SandboxError::input(kind, "x").with_op(op).to_string();
+        assert_eq!(old(K::NotOwned), sample(K::NotOwned, "x").to_string());
+        assert_eq!(old(K::NotRegular), sample(K::NotRegular, "x").to_string());
+        assert_eq!(old(K::Changed), sample(K::Changed, "x").to_string());
+        assert_eq!(
+            old(K::Denied(DenyKind::AutoRun)),
+            sample(K::Denied(DenyKind::AutoRun), "x").to_string()
+        );
+    }
+    // A move says its own words for `AlreadyExists` too; read, write and edit keep theirs.
+    let exists = |op| {
+        SandboxError::input(K::AlreadyExists, "x")
+            .with_op(op)
+            .to_string()
+    };
+    assert_eq!(exists(Op::Write), sample(K::AlreadyExists, "x").to_string());
+    assert_ne!(exists(Op::Move), sample(K::AlreadyExists, "x").to_string());
+    // A move says its own words for `Changed`; a delete keeps the edit text.
+    let changed = |op| SandboxError::input(K::Changed, "x").with_op(op).to_string();
+    assert_eq!(changed(Op::Delete), sample(K::Changed, "x").to_string());
+    assert_ne!(changed(Op::Move), sample(K::Changed, "x").to_string());
+}
+
+#[test]
+fn the_side_prefix_echoes_the_input_only() {
+    for (side, name) in [(MoveSide::From, "from"), (MoveSide::To, "to")] {
+        let error = SandboxError::input(K::NotAllowed, "src/notes.txt")
+            .with_op(Op::Move)
+            .with_side(side);
+        insta::assert_snapshot!(format!("move_side_{name}"), error.to_string());
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("{name} \"src/notes.txt\": refused, ")),
+            "{error}"
+        );
+    }
+    // No input to echo: the text is unchanged.
+    let bare = SandboxError::path(K::Empty).with_side(MoveSide::To);
+    assert_eq!(bare.to_string(), SandboxError::path(K::Empty).to_string());
+    // The input is the escaped one, so a hidden character cannot forge the prefix.
+    let forged = SandboxError::input(K::Symlink, "a\u{200b}b")
+        .with_side(MoveSide::From)
+        .to_string();
+    assert!(!forged.contains('\u{200b}'), "{forged}");
+    // An Io error carries the prefix too.
+    let io = SandboxError::io(Op::Move, "a", io::Error::from(io::ErrorKind::NotFound))
+        .with_side(MoveSide::To)
+        .to_string();
+    assert!(io.starts_with("to \"a\": could not move it"), "{io}");
+}
+
+/// The swapped-overwrite kind names both sides: its own path as the prefix and the source as the model gave it.
+#[test]
+fn the_replaced_by_other_text_names_the_destination_and_the_source() {
+    let error = SandboxError::input(K::ReplacedByOther, "b.txt")
+        .with_op(Op::Move)
+        .with_side(MoveSide::To)
+        .with_from("a\u{200b}.txt");
+    assert_eq!(
+        error.to_string(),
+        "to \"b.txt\": the old file here was replaced, but by something other than the checked file from \"a\\u{200B}.txt\". The old file cannot be restored. Check both names with list_files and tell the user."
+    );
+    assert!(error.is_refusal());
+    insta::assert_snapshot!("move_replaced_by_other", error.to_string());
+}
+
+#[test]
+fn the_new_kinds_say_what_the_trd_says() {
+    let text = |kind| sample(kind, "x").to_string();
+    assert!(
+        text(K::NotEmpty)
+            .starts_with("x: the folder is not empty, and only empty folders are deleted.")
+    );
+    assert!(text(K::Stopped).starts_with("x: stopped before anything changed"));
+    assert!(text(K::NotReplaced).starts_with("x: refused, it is a folder or a symbolic link"));
+    assert!(text(K::SamePath).ends_with("Give a different destination."));
+    assert!(text(K::IntoItself).contains("cannot be moved into itself"));
+    assert!(text(K::CrossDevice).contains("different file systems"));
+    assert!(text(K::ContainsProtected).contains("never moved or deleted"));
+    assert!(text(K::TreeTooLarge).contains(&format!("more than {MAX_MOVE_TREE_ENTRIES} entries")));
+    // One text for every deny kind, so the reason is no probe.
+    for kind in [
+        DenyKind::SystemDir,
+        DenyKind::Protected,
+        DenyKind::Secret,
+        DenyKind::AutoRun,
+    ] {
+        assert_eq!(
+            text(K::HoldsDenied(kind)),
+            text(K::HoldsDenied(DenyKind::Secret))
+        );
+    }
 }

@@ -6,12 +6,13 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 mod build_error;
 mod canonical;
+mod change;
 mod deny;
 mod display;
 mod error;
@@ -20,6 +21,7 @@ mod grant;
 mod lexical;
 mod message;
 mod permit;
+mod scan_core;
 mod shape;
 mod syntax;
 
@@ -37,8 +39,22 @@ mod linux;
     )
 )]
 mod portable;
+// The delete and move of the portable resolver, with the same reason for the dead code on unix.
+#[cfg(any(not(unix), test))]
+#[cfg_attr(
+    unix,
+    allow(
+        dead_code,
+        reason = "on unix only the unit tests use the portable resolver"
+    )
+)]
+mod portable_change;
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+mod unix_change;
+#[cfg(unix)]
+mod unix_scan;
 
 #[cfg(test)]
 mod tests;
@@ -47,6 +63,11 @@ mod tests;
 use portable as platform;
 #[cfg(unix)]
 use unix as platform;
+// The delete and move live in their own files, with the same split: the unix build never sees portable code.
+#[cfg(not(unix))]
+use portable_change as platform_change;
+#[cfg(unix)]
+use unix_change as platform_change;
 
 pub use build_error::{SandboxBuildError, SandboxBuildErrorKind};
 pub use canonical::CanonicalDir;
@@ -104,6 +125,40 @@ pub(crate) mod hooks {
         OPEN_DIRS.with(|count| count.set(0));
         super::canonical::counter::reset();
     }
+
+    /// Where in a delete or a move a test hook runs (dt11, dt15).
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        /// In `remove`, after the stat and before the stop check and the unlink.
+        BeforeUnlink,
+        /// In `rename`, after the scan and the stop check, right before the commit.
+        BeforeRename,
+        /// In `rename` of a folder, after the scan walked the subtree.
+        AfterScan,
+    }
+
+    /// What [`on`] returns: the hook runs on this thread until it is dropped.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) struct Installed(super::unix::RaceHook);
+
+    /// Runs `hook` on this thread each time a delete or a move reaches `at`, until the result is dropped. A test
+    /// installs it from `FsAccess::set_worker_hook_for_test`, so it runs on the worker thread (SP-H1).
+    #[cfg(unix)]
+    pub(crate) fn on(at: At, mut hook: impl FnMut() + 'static) -> Installed {
+        use super::unix::{Point, RaceHook};
+        Installed(RaceHook::on(move |point, _| {
+            let wanted = match at {
+                At::BeforeUnlink => Point::BeforeUnlink,
+                At::BeforeRename => Point::BeforeRename,
+                At::AfterScan => Point::AfterScan,
+            };
+            if point == wanted {
+                hook();
+            }
+        }))
+    }
 }
 
 /// The longest path a model may give, in bytes.
@@ -126,6 +181,18 @@ pub const MAX_GRANTS: usize = 256;
 pub const MAX_DIR_NAMES: usize = 100_000;
 /// Display strings are capped at this many bytes, middle-elided (D153).
 pub const MAX_DISPLAY_BYTES: usize = 256;
+/// The most entries the scan of a folder move visits below the source before it refuses with
+/// [`TreeTooLarge`](SandboxErrorKind::TreeTooLarge) (D409, D444). A backstop: it bounds the work of one move.
+///
+/// The cap has three names, and one precedence:
+///
+/// 1. [`RenameOptions::with_max_tree_entries`]: when it is set, it wins.
+/// 2. Without it, a direct caller of [`Sandbox::rename`] gets this constant.
+/// 3. The fs tools always set it, from `FsLimits::move_max_tree_entries`, whose default is this constant.
+///
+/// The cap counts every entry the scan visits below the source (files, folders, links and others), not the
+/// source itself. It trips on entry `cap + 1`: with a cap of 3, three entries pass and four fail.
+pub const MAX_MOVE_TREE_ENTRIES: usize = 10_000;
 
 /// What a caller may do in a folder.
 #[non_exhaustive]
@@ -362,6 +429,13 @@ struct Inner {
     /// The folded forms of `protected`, built once at `build` and shared with every permit.
     protected_set: Arc<deny::ProtectedSet>,
     home: Option<CanonicalDir>,
+    /// Dirs that a move or a delete never touches, nor their ancestors (D408, D441). Set by
+    /// [`Sandbox::with_guarded`]; it grants nothing.
+    guarded: Arc<[CanonicalDir]>,
+    /// The component lists of dirs guarded by path ([`Sandbox::with_guarded_paths`]): the lexical form and, when
+    /// some prefix of it resolves, the form with that prefix resolved. A dir that no longer exists still guards
+    /// its ancestors and itself.
+    guarded_forms: Arc<[Vec<String>]>,
 }
 
 /// The next sandbox id.
@@ -600,6 +674,45 @@ impl Sandbox {
         self.derived(|inner| inner.grants = Arc::from(Vec::new()))
     }
 
+    /// This sandbox, also refusing (D408) moves and deletes of `dirs` and of their ancestors, as
+    /// [`ContainsProtected`](SandboxErrorKind::ContainsProtected). It grants nothing and does not change reads or
+    /// writes (D441). The dirs are added to any guarded before, and the entries, the working folder (the anchor)
+    /// and home are always guarded, with no call.
+    #[must_use]
+    pub fn with_guarded<I: IntoIterator<Item = CanonicalDir>>(self, dirs: I) -> Sandbox {
+        let mut guarded = self.inner.guarded.to_vec();
+        for dir in dirs {
+            if !guarded.contains(&dir) {
+                guarded.push(dir);
+            }
+        }
+        self.derived(|inner| inner.guarded = Arc::from(guarded))
+    }
+
+    /// [`with_guarded`](Self::with_guarded) for dirs known by path only, failing closed (D441, D408): each path
+    /// guards its lexical form and, where a prefix of it resolves now, the resolved form too, so a dir that was
+    /// removed or cannot be read still guards its ancestors and itself. It reads the file system (one resolution
+    /// per path), so a caller on an async task runs it on a blocking one. `None` when a path is not text.
+    #[cfg(feature = "fs-tools")]
+    pub(crate) fn with_guarded_paths(self, paths: &[std::path::PathBuf]) -> Option<Sandbox> {
+        let mut forms = self.inner.guarded_forms.to_vec();
+        for path in paths {
+            let lexical: Vec<String> = canonical::split_components(path.to_str()?)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if let Some((resolved, _)) = canonical_form(&lexical)
+                && !forms.contains(&resolved)
+            {
+                forms.push(resolved);
+            }
+            if !forms.contains(&lexical) {
+                forms.push(lexical);
+            }
+        }
+        Some(self.derived(|inner| inner.guarded_forms = Arc::from(forms)))
+    }
+
     /// The canonical home dir the eligibility rules use, if one is known (for the fs policy's never-always list).
     #[cfg(feature = "fs-tools")]
     pub(crate) fn home_path(&self) -> Option<std::path::PathBuf> {
@@ -829,6 +942,8 @@ impl SandboxBuilder {
                 protected: Arc::from(protected),
                 protected_set,
                 home,
+                guarded: Arc::from(Vec::new()),
+                guarded_forms: Arc::from(Vec::new()),
             }),
         };
         for entry in self.entries {
@@ -944,9 +1059,22 @@ pub struct Checked {
     canonical_rest: Vec<String>,
     /// The id of the sandbox that checked it.
     owner: u64,
+    /// What the target is, from lstat at check time.
+    target_kind: Option<EntryKind>,
+    /// Which check built it: its once grant matches only the same kind of call.
+    op: grant::GrantOp,
 }
 
 impl Checked {
+    /// What the target is, from lstat at check time (racy; a hint for the prompt). `None` when it is missing.
+    ///
+    /// [`Sandbox::check_remove`] and [`Sandbox::check_move`] set it. [`Sandbox::check`] sets it only from the lstat
+    /// its below-entry walk already makes, so `check` gains no syscall; for a path outside every entry it is
+    /// `None` (B-M7).
+    pub fn target_kind(&self) -> Option<EntryKind> {
+        self.target_kind
+    }
+
     /// Where the path stands.
     pub fn standing(&self) -> Standing {
         self.standing
@@ -1063,6 +1191,311 @@ impl Checked {
     /// "Always" or "for this turn": scope `Dir` on `dir()`. `None` when not `always_eligible` (OD-5).
     pub fn grant_dir(&self) -> Option<Grant> {
         grant::dir(self)
+    }
+}
+
+/// The policy-side result of [`Sandbox::check_move`]: both halves of a move, checked. Informational: the tool
+/// checks again.
+#[derive(Debug, Clone)]
+pub struct CheckedMove {
+    from: Checked,
+    to: Checked,
+    case_only: bool,
+}
+
+impl CheckedMove {
+    /// Built by `check_move`.
+    pub(crate) fn new(from: Checked, to: Checked, case_only: bool) -> Self {
+        Self {
+            from,
+            to,
+            case_only,
+        }
+    }
+
+    /// The source of the move. Its `need` is `ReadWrite`.
+    pub fn source(&self) -> &Checked {
+        &self.from
+    }
+
+    /// The destination of the move. [`Checked::target_exists`] is false for a case-only rename.
+    pub fn destination(&self) -> &Checked {
+        &self.to
+    }
+
+    /// Whether the two names differ only in letter case and name the same file on a case-folding file system
+    /// (D406).
+    pub fn case_only(&self) -> bool {
+        self.case_only
+    }
+}
+
+/// Options of [`Sandbox::rename`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct RenameOptions {
+    overwrite: bool,
+    create_dirs: bool,
+    max_tree_entries: Option<usize>,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl RenameOptions {
+    /// No overwrite, no new folders, the default cap, no stop flag.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether an existing file at the destination is replaced. A folder or a link there is never replaced
+    /// ([`NotReplaced`](SandboxErrorKind::NotReplaced)).
+    #[must_use]
+    pub fn with_overwrite(mut self, on: bool) -> Self {
+        self.overwrite = on;
+        self
+    }
+
+    /// Whether missing folders above the destination are made, as in [`WriteOptions::with_create_dirs`]. The new
+    /// levels are made before the source is looked at, so a later failure (a missing source, a refused scan, a
+    /// stop) leaves them behind; they are empty and the report of a failed move does not list them.
+    #[must_use]
+    pub fn with_create_dirs(mut self, on: bool) -> Self {
+        self.create_dirs = on;
+        self
+    }
+
+    /// The most entries the scan of a folder move visits. `Some(n)` wins; without this call a direct caller gets
+    /// [`MAX_MOVE_TREE_ENTRIES`], which documents the three names of the cap and their precedence (D444).
+    #[must_use]
+    pub fn with_max_tree_entries(mut self, max: usize) -> Self {
+        self.max_tree_entries = Some(max);
+        self
+    }
+
+    /// A flag the scan polls and the call checks right before the commit. A set flag is
+    /// [`Stopped`](SandboxErrorKind::Stopped) and nothing has moved (D431). Without this call there is no
+    /// cancellation.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+}
+
+/// Options of [`Sandbox::remove`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct RemoveOptions {
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl RemoveOptions {
+    /// No stop flag.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A flag that the call checks right before the delete. A set flag is
+    /// [`Stopped`](SandboxErrorKind::Stopped) and nothing was deleted (D431). Without this call there is no
+    /// cancellation.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+}
+
+/// Which commit strategy a move used (D445).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitKind {
+    /// A rename that fails if the destination exists (`renameat2` `RENAME_NOREPLACE`, or `renamex_np`
+    /// `RENAME_EXCL`).
+    NoReplace,
+    /// A hard link to the destination, then an unlink of the source (a file system with no no-replace rename).
+    LinkUnlink,
+    /// A check that the destination is absent, then a plain rename (a file system with neither).
+    StatRename,
+    /// A plain rename over an existing file, which the call confirmed first.
+    Replace,
+    /// A plain rename of a case-only change.
+    CaseOnly,
+}
+
+/// What [`Sandbox::remove`] deleted.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveReport {
+    /// A file, a folder (empty) or a link.
+    pub kind: EntryKind,
+    /// `st_size` of a file, else 0.
+    pub size: u64,
+    /// The number of names the file had before the delete; `None` on Windows.
+    pub link_count: Option<u64>,
+    /// The entry or grant dir the path was below.
+    pub base: CanonicalDir,
+    /// The path below `base`, escaped, `/` separators.
+    pub relative_display: String,
+    /// Whether the delete reached stable storage (the fsync of the parent worked).
+    pub durable: bool,
+}
+
+/// What [`Sandbox::rename`] moved.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameReport {
+    /// What was moved.
+    pub kind: EntryKind,
+    /// The old size of the file that an overwrite replaced.
+    pub replaced: Option<u64>,
+    /// Whether the move changed only the letter case of the name.
+    pub case_only: bool,
+    /// The folders `create_dirs` made.
+    pub created_dirs: usize,
+    /// The number of names the file had before the move; `None` on Windows.
+    pub link_count: Option<u64>,
+    /// The entry or grant dir the source was below.
+    pub from_base: CanonicalDir,
+    /// The source below `from_base`, escaped, `/` separators.
+    pub from_display: String,
+    /// The entry or grant dir the destination is below.
+    pub to_base: CanonicalDir,
+    /// The destination below `to_base`, escaped, `/` separators.
+    pub to_display: String,
+    /// Which strategy committed the move.
+    pub commit: CommitKind,
+    /// Whether the old name could not be removed after a link: the file then has both names (D402).
+    pub both_names_left: bool,
+    /// False when either fsync failed, or both names are left (D421).
+    pub durable: bool,
+}
+
+impl Sandbox {
+    /// Policy side, blocking (call it through `spawn_blocking`). The parent of `path` is resolved as
+    /// [`check`](Self::check) resolves a dir, and the name itself is lstat'ed and never followed (D414). Needs
+    /// `ReadWrite`. It only decides: it asks no one, and the caller owns the approval.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`] when the path is refused.
+    pub fn check_remove(&self, path: &str) -> Result<Checked, SandboxError> {
+        self.check_remove_impl(path)
+    }
+
+    /// Policy side, blocking. Both halves as [`check_remove`](Self::check_remove) (the destination may be
+    /// missing), plus the lexical rules of D407 and D408 and the case-only detection (D406). It does **not** walk
+    /// a folder's subtree (D409), and it asks no one: the caller owns the approval.
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, RenameOptions, Sandbox, SandboxErrorKind};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// std::fs::write(tmp.path().join("a.txt"), b"x")?;
+    /// let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite)?;
+    /// let checked = sandbox.check_move("a.txt", "b.txt", &RenameOptions::new())?;
+    /// assert!(!checked.case_only());
+    /// assert!(!checked.destination().target_exists());
+    /// let error = sandbox
+    ///     .check_move("a.txt", "a.txt", &RenameOptions::new())
+    ///     .unwrap_err();
+    /// assert_eq!(error.kind(), SandboxErrorKind::SamePath);
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`] when either path is refused; its text names the side (`from "<input>": ` or
+    /// `to "<input>": `).
+    pub fn check_move(
+        &self,
+        from: &str,
+        to: &str,
+        options: &RenameOptions,
+    ) -> Result<CheckedMove, SandboxError> {
+        self.check_move_impl(from, to, options)
+    }
+
+    /// Tool side. Deletes a file, a symbolic link (the link only) or an empty folder, below a pinned parent fd
+    /// (D400). Needs `ReadWrite`.
+    ///
+    /// This asks no one: a library caller that calls it directly, not through the tools, owns the approval.
+    /// Without [`RemoveOptions::with_stop`] there is no cancellation (D431).
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, RemoveOptions, Sandbox, SandboxErrorKind};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// std::fs::write(tmp.path().join("old.txt"), b"x")?;
+    /// let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite)?;
+    /// let report = sandbox.remove("old.txt", &RemoveOptions::new())?;
+    /// assert_eq!(report.size, 1);
+    /// assert!(!tmp.path().join("old.txt").exists());
+    /// // A name that is not there is `NotFound`.
+    /// let error = sandbox.remove("old.txt", &RemoveOptions::new()).unwrap_err();
+    /// assert_eq!(error.kind(), SandboxErrorKind::NotFound);
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`]: a refused path, `NotEmpty` for a folder with something in it, `Changed`, `Stopped`,
+    /// or `Io`.
+    pub fn remove(
+        &self,
+        path: &str,
+        options: &RemoveOptions,
+    ) -> Result<RemoveReport, SandboxError> {
+        let front = self.front(path, Want::Remove)?;
+        platform_change::remove(&front.base, &front.rest, options, &front.guards)
+            .map_err(|error| error.with_input(path).with_op(Op::Delete))
+    }
+
+    /// Tool side. Renames `from` to `to` on two pinned parent fds (D402 to D409). Needs `ReadWrite` on both.
+    ///
+    /// This asks no one: a library caller that calls it directly, not through the tools, owns the approval.
+    /// Without [`RenameOptions::with_stop`] there is no cancellation (D431).
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use llm_discovery_agent_core::fs_sandbox::{Access, RenameOptions, Sandbox, SandboxErrorKind};
+    ///
+    /// let tmp = tempfile::tempdir()?;
+    /// std::fs::write(tmp.path().join("a.txt"), b"x")?;
+    /// let sandbox = Sandbox::for_dir(tmp.path(), Access::ReadWrite)?;
+    /// let report = sandbox.rename("a.txt", "b.txt", &RenameOptions::new())?;
+    /// assert_eq!(report.to_display, "b.txt");
+    /// assert!(tmp.path().join("b.txt").exists() && !tmp.path().join("a.txt").exists());
+    ///
+    /// // A name that is not there is refused, and the text names the side.
+    /// let error = sandbox
+    ///     .rename("missing.txt", "c.txt", &RenameOptions::new())
+    ///     .unwrap_err();
+    /// assert_eq!(error.kind(), SandboxErrorKind::NotFound);
+    ///
+    /// // A folder moves after its top levels are checked, so that the move cannot change what is protected.
+    /// std::fs::create_dir(tmp.path().join("d"))?;
+    /// let report = sandbox.rename("d", "e", &RenameOptions::new())?;
+    /// assert_eq!(report.kind, llm_discovery_agent_core::fs_sandbox::EntryKind::Dir);
+    /// assert!(tmp.path().join("e").is_dir() && !tmp.path().join("d").exists());
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxError`]: a refused path (its text names the side), `AlreadyExists`, `NotReplaced`,
+    /// `CrossDevice`, `IntoItself`, `HoldsDenied`, `TreeTooLarge`, `Changed`, `Stopped`, or `Io`.
+    pub fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        options: &RenameOptions,
+    ) -> Result<RenameReport, SandboxError> {
+        let job = self.front_move(from, to)?;
+        platform_change::rename(&job, options)
     }
 }
 

@@ -149,6 +149,52 @@ but never shows in `TurnContext::grants()`, so it never answers `Granted`. Each 
 A `Session` object holds its own grants, shared by its clones. Use the same object across the turns of one
 conversation; opening a second object for the same id starts with none.
 
+## Delete and move
+
+With `FsAccess::with_delete_and_move(true)` the fs policy also decides `delete_file` (one path) and `move_file`
+(two paths). The sides of a call that are not inside a read+write folder are the ones that need approval.
+
+**Subjects.** A delete has one subject. A move has two, **always in the order `from`, then `to`**, even when one
+side is inside an allowed folder, so the person sees both paths. A subject carries `covers` whenever "this turn"
+is offered and its side is not inside a read+write folder (with `ask_writes` on, on every side), because a "this
+turn" answer records a grant for every subject. Severity is high, and the summary is library text that holds no path.
+
+**What a prompt offers.**
+
+| Ask | Scopes offered |
+|---|---|
+| delete of a file, a folder or a link | once |
+| move of a file, nothing replaced, every approving side fit for a wide grant | once, this turn |
+| move of a file that replaces a file | once |
+| move of a folder or a link | once |
+| any subject cut short | once |
+
+"Session" and "always" are never offered for these tools, and the tools' own cap (`max_grant_scope`) holds even if
+an app's policy lists them. A delete is final, so each one is asked.
+
+**What an earlier grant covers** (no prompt):
+
+| Later call | covered by a move's "this turn" | covered by a write or edit grant |
+|---|---|---|
+| `write_file`, `edit_file` | granted | granted |
+| move of a file, nothing replaced | granted | granted |
+| move of a file onto a file (`overwrite`) | granted | granted |
+| delete of a file | **asked** | granted |
+| delete or move of a folder or a link | asked | asked |
+
+A delete ignores every grant that a move recorded: one harmless rename answered with "this turn" never lets later
+deletes go through unasked. The prompt says what "this turn" covers for a move, including that it lets files in
+the covered folders be changed and replaced. An earlier wide write grant covers deletes and moves in its folder,
+like any other write there.
+
+**`ask_writes`.** With `FsAccess::with_ask_writes(true)` every side needs approval, one inside a read+write folder
+too, so a grant that covers only the outside side never makes a mixed move granted while the other side is
+unasked, and the prompt's `covers` rows name everything that "this turn" would record.
+
+A refusal never asks: a path that is secret, auto-run, protected, or a link below an entry is denied with the
+sandbox's text. State (a missing source, an existing destination) is judged before the prompt only for a path
+inside an allowed folder, so an outside path never tells the model what is there before a person says yes.
+
 ## See also
 
 The fs toolkit is the first user of all of this: its policy asks with a detail, keys its grants by folder, and

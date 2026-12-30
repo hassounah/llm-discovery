@@ -1,0 +1,5 @@
+---
+source: crates/llm-discovery-agent-core/src/fs_sandbox/tests/message.rs
+expression: error.to_string()
+---
+src/notes.txt: refused, "..namedfork" names a macOS resource fork, which is not deleted or moved. Use the file's own path.

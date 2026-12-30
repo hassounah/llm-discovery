@@ -1,0 +1,24 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+expression: "rows.join(\"\\n\")"
+---
+The model wants to move a file
+what:   move a file outside the
+        allowed folders
+from:   /srv/out/a.txt
+to:     /home/u/proj/a.txt
+covers: /srv/out and everything below
+        it (from)
+covers: /home/u/proj and everything
+        below it (to)
+arguments (from the model):
+  from: /srv/out/a.txt
+  to: /home/u/proj/a.txt
+Only "This call": a move that replaces
+                  a file is asked one
+                  at a time.
+Missing folders in "to" are created.
+! overwrite is on: if a file is
+already at "to", it is replaced
+[o/Enter] This call  [n/Esc] Deny
+[x] Deny and stop  [v] Details

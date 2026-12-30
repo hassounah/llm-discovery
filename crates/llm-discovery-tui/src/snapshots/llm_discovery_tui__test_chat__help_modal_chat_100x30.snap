@@ -23,11 +23,11 @@ llm-discovery  done
 │(local)  │as the whole line.                                                            │         │
 │         │Input is one line. The model's file tools work only in the folders you allow, │         │
 └─────────│and a prompt asks before it reads or writes anywhere new. /dirs lists and     │         │
-┌Mode─────│changes them.                                                                 │         │
-│Preset: S│At an approval prompt: o or Enter this call only, t this turn, s this session,│         │
-│  [ ] Hin│a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│         │
-│  [ ] Hos│after one second without typing; capitals work the same.                      │         │
-│  [x] Por│Type /tools alone to turn file tools on or off for this model until you quit. │────────┐│
+┌Mode─────│changes them. In a read+write folder the model can change, move and delete    │         │
+│Preset: S│files without asking.                                                         │         │
+│  [ ] Hin│At an approval prompt: o or Enter this call only, t this turn, s this session,│         │
+│  [ ] Hos│a always (asks again), v details, n or Esc deny, x deny and stop. A key counts│         │
+│  [x] Por│after one second without typing; capitals work the same.                      │────────┐│
 │  [x] Ide└↑/↓ PgUp/PgDn Home/End scroll, Esc to close───────────────────────────────────┘        ││
 │  [x] Enrich                ││└──────────────────────────────────────────────────────────────────┘│
 └────────────────────────────┘└────────────────────────────────────────────────────────────────────┘

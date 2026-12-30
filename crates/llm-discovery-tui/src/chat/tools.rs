@@ -550,7 +550,10 @@ impl ToolsHub {
                 Err(status) => row.status = status,
             }
         }
-        let access = FsAccess::new(sandbox).with_anchor_asks(true);
+        // delete_file and move_file are on here: this one call is the revert point (TRD section 13)
+        let access = FsAccess::new(sandbox)
+            .with_anchor_asks(true)
+            .with_delete_and_move(true);
         Some(Arc::new(ToolsHub {
             access,
             anchor,

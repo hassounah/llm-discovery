@@ -347,14 +347,23 @@ mod toolkit_paths {
 #[cfg(feature = "fs-tools")]
 mod fs_tools_paths {
     use llm_discovery_agent::fs_tools::{
-        AllowListPolicy, FsAccess, FsLimits, KEY_DIR, KEY_OWNER, TOOLKIT, WideRefusal, dir_key,
-        entry_of, wide_grant_eligible, wide_grant_refusal,
+        AllowListPolicy, DELETE_TOOL, FsAccess, FsLimits, KEY_DIR, KEY_OWNER, MANAGE_TOOLKIT,
+        MOVE_TOOL, ManageAskCase, TOOLKIT, WideRefusal, dir_key, entry_of, manage_ask_case,
+        wide_grant_eligible, wide_grant_refusal,
     };
 
     #[test]
     fn fs_tools_paths_resolve() {
         let _: Option<FsAccess> = None;
         let _: Option<FsLimits> = None;
+        // The delete and move opt-in (0012).
+        let _ = (MANAGE_TOOLKIT, DELETE_TOOL, MOVE_TOOL);
+        let _: Option<ManageAskCase> = None;
+        let _ = manage_ask_case;
+        let _ = FsAccess::with_delete_and_move;
+        let _ = FsAccess::delete_and_move;
+        let _ = FsAccess::manage_toolkit::<()>;
+        let _ = FsLimits::with_move_max_tree_entries;
         let _: Option<AllowListPolicy<llm_discovery_agent::AllowAll>> = None;
         let _ = (KEY_DIR, KEY_OWNER, TOOLKIT);
         let _ = (dir_key, entry_of, wide_grant_eligible, wide_grant_refusal);

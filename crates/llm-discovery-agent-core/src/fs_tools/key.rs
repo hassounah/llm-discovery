@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use super::access::FsAccess;
 use super::run::refuse;
-use crate::fs_sandbox::{Access, CanonicalDir, Checked, LexicalRefusal, Sandbox, Standing};
+use crate::fs_sandbox::{
+    Access, CanonicalDir, Checked, LexicalRefusal, RenameOptions, Sandbox, Standing,
+};
 use crate::policy::{
     Grant, GrantKey, GrantScope, GrantsView, MAX_LABEL_BYTES, SubjectAction, tidy,
 };
@@ -18,6 +20,21 @@ use crate::tool::{CallAdmission, ToolError};
 
 /// The toolkit name.
 pub const TOOLKIT: &str = "fs";
+
+/// The name of the toolkit that holds `delete_file` and `move_file` (0012). It exists only when
+/// [`FsAccess::with_delete_and_move`] is on.
+pub const MANAGE_TOOLKIT: &str = "fs_manage";
+
+/// The name of the tool that deletes a file, a symbolic link or an empty folder (0012).
+pub const DELETE_TOOL: &str = "delete_file";
+
+/// The name of the tool that moves or renames a file, a symbolic link or a folder (0012).
+///
+/// **The subject order is a contract.** An ask for this tool carries two path subjects in this order: subject 0 is
+/// `from`, subject 1 is `to`, even when one side is inside an allowed folder. A UI can rely on it to label them.
+/// The ask `reason` is the stable human text, `move "<from>" to "<to>"` with both displays quoted, so an app that
+/// shows only the reason still shows both sides in order. For `delete_file` there is one subject, the target.
+pub const MOVE_TOOL: &str = "move_file";
 
 /// The grant-key owner of the fs policy (D221).
 pub const KEY_OWNER: &str = "fs";
@@ -825,6 +842,17 @@ fn unbound_once(access: &FsAccess, base: &Sandbox, grant: &Grant, checked: &Chec
         && !label_bound(grant, checked)
 }
 
+/// Whether `grant` is a Once answer of `move_file` that does not belong to this side of the move. A Once grant
+/// is keyed by a folder only, so after the approval a parent link retargeted into the other side's folder would
+/// let that side's grant cover this one. The ask's subject label is the side's own path, so it must be exactly the
+/// path this side resolves to now, failing closed on a cut label as [`label_bound`] does (D419).
+fn side_unbound(side: Side, grant: &Grant, checked: &Checked) -> bool {
+    side != Side::Remove
+        && grant.scope() == GrantScope::Once
+        && grant.tool() == MOVE_TOOL
+        && !label_bound(grant, checked)
+}
+
 /// The subject action of an access need.
 pub(super) fn action_of(need: Access) -> SubjectAction {
     match need {
@@ -924,6 +952,199 @@ pub(super) fn sandbox_with(
         _ => Err(ToolError::failed(REFUSED)),
     }
 }
+
+/// What a path of a delete or a move is for, so the tool side asks the right question of the sandbox (D419).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    /// The target of `delete_file`: grants recorded by `move_file` do not cover it (D430).
+    Remove,
+    /// The source of `move_file`.
+    MoveFrom,
+    /// The destination of `move_file`.
+    MoveTo,
+}
+
+/// The folders of the `fs/dir` grants that are live now, for D441. It reads no file system, so it may run on an
+/// async task; [`guard_live`] resolves them. `None` when a live `fs/dir` grant has a value that does not decode:
+/// the folder it stands for is unknown, so nothing is guarded for certain and the call must be refused.
+pub(super) fn live_guard_paths(live: &GrantsView) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for grant in live.iter() {
+        if grant.key().owner() == KEY_OWNER && grant.key().kind() == KEY_DIR {
+            paths.push(decode_value(grant.key().value())?);
+        }
+    }
+    Some(paths)
+}
+
+/// `sandbox` also guarding (D441, D408) the folders of `paths`, each by its lexical form and its resolved form,
+/// so a folder that was removed or cannot be read still guards its ancestors and itself. It reads the file
+/// system: call it on a blocking task. `None` when a path is not text (the caller refuses the call).
+pub(super) fn guard_live(sandbox: Sandbox, paths: &[PathBuf]) -> Option<Sandbox> {
+    #[cfg(test)]
+    guard_threads::record(paths);
+    sandbox.with_guarded_paths(paths)
+}
+
+/// The thread that each guarded folder was resolved on, for the row that proves the policy resolves them on the
+/// blocking task and not on the async side (BE-M5). Keyed by path, so rows that run side by side do not meet.
+#[cfg(test)]
+pub(super) mod guard_threads {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::thread::{self, ThreadId};
+
+    fn seen() -> &'static Mutex<HashMap<PathBuf, ThreadId>> {
+        static SEEN: OnceLock<Mutex<HashMap<PathBuf, ThreadId>>> = OnceLock::new();
+        SEEN.get_or_init(Mutex::default)
+    }
+
+    pub(super) fn record(paths: &[PathBuf]) {
+        let mut seen = seen().lock().unwrap_or_else(PoisonError::into_inner);
+        for path in paths {
+            seen.insert(path.clone(), thread::current().id());
+        }
+    }
+
+    /// The thread that `guard_live` last resolved `path` on.
+    pub(in crate::fs_tools) fn thread_of(path: &Path) -> Option<ThreadId> {
+        seen()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .copied()
+    }
+}
+
+/// [`sandbox_with`] for a delete or a move: the sandbox that one call runs on, with a grant for each of its paths
+/// that needs one (D419, SP-M1).
+///
+/// `sides` holds the path and what it is for: one `Remove`, or one `MoveFrom` and one `MoveTo`. A move is checked
+/// once with `check_move` (so a refusal names its side), and `rename` supplies the options of that check
+/// (`create_dirs` counts the folders the destination's grant is bound to); it is ignored for a delete. Each
+/// side that is not inside an entry is covered by an admitting grant, as in [`sandbox_with`], and the grants it
+/// mints are chained into one sandbox.
+///
+/// **D441.** The folders of every live `fs/dir` grant are guarded first, before any early return, so a move or a
+/// delete of such a folder or of an ancestor of it is `ContainsProtected` even on a call with no grant of its
+/// own. `live == None` (no grant state) leaves D441 to the policy side.
+///
+/// **D430.** For `Side::Remove` the grants whose tool is `move_file` are dropped from the admitting set, so
+/// `usable`, `find_cover` and the wide-grant probe never see them: a move's grant cannot mint a remove permit.
+///
+/// **D416.** An answer to an anchor ask never applies to these tools, so `anchor_once_grant` is never called.
+///
+/// # Errors
+///
+/// As [`sandbox_with`]: the sandbox's own refusal, `CHANGED` when no admitting grant covers a path any more, and
+/// `OWN_APPROVAL` when only a wide grant covers it and the folder cannot carry one.
+pub(super) fn sandbox_with_paths(
+    access: &FsAccess,
+    admission: &CallAdmission,
+    live: Option<&GrantsView>,
+    sides: &[(&str, Side)],
+    rename: Option<&RenameOptions>,
+) -> Result<Sandbox, ToolError> {
+    if access.writes_refused() {
+        return Err(ToolError::failed(super::access::STORE_UNPROTECTED));
+    }
+    let mut base = access.sandbox();
+    if let Some(view) = live {
+        let paths = live_guard_paths(view).ok_or_else(|| ToolError::failed(REFUSED))?;
+        base = guard_live(base, &paths).ok_or_else(|| ToolError::failed(REFUSED))?;
+    }
+    let own: Vec<&Grant> = admission
+        .grants
+        .iter()
+        .filter(|grant| grant.key().owner() == KEY_OWNER && grant.key().kind() == KEY_DIR)
+        .collect();
+    if own.is_empty() {
+        return Ok(base);
+    }
+    let mut moved = None;
+    let mut minted = Vec::new();
+    for &(path, side) in sides {
+        let checked = match side {
+            Side::Remove => base.check_remove(path).map_err(refuse)?,
+            Side::MoveFrom | Side::MoveTo => {
+                if moved.is_none() {
+                    let paths = |wanted| {
+                        sides
+                            .iter()
+                            .find(|(_, side)| *side == wanted)
+                            .map(|(path, _)| *path)
+                    };
+                    let (Some(from), Some(to)) = (paths(Side::MoveFrom), paths(Side::MoveTo))
+                    else {
+                        return Err(ToolError::failed(REFUSED));
+                    };
+                    let default = RenameOptions::new();
+                    let options = rename.unwrap_or(&default);
+                    moved = Some(base.check_move(from, to, options).map_err(refuse)?);
+                }
+                let both = moved.as_ref().ok_or_else(|| ToolError::failed(REFUSED))?;
+                if side == Side::MoveFrom {
+                    both.source().clone()
+                } else {
+                    both.destination().clone()
+                }
+            }
+        };
+        if matches!(checked.standing(), Standing::Allowed) {
+            continue;
+        }
+        if !matches!(checked.standing(), Standing::NeedsWrite | Standing::Outside) {
+            // a standing added later is refused, never allowed (D161)
+            return Err(ToolError::failed(REFUSED));
+        }
+        let own_side: Vec<&Grant> = own
+            .iter()
+            .copied()
+            .filter(|grant| side != Side::Remove || grant.tool() != MOVE_TOOL)
+            .collect();
+        let dir = dir_components(checked.dir()).ok_or_else(|| ToolError::failed(CHANGED))?;
+        let wide_ok = wide_cover_ok(&base, &checked);
+        let usable = || {
+            own_side
+                .iter()
+                .copied()
+                .filter(|grant| !unbound_once(access, &base, grant, &checked))
+                .filter(|grant| !side_unbound(side, grant, &checked))
+        };
+        let Some(found) = find_cover(&base, usable(), &dir, SubjectAction::Write, wide_ok) else {
+            let wide_exists =
+                find_cover(&base, usable(), &dir, SubjectAction::Write, true).is_some();
+            return Err(ToolError::failed(if wide_exists {
+                OWN_APPROVAL
+            } else {
+                CHANGED
+            }));
+        };
+        if found.scope() != GrantScope::Once
+            && live.is_some_and(|view| !view.is_live(found.id(), found.key()))
+        {
+            return Err(ToolError::failed(CHANGED));
+        }
+        minted.push(if found.scope() == GrantScope::Once {
+            checked.grant_once()
+        } else {
+            checked
+                .grant_dir()
+                .ok_or_else(|| ToolError::failed(OWN_APPROVAL))?
+        });
+    }
+    let mut sandbox = base;
+    for grant in &minted {
+        sandbox = sandbox
+            .with_grant(grant)
+            .map_err(|_| ToolError::failed(REFUSED))?;
+    }
+    Ok(sandbox)
+}
+
+#[cfg(test)]
+mod paths_tests;
 
 #[cfg(test)]
 mod tests {

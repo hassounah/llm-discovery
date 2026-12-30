@@ -8,7 +8,9 @@ use crossterm::event::KeyCode;
 use tempfile::TempDir;
 
 use crate::app::{App, Effect, Focus};
-use crate::chat::ask::{AskId, AskSeverity, AskView, GrantAction, Scope, SubjectView};
+use crate::chat::ask::{
+    AskId, AskKind, AskSeverity, AskView, GrantAction, Scope, SubjectRole, SubjectView,
+};
 use crate::chat::task::{ChatEnvelope, ChatMsg, SafeText};
 use crate::test_results::{code, found};
 
@@ -56,6 +58,7 @@ pub fn ask_view() -> AskView {
         tool: line("write_file"),
         summary: line("write a file"),
         subjects: vec![SubjectView {
+            role: SubjectRole::Path,
             label: line("/p/notes.md"),
             action: GrantAction::Write,
             covers: None,
@@ -69,6 +72,11 @@ pub fn ask_view() -> AskView {
         over_cap: false,
         only_once_why: None,
         tainted: false,
+        kind: AskKind::Files,
+        what: None,
+        case: None,
+        overwrite: false,
+        create_dirs: false,
     }
 }
 

@@ -9,6 +9,7 @@
 use crate::ToolSpec;
 
 mod access;
+mod delete;
 mod edit;
 mod find;
 #[cfg(test)]
@@ -16,6 +17,11 @@ mod fixture;
 mod glob;
 mod key;
 mod list;
+mod manage;
+#[cfg(test)]
+#[cfg(unix)]
+mod manage_calls;
+mod move_file;
 mod policy;
 mod read;
 mod run;
@@ -26,9 +32,10 @@ mod write;
 
 pub use access::{FsAccess, FsLimits};
 pub use key::{
-    KEY_DIR, KEY_OWNER, TOOLKIT, WideRefusal, dir_key, entry_of, wide_grant_eligible,
-    wide_grant_refusal,
+    DELETE_TOOL, KEY_DIR, KEY_OWNER, MANAGE_TOOLKIT, MOVE_TOOL, TOOLKIT, WideRefusal, dir_key,
+    entry_of, wide_grant_eligible, wide_grant_refusal,
 };
+pub use manage::{ManageAskCase, manage_ask_case};
 pub use policy::AllowListPolicy;
 
 /// The toolkit's guide (TRD 4.4, D268): what the descriptions cannot say. `anchor` is the working folder as the
@@ -53,6 +60,12 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
         write::spec(),
         edit::spec(),
     ]
+}
+
+/// The two specs of the toolkit `fs_manage`, in the order it lists them.
+#[cfg(test)]
+pub(crate) fn manage_specs() -> Vec<ToolSpec> {
+    vec![delete::spec(), move_file::spec()]
 }
 
 #[cfg(test)]
@@ -161,6 +174,209 @@ mod tests {
             assert!(text("find_files").contains("search_text"));
             assert!(text("search_text").contains("find_files"));
             assert!(text("write_file").contains("edit_file"));
+        }
+
+        /// dt05, the snapshot half (N03c): the two specs of `fs_manage`, frozen at G0.
+        #[test]
+        fn n03c_fs_manage_tool_specs() {
+            let specs = manage_specs();
+            let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, [DELETE_TOOL, MOVE_TOOL]);
+            for spec in &specs {
+                assert_eq!(
+                    spec.parameters["additionalProperties"],
+                    serde_json::json!(false),
+                    "{}",
+                    spec.name
+                );
+            }
+            insta::assert_json_snapshot!("n03c_fs_manage_tool_specs", specs);
+        }
+
+        /// F40b: the two `fs_manage` specs, counted as F40a counts: at most 900 bytes serialized and 290 tokens.
+        /// It runs with and without the `context` feature, which changes how tokens are counted.
+        #[test]
+        fn f40b_the_two_manage_specs_fit_the_schema_budget() {
+            let specs = manage_specs();
+            let bytes: usize = specs
+                .iter()
+                .map(|spec| serde_json::to_string(spec).unwrap().len())
+                .sum();
+            let tokens: u64 = specs.iter().map(crate::toolkit::budget::spec_tokens).sum();
+            assert!(
+                bytes <= 900 && tokens <= 290,
+                "f40b: {tokens} tokens, {bytes} bytes serialized; per spec {:?}",
+                specs
+                    .iter()
+                    .map(|s| (
+                        s.name.as_str().to_owned(),
+                        serde_json::to_string(s).unwrap().len(),
+                        crate::toolkit::budget::spec_tokens(s)
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        /// dt07, the default: nothing changes for an app that does not opt in.
+        #[test]
+        fn dt07_the_opt_in_is_off_by_default_and_survives_the_builders() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sandbox =
+                crate::fs_sandbox::Sandbox::for_dir(tmp.path(), crate::fs_sandbox::Access::Read)
+                    .unwrap();
+            let plain = FsAccess::new(sandbox);
+            assert!(!plain.delete_and_move());
+            let on = plain.clone().with_delete_and_move(true);
+            assert!(on.delete_and_move());
+            assert!(on.clone().with_limits(FsLimits::new()).delete_and_move());
+            assert!(on.clone().with_ask_writes(true).delete_and_move());
+            assert!(on.clone().with_anchor_asks(true).delete_and_move());
+            assert!(!on.with_delete_and_move(false).delete_and_move());
+            assert_eq!(
+                FsLimits::new().move_max_tree_entries,
+                crate::fs_sandbox::MAX_MOVE_TREE_ENTRIES
+            );
+            assert_eq!(
+                FsLimits::new()
+                    .with_move_max_tree_entries(3)
+                    .move_max_tree_entries,
+                3
+            );
+        }
+
+        /// The toolkit `fs_manage`: its name, description, tags, guide and its two tools (TRD 4.1).
+        #[test]
+        fn dt05_the_manage_toolkit_has_the_trd_shape() {
+            assert_eq!(MANAGE_TOOLKIT, "fs_manage");
+            assert_eq!((DELETE_TOOL, MOVE_TOOL), ("delete_file", "move_file"));
+            assert!(crate::ids::ToolkitName::new(MANAGE_TOOLKIT).is_ok());
+            assert!(access::MANAGE_DESCRIPTION.len() <= 200);
+            assert_eq!(
+                access::MANAGE_DESCRIPTION,
+                "Delete, move or rename files and folders in the allowed folders."
+            );
+            assert_eq!(
+                access::MANAGE_TAGS,
+                ["delete", "remove", "move", "rename", "files", "folder"]
+            );
+            assert!(access::MANAGE_GUIDE.contains("only when it is empty"));
+            assert!(access::MANAGE_GUIDE.contains("only a file"));
+            let tmp = tempfile::tempdir().unwrap();
+            let sandbox =
+                crate::fs_sandbox::Sandbox::for_dir(tmp.path(), crate::fs_sandbox::Access::Read)
+                    .unwrap();
+            let toolkit = FsAccess::new(sandbox).manage_toolkit::<()>();
+            let shown = format!("{toolkit:?}");
+            assert!(shown.contains(MANAGE_TOOLKIT), "{shown}");
+        }
+
+        /// The traits of the two tools (TRD 4.1, D427, D416): writes, never parallel, the timeouts and the scopes.
+        #[test]
+        fn dt05_the_manage_tools_have_their_traits() {
+            use crate::policy::GrantScope;
+            use crate::tool::Tool;
+            let tmp = tempfile::tempdir().unwrap();
+            let sandbox =
+                crate::fs_sandbox::Sandbox::for_dir(tmp.path(), crate::fs_sandbox::Access::Read)
+                    .unwrap();
+            let access = FsAccess::new(sandbox);
+            let delete = Tool::<()>::traits(&delete::DeleteFile::new(access.clone()));
+            let moved = Tool::<()>::traits(&move_file::MoveFile::new(access));
+            for traits in [&delete, &moved] {
+                assert!(!traits.read_only && !traits.parallel_safe && traits.untrusted_output);
+            }
+            assert_eq!(delete.timeout, Some(std::time::Duration::from_secs(10)));
+            assert_eq!(moved.timeout, Some(std::time::Duration::from_secs(30)));
+            assert_eq!(delete.max_grant_scope, GrantScope::Once);
+            assert_eq!(moved.max_grant_scope, GrantScope::Turn);
+        }
+
+        /// The tools run through the `Tool` trait: arguments are decoded first (D24), then the sandbox does the work
+        /// and the output is the text of §6.4.
+        #[tokio::test]
+        async fn p3_the_manage_tools_run_through_the_trait() {
+            use crate::tool::{Tool, ToolContext, ToolError};
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("a"), b"x").unwrap();
+            let sandbox = crate::fs_sandbox::Sandbox::for_dir(
+                tmp.path(),
+                crate::fs_sandbox::Access::ReadWrite,
+            )
+            .unwrap();
+            let access = FsAccess::new(sandbox);
+            let call = |name: &str, args: serde_json::Value| crate::ToolCall::new("c1", name, args);
+            let delete = delete::DeleteFile::new(access.clone());
+            let moved = move_file::MoveFile::new(access);
+            let cx = || -> ToolContext<()> { crate::testing::tool_context((), "c1") };
+            let out = Tool::<()>::call(
+                &moved,
+                call(MOVE_TOOL, serde_json::json!({"from": "a", "to": "b"})),
+                cx(),
+            )
+            .await;
+            assert_eq!(
+                out.unwrap(),
+                crate::ToolOutput::text("moved a to b.".to_owned())
+            );
+            let out = Tool::<()>::call(
+                &delete,
+                call(DELETE_TOOL, serde_json::json!({"path": "b"})),
+                cx(),
+            )
+            .await;
+            assert_eq!(
+                out.unwrap(),
+                crate::ToolOutput::text("deleted b (1 bytes).".to_owned())
+            );
+            assert!(!tmp.path().join("b").exists());
+            // An unknown field is refused before the body runs.
+            let out = Tool::<()>::call(
+                &delete,
+                call(
+                    DELETE_TOOL,
+                    serde_json::json!({"path": "a", "recursive": true}),
+                ),
+                cx(),
+            )
+            .await;
+            assert!(matches!(out, Err(ToolError::InvalidArguments { .. })));
+        }
+
+        /// The worker hook slot (SP-H1): a hook set by a test runs on the thread that asks for the guard, and what
+        /// it returns lives as long as the guard.
+        #[test]
+        fn p0_the_worker_hook_runs_where_the_guard_is_taken_and_drops_with_it() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            struct Dropped(Arc<AtomicUsize>);
+            impl Drop for Dropped {
+                fn drop(&mut self) {
+                    self.0.fetch_add(100, Ordering::SeqCst);
+                }
+            }
+
+            let tmp = tempfile::tempdir().unwrap();
+            let sandbox =
+                crate::fs_sandbox::Sandbox::for_dir(tmp.path(), crate::fs_sandbox::Access::Read)
+                    .unwrap();
+            let access = FsAccess::new(sandbox);
+            // No hook: the guard is empty.
+            drop(access.worker_hook());
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&count);
+            access.set_worker_hook_for_test(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Box::new(Dropped(Arc::clone(&seen)))
+            });
+            let worker = access.clone();
+            std::thread::spawn(move || {
+                let guard = worker.worker_hook();
+                drop(guard);
+            })
+            .join()
+            .unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), 101);
         }
 
         /// N05a: the fixed texts of the fs tools. B2 writes the glob and regex refusals; B3 and B5 append the tool
@@ -318,6 +534,27 @@ mod tests {
                     "edit_file result too large",
                     edit::RESULT_TOO_LARGE.to_owned(),
                 ),
+                (
+                    "delete_file/move_file other names",
+                    manage::OTHER_NAMES.to_owned(),
+                ),
+                (
+                    "delete_file timed out",
+                    manage::timed_out_delete("<path>", true),
+                ),
+                (
+                    "delete_file timed out before it started",
+                    manage::timed_out_delete("<path>", false),
+                ),
+                (
+                    "move_file timed out",
+                    manage::timed_out_move("<from>", "<to>", true),
+                ),
+                (
+                    "move_file timed out before it started",
+                    manage::timed_out_move("<from>", "<to>", false),
+                ),
+                ("move_file both names", manage::both_names("<from>")),
             ];
             lines.extend(
                 tool_texts

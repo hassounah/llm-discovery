@@ -1,5 +1,6 @@
 ---
 source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
 expression: "render(app, &plain(), w, h)"
 ---
 llm-discovery  done
@@ -15,12 +16,12 @@ llm-discovery  done
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 │┌Approval needed · write_file · keys ready in 1 s────────────────────────────┐│
 ││Always allow this folder in every chat?                                     ││
 ││entry:  /home/u/src/app (read+write)                                        ││
 ││this session only (saved folders cannot be changed this run)                ││
-││Like --allow-dir, this also covers sub-folders that a session approval would││
+││Like --allow-dir, this lets the model change, move and delete files here    ││
+││without asking, and also covers sub-folders that a session approval would   ││
 ││ask about again.                                                            ││
 ││Press y to confirm, any other key to go back.                               ││
 │└────────────────────────────────────────────────────────────────────────────┘│

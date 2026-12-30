@@ -423,6 +423,8 @@ async fn t26_the_first_run_note_shows_once() {
         Some(&RawEvent::ToolkitNote(copy::first_run_note(None))),
         "{events:?}"
     );
+    // D437: the note says what a read+write folder lets the model do.
+    assert!(copy::first_run_note(None).contains("move and delete"));
     let mut second = backend.open(&tools_record(), None);
     let events = turn(&mut second, "hi", &[]).await;
     assert!(
@@ -1302,7 +1304,8 @@ async fn tt02_toggling_on_offers_the_six_tools_to_a_card_without_tools() {
     assert_eq!(
         tools_state_of(&backend, &plain_record()),
         ToolsState::OnByUser {
-            folders: hub.live_folders()
+            folders: hub.live_folders(),
+            manage: true
         }
     );
     let mut conversation = backend.open(&plain_record(), None);
@@ -1951,4 +1954,267 @@ async fn th01_a_tool_result_that_says_tools_does_not_toggle() {
     );
     assert_eq!(ended(&events), &RawStop::Completed, "{events:?}");
     assert_eq!(backend.choice(&plain_record()), Some(true), "unchanged");
+}
+
+// ---- D433: the build variants (P4.4) ----
+
+/// BP-M4: both toolkits fit, so both are preloaded. The sum is compared with the one shared `room`, and equal fits.
+#[test]
+fn bp_m4_both_fit_so_both() {
+    assert_eq!(pick_by_tokens(500, 300, Some(800)), ToolSet::Both);
+    assert_eq!(pick_by_tokens(500, 300, Some(5000)), ToolSet::Both);
+    // where the hub offers no `fs_manage` its cost is 0, and `fs` alone decides
+    assert_eq!(pick_by_tokens(500, 0, Some(500)), ToolSet::Both);
+}
+
+/// BP-M4: `fs` fits but the sum does not, so `fs` alone is preloaded and `fs_manage` stays catalogued.
+#[test]
+fn bp_m4_fs_fits_but_the_sum_does_not_so_fs_only() {
+    assert_eq!(pick_by_tokens(500, 300, Some(799)), ToolSet::FsOnly);
+    assert_eq!(pick_by_tokens(500, 300, Some(500)), ToolSet::FsOnly);
+}
+
+/// BP-M4: `fs` alone does not fit, so the tools are off (D292).
+#[test]
+fn bp_m4_fs_alone_does_not_fit_so_off() {
+    assert_eq!(pick_by_tokens(500, 300, Some(499)), ToolSet::Off);
+    assert_eq!(pick_by_tokens(500, 0, Some(0)), ToolSet::Off);
+}
+
+/// An unknown window never turns a toolkit off, as before.
+#[test]
+fn an_unknown_window_never_picks_less_than_both() {
+    assert_eq!(pick_by_tokens(u64::MAX, u64::MAX, None), ToolSet::Both);
+}
+
+/// The first window, from the smallest up, whose probe build picks `want` for `hub`.
+fn window_for(want: ToolSet, hub: &Arc<ToolsHub>) -> u64 {
+    let book = AskBook::new();
+    for window in (512..=16_384).step_by(64) {
+        let mut backend = backend_over(
+            &Arc::new(MockChatModel::new("tiny").reply(text_reply("ok"))),
+            Some(hub),
+        );
+        backend.context_length = Some(window);
+        let probe = backend
+            .assemble(&tools_record(), None, Some((hub, &book, ToolSet::Both)))
+            .expect("a probe");
+        if pick_tool_set(&probe.toolkit_costs()) == want {
+            return window;
+        }
+    }
+    panic!("no window picks {want:?}");
+}
+
+/// td10 (production hub, `fs` only until P4.6): a roomy window preloads everything, records nothing, and `/tools`
+/// shows the normal on state. The revoke path (td12) gives the same tool set and records nothing.
+#[tokio::test]
+async fn td10_td12_a_large_window_keeps_both_and_a_revoke_agrees() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
+    let model = tools_record();
+    let book = AskBook::new();
+    let (_, on) = backend
+        .build_agent(&model, None, &book, false)
+        .expect("an agent");
+    assert!(on);
+    assert!(!backend.fs_only_of(&model) && backend.window_of(&model).is_none());
+    let (_, on) = backend
+        .build_agent(&model, None, &book, true)
+        .expect("an agent");
+    assert!(on);
+    assert!(matches!(
+        backend.tools_state(&model),
+        ToolsState::On { manage: true, .. }
+    ));
+}
+
+/// td11: a window too small for `fs` is `OffReason::Window`, as today, and a revoke build leaves the same set.
+#[tokio::test]
+async fn td11_td12_a_window_too_small_for_fs_is_off_on_both_paths() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let mut backend = backend_over(&mock, Some(&hub));
+    backend.context_length = Some(WINDOW);
+    let model = tools_record();
+    let book = AskBook::new();
+    let (_, revoke_on) = backend
+        .build_agent(&model, None, &book, false)
+        .expect("an agent");
+    let (_, on) = backend
+        .build_agent(&model, None, &book, true)
+        .expect("an agent");
+    assert_eq!((revoke_on, on), (false, false));
+    assert!(matches!(
+        backend.tools_state(&model),
+        ToolsState::Off(OffReason::Window { .. })
+    ));
+    assert!(!backend.fs_only_of(&model));
+}
+
+/// td09: a window that holds `fs` but not `fs` and `fs_manage` preloads `fs` only, `/tools` says so, and the
+/// request carries no delete or move tool.
+#[tokio::test]
+async fn td09_a_small_window_preloads_fs_and_catalogues_fs_manage() {
+    let world = World::new();
+    let hub = world.hub();
+    let window = window_for(ToolSet::FsOnly, &hub);
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let mut backend = backend_over(&mock, Some(&hub));
+    backend.context_length = Some(window);
+    let model = tools_record();
+    let mut conversation = backend.open(&model, None);
+    turn(&mut conversation, "hi", &[]).await;
+    let names: Vec<String> = mock.requests()[0]
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(names.iter().any(|n| n == "read_file"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "delete_file" || n == "move_file"),
+        "{names:?}"
+    );
+    assert!(matches!(
+        backend.tools_state(&model),
+        ToolsState::On { manage: false, .. }
+    ));
+}
+
+/// td10 (opted in): a large window preloads both, so the request carries delete and move.
+#[tokio::test]
+async fn td10_a_large_window_preloads_both_toolkits() {
+    let world = World::new();
+    let hub = world.hub();
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let backend = backend_over(&mock, Some(&hub));
+    let model = tools_record();
+    let mut conversation = backend.open(&model, None);
+    turn(&mut conversation, "hi", &[]).await;
+    let names: Vec<String> = mock.requests()[0]
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for tool in ["delete_file", "move_file"] {
+        assert!(names.iter().any(|n| n == tool), "{tool} in {names:?}");
+    }
+    assert!(matches!(
+        backend.tools_state(&model),
+        ToolsState::On { manage: true, .. }
+    ));
+}
+
+/// td12 (opted in): the revoke path picks the variant of the recorded build on each of the three windows, and
+/// records nothing.
+#[tokio::test]
+async fn td12_a_revoke_build_picks_the_same_variant_on_each_window() {
+    let world = World::new();
+    let hub = world.hub();
+    let model = tools_record();
+    let book = AskBook::new();
+    for (want, tools_on, fs_only) in [
+        (ToolSet::Both, true, false),
+        (ToolSet::FsOnly, true, true),
+        (ToolSet::Off, false, false),
+    ] {
+        let window = window_for(want, &hub);
+        let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+        let mut backend = backend_over(&mock, Some(&hub));
+        backend.context_length = Some(window);
+        let (_, revoke_on) = backend
+            .build_agent(&model, None, &book, false)
+            .expect("an agent");
+        assert!(!backend.fs_only_of(&model) && backend.window_of(&model).is_none());
+        let (_, on) = backend
+            .build_agent(&model, None, &book, true)
+            .expect("an agent");
+        assert_eq!((revoke_on, on), (tools_on, tools_on), "{want:?}");
+        assert_eq!(backend.fs_only_of(&model), fs_only, "{want:?}");
+    }
+}
+
+/// td13: with only `fs` preloaded the model still sees `fs_manage` in the catalogue, and what it sees names
+/// "delete" and "move", which is its only hint that it can load them.
+#[tokio::test]
+async fn td13_the_catalogue_of_an_fs_only_build_names_delete_and_move() {
+    let world = World::new();
+    let hub = world.hub();
+    let window = window_for(ToolSet::FsOnly, &hub);
+    let mock = Arc::new(MockChatModel::new("tiny").reply(text_reply("ok")));
+    let mut backend = backend_over(&mock, Some(&hub));
+    backend.context_length = Some(window);
+    let mut conversation = backend.open(&tools_record(), None);
+    turn(&mut conversation, "hi", &[]).await;
+    let request = &mock.requests()[0];
+    let seen = format!("{:?} {:?}", request.messages, request.tools).to_lowercase();
+    assert!(seen.contains("fs_manage"), "{seen}");
+    assert!(seen.contains("delete") && seen.contains("move"), "{seen}");
+    assert!(
+        !request.tools.iter().any(|t| t.name == "delete_file"),
+        "not preloaded"
+    );
+}
+
+/// td07: with the config dir behind a symlinked `~/.config`, the model cannot delete, move or plant
+/// `allowed-dirs.json`, even when the user answers "This call" to every ask; the file is unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn td07_the_model_cannot_delete_move_or_plant_the_allow_file_behind_a_symlinked_config() {
+    let world = World::new();
+    let real = world.p("realcfg/llm-discovery");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("allowed-dirs.json"), "ORIGINAL").unwrap();
+    std::os::unix::fs::symlink(world.p("realcfg"), world.p("home/.config")).unwrap();
+    let mut input = world.input("proj");
+    input.config_dir = Some(world.p("home/.config/llm-discovery"));
+    let hub = ToolsHub::build(input).expect("a hub");
+    let through = world.p("home/.config/llm-discovery/allowed-dirs.json");
+    let through = through.to_str().unwrap();
+    let mock = Arc::new(
+        MockChatModel::new("tiny")
+            .reply(calls(vec![
+                ToolCall::new("c1", "delete_file", json!({ "path": through })),
+                ToolCall::new(
+                    "c2",
+                    "move_file",
+                    json!({ "from": through, "to": world.p("proj/stolen.json").to_str().unwrap() }),
+                ),
+                ToolCall::new(
+                    "c3",
+                    "move_file",
+                    json!({ "from": world.p("proj/Cargo.toml").to_str().unwrap(), "to": through, "overwrite": true }),
+                ),
+            ]))
+            .reply(text_reply("done")),
+    );
+    let backend = backend_over(&mock, Some(&hub));
+    let mut conversation = backend.open(&tools_record(), None);
+    let once = [AskAnswer::Scope(Scope::Once); 3];
+    let events = turn(&mut conversation, "go", &once).await;
+    // each call is refused by the sandbox's own-settings rule with no ask: not a success, and not an unknown tool
+    assert!(asks(&events).is_empty(), "{events:?}");
+    let shown = outcomes(&events);
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    for (outcome, side) in shown.iter().zip(["", "from \"", "to \""]) {
+        match outcome {
+            RawToolOutcome::Blocked(text) => {
+                assert!(
+                    text.contains(side)
+                        && text.contains("this app's own settings are never accessible"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected a refusal by the sandbox, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(real.join("allowed-dirs.json")).unwrap(),
+        "ORIGINAL"
+    );
+    assert!(!world.p("proj/stolen.json").exists());
+    assert!(world.p("proj/Cargo.toml").exists());
 }

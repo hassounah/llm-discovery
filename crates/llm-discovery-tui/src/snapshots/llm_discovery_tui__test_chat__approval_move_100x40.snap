@@ -1,0 +1,45 @@
+---
+source: crates/llm-discovery-tui/src/test_chat.rs
+assertion_line: 159
+expression: "render(app, &plain(), w, h)"
+---
+llm-discovery  done
+┌Providers───────────────────┐┌llama3.2:latest · Ollama · http://192.168.1.20:11434───* generating…┐
+│  [x] TabbyAPI              ││You: hi                                                             │
+│  [x] KoboldCpp             ││                                                                    │
+│  [x] LocalAI               ││tool: write_file "/srv/out/a.txt" · waiting for you                 │
+│  [x] LiteLLM               ││                                                                    │
+│  [x] Xinference            ││                                                                    │
+│  [x] SGLang                ││                                                                    │
+│  [x] Text Generation Infere││                                                                    │
+│  [x] llama.cpp             ││                                                                    │
+│  [x] vLLM                  ││                                                                    │
+│  [x] LM Studio             ││                                                                    │
+│  [x] Ollama                ││                                                                    │
+│  [x] OpenAI-compatible     ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││                                                                    │
+│                            ││┌Approval needed · move_file───────────────────────────────────────┐│
+│                            │││The model wants to move a file                                    ││
+│                            │││what:   move a file outside the allowed folders                   ││
+└────────────────────────────┘││from:   /srv/out/a.txt                                            ││
+┌Targets─────────────────────┐││to:     /home/u/proj/a.txt                                        ││
+│(local)                     │││covers: /srv/out and everything below it (from)                   ││
+│                            │││covers: /home/u/proj and everything below it (to)                 ││
+└────────────────────────────┘││arguments (from the model):                                       ││
+┌Mode────────────────────────┐││  from: /srv/out/a.txt                                            ││
+│Preset: Standard            │││  to: /home/u/proj/a.txt                                          ││
+│  [ ] Hints                 │││Rest of this turn also lets it change and replace files in the    ││
+│  [ ] HostAlive             │││covered folders, but not delete them.                             ││
+│  [x] PortSweep             │││[o/Enter] This call  [t] Rest of this turn  [n/Esc] Deny          ││
+│  [x] Identify              │││[x] Deny and stop  [v] Details                                    ││
+│  [x] Enrich                ││└──────────────────────────────────────────────────────────────────┘│
+└────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+o approve · n deny · x deny and stop · v details · Alt-H help

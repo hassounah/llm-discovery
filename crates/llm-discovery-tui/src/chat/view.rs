@@ -364,12 +364,13 @@ pub fn draw_footer(frame: &mut Frame, area: Rect, app: &App, styles: &Styles) {
         // While a prompt is open the footer lists its keys, never the chat's (PU-H6, PU-H7).
         // A question the prompt shows cut says nothing of `y`: it is answered in the viewer (ID12).
         let text = if prompt.confirming() && !chat.confirm_cut() {
-            copy::ALWAYS_CONFIRM_KEYS
+            copy::ALWAYS_CONFIRM_KEYS.to_owned()
         } else if chat.ask_gated() {
             // the approve keys do nothing now: the footer must not list them (UX H1)
-            copy::FOOTER_ASK_GATED
+            copy::FOOTER_ASK_GATED.to_owned()
         } else {
-            copy::FOOTER_ASK
+            // a dropped write note leaves the disclosure to the footer
+            copy::footer_ask(usize::from(area.width), chat.ask_note_dropped())
         };
         Line::styled(text, styles.dim())
     } else {

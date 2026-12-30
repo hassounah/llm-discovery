@@ -19,7 +19,9 @@ use tempfile::TempDir;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 /// The rows a job must run when `CI=true`: H64 on Linux, the Windows link rows and H66.
-const MUST_RUN_ON_CI: &[&str] = &["H64", "H45w", "H46w", "H47w", "H54w", "H66", "H67"];
+const MUST_RUN_ON_CI: &[&str] = &[
+    "H64", "H45w", "H46w", "H47w", "H54w", "H66", "H67", "dm22", "dm24",
+];
 
 /// Whether the job runs under CI.
 fn on_ci() -> bool {
@@ -989,6 +991,15 @@ mod policy {
 #[path = "fs_sandbox/tools.rs"]
 mod tools;
 
+// The delete and move rows (0012). Registered once in P0.2, so that no later step edits this list.
+#[path = "fs_sandbox/manage.rs"]
+mod manage;
+#[path = "fs_sandbox/manage_scan.rs"]
+mod manage_scan;
+#[cfg(windows)]
+#[path = "fs_sandbox/manage_windows.rs"]
+mod manage_windows;
+
 /// The Windows rows (step 7). The syntax rows go through `Sandbox::check`; the others open or write through the
 /// tool entry points. A junction is made with `cmd /C mklink /J`, which needs no privilege; when it cannot be
 /// made the row skips, and under `CI=true` it fails instead.
@@ -1272,6 +1283,8 @@ fn a_skip_of_a_row_that_may_skip_returns_with_a_note() {
 fn the_rows_that_must_run_on_ci_are_the_documented_ones() {
     assert_eq!(
         MUST_RUN_ON_CI,
-        ["H64", "H45w", "H46w", "H47w", "H54w", "H66", "H67"]
+        [
+            "H64", "H45w", "H46w", "H47w", "H54w", "H66", "H67", "dm22", "dm24"
+        ]
     );
 }

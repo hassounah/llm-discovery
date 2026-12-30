@@ -242,16 +242,21 @@ pub fn lines(view: &DirsView<'_>, styles: &Styles, width: usize) -> Rendered {
                 seen.push(status);
             }
         }
-        if !seen.is_empty() {
+        let writes = view.rows.iter().any(|r| r.mode == GrantAction::Write);
+        if !seen.is_empty() || writes {
             out.push(Line::raw(""));
-            for status in seen {
-                let legend = format!(
-                    "[{}] {}",
-                    copy::status_tag(status),
-                    copy::tag_meaning(status)
-                );
-                out.extend(wrapped(&legend, width, styles.dim()));
-            }
+        }
+        for status in seen {
+            let legend = format!(
+                "[{}] {}",
+                copy::status_tag(status),
+                copy::tag_meaning(status)
+            );
+            out.extend(wrapped(&legend, width, styles.dim()));
+        }
+        // What read+write lets the model do, once, when a row has it (D437).
+        if writes {
+            out.extend(wrapped(copy::MODE_WRITE_MEANS, width, styles.dim()));
         }
     }
 
