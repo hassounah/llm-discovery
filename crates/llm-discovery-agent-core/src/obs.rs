@@ -778,7 +778,9 @@ pub(crate) mod tests {
     use crate::skill::SkillError;
 
     /// Prints a test's own note, such as a timing log or why a row was skipped, to stderr. Tests outside this
-    /// file call this and print nothing themselves (D105). It is never compiled outside tests.
+    /// file call this and print nothing themselves (D105). It is never compiled outside tests, and only the
+    /// `fs-sandbox` tests call it.
+    #[cfg(feature = "fs-sandbox")]
     pub(crate) fn note(text: &str) {
         eprintln!("{text}");
     }
