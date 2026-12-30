@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-v0.1.5...llm-discovery-agent-v0.1.6) - 2026-12-30
+
+### Added
+
+- Delete_file and move_file in agent-core's fs toolkit; TUI chat opts in ([#49](https://github.com/hassounah/llm-discovery/pull/49))
+
 ## [0.1.4](https://github.com/hassounah/llm-discovery/compare/llm-discovery-agent-v0.1.3...llm-discovery-agent-v0.1.4) - 2026-12-24
 
 ### Added
