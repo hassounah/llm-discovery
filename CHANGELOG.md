@@ -10,6 +10,12 @@ listed here.
 
 ## [Unreleased]
 
+## [0.1.9](https://github.com/hassounah/llm-discovery/compare/v0.1.8...v0.1.9) - 2026-12-30
+
+### Added
+
+- Delete_file and move_file in agent-core's fs toolkit; TUI chat opts in ([#49](https://github.com/hassounah/llm-discovery/pull/49))
+
 ## [0.1.8](https://github.com/hassounah/llm-discovery/compare/v0.1.7...v0.1.8) - 2026-12-27
 
 ### Added
